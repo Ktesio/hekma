@@ -87,3 +87,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-42fb3h Story 18.5: A service-mode gateway as a manifest adapter — done per the BMAD tracker: `grep -Eq '^ +18-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-9ntm6e Story 7.5: Benchmark the performance budgets — done per the BMAD tracker: `grep -Eq '^ +7-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-y23t8j Story 18.1: Readiness probes — done per the BMAD tracker: `grep -Eq '^ +18-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-4qtstn 2.2: Map unified config to each agent's native mechanism — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/2-2-map-unified-config-to-each-agents-native-mechanism.md`
