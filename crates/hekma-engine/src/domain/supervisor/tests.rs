@@ -288,7 +288,7 @@ fn start_emits_one_diagnostic_when_a_mapped_env_target_shadows_a_base_var() {
     let err = sup.start(&registry, "shdw").unwrap_err();
     assert!(
         matches!(err, EngineError::LaunchFailed { .. }),
-        "the missing-binary spawn fails, but only AFTER the emissions; got {err:?}"
+        "the missing-binary spawn fails, but only AFTER the emissions"
     );
 
     let captured = sink_text(&buffer);
@@ -664,9 +664,9 @@ fn unresolved_secret_rejects_start_before_any_state_change() {
         EngineError::Secret { name: n, detail } => {
             assert_eq!(n, "noresolve_eng");
             // Names the NAME + resolvers, NEVER a value.
-            assert!(detail.contains(env_key), "detail must name NAME; {detail}");
+            assert!(detail.contains(env_key), "detail must name NAME");
         }
-        other => panic!("expected EngineError::Secret, got {other:?}"),
+        _other => panic!("expected EngineError::Secret"),
     }
     // Prior state preserved; no snapshot written (rejected before both).
     assert_eq!(state_of(&registry, "noresolve_eng"), prior);
@@ -861,7 +861,7 @@ fn snapshot_write_failure_rejects_the_start_before_the_starting_transition() {
     let err = sup.start(&registry, "bad").unwrap_err();
     assert!(
         matches!(&err, EngineError::Snapshot { name, .. } if name == "bad"),
-        "expected a typed Snapshot error, got {err:?}"
+        "expected a typed Snapshot error"
     );
     // The instance stayed in its prior state — the start was rejected cleanly
     // BEFORE the `starting` transition (no spurious state change, AC6).
@@ -1819,7 +1819,7 @@ fn start_with_an_unwritable_file_target_rejects_before_any_state_change() {
     let err = sup.start(&registry, "badfile").unwrap_err();
     assert!(
         matches!(err, EngineError::AdapterUnresolved { .. }),
-        "a bad file target must fail the start; got {err}"
+        "a bad file target must fail the start"
     );
     // Never reached running (the failure was before the starting transition, so
     // the instance stays registered).
@@ -2855,7 +2855,10 @@ fn restart_on_an_invalid_name_is_invalid_name() {
     let err = sup
         .restart(&registry, "Not Valid!", 1, Duration::from_millis(1))
         .unwrap_err();
-    assert!(matches!(err, EngineError::InvalidName { .. }), "{err:?}");
+    assert!(
+        matches!(err, EngineError::InvalidName { .. }),
+        "expected InvalidName for the invalid restart name"
+    );
 }
 
 #[test]
@@ -3154,14 +3157,14 @@ fn detached_start_of_an_engine_observed_instance_is_refused_before_any_side_effe
             assert_eq!(name, "obsdetach");
             assert!(
                 detail.contains("listener") && detail.contains("dies with the command or host"),
-                "the refusal must name the listener-lifetime why: {detail}"
+                "the refusal must name the listener-lifetime why"
             );
             assert!(
                 detail.contains("without --detach"),
-                "the refusal must carry the remediation: {detail}"
+                "the refusal must carry the remediation"
             );
         }
-        other => panic!("expected DetachRefused, got {other:?}"),
+        _other => panic!("expected DetachRefused"),
     }
     // NO side effects: the row is still `registered`, and no write-ahead
     // spawn record exists (nothing was spawned or half-started).
@@ -3187,7 +3190,7 @@ fn detached_start_of_an_engine_observed_instance_is_refused_before_any_side_effe
     let err2 = sup.start(&registry, "obsdetach").unwrap_err();
     assert!(
         matches!(err2, EngineError::ObservedMetering { .. }),
-        "a plain start of the observed instance must not hit DetachRefused, got {err2:?}"
+        "a plain start of the observed instance must not hit DetachRefused"
     );
 }
 
@@ -4719,11 +4722,11 @@ fn start_refuses_a_symlinked_managed_memory_dir_and_surfaces_the_log_error() {
     let mut sup = Supervisor::with_backoff(fast_backoff());
     let err = sup.start(&registry, "symlinkmem").unwrap_err();
     let EngineError::Log { detail, .. } = &err else {
-        panic!("expected EngineError::Log for the symlinked memory dir, got {err:?}");
+        panic!("expected EngineError::Log for the symlinked memory dir");
     };
     assert!(
         detail.contains("symlink"),
-        "the refusal must name the symlink guard: {detail}"
+        "the refusal must name the symlink guard"
     );
 }
 
@@ -6348,7 +6351,7 @@ fn an_outbox_failure_fails_the_transition_with_nothing_committed() {
     let err = sup.start(&registry, "obxf").unwrap_err();
     assert!(
         err.to_string().contains("outbox"),
-        "the failure names the outbox: {err}"
+        "the failure names the outbox"
     );
     let instance = registry
         .lookup(&InstanceName::new("obxf").unwrap())
@@ -7692,14 +7695,14 @@ fn wal_spawn_record_commit_failure_lands_failed_and_tears_down_the_detached_chil
             assert_eq!(n, "walfail");
             assert!(
                 detail.contains("could not commit the write-ahead spawn record"),
-                "the error names the failed commit: {detail}"
+                "the error names the failed commit"
             );
             assert!(
                 detail.contains("injected cfg(test) WAL commit fault"),
-                "the store's abort reason rides the detail: {detail}"
+                "the store's abort reason rides the detail"
             );
         }
-        other => panic!("expected LaunchFailed, got {other:?}"),
+        _other => panic!("expected LaunchFailed"),
     }
     assert_eq!(state_of(&registry, "walfail"), LifecycleState::Failed);
     assert!(
@@ -7757,10 +7760,10 @@ fn readiness_timeout_death_recheck_failure_is_surfaced_on_the_timeout() {
             assert_eq!(n, "rdyrechk");
             assert!(
                 detail.contains("did not pass within its 400ms budget"),
-                "the timeout detail names the budget: {detail}"
+                "the timeout detail names the budget"
             );
         }
-        other => panic!("expected LaunchFailed, got {other:?}"),
+        _other => panic!("expected LaunchFailed"),
     }
     assert_eq!(state_of(&registry, "rdyrechk"), LifecycleState::Failed);
     let events = Supervisor::read_events(&registry, "rdyrechk").unwrap();
@@ -11057,11 +11060,11 @@ fn start_refuses_a_managed_memory_dir_path_blocked_by_a_file() {
     let mut sup = Supervisor::with_backoff(fast_backoff());
     let err = sup.start(&registry, "memblocked").unwrap_err();
     let EngineError::Log { detail, path, .. } = &err else {
-        panic!("expected EngineError::Log for the blocked memory dir, got {err:?}");
+        panic!("expected EngineError::Log for the blocked memory dir");
     };
     assert!(
         detail.starts_with("could not ensure the managed memory directory: "),
-        "the refusal names the ensure step: {detail}"
+        "the refusal names the ensure step"
     );
     assert_eq!(path, &managed.to_string_lossy());
     assert!(sup.running.is_empty(), "nothing was launched");
@@ -11223,9 +11226,12 @@ fn a_failing_random_source_refuses_a_supervised_start_with_nothing_spawned_or_wr
     let err = refused.unwrap_err();
     assert!(
         matches!(err, EngineError::CredentialUnavailable { .. }),
-        "{err:?}"
+        "expected CredentialUnavailable"
     );
-    assert!(err.to_string().contains("random source failed"), "{err}");
+    assert!(
+        err.to_string().contains("random source failed"),
+        "the error names the random-source failure"
+    );
     assert_eq!(state_of(&registry, "nokey"), LifecycleState::Registered);
     assert!(registry
         .spawn_record(&InstanceName::new("nokey").unwrap())
@@ -12245,5 +12251,569 @@ fn a_starting_row_that_cannot_be_marked_running_at_adoption_is_noted() {
         sink_text(&buffer).contains("stg: adopted while starting, but could not be marked running"),
         "{}",
         sink_text(&buffer)
+    );
+}
+
+// ---- The publish_and_act dispatch arms + the breach-action dimension arms ----
+
+use crate::domain::governance::GovernanceDecision;
+
+/// A hand-staged [`crate::domain::pipeline::CommittedBreach`] for the
+/// dispatch arms the store-side pipeline cannot produce on its own (an
+/// instance name that does not parse, a Run this engine never supervised):
+/// the same fields `pipeline::evaluate` stamps, at a fixed outbox seq.
+fn staged_breach(
+    instance: &str,
+    run_id: &str,
+    decision: GovernanceDecision,
+    seq: u64,
+) -> crate::domain::pipeline::CommittedBreach {
+    let event = match decision.dimension {
+        BreachDimension::Tokens => BudgetBreachEvent::new(
+            instance,
+            run_id,
+            decision.scope,
+            decision.limit,
+            decision.observed,
+            decision.action,
+            "self-reported",
+            now_rfc3339(),
+        ),
+        BreachDimension::Dollars => BudgetBreachEvent::new_cost(
+            instance,
+            run_id,
+            decision.scope,
+            Micros(decision.limit as i64),
+            Micros(decision.observed as i64),
+            EstimateLabel::Estimated,
+            decision.action,
+            "self-reported",
+            now_rfc3339(),
+        ),
+    };
+    crate::domain::pipeline::CommittedBreach {
+        event,
+        decision,
+        outbox: crate::ports::OutboxAppend {
+            seq,
+            dropped_acked: 0,
+            dropped_unacked: 0,
+        },
+        process_level: true,
+    }
+}
+
+/// Wait until the agent's output log carries `want` usage sentinel lines —
+/// the manual-drain tests' ingestion handshake (the drain owns commitment,
+/// so the test waits for the LOG, never for the ledger).
+fn wait_for_usage_sentinels(path: &std::path::Path, want: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let seen = std::fs::read_to_string(path)
+            .map(|c| c.matches("KTESIO_USAGE").count())
+            .unwrap_or(0);
+        if seen >= want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the usage sentinels never reached the expected count"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_block_breach_records_and_surfaces_the_missing_wire_listener() {
+    // The `block` Breach Action arm: `block` is process-level but never
+    // touches the lifecycle — it raises the wire fence when the instance
+    // has one, and says so honestly when it does not. The config layer
+    // REFUSES `block` for self-reported metering by design (no listener to
+    // fence), so the arm is staged through the pub(crate) dispatch with a
+    // hand-built decision — the same fields the pipeline stamps — which is
+    // exactly the degraded shape the arm must survive: breach mirrored,
+    // honest breadcrumb, process untouched.
+    let (_state, _manifest, registry) = setup_fake("blockarm", &["--linger-ms", "600000"]);
+    let name = InstanceName::new("blockarm").unwrap();
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let buffer = install_capture_sink(&mut sup);
+    sup.start(&registry, "blockarm").unwrap();
+
+    sup.publish_and_act(
+        &registry,
+        vec![staged_breach(
+            "blockarm",
+            "run-1",
+            GovernanceDecision {
+                dimension: BreachDimension::Tokens,
+                scope: BreachScope::Cumulative,
+                action: BreachAction::Block,
+                limit: 30,
+                observed: 30,
+            },
+            1,
+        )],
+        Vec::new(),
+        Vec::new(),
+        &[],
+        "a money job",
+    );
+
+    // Mirrored: the breach event is on file for the agent.
+    let mirrored =
+        std::fs::read_to_string(registry.instance_breach_log_path(&name)).unwrap_or_default();
+    assert!(
+        mirrored.contains("blockarm") && mirrored.contains("run-1"),
+        "the block breach must be mirrored to the breach log"
+    );
+    // `block` never transitions the lifecycle: the row stays running.
+    assert_eq!(
+        state_of(&registry, "blockarm"),
+        LifecycleState::Running,
+        "a block breach must not pause or stop the process"
+    );
+    // Self-reported metering does not pass through the metering proxy, so
+    // there is nothing to fence — the honest breadcrumb names the instance
+    // and the remedy.
+    let text = sink_text(&buffer);
+    assert!(
+        text.contains(
+            "blockarm: budget breach (tokens cumulative) is configured to `block`, but this \
+             instance's model calls do not pass through the metering proxy"
+        ),
+        "the missing-listener breadcrumb must be surfaced"
+    );
+    // No enforcement was attempted: a `block` that fell through to the
+    // pause/stop path would surface its own enforcement diagnostic here.
+    assert!(
+        !text.contains("could not be honored"),
+        "a block breach must not attempt a pause or a stop"
+    );
+    sup.stop(&registry, "blockarm", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+#[test]
+fn a_dollar_cap_breach_pauses_with_the_cost_cap_cause() {
+    // The Dollars arm of the breach-action dispatch: a per-run Cost Cap
+    // ($0.05) reached by event 1's derived cost (30 tokens at $2000/1M
+    // each way = $0.06) under `pause` drives the pause through the
+    // COST-CAP cause — micro-dollars both ways, `estimated` label — the
+    // money twin of the token pause. Uses the pause-guaranteed manifest +
+    // the polling drain (the established token-pause choreography).
+    let (_state, _manifest, registry) = setup_pause_guaranteed(
+        "dollarpause",
+        &["--emit-usage", "2", "--linger-ms", "600000"],
+    );
+    let name = InstanceName::new("dollarpause").unwrap();
+    registry
+        .set_config(&name, "cost.rate.input", "2000.00")
+        .unwrap();
+    registry
+        .set_config(&name, "cost.rate.output", "2000.00")
+        .unwrap();
+    registry
+        .set_config(&name, "budget.dollars.per_run", "0.05")
+        .unwrap();
+    registry
+        .set_config(&name, "budget.breach_action", "pause")
+        .unwrap();
+
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let _buffer = install_capture_sink(&mut sup);
+    sup.start(&registry, "dollarpause").unwrap();
+
+    // The polling drain lands the pause (its own assert carries the
+    // never-reached-Paused failure).
+    drain_until_state(&mut sup, &registry, "dollarpause", LifecycleState::Paused);
+
+    let breaches = Supervisor::read_breach_events(&registry, "dollarpause").unwrap();
+    assert_eq!(
+        breaches.len(),
+        1,
+        "exactly one breach for the single crossing"
+    );
+    assert_eq!(breaches[0].dimension, BreachDimension::Dollars);
+    assert_eq!(breaches[0].action.as_str(), "pause");
+    assert_eq!(breaches[0].scope, BreachScope::PerRun);
+    // The transition carries the COST-cap cause, not the token one: the
+    // pause edge's machine-readable cause kind is the cost-cap tag.
+    let events = Supervisor::read_events(&registry, "dollarpause").unwrap();
+    let edge = events
+        .iter()
+        .find(|e| e.prior_state == LifecycleState::Running && e.new_state == LifecycleState::Paused)
+        .expect("the pause edge must be recorded");
+    let cause = serde_json::to_string(&edge.cause).unwrap();
+    assert!(
+        cause.contains("\"kind\":\"budget-exceeded\"")
+            && cause.contains("\"dimension\":\"dollars\""),
+        "the pause edge must carry the DOLLARS budget-exceeded cause"
+    );
+    // The same micro-dollars the cap and the derived cost were stated in:
+    // the $0.05 cap and event 1's $0.06 cost (30 tokens at $2000/1M each way).
+    assert!(
+        cause.contains("\"dollar_limit\":50000") && cause.contains("\"dollar_observed\":60000"),
+        "the pause edge must carry the cap and the derived cost as micro-dollars"
+    );
+    // Labeled: the money is a derived figure, so the cause carries the
+    // `estimated` label.
+    assert!(
+        cause.contains("\"estimate_label\":\"estimated\""),
+        "the pause edge must carry the estimated label on its micro-dollars"
+    );
+}
+
+#[test]
+fn both_dimensions_breaching_in_one_evaluation_record_two_breaches_in_fire_order_under_warn() {
+    // The two-dimension crossing: when BOTH dimensions cross in ONE
+    // evaluation (event 1's 30 tokens reaching the per-run token ceiling of
+    // 30, and the same tokens' derived cost reaching the $0.05 per-run Cost
+    // Cap), TWO breach events are recorded for the Run — in the documented
+    // token-before-dollar fire order — and `warn` leaves the lifecycle
+    // untouched and attempts no enforcement. (How the dispatch groups the
+    // pair into one action entry is the fold test's pin, further down: a
+    // supervised agent acts on both breaches in the same order either way.)
+    let (_state, _manifest, registry) = setup_fake(
+        "dualbreach",
+        &["--emit-usage", "2", "--linger-ms", "600000"],
+    );
+    let name = InstanceName::new("dualbreach").unwrap();
+    registry
+        .set_config(&name, "cost.rate.input", "2000.00")
+        .unwrap();
+    registry
+        .set_config(&name, "cost.rate.output", "2000.00")
+        .unwrap();
+    registry
+        .set_config(&name, "budget.tokens.per_run", "30")
+        .unwrap();
+    registry
+        .set_config(&name, "budget.dollars.per_run", "0.05")
+        .unwrap();
+    registry
+        .set_config(&name, "budget.breach_action", "warn")
+        .unwrap();
+
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let buffer = install_capture_sink(&mut sup);
+    sup.start(&registry, "dualbreach").unwrap();
+
+    wait_for_usage_sentinels(&registry.agent_output_log_path(&name), 1);
+    sup.drain_usage_all(&registry);
+
+    let breaches = Supervisor::read_breach_events(&registry, "dualbreach").unwrap();
+    assert_eq!(breaches.len(), 2, "both dimensions fired in the one batch");
+    assert_eq!(
+        breaches[0].dimension,
+        BreachDimension::Tokens,
+        "the token dimension fires first"
+    );
+    assert_eq!(
+        breaches[1].dimension,
+        BreachDimension::Dollars,
+        "the dollar dimension fires second"
+    );
+    assert_eq!(breaches[0].scope, BreachScope::PerRun);
+    assert_eq!(breaches[1].scope, BreachScope::PerRun);
+    assert_eq!(
+        breaches[0].run_id, breaches[1].run_id,
+        "both breaches belong to the same Run"
+    );
+    // `warn` never transitions the lifecycle and attempts no enforcement.
+    assert_eq!(
+        state_of(&registry, "dualbreach"),
+        LifecycleState::Running,
+        "the warn action transitions nothing"
+    );
+    assert!(
+        !sink_text(&buffer).contains("could not be honored"),
+        "no enforcement may be attempted under warn"
+    );
+    sup.stop(&registry, "dualbreach", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+#[test]
+fn a_staged_dollar_pause_through_the_dispatch_carries_the_cost_cause() {
+    // The runs.rs Dollars arm of `execute_breach_actions` (the money-job
+    // dispatch half — the drain's twin lives in `apply_evaluation` and is
+    // pinned by the drain test above): a Dollars+`pause` decision handed
+    // to `publish_and_act` for a SUPERVISED, pause-capable agent drives
+    // the pause through the COST-cap cause — micro-dollars both ways,
+    // `estimated` label.
+    let (_state, _manifest, registry) =
+        setup_pause_guaranteed("stagedusd", &["--linger-ms", "600000"]);
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let _buffer = install_capture_sink(&mut sup);
+    sup.start(&registry, "stagedusd").unwrap();
+
+    sup.publish_and_act(
+        &registry,
+        vec![staged_breach(
+            "stagedusd",
+            "run-1",
+            GovernanceDecision {
+                dimension: BreachDimension::Dollars,
+                scope: BreachScope::PerRun,
+                action: BreachAction::Pause,
+                limit: 50_000,
+                observed: 60_000,
+            },
+            1,
+        )],
+        Vec::new(),
+        Vec::new(),
+        &[],
+        "a money job",
+    );
+
+    assert_eq!(
+        state_of(&registry, "stagedusd"),
+        LifecycleState::Paused,
+        "the dispatched dollar pause must land"
+    );
+    let events = Supervisor::read_events(&registry, "stagedusd").unwrap();
+    let edge = events
+        .iter()
+        .find(|e| e.prior_state == LifecycleState::Running && e.new_state == LifecycleState::Paused)
+        .expect("the pause edge must be recorded");
+    let cause = serde_json::to_string(&edge.cause).unwrap();
+    assert!(
+        cause.contains("\"kind\":\"budget-exceeded\"")
+            && cause.contains("\"dimension\":\"dollars\"")
+            && cause.contains("\"dollar_limit\":50000")
+            && cause.contains("\"dollar_observed\":60000"),
+        "the pause edge must carry the DOLLARS cause with its labeled micros"
+    );
+    // Labeled: the money is a derived figure, so the cause carries the
+    // `estimated` label.
+    assert!(
+        cause.contains("\"estimate_label\":\"estimated\""),
+        "the dispatched dollar pause must carry the estimated label on its micro-dollars"
+    );
+}
+
+#[test]
+fn a_second_breach_for_the_same_agent_folds_into_its_open_action_entry() {
+    // The fold arm of the dispatch loop: when ONE money job fires TWO
+    // breaches for the SAME agent (the token dimension and the dollar
+    // dimension of one crossing), the second breach folds into the
+    // agent's already-open action entry instead of opening a duplicate —
+    // ONE action pass carries both. The pass reports its work exactly where
+    // the fold shows: for an agent this engine does not supervise
+    // (registered, never started here), ONE diagnostic carries the whole
+    // count — never a diagnostic per breach. A supervised agent acts on
+    // both breaches in the same order with or without the fold, so only
+    // this shape can tell the two apart.
+    let (_state, _manifest, registry) = setup_fake("foldtwo", &["--linger-ms", "600000"]);
+    let name = InstanceName::new("foldtwo").unwrap();
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let buffer = install_capture_sink(&mut sup);
+
+    sup.publish_and_act(
+        &registry,
+        vec![
+            staged_breach(
+                "foldtwo",
+                "run-1",
+                GovernanceDecision {
+                    dimension: BreachDimension::Tokens,
+                    scope: BreachScope::PerRun,
+                    action: BreachAction::Pause,
+                    limit: 30,
+                    observed: 30,
+                },
+                1,
+            ),
+            staged_breach(
+                "foldtwo",
+                "run-1",
+                GovernanceDecision {
+                    dimension: BreachDimension::Dollars,
+                    scope: BreachScope::PerRun,
+                    action: BreachAction::Pause,
+                    limit: 50_000,
+                    observed: 60_000,
+                },
+                2,
+            ),
+        ],
+        Vec::new(),
+        Vec::new(),
+        &[],
+        "a money job",
+    );
+
+    // Both breaches mirrored for the agent.
+    let mirrored =
+        std::fs::read_to_string(registry.instance_breach_log_path(&name)).unwrap_or_default();
+    assert_eq!(
+        mirrored.matches("run-1").count(),
+        2,
+        "both breaches must be mirrored for the agent"
+    );
+    // ONE pass: a single diagnostic carrying BOTH breaches. Without the
+    // fold the batch is two passes, and the diagnostic reads `1 breach(es)`
+    // twice.
+    let text = sink_text(&buffer);
+    assert_eq!(
+        text.matches("fired 1 breach(es)").count(),
+        0,
+        "a second action entry must not be opened for the same agent"
+    );
+    assert!(
+        text.contains(
+            "foldtwo: a money job fired 2 breach(es) on a Run of an agent this engine \
+             does not supervise"
+        ),
+        "the one action pass must report both breaches"
+    );
+    // Not ours to act on: no enforcement was attempted for either breach (a
+    // pass that tried would surface its failed pause).
+    assert!(
+        !text.contains("could not be honored"),
+        "no enforcement may be attempted for an agent this engine does not supervise"
+    );
+}
+
+#[test]
+fn a_breach_on_an_unparseable_instance_name_is_published_and_its_unexecuted_action_named() {
+    // The unparseable-name arm: the breach is still publishable even when
+    // its instance name cannot parse — ONE diagnostic names the instance
+    // that failed to parse and states the action that was not executed —
+    // and no process action is attempted (there is no name to find a
+    // process under).
+    let state = tempfile::tempdir().unwrap();
+    let registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let buffer = install_capture_sink(&mut sup);
+    let mut receiver = sup.events.subscribe();
+
+    sup.publish_and_act(
+        &registry,
+        vec![staged_breach(
+            "Not A Valid Name!",
+            "run-1",
+            GovernanceDecision {
+                dimension: BreachDimension::Tokens,
+                scope: BreachScope::PerRun,
+                action: BreachAction::Pause,
+                limit: 30,
+                observed: 30,
+            },
+            1,
+        )],
+        Vec::new(),
+        Vec::new(),
+        &[],
+        "a test batch",
+    );
+
+    let text = sink_text(&buffer);
+    assert!(
+        text.contains("fired a breach on `Not A Valid Name!`, which is not a valid agent name"),
+        "the diagnostic must name the unparseable instance"
+    );
+    assert!(
+        text.contains("the breach is recorded but its action was not executed"),
+        "the no-action outcome must be stated, never silent"
+    );
+    // Published: the breach still reaches the bus — once, under the name
+    // that failed to parse (there is no mirror entry: no name to file it under).
+    let mut published = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        if let crate::domain::EngineEvent::BudgetBreach(breach) = event {
+            published.push(breach.instance);
+        }
+    }
+    assert_eq!(
+        published,
+        vec![Some("Not A Valid Name!".to_string())],
+        "the breach on the unparseable name must be published exactly once"
+    );
+}
+
+#[test]
+fn a_breach_on_a_run_this_engine_does_not_supervise_is_mirrored_and_named_once() {
+    // The foreign-supervision arm: a breach whose agent is REGISTERED but
+    // not supervised by this engine (never started here — the shape an
+    // announced/leased Run produces) is still mirrored into the breach log
+    // and published, ONE diagnostic names the split of responsibility, and
+    // no lifecycle action is attempted on this side.
+    let (_state, _manifest, registry) = setup_fake("foreigner", &["--linger-ms", "600000"]);
+    let name = InstanceName::new("foreigner").unwrap();
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let buffer = install_capture_sink(&mut sup);
+    let mut receiver = sup.events.subscribe();
+    let before = state_of(&registry, "foreigner");
+
+    sup.publish_and_act(
+        &registry,
+        vec![staged_breach(
+            "foreigner",
+            "run-7",
+            GovernanceDecision {
+                dimension: BreachDimension::Tokens,
+                scope: BreachScope::Cumulative,
+                action: BreachAction::Pause,
+                limit: 30,
+                observed: 30,
+            },
+            1,
+        )],
+        Vec::new(),
+        Vec::new(),
+        &[],
+        "a money job",
+    );
+
+    // Mirrored: the breach event is on file for the agent (the dispatch's
+    // mirror half — the store row belongs to the committing engine).
+    let mirrored =
+        std::fs::read_to_string(registry.instance_breach_log_path(&name)).unwrap_or_default();
+    assert!(
+        mirrored.contains("foreigner") && mirrored.contains("run-7"),
+        "the foreign breach must be mirrored to the breach log"
+    );
+    // Published: the breach still reaches the bus — once, under the
+    // foreign agent's name (a dispatch that skipped Runs this engine does
+    // not supervise would leave this empty).
+    let mut published = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        if let crate::domain::EngineEvent::BudgetBreach(breach) = event {
+            published.push(breach.instance);
+        }
+    }
+    assert_eq!(
+        published,
+        vec![Some("foreigner".to_string())],
+        "the foreign breach must be published exactly once"
+    );
+    // Named once — ONE diagnostic for the pass, never one per breach — with
+    // the responsibility split.
+    let text = sink_text(&buffer);
+    assert!(
+        text.contains(
+            "foreigner: a money job fired 1 breach(es) on a Run of an agent this engine \
+             does not supervise"
+        ),
+        "the single diagnostic must name the instance and the supervising engine's role"
+    );
+    assert_eq!(
+        text.matches("does not supervise").count(),
+        1,
+        "the split of responsibility must be named exactly once"
+    );
+    // And nothing was attempted here: not our process, not our transition —
+    // no enforcement ran for it (a pass that tried would surface its
+    // failed pause).
+    assert!(
+        !text.contains("could not be honored"),
+        "no enforcement may be attempted for an agent this engine does not supervise"
+    );
+    assert_eq!(
+        state_of(&registry, "foreigner"),
+        before,
+        "no lifecycle action may land for a foreign-supervised Run"
     );
 }
