@@ -95,3 +95,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-sbpkrg Story 20.3: The adapter gallery (FR-48) — done per the BMAD tracker: `grep -Eq '^ +20-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-4hm86v 11-7 Orchestration & review process batch — pins, patterns, tracker closure — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-11-7-orchestration-and-review-process.md`
 - int-r8da9p 6.3: Govern and interact with Hermes end-to-end (UJ-1 for real) — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-6-3-govern-and-interact-with-hermes-end-to-end-uj-1-for-real.md`
+- int-m2gpet Story 7.1: Drive every capability through the library alone — done per the BMAD tracker: `grep -Eq '^ +7-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
