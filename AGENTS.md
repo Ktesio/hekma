@@ -4,13 +4,13 @@ Ktesio runs third-party AI agents like services — personal agents such as
 Hermes Agent or OpenClaw, and coding agents such as OpenCode or GitHub Copilot
 CLI — with runtime controls, config, memory wiring, token limits, and cost caps.
 It was repositioned from a skills package manager; the legacy skill-manager
-command surface was removed in v0.6.0. Planning runs through the BMAD Method;
-its artifacts (`_bmad-output/` — plans, specs, sprint status, retrospectives)
-and its toolchain (`_bmad/`) are **tracked in git** and are part of the repo's
-open workflow record (the 2026-08-27 reversal in `.gitignore` documents why:
-the artifacts are the project's sprint record, and clones need the tooling).
-Treat them as real, versioned project files — keep them current in the same
-changes that make them stale.
+command surface was removed in v0.6.0. Planning runs through Ktesio Build
+(moved from the BMAD Method on 2026-11-29): its records under `.ktesio/`
+(intents with their acceptance checks, decisions) are **tracked in git** and
+are the repo's open workflow record. The BMAD documents under `_bmad-output/`
+(the PRD, `epics.md`, specs, retrospectives) stay tracked as the sources those
+records link to. Treat both as real, versioned project files — keep them
+current in the same changes that make them stale.
 
 ## Project mirror: Fibery
 
@@ -21,8 +21,8 @@ feature. Names keep the BMAD numbering (`Epic N`, `Story N.M`). The
 GitHub-issue mirror (`_bmad-output/implementation-artifacts/github_sync.py`)
 was retired 2026-09-20 and the script refuses to run. From now on, every
 epic, story, retrospective, and deferred item is mirrored to Fibery in the
-same change that lands it in the repo. The BMAD artifacts remain the oracle
-(`sprint-status.yaml`, `epics.md`, `deferred-work.md`); Fibery reflects them.
+same change that lands it in the repo. The Ktesio Build records are the
+oracle (`ktb status`, `ktb recall`); Fibery reflects them.
 
 When working here:
 
@@ -34,8 +34,8 @@ When working here:
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace --all-targets`
   - `python3 scripts/check_docs.py`
-- At epic close, run the retrospective (`bmad-retrospective`) in the same
-  closeout as the merge checklist — the retro is part of closing, not a later
+- At epic close, run the retrospective (`ktb-learn`, then `ktb-digest`) in
+  the same closeout as the merge checklist — the retro is part of closing, not a later
   sweep (the 10/13/14 gap ran to a 2026-09-22 catch-up batch, and epic-13's
   missing retro broke epic-14's follow-through chain).
 - A bare `cargo` uses the repo's MSRV pin (`rust-toolchain.toml` → Rust 1.96.1)
@@ -46,7 +46,7 @@ When working here:
 ## Durable engineering gates
 
 Carried over from the retired project constitution; these hold across the
-pivot and are re-ratified as the BMAD PRD/architecture lands:
+pivot and are re-ratified as the PRD and architecture records land:
 
 - **CLI-first** — every feature is reachable via the `kt` CLI; output goes to
   stdout, diagnostics to stderr; all commands support `--help`/`--version`.
