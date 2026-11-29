@@ -35,3 +35,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-fvq9g4 Story 17.1: Host-mode spec — the shim crate and the lock model (D1, D2; spec stage, AI-58) — done per the BMAD tracker: `grep -Eq '^ +17-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-m4fhfn Story 11.1: Engine robustness batch — done per the BMAD tracker: `grep -Eq '^ +11-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-9gj2h6 Story 6.3: Govern and interact with Hermes end-to-end (UJ-1 for real) — done per the BMAD tracker: `grep -Eq '^ +6-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-w6te1w Export for ephemeral hosts — the outbox and log capture modes — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-17-4-export-for-ephemeral-hosts-outbox-and-log-capture-modes.md`
