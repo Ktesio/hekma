@@ -50,3 +50,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-2rjhc2 Story 20.1: OTLP telemetry export (FR-46, AD-21) — done per the BMAD tracker: `grep -Eq '^ +20-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-beqt2d Story 2.4: Keep secrets out of everything — done per the BMAD tracker: `grep -Eq '^ +2-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-t40rkd Story 1.3: Bring any simple agent via a manifest adapter — done per the BMAD tracker: `grep -Eq '^ +1-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-7bn461 Story 4.3: Script against stable JSON and exit codes — done per the BMAD tracker: `grep -Eq '^ +4-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
