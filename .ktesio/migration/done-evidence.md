@@ -138,3 +138,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-prhmtq Story 7.4: Prove the boundary and publish the crates — done per the BMAD tracker: `grep -Eq '^ +7-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-dsh0dk 2.3: Inspect the effective config with per-value provenance — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/2-3-inspect-the-effective-config-with-per-value-provenance.md`
 - int-xbqgwq Story 11.7: Orchestration & review process batch — done per the BMAD tracker: `grep -Eq '^ +11-7-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-4g186c Story 4.1: Send input to any running agent with one command — done per the BMAD tracker: `grep -Eq '^ +4-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
