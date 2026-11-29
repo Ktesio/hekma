@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml>=5.4"]
+# ///
 """Unit tests for repository automation helpers."""
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -12,6 +17,46 @@ from pathlib import Path
 
 import generate_release_docs as release_docs
 import generate_homebrew_formula as homebrew_formula
+
+try:  # the upload-rider guard parses ci.yml through PyYAML
+    import yaml  # noqa: F401
+except ImportError:
+    yaml = None
+
+# CI sets HEKMA_REQUIRE_YAML=1 wherever this script runs (ci.yml's "Test
+# automation helpers" step): a missing PyYAML then FAILS the upload-rider
+# tests instead of skipping them, so no workflow invocation can silently
+# lose the guard (#458 review round 5).
+YAML_REQUIRED = os.environ.get("HEKMA_REQUIRE_YAML") == "1"
+
+
+def _upload_rider_guard(test_method):
+    """Gate the upload-rider tests on PyYAML (#458 round 5). Without
+    PyYAML they SKIP — visibly, with a reason naming both install
+    paths — unless HEKMA_REQUIRE_YAML=1, which turns the missing
+    dependency into a hard failure (the strict mode CI runs in, so a
+    dropped install line can never produce a green-but-unchecked run)."""
+    if yaml is not None:
+        return test_method
+
+    if YAML_REQUIRED:
+
+        @functools.wraps(test_method)
+        def _required(self):
+            self.fail(
+                "HEKMA_REQUIRE_YAML=1: the upload-rider guard needs "
+                "PyYAML (locally: `uv run scripts/test_automation.py` "
+                "resolves the PEP 723 dependency header automatically, "
+                "or `pip install pyyaml`)"
+            )
+
+        return _required
+
+    return unittest.skip(
+        "the upload-rider guard needs PyYAML (`uv run "
+        "scripts/test_automation.py` resolves the PEP 723 header, or "
+        "`pip install pyyaml`) — skipped, not run"
+    )(test_method)
 
 
 class ReleaseDocsTests(unittest.TestCase):
@@ -226,16 +271,20 @@ class ReleaseDocsTests(unittest.TestCase):
             "needs: [fmt, clippy, test, build, docs, boundary, semver, governance-vectors]",
             ci,
         )
-        # Wedge forensics (2026-10-17, #292): the coverage job is pinned to
-        # ubuntu-26.04 — the same class-2 runner-freeze mitigation as the
-        # test matrix's linux leg. Both
+        # Wedge forensics (2026-10-17, #292; UNIFIED 2026-11-20): the
+        # coverage job was pinned to ubuntu-26.04 — the same class-2
+        # runner-freeze mitigation as the test matrix's linux leg. Both
         # coverage runs of bc561ee on the 24.04 image died ~52 min into
         # Enforce coverage with "the hosted runner lost communication with the
         # server" (the wedge starving the runner itself), while the PR's own
-        # ubuntu-26.04 test legs were green twice. Scope the assertion to the
-        # coverage JOB so it cannot be satisfied by another job's runner label,
-        # and so a regression back to the drifting ubuntu-latest label — or a
-        # reordering that moves the string out of this job — fails loudly.
+        # ubuntu-26.04 test legs were green twice. The pin was retired on
+        # 2026-11-20 when the ubuntu-latest label completed its migration to
+        # the 26.04 image (actions/runner-images#14748, rollout Oct 19–Nov 19
+        # 2026; verified on hekma's own job logs — Image: ubuntu-26.04), so
+        # the job rides ubuntu-latest, which IS that image now. Scope the
+        # assertion to the coverage JOB so it cannot be satisfied by another
+        # job's runner label, and so a reordering that moves the string out
+        # of this job fails loudly.
         job_start = ci.index("  coverage:")
         import re as _re
 
@@ -244,7 +293,7 @@ class ReleaseDocsTests(unittest.TestCase):
         job_end = job_start + 1 + next_job.start() if next_job else len(ci)
         coverage_job = ci[job_start:job_end]
         self.assertIn("name: coverage", coverage_job)
-        self.assertIn("runs-on: ubuntu-26.04", coverage_job)
+        self.assertIn("runs-on: ubuntu-latest", coverage_job)
         # Stable jobs are explicit about their toolchain: the root
         # rust-toolchain.toml pins bare cargo to the MSRV (1.96.1), so these jobs
         # select +stable to keep exercising latest stable (AI-17). The `msrv` job
@@ -284,7 +333,9 @@ class ReleaseDocsTests(unittest.TestCase):
         # helper-only change cannot bust it and the frozen binary silently
         # ignores flags added since (unknown args are `_ => {}`), making the
         # spawning tests wait out deadlines for output that can never arrive.
-        coverage_step = ci[ci.index("- name: Enforce coverage") :]
+        # (The step name is QUOTED in ci.yml — its `#101` provenance marker
+        # would otherwise parse as a YAML comment and truncate the name.)
+        coverage_step = ci[ci.index('- name: "Enforce coverage') :]
         self.assertIn(
             "rm -f target/debug/fake_agent target/debug/fake_agent.exe",
             coverage_step,
@@ -519,7 +570,7 @@ class ReleaseDocsTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertIn("os: [ubuntu-26.04, macos-latest, windows-latest]", ci)
+        self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", ci)
         self.assertIn("runs-on: ${{ matrix.os }}", ci)
         self.assertIn("fail-fast: false", ci)
         # Only the `test` job matrixes; the other jobs stay ubuntu-only. The
@@ -575,16 +626,18 @@ class ReleaseDocsTests(unittest.TestCase):
         # live process snapshot in the step log, and the always-on
         # post-mortem snapshot step then captures the still-live quarantined
         # tree (stat/wchan names a D-state leftover's kernel wait channel)
-        # plus a PSI readout, uploaded as a per-OS artifact. Class 2 is
-        # bounded by the ENVIRONMENT instead: the linux leg pins
-        # ubuntu-26.04 and its JOB timeout tightens via the same
-        # matrix data (recalibrated 15m→25m on 2026-10-31 after the
-        # lane outgrew the cap — a freeze recurrence costs the 25+5m
-        # service window, not 45m). The cap rides
+        # plus a PSI readout, uploaded as a per-OS artifact. Class 2 was
+        # bounded by the ENVIRONMENT instead: the linux leg pinned
+        # ubuntu-26.04 (2026-10-17 → 2026-11-20; retired once the
+        # ubuntu-latest label completed its migration to that same 26.04
+        # image — actions/runner-images#14748) and its JOB timeout rides
+        # the same matrix data (the freeze-era 25m fast-fail, recalibrated
+        # 15m→25m on 2026-10-31, returned to the calibrated 40 on the
+        # 2026-11-20 unify — #292). The cap rides
         # the matrix `include` as DATA (not an in-step OS comparison). Pin
         # the deliberate shape so a future edit cannot silently drop the
-        # observability, loosen the fast-fail timeout, or resurrect the
-        # un-enforceable timeout(1) form.
+        # observability, walk the job timeout back off the calibrated 40,
+        # or resurrect the un-enforceable timeout(1) form.
         self.assertIn("nextest_wallclock_cap: 30m", ci)
         self.assertIn("setsid bash -c", ci)
         self.assertIn('echo $? > "$exitf"', ci)
@@ -592,17 +645,19 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertNotIn("--kill-after=", ci)
         self.assertIn("- name: Wedge post-mortem snapshot", ci)
         self.assertIn("name: wedge-postmortem-${{ matrix.os }}", ci)
-        self.assertIn("- os: ubuntu-26.04", ci)
-        self.assertIn("test_job_timeout_minutes: 25", ci)
+        self.assertIn("- os: ubuntu-latest", ci)
+        self.assertIn("test_job_timeout_minutes: 40", ci)
         # Default test-job budget 40→50 (2026-10-20): the suite passed 1,671
         # nextest tests with epic-17 and the windows-latest leg rides 33-38m
         # green; run 39472620931 lost ~9m to a double cold-cache miss (new
         # Cargo.lock key + an evicted Windows-cargo-nextest-bin that rebuilt
         # nextest from source) and the 40m job timeout cancelled the suite
-        # mid-run. 50 keeps cold-cache headroom; ubuntu rides 25m via the
-        # matrix include above (recalibrated from 15m on 2026-10-31 — green
-        # runs had reached 653–818s of job time and run 41193980277 capped
-        # out at 15m mid-suite with a healthy runner).
+        # mid-run. 50 keeps cold-cache headroom; ubuntu rides 40m via the
+        # matrix include above (returned from the freeze-era 25m to the
+        # calibrated 40 on the 2026-11-20 unify — #292; during the pin era
+        # it was recalibrated 15m→25m on 2026-10-31 after green runs had
+        # reached 653–818s of job time and run 41193980277 capped out at
+        # 15m mid-suite with a healthy runner).
         self.assertIn(
             "timeout-minutes: ${{ matrix.test_job_timeout_minutes || 50 }}", ci
         )
@@ -699,8 +754,9 @@ class ReleaseDocsTests(unittest.TestCase):
         ):
             self.assertEqual(nextest.count(serialized_filter), 2)
         self.assertEqual(nextest.count('test-group = "unbounded"'), 3)
-        # The wedge's home leg keeps the serialized default.
-        self.assertIn("- os: ubuntu-26.04", ci)
+        # The wedge's home leg keeps the serialized default (unified back to
+        # the ubuntu-latest label 2026-11-20 — the label IS the 26.04 image).
+        self.assertIn("- os: ubuntu-latest", ci)
         self.assertIn("nextest_wallclock_cap: 30m", ci)
 
     def test_ci_enforces_workspace_boundary_and_semver_gates(self) -> None:
@@ -1342,6 +1398,224 @@ class ReleaseDocsTests(unittest.TestCase):
             "the committed canonical perf baseline must exist (the CI run "
             "gates its ratchet against it)",
         )
+
+    def _assert_upload_rider_discipline(self, ci: str) -> None:
+        """YAML-parsed checker over ci.yml (#458 review round 2): the
+        workflow is parsed with yaml.safe_load, so key ATTRIBUTION is
+        the YAML parser's, not a text-slicer's. A job-level
+        continue-on-error is flagged wherever it sits in the job's key
+        block — before OR after the steps list (the round-1 slicer
+        credited a post-steps key to the job's LAST step, so it passed
+        silently whenever that last step was itself an upload) — and a
+        job header carrying a trailing comment is still a job header,
+        so two jobs can never merge into one section (the slicer's
+        `^  <job>:$` regex skipped commented headers). Raises
+        AssertionError on any violation."""
+        # The @_upload_rider_guard decorator guarantees PyYAML is importable
+        # here: locally the gate skips without it, and under
+        # HEKMA_REQUIRE_YAML=1 (CI) a missing PyYAML fails the test before
+        # this body runs — so there is no fail-quiet path left to guard.
+        import yaml
+
+        doc = yaml.safe_load(ci)
+        self.assertIsInstance(doc, dict, "ci.yml must parse to a mapping")
+        jobs = doc.get("jobs")
+        self.assertIsInstance(
+            jobs, dict, "ci.yml must carry a top-level jobs: mapping"
+        )
+
+        uploads = {
+            "test/Upload wedge post-mortem artifact",
+            "perf-budgets/Upload the measured report (artifact)",
+            "coverage/Upload the coverage measurement (diagnostics)",
+        }
+        enforcement = [
+            "test/Run tests (nextest)",
+            "test/Run doctests",
+            "perf-budgets/Run the perf harness (NFR-4 budgets; regressions fail this job)",
+            "perf-budgets/Run the serve-shape scenario (story 17-1; regressions fail this job)",
+            "perf-budgets/Run the Run-scale listing scenario (story 21-5; regressions fail this job)",
+            "coverage/Enforce coverage (per-crate split + merged aggregate gate, #101)",
+        ]
+
+        carriers = []
+        job_level_hits = []
+        steps_by_name = {}
+        for job, job_cfg in jobs.items():
+            self.assertIsInstance(
+                job_cfg, dict, f"job '{job}' must map to a block of keys"
+            )
+            # A job-level key masks EVERY failure in the job wherever it
+            # sits in the job's key block (the round-2 post-steps shape)
+            # — position never mattered to the mask, only to the slicer.
+            if "continue-on-error" in job_cfg:
+                job_level_hits.append(job)
+            for step in job_cfg.get("steps") or []:
+                self.assertIsInstance(
+                    step, dict, f"step entries of job '{job}' must be mappings"
+                )
+                name = str(step.get("name", "<unnamed step>"))
+                handle = f"{job}/{name}"
+                steps_by_name.setdefault(handle, step)
+                if "continue-on-error" in step:
+                    carriers.append(handle)
+
+        for job in job_level_hits:
+            self.fail(
+                f"job-level continue-on-error in job '{job}' masks every "
+                "failure in that job; only the diagnostics uploads may ride"
+            )
+        self.assertEqual(
+            sorted(carriers),
+            sorted(uploads),
+            "continue-on-error must stay diagnostics-uploads-only; found on: "
+            f"{sorted(carriers)}",
+        )
+        for handle in sorted(uploads):
+            self.assertIn(
+                handle, steps_by_name, f"upload step missing or renamed: {handle}"
+            )
+            step = steps_by_name[handle]
+            self.assertIs(step.get("continue-on-error"), True, handle)
+            self.assertEqual(step.get("if"), "always()", handle)
+            self.assertTrue(
+                str(step.get("uses", "")).startswith("actions/upload-artifact@"),
+                handle,
+            )
+        for handle in enforcement:
+            self.assertIn(
+                handle, steps_by_name, f"enforcement step missing or renamed: {handle}"
+            )
+            self.assertNotIn("continue-on-error", steps_by_name[handle], handle)
+
+    @_upload_rider_guard
+    def test_diagnostic_artifact_uploads_carry_continue_on_error_enforcement_does_not(
+        self,
+    ) -> None:
+        """The three artifact-UPLOAD steps in ci.yml are diagnostics-only
+        riders — nothing downstream gates on them — so an artifact-service
+        failure (2026-11-11: HTML error pages after 5 retries) must not
+        red an otherwise-green job. Every ENFORCEMENT step still fails
+        the job. The spread guard PARSES the workflow (#458 review
+        round 2): ci.yml goes through yaml.safe_load and every
+        continue-on-error key is attributed by the YAML parser — a
+        job-level key is a job-level key wherever it sits in the job's
+        block (before or after steps:), and a job header with a
+        trailing comment is still its own job — so all four fool-shapes
+        fail (round-1's nearest-`- name:` attribution and job-boundary
+        crossing, round-2's post-steps job key and commented header;
+        both review rounds reproduced theirs against the live ci.yml).
+        Pinned: (1) carriers are EXACTLY the three uploads and NO job
+        carries a job-level key; (2) each upload keeps
+        if: always() and the pinned upload-artifact action; (3) the named
+        enforcement steps — including the story 21-5 ps scenario — carry
+        NO continue-on-error. All four fool-shapes are negative-pinned in
+        test_upload_rider_guard_rejects_job_level_and_dash_first_continuations."""
+        ci = (release_docs.ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self._assert_upload_rider_discipline(ci)
+
+    @_upload_rider_guard
+    def test_upload_rider_guard_rejects_job_level_and_dash_first_continuations(
+        self,
+    ) -> None:
+        """Negative pins for the #458 review shapes — a checker that
+        cannot fail vouches for nothing. Shapes 1–2 are round 1's own
+        reproductions; shapes 3–4 are round 2's (the post-steps job
+        key and the commented job header), each verified to FOOL the
+        round-1 text slicer before the parser rewrite. All four are
+        applied to the real ci.yml text and fed through the SAME
+        checker the green test uses."""
+        ci = (release_docs.ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+
+        # Shape 1: delete the perf upload's own key, add a job-level
+        # continue-on-error directly under `  agents-in-ci:`. The old
+        # guard credited the job-level hit to the nearest preceding
+        # `- name:` line (the perf upload) and passed; step slices also
+        # ran across the job boundary. The job-aware checker must fail
+        # it by NAME.
+        upload_marker = "      - name: Upload the measured report (artifact)"
+        at = ci.index(upload_marker)
+        key_line = "        continue-on-error: true\n"
+        key_at = ci.index(key_line, at)
+        moved = ci[:key_at] + ci[key_at + len(key_line) :]
+        self.assertIn("  agents-in-ci:\n", moved)
+        moved = moved.replace(
+            "  agents-in-ci:\n",
+            "  agents-in-ci:\n    continue-on-error: true\n",
+            1,
+        )
+        with self.assertRaises(AssertionError) as caught:
+            self._assert_upload_rider_discipline(moved)
+        self.assertIn("job-level", str(caught.exception))
+
+        # Shape 2: an enforcement step rewritten with a dash-first key —
+        # `- continue-on-error: true` with `name:` on the following
+        # line. The old hit regex (whitespace, then the key) never
+        # matched the dash-first form, so the step silently ignored its
+        # own failures. The checker must now flag the step by name.
+        scenario = "      - name: Run the serve-shape scenario (story 17-1; regressions fail this job)"
+        self.assertEqual(ci.count(scenario), 1)
+        dashed = ci.replace(
+            scenario,
+            "      - continue-on-error: true\n"
+            "        name: Run the serve-shape scenario (story 17-1; regressions fail this job)",
+            1,
+        )
+        with self.assertRaises(AssertionError) as caught:
+            self._assert_upload_rider_discipline(dashed)
+        self.assertIn("serve-shape", str(caught.exception))
+
+        # Shape 3 (round 2, finding a): a job-level continue-on-error
+        # placed AFTER the job's steps list. The round-1 slicer credited
+        # it to the job's LAST step — and coverage's last step is the
+        # coverage upload, which already carries the key — so the
+        # masking key passed silently (verified against head's ci.yml
+        # before the rewrite; same for perf-budgets). Pin the premise,
+        # then require the parser to fail the mutation by NAME.
+        import re as _re
+
+        cov_hdr = _re.search(r"^  coverage:$", ci, _re.MULTILINE)
+        if cov_hdr is None:
+            self.fail("coverage job header not found in ci.yml")
+        nxt = _re.search(r"^  [A-Za-z0-9_-]+:$", ci[cov_hdr.end() :], _re.MULTILINE)
+        section_end = cov_hdr.end() + (
+            nxt.start() if nxt else len(ci[cov_hdr.end() :])
+        )
+        section = ci[cov_hdr.end() : section_end]
+        last_step = section.split("- name:")[-1]
+        self.assertIn(
+            "Upload the coverage measurement (diagnostics)",
+            last_step,
+            "shape-3 premise: coverage's last step must be the upload the "
+            "slicer credited the post-steps key to",
+        )
+        after_steps = (
+            ci[:section_end]
+            + "\n    continue-on-error: true  # job-level, after the steps list\n"
+            + ci[section_end:]
+        )
+        with self.assertRaises(AssertionError) as caught:
+            self._assert_upload_rider_discipline(after_steps)
+        self.assertIn("job-level", str(caught.exception))
+
+        # Shape 4 (round 2, finding b): a job header carrying a trailing
+        # comment. The slicer's `^  <job>:$` header regex skipped it, so
+        # the commented job merged into the previous section and its
+        # job-level key was never seen as job-level (verified to pass the
+        # round-1 checker against head's ci.yml). YAML comments never
+        # change key structure, so the parser still owns the job.
+        commented = ci.replace(
+            "  agents-in-ci:\n",
+            "  agents-in-ci: # agents that run inside CI\n    continue-on-error: true\n",
+            1,
+        )
+        with self.assertRaises(AssertionError) as caught:
+            self._assert_upload_rider_discipline(commented)
+        self.assertIn("job-level", str(caught.exception))
 
     def test_publish_flags_match_the_post_v070_release_state(self) -> None:
         """Publish-day state (go recorded 2026-09-09, release issue #176):
