@@ -1,0 +1,7 @@
+# Done work carried over from BMAD
+
+Each line is an intent the BMAD tracker (`_bmad-output/implementation-artifacts/sprint-status.yaml`) or its own spec marked done before
+the move to Ktesio Build. Its chore commit cites the intent's checks, and the commit's check
+re-reads that status line, so the claim rests on the record BMAD kept, not on a new test run.
+
+- int-96ws20 Story 6.5: Validate the contract against opencode on paper — done per the BMAD tracker: `grep -Eq '^ +6-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
