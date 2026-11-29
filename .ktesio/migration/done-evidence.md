@@ -107,3 +107,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-wa2rpq Story 1.5: Pause and resume with honest, per-OS semantics — done per the BMAD tracker: `grep -Eq '^ +1-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-71f8g8 Story 9.2: Reposition the top-level `kt` identity to the agent runner — done per the BMAD tracker: `grep -Eq '^ +9-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-dfgsey AI-17: Pin workspace toolchain to 1.96.1 via rust-toolchain.toml — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-ai-17-pin-workspace-toolchain.md`
+- int-cs1t0z Drive every capability through the library alone — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-7-1-drive-every-capability-through-the-library-alone.md`
