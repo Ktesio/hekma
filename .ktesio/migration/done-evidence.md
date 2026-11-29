@@ -6,3 +6,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 
 - int-96ws20 Story 6.5: Validate the contract against opencode on paper — done per the BMAD tracker: `grep -Eq '^ +6-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-eykrdm Skip-note visibility: uncaptured stderr notes for the real-agent smokes (fd-2 direct write) — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-16-1-skip-note-visibility.md`
+- int-ph8v22 Story 7.2: Subscribe to engine events with stable schemas — done per the BMAD tracker: `grep -Eq '^ +7-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
