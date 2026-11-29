@@ -78,3 +78,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-vc66h7 Story 11.5: Cross-platform & CI batch — done per the BMAD tracker: `grep -Eq '^ +11-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-empgg2 Story 1.2: Register and remove Agent Instances with isolated Agent Homes — done per the BMAD tracker: `grep -Eq '^ +1-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-59s0b7 Story 21.2: Runs as first-class entities (FR-49, FR-43, AD-25) — done per the BMAD tracker: `grep -Eq '^ +21-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-21n193 11-3 Memory robustness batch — memory.dir strip, migration atomicity, conflict pin, adoption stranding — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-11-3-memory-robustness-batch.md`
