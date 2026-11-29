@@ -53,3 +53,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-7bn461 Story 4.3: Script against stable JSON and exit codes — done per the BMAD tracker: `grep -Eq '^ +4-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-fx596z Story 3.1: Meter self-reported usage into one durable ledger — done per the BMAD tracker: `grep -Eq '^ +3-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-xvcmdb Story 3.3: Turn a $/1M rate into an enforced dollar cap — done per the BMAD tracker: `grep -Eq '^ +3-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-mn1je3 Story 21.5: `hekma ps` and Run listing (FR-50) — done per the BMAD tracker: `grep -Eq '^ +21-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
