@@ -2192,7 +2192,9 @@ fn usage_text() -> String {
          \x20 --proxy                story 23-1: run ONLY the shared metering proxy\n\
          \x20                          scenario: 64 clients make PERF_BUDGETS_PROXY_CALLS\n\
          \x20                          (default 10000) calls through the proxy, over 1000\n\
-         \x20                          open Runs, and the same calls straight to the upstream;\n\
+         \x20                          open Runs, and the same calls straight to the upstream,\n\
+         \x20                          both started at a fixed rate (PERF_BUDGETS_PROXY_RATE\n\
+         \x20                          calls/s, default 3000);\n\
          \x20                          gates the proxy's added p99 at 10 ms (CI retries once).\n\
          \x20                          Refused beside the other flags.\n\
          \x20 --calls-seed <N>       story 19-4: run ONLY the per-call records listing\n\
@@ -2627,8 +2629,8 @@ impl NoRatchetReason {
 ///
 /// | family (gate) | ε | justification |
 /// |---|---|---|
-/// | read p99 (`read_p99_lt_1s`) | 0.5 ms | sub-3 ms p99s jitter by scheduler quanta, not percents; 0.5 ms is ~20% of the committed 2.52 ms seed and 0.05% of the 1 s budget |
-/// | CPU (`cpu_per_instance_le_2pct`) | 0.05 pct-pts | sysinfo's two-refresh CPU% resolution over an 11-sample window; 1/40 of the strict 2% budget |
+/// | read p99 (`read_p99_lt_1s`) | 1.0 ms | sub-3 ms p99s jitter by scheduler quanta, not percents; shared CI runners measured a 1.08 ms baseline at 1.45–1.80 ms with no code change (2026-11-18), so 0.5 ms failed unchanged code; 1.0 ms is 0.1% of the 1 s budget |
+/// | CPU (`cpu_per_instance_le_2pct`) | 0.25 pct-pts | sysinfo's two-refresh CPU% resolution over an 11-sample window, plus co-tenant noise: main's own pushes measured a 0.073% baseline at 0.073–0.27% (2026-11-18), so 0.05 pts failed unchanged code; 1/8 of the strict 2% budget |
 /// | RSS mean + spike (both `rss_*` gates) | 0.25 MiB | page-granular retention moves in fractions of a MiB; 1/200 of the 50 MiB budget |
 /// | subscriber CPU Δ | 0.05 pct-pts | a difference of two single-window means, each with the 0.05-pts resolution above; 1/5 of the 0.25-pt budget |
 /// | subscriber RSS Δ | 0.25 MiB | same page-granularity argument; 1/8 of the 2 MiB budget |
@@ -2638,10 +2640,10 @@ impl NoRatchetReason {
 /// handed) floors at 0.0 — the strict pure-×1.15 rule, never a guess.
 fn ratchet_noise_floor(gate: &str) -> f64 {
     match gate {
-        "read_p99_lt_1s" | "serve_read_p99_lt_1s" => 0.5,
-        "cpu_per_instance_le_2pct"
-        | "subscriber_cpu_delta_le_budget"
-        | "serve_cpu_per_instance_le_2pct" => 0.05,
+        "read_p99_lt_1s" => 1.0,
+        "serve_read_p99_lt_1s" => 0.5,
+        "cpu_per_instance_le_2pct" => 0.25,
+        "subscriber_cpu_delta_le_budget" | "serve_cpu_per_instance_le_2pct" => 0.05,
         "rss_per_instance_le_50mib"
         | "rss_max_spike_le_2x_budget"
         | "subscriber_rss_delta_le_budget"
@@ -3076,6 +3078,14 @@ fn baseline_write_refusal(
 const PROXY_CLIENTS: usize = 64;
 /// Calls per measurement (all clients together), unless overridden.
 const PROXY_DEFAULT_CALLS: u64 = 10_000;
+/// The offered load, in calls per second across all clients together,
+/// unless `PERF_BUDGETS_PROXY_RATE` overrides it. Calls start on this
+/// schedule (open loop), the same for the direct and the proxied side.
+/// 64 clients with no think time offer ~14k calls/s, more than the store
+/// writer records (~6-8k/s), so the record permits run dry and a call waits
+/// on a batch commit: that measures writer back-pressure, not the proxy.
+/// ~3k calls/s is a sustained rate the writer keeps up with.
+const PROXY_TARGET_RATE_PER_S: u64 = 3_000;
 /// Open Runs in the snapshot while measuring: split Runs and keyed child
 /// Runs beneath one binding.
 const PROXY_OPEN_RUNS: usize = 1_000;
@@ -3164,13 +3174,46 @@ fn proxy_call(port: u16, path: &str, extra_headers: &str) -> Result<f64, String>
     Ok(elapsed)
 }
 
-/// Run `calls` calls over [`PROXY_CLIENTS`] threads; `target(i)` names the
-/// `i`-th call's (port, path, headers). Sorted latency samples.
+/// When the `index`-th call is due, as an offset from the measurement's
+/// start: calls are spaced `1 / rate` apart, whichever client takes them.
+fn proxy_due_offset(index: usize, rate_per_s: u64) -> Duration {
+    Duration::from_secs_f64(index as f64 / rate_per_s.max(1) as f64)
+}
+
+/// One measurement: the sorted latency samples and the wall time from the
+/// first call's due time to the last call's return, in seconds.
+struct ProxyRunSamples {
+    samples: Vec<f64>,
+    wall_secs: f64,
+}
+
+impl ProxyRunSamples {
+    /// Calls completed per second of wall time.
+    fn achieved_rate(&self) -> f64 {
+        self.samples.len() as f64 / self.wall_secs.max(f64::EPSILON)
+    }
+}
+
+/// Run `calls` calls over [`PROXY_CLIENTS`] threads, started on an open-loop
+/// schedule of `rate_per_s` calls per second in aggregate: the `i`-th call
+/// is due `i / rate` after the start, and a client takes the next index when
+/// it is free, sleeping until that call's due time if it is early.
+/// `target(i)` names the `i`-th call's (port, path, headers).
+///
+/// Each latency is measured from the call's own actual start (inside
+/// [`proxy_call`]), not from its due time. A client that falls behind its
+/// schedule therefore starts the late call at once and is not charged for
+/// the lateness: the added latency stays the proxy's own, and any shortfall
+/// shows up as an achieved rate under the target instead. That is simpler
+/// than charging from the schedule (which would count queueing behind the
+/// clients, not the proxy) and both sides of the subtraction are paced alike.
 fn proxy_measure(
     calls: usize,
+    rate_per_s: u64,
     target: Arc<dyn Fn(usize) -> (u16, String, String) + Send + Sync>,
-) -> Result<Vec<f64>, String> {
+) -> Result<ProxyRunSamples, String> {
     let next = Arc::new(AtomicU64::new(0));
+    let started = Instant::now();
     let workers: Vec<_> = (0..PROXY_CLIENTS)
         .map(|_| {
             let next = Arc::clone(&next);
@@ -3181,6 +3224,10 @@ fn proxy_measure(
                     let index = next.fetch_add(1, Ordering::Relaxed) as usize;
                     if index >= calls {
                         return Ok(samples);
+                    }
+                    let due = started + proxy_due_offset(index, rate_per_s);
+                    if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
                     }
                     let (port, path, headers) = target(index);
                     samples.push(proxy_call(port, &path, &headers)?);
@@ -3196,17 +3243,26 @@ fn proxy_measure(
                 .map_err(|_| "a client thread panicked".to_string())??,
         );
     }
+    let wall_secs = started.elapsed().as_secs_f64();
     all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(all)
+    Ok(ProxyRunSamples {
+        samples: all,
+        wall_secs,
+    })
 }
 
-/// One proxy measurement: direct and proxied samples' p50/p99 and the
-/// added p50/p99.
+/// One proxy measurement: direct and proxied samples' p50/p99, the added
+/// p50/p99, and the target and achieved call rates.
 struct ProxyFigures {
     direct_p50: f64,
     direct_p99: f64,
     proxy_p50: f64,
     proxy_p99: f64,
+    /// The offered rate, calls per second (both sides).
+    target_rate: u64,
+    /// Calls per second of wall time actually achieved, per side.
+    direct_rate: f64,
+    proxy_rate: f64,
 }
 
 impl ProxyFigures {
@@ -3235,6 +3291,7 @@ fn run_proxy_scenario(ci: bool) -> i32 {
 
 fn proxy_scenario(ci: bool) -> Result<bool, String> {
     let calls = env_u64("PERF_BUDGETS_PROXY_CALLS", PROXY_DEFAULT_CALLS).max(1) as usize;
+    let rate = env_u64("PERF_BUDGETS_PROXY_RATE", PROXY_TARGET_RATE_PER_S).max(1);
     let state = tempfile::TempDir::new().map_err(|err| err.to_string())?;
     let engine = hekma_engine::Engine::open(Some(state.path().to_path_buf()))
         .map_err(|err| format!("open the engine: {err}"))?;
@@ -3295,17 +3352,20 @@ fn proxy_scenario(ci: bool) -> Result<bool, String> {
     let keys = Arc::new(keys);
     note(&format!(
         "proxy run (story 23-1): {PROXY_OPEN_RUNS} open Runs ({splits} split, {PROXY_KEYED_RUNS} \
-         keyed); measuring {calls} calls over {PROXY_CLIENTS} clients, direct then proxied"
+         keyed); measuring {calls} calls over {PROXY_CLIENTS} clients at {rate} calls/s, \
+         direct then proxied"
     ));
 
     let measure = || -> Result<ProxyFigures, String> {
         let direct = proxy_measure(
             calls,
+            rate,
             Arc::new(move |_| (upstream, "/v1/chat".to_string(), String::new())),
         )?;
         let keys = Arc::clone(&keys);
         let proxied = proxy_measure(
             calls,
+            rate,
             Arc::new(move |index| {
                 // A third each: the binding's Run, a split Run, a keyed Run.
                 let headers = match index % 3 {
@@ -3317,10 +3377,13 @@ fn proxy_scenario(ci: bool) -> Result<bool, String> {
             }),
         )?;
         Ok(ProxyFigures {
-            direct_p50: percentile(&direct, 50.0),
-            direct_p99: percentile(&direct, 99.0),
-            proxy_p50: percentile(&proxied, 50.0),
-            proxy_p99: percentile(&proxied, 99.0),
+            direct_p50: percentile(&direct.samples, 50.0),
+            direct_p99: percentile(&direct.samples, 99.0),
+            proxy_p50: percentile(&proxied.samples, 50.0),
+            proxy_p99: percentile(&proxied.samples, 99.0),
+            target_rate: rate,
+            direct_rate: direct.achieved_rate(),
+            proxy_rate: proxied.achieved_rate(),
         })
     };
     let mut figures = measure()?;
@@ -3338,6 +3401,9 @@ fn proxy_scenario(ci: bool) -> Result<bool, String> {
             "clients": PROXY_CLIENTS,
             "calls": calls,
             "open_runs": PROXY_OPEN_RUNS,
+            "target_rate_per_s": figures.target_rate,
+            "direct_rate_per_s": figures.direct_rate,
+            "proxy_rate_per_s": figures.proxy_rate,
             "direct_p50_ms": figures.direct_p50,
             "direct_p99_ms": figures.direct_p99,
             "proxy_p50_ms": figures.proxy_p50,
@@ -3355,9 +3421,13 @@ fn proxy_scenario(ci: bool) -> Result<bool, String> {
         std::fs::write(&path, &text).map_err(|err| format!("write {path}: {err}"))?;
     }
     note(&format!(
-        "proxy added latency: p50 {:.3} ms, p99 {:.3} ms (budget {PROXY_ADDED_P99_BUDGET_MS} ms) — {}",
+        "proxy added latency: p50 {:.3} ms, p99 {:.3} ms (budget {PROXY_ADDED_P99_BUDGET_MS} ms; \
+         rate target {} calls/s, achieved {:.0} direct / {:.0} proxied) — {}",
         figures.added_p50(),
         figures.added_p99(),
+        figures.target_rate,
+        figures.direct_rate,
+        figures.proxy_rate,
         if passed { "PASS" } else { "FAIL" }
     ));
     drop(engine);
@@ -6004,7 +6074,10 @@ mod tests {
         let entry = &trend.entries[0];
         assert!((entry.delta - (-1.0)).abs() < 1e-9);
         assert!((entry.delta_pct.unwrap() - (-20.0)).abs() < 1e-9);
-        assert!((entry.limit.unwrap() - 5.0 * RATCHET_TOLERANCE).abs() < 1e-9);
+        assert!(
+            (entry.limit.unwrap() - 6.0).abs() < 1e-9,
+            "a 5 ms read baseline limits at baseline + the 1 ms floor"
+        );
         assert_eq!(trend.verdict_str(), "pass");
     }
 
@@ -6032,14 +6105,14 @@ mod tests {
 
     #[test]
     fn ratchet_beyond_tolerance_fails_naming_all_four_figures() {
-        // +20% on every metric: the four ×1.15-dominated metrics (read p99,
-        // RSS mean/max, CPU — baselines well above their floors) go Beyond
-        // and the gated run fails, while the three subscriber deltas land
-        // INSIDE their noise floors (0.1→limit 0.15, 0.5→0.75, 10→35 — the
-        // floor engaging, exactly its purpose). Each entry carries the
-        // baseline, the current, the delta, and the tolerance's limit (the
-        // four figures every verdict must name).
-        let drifted: [f64; 7] = SEVEN.map(|value| value * 1.20);
+        // +30% on every metric: the four gated metrics (read p99 past its
+        // 6.0 floored limit, RSS mean/max past ×1.15, CPU past its 1.25
+        // floored limit) go Beyond and the gated run fails, while the three
+        // subscriber deltas land INSIDE their noise floors (0.1→limit 0.15,
+        // 0.5→0.75, 10→35 — the floor engaging, exactly its purpose). Each
+        // entry carries the baseline, the current, the delta, and the
+        // tolerance's limit (the four figures every verdict must name).
+        let drifted: [f64; 7] = SEVEN.map(|value| value * 1.30);
         let trend = trend_for(&baseline_json_with(&SEVEN), &drifted, true).unwrap();
         assert!(!trend.passed && trend.fails_run(), "{trend:?}");
         assert_eq!(trend.verdict_str(), "fail");
@@ -6061,17 +6134,17 @@ mod tests {
         }
         let entry = &trend.entries[0];
         assert!((entry.baseline - 5.0).abs() < 1e-9);
-        assert!((entry.current - 6.0).abs() < 1e-9);
-        assert!((entry.delta - 1.0).abs() < 1e-9);
+        assert!((entry.current - 6.5).abs() < 1e-9);
+        assert!((entry.delta - 1.5).abs() < 1e-9);
         assert!(
-            (entry.limit.unwrap() - 5.75).abs() < 1e-9,
+            (entry.limit.unwrap() - 6.0).abs() < 1e-9,
             "limit = max(baseline x 1.15, baseline + floor)"
         );
-        assert!((entry.delta_pct.unwrap() - 20.0).abs() < 1e-9);
+        assert!((entry.delta_pct.unwrap() - 30.0).abs() < 1e-9);
         // One drifted metric alone fails the whole ratchet (the additive
         // gate is per-metric, like the absolute gates).
         let mut one = SEVEN;
-        one[3] *= 1.20;
+        one[3] *= 1.30;
         let trend = trend_for(&baseline_json_with(&SEVEN), &one, true).unwrap();
         assert!(!trend.passed, "{trend:?}");
         assert_eq!(trend.entries[3].verdict, RatchetVerdict::Beyond);
@@ -6111,12 +6184,12 @@ mod tests {
 
     #[test]
     fn non_gate_platforms_report_without_gating() {
-        // The same +20% drift on a NON-gate platform (local/other-OS run):
-        // the trend names every Beyond verdict (the four ×1.15-dominated
-        // metrics; the three subscriber deltas ride their noise floors),
+        // The same +30% drift on a NON-gate platform (local/other-OS run):
+        // the trend names every Beyond verdict (the four gated metrics;
+        // the three subscriber deltas ride their noise floors),
         // but the run does not gate — verdict_str is report-only and
         // fails_run is false.
-        let drifted: [f64; 7] = SEVEN.map(|value| value * 1.20);
+        let drifted: [f64; 7] = SEVEN.map(|value| value * 1.30);
         let trend = trend_for(&baseline_json_with(&SEVEN), &drifted, false).unwrap();
         assert!(!trend.passed, "the math verdict still names the drift");
         assert!(
@@ -6251,8 +6324,8 @@ mod tests {
         // The per-family ε table itself (a change is a documented
         // re-ratification — the table's doc comment carries each value's
         // justification).
-        assert_eq!(ratchet_noise_floor("read_p99_lt_1s"), 0.5);
-        assert_eq!(ratchet_noise_floor("cpu_per_instance_le_2pct"), 0.05);
+        assert_eq!(ratchet_noise_floor("read_p99_lt_1s"), 1.0);
+        assert_eq!(ratchet_noise_floor("cpu_per_instance_le_2pct"), 0.25);
         assert_eq!(ratchet_noise_floor("rss_per_instance_le_50mib"), 0.25);
         assert_eq!(ratchet_noise_floor("rss_max_spike_le_2x_budget"), 0.25);
         assert_eq!(ratchet_noise_floor("subscriber_cpu_delta_le_budget"), 0.05);
@@ -6279,16 +6352,16 @@ mod tests {
         // Exactly at the floored limit is within (the inclusive boundary).
         let entry = ratchet_entry("subscriber_cpu_delta_le_budget", 0.009, 0.059);
         assert_eq!(entry.verdict, RatchetVerdict::Within, "{entry:?}");
-        // The floor is IRRELEVANT wherever the baseline is meaningfully
-        // positive: ×1.15 dominates (a 5 ms read baseline limits at 5.75,
-        // not 5.5).
-        let entry = ratchet_entry("read_p99_lt_1s", 5.0, 5.6);
-        assert!((entry.limit.unwrap() - 5.75).abs() < 1e-12);
+        // The floor is IRRELEVANT wherever the baseline is large enough:
+        // ×1.15 dominates (a 10 ms read baseline limits at 11.5, not 11.0).
+        let entry = ratchet_entry("read_p99_lt_1s", 10.0, 11.2);
+        assert!((entry.limit.unwrap() - 11.5).abs() < 1e-12);
         assert_eq!(entry.verdict, RatchetVerdict::Within, "{entry:?}");
-        // …but it DOES engage on the committed seed's real read figure
-        // (2.523 ms: 2.90 from ×1.15 vs 3.02 from +0.5 — the floor wins).
-        let entry = ratchet_entry("read_p99_lt_1s", 2.523, 2.95);
-        assert!((entry.limit.unwrap() - 3.023).abs() < 1e-12);
+        // …but it DOES engage on the committed baseline's real read figure
+        // (1.075 ms: 1.24 from ×1.15 vs 2.08 from +1.0 — the floor wins, so
+        // the 1.45–1.80 ms shared-runner jitter stays within).
+        let entry = ratchet_entry("read_p99_lt_1s", 1.075, 1.80);
+        assert!((entry.limit.unwrap() - 2.075).abs() < 1e-12);
         assert_eq!(entry.verdict, RatchetVerdict::Within, "{entry:?}");
         // Block-level: a +400% drift on a 0.009-pt subscriber-CPU baseline
         // (0.045 current) stays within ONLY because of the floor — and the
@@ -6406,9 +6479,44 @@ mod tests {
             direct_p99: 4.0,
             proxy_p50: 1.5,
             proxy_p99: 3.0,
+            target_rate: PROXY_TARGET_RATE_PER_S,
+            direct_rate: 2_990.0,
+            proxy_rate: 2_980.0,
         };
         assert!((figures.added_p50() - 0.5).abs() < f64::EPSILON);
         assert_eq!(figures.added_p99(), 0.0);
+    }
+
+    #[test]
+    fn the_proxy_pace_is_a_pinned_open_loop_rate() {
+        // The gate measures the proxy at a rate the store writer sustains;
+        // a full-speed closed loop measures its back-pressure instead.
+        assert_eq!(PROXY_TARGET_RATE_PER_S, 3_000);
+        assert_eq!(PROXY_CLIENTS, 64);
+        assert_eq!(PROXY_DEFAULT_CALLS, 10_000);
+        assert_eq!(PROXY_OPEN_RUNS, 1_000);
+        assert_eq!(PROXY_ADDED_P99_BUDGET_MS, 10.0);
+        assert_eq!(proxy_due_offset(0, 3_000), Duration::ZERO);
+        assert_eq!(proxy_due_offset(3_000, 3_000), Duration::from_secs(1));
+        assert_eq!(proxy_due_offset(1, 1_000), Duration::from_millis(1));
+        // A zero rate is clamped, never a division by zero.
+        assert_eq!(proxy_due_offset(5, 0), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn proxy_measure_starts_calls_on_the_schedule() {
+        // 100 calls at 500/s: the last is due 198 ms in, so the run cannot
+        // finish faster, and the achieved rate cannot exceed the target.
+        let upstream = proxy_upstream();
+        let run = proxy_measure(
+            100,
+            500,
+            Arc::new(move |_| (upstream, "/v1/chat".to_string(), String::new())),
+        )
+        .expect("the paced run");
+        assert_eq!(run.samples.len(), 100);
+        assert!(run.wall_secs >= 0.19, "wall {}", run.wall_secs);
+        assert!(run.achieved_rate() <= 520.0, "rate {}", run.achieved_rate());
     }
 
     #[test]
@@ -6957,9 +7065,9 @@ mod tests {
     #[test]
     fn trend_note_lines_carry_the_fail_and_report_only_summaries() {
         // The FAIL summary (gated + beyond) — the line the CI job log leads
-        // with on a ratchet red. At +20% the four ×1.15-dominated metrics
-        // are Beyond and the three subscriber deltas ride their floors.
-        let drifted: [f64; 7] = SEVEN.map(|value| value * 1.20);
+        // with on a ratchet red. At +30% the four gated metrics are Beyond
+        // and the three subscriber deltas ride their floors.
+        let drifted: [f64; 7] = SEVEN.map(|value| value * 1.30);
         let trend = trend_for(&baseline_json_with(&SEVEN), &drifted, true).unwrap();
         let lines = trend_note_lines(&trend);
         assert_eq!(lines.len(), 7 + 1, "seven metric rows + one summary");
