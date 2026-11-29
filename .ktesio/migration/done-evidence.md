@@ -125,3 +125,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-yss68g Story 1.7: See the whole Fleet and trust it across reboots — done per the BMAD tracker: `grep -Eq '^ +1-7-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-j2h9zj Adapter gallery — ten seed entries, honesty tables, CI-validated manifests — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-20-3-adapter-gallery.md`
 - int-w0rham Story 11.2: Config & secrets batch — done per the BMAD tracker: `grep -Eq '^ +11-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-gsn7cv Story 13.1: Close the memory.dir strip gap on the invocation-override path (epic-5 retro A1) — done per the BMAD tracker: `grep -Eq '^ +13-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
