@@ -127,3 +127,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-w0rham Story 11.2: Config & secrets batch — done per the BMAD tracker: `grep -Eq '^ +11-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-gsn7cv Story 13.1: Close the memory.dir strip gap on the invocation-override path (epic-5 retro A1) — done per the BMAD tracker: `grep -Eq '^ +13-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-vnenxz Story 22.1: Run Keys — minting, hashing, refresh and revocation (FR-53, AD-22) — done per the BMAD tracker: `grep -Eq '^ +22-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-25a5g0 Story 14.5: Hermes-kind deprecation path (D7 — Islam's amendment, Hermes speaks ACP) — done per the BMAD tracker: `grep -Eq '^ +14-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
