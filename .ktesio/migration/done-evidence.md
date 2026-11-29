@@ -48,3 +48,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-h6nfkw Control API v0 — the host's local HTTP/JSON surface — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-17-3-control-api-v0.md`
 - int-eq1004 Story 21.3: Policies, the default Policy and the `warn` default (FR-60, FR-21, AD-7, AD-25) — done per the BMAD tracker: `grep -Eq '^ +21-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-2rjhc2 Story 20.1: OTLP telemetry export (FR-46, AD-21) — done per the BMAD tracker: `grep -Eq '^ +20-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-beqt2d Story 2.4: Keep secrets out of everything — done per the BMAD tracker: `grep -Eq '^ +2-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
