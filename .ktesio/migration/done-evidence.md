@@ -27,3 +27,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-v9zzpe 1.3: Bring any simple agent via a manifest adapter — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/1-3-bring-any-simple-agent-via-a-manifest-adapter.md`
 - int-3gc8tx Story 21.9: Bound labels — `hekma label` (FR-49, FR-60, AD-20, AD-25) — done per the BMAD tracker: `grep -Eq '^ +21-9-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-1p8pj8 Detached continuation: run persistence, honest logs between commands, paused-stray handling, supervision in... — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-15-2-detached-continuation.md`
+- int-d9basy Story 14.2: Sessions across lifetimes (D4) — done per the BMAD tracker: `grep -Eq '^ +14-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
