@@ -56,3 +56,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-mn1je3 Story 21.5: `hekma ps` and Run listing (FR-50) — done per the BMAD tracker: `grep -Eq '^ +21-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-09071y Story 14.6: Cached tokens across the metering pipeline (D8, ACP-independent — FOUNDATION) — done per the BMAD tracker: `grep -Eq '^ +14-6-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-7qtxeq 11-1 Engine robustness batch — 11 honest-diagnostic and correctness fixes — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-11-1-engine-robustness-batch.md`
+- int-pjbkam Story 1.1: Restructure into the five-crate workspace without breaking the shipping CLI — done per the BMAD tracker: `grep -Eq '^ +1-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
