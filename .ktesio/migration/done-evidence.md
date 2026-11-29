@@ -13,3 +13,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-ypnykq One data-path owner: the CLI routes through a local Service Host — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-21-4-one-data-path-owner.md`
 - int-hbpgd1 Story 3.5: Read usage and cost honestly, per instance and Fleet-wide — done per the BMAD tracker: `grep -Eq '^ +3-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-gctn9q Story 10.3: Event-bus resync helper + ratified subscriber-active budget — done per the BMAD tracker: `grep -Eq '^ +10-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-2xe0mp Story 13.2: Renegotiate the contract on the legacy start fallback (epic-6 retro B1) — done per the BMAD tracker: `grep -Eq '^ +13-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
