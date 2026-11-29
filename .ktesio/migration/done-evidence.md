@@ -10,3 +10,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-da4cy1 Story 18.2: Liveness and the unresponsive failure — done per the BMAD tracker: `grep -Eq '^ +18-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-7djgrk Story 6.4: Prove any adapter with the conformance test-kit — done per the BMAD tracker: `grep -Eq '^ +6-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-acs3tf `hekma serve` — the long-running host — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-17-2-hekma-serve-the-long-running-host.md`
+- int-ypnykq One data-path owner: the CLI routes through a local Service Host — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-21-4-one-data-path-owner.md`
