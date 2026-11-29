@@ -16,11 +16,11 @@ Rust decides tiers, models, asks and parallel groups; you describe the work. Wit
    - A task with `needs_triage`: dispatch the `ktb-triage` agent with the task and its `why`; pass its verdicts back as `plan` `triage` with the same `slice`.
    - Calls marked `settled` cite a decision: follow it. `assume` calls were recorded with a leash.
    - To change a task later: `plan` with `{slice, amend: true, tasks: [{id: "tsk-…", check: "…"}]}`. Ids stay; done tasks stay done.
-4. **Run** tasks by `group`, groups in order; tasks in one group may run in parallel. Unattended: `ktb run <slice> --json` does steps 4 and 5 headless; its tasks are verified and committed, so do not verify them again. Otherwise, for each task follow `run`:
+4. **Run** tasks by `group`, groups in order; tasks in one group may run in parallel. Unattended: `ktb run <slice> --json` does steps 4 and 5 headless; its tasks are verified and committed; do not verify them again. Otherwise, for each task follow `run`:
    - `subagent`: dispatch the agent named in `with` (ktb-fast, ktb-balanced, ktb-deep) with the task id, goal and files.
    - `exec`: run the command in `with`, task prompt on stdin.
    - `inline`: do it yourself, after `pack` with the task id and its `tier`.
-5. **Verify** each task: `verify {task, commit: true, tokens}` (tokens if the host reports them). Act on `next`:
+5. **Verify** each task: `verify {task, commit: true, tokens}` (the host's count; 0 for bookkeeping). Act on `next`:
    - `done`: next task. `retry`: same tier, give it `failure`. `escalate`: rerun at `tier`. `stop`: stop only this branch and report it; others continue.
    - `left_out`: `git add` the task's own, verify again.
    - `review.when` is `task`: review before moving on: one `ktb-review` agent per lens in `review.lenses`, in parallel, each given the diff and its lens. Fix blockers, then verify again. At most 2 review rounds.
