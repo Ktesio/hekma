@@ -15,3 +15,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-gctn9q Story 10.3: Event-bus resync helper + ratified subscriber-active budget — done per the BMAD tracker: `grep -Eq '^ +10-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-2xe0mp Story 13.2: Renegotiate the contract on the legacy start fallback (epic-6 retro B1) — done per the BMAD tracker: `grep -Eq '^ +13-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-ejn4wm Story 5.2: Delegate to native memory with an explicit boundary — done per the BMAD tracker: `grep -Eq '^ +5-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-kb7rxd Story 21.1: The store writer and Run-scale storage (AD-27, NFR-4) — done per the BMAD tracker: `grep -Eq '^ +21-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
