@@ -23,3 +23,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-ey16j9 Runs as first-class entities — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-21-2-runs-as-first-class-entities.md`
 - int-pq20x3 Story 14.3: ACP usage acquisition — tiered, honest (D2, AMENDED: metering is critical) — done per the BMAD tracker: `grep -Eq '^ +14-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-k7tmz5 ACP 100%: real-agent verification for OpenCode + Hermes under the acp kind — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-15-1-acp-real-agent-verification-opencode-hermes.md`
+- int-yvtvcm Story 7.3: Embed clean — no TTY, no prompts, blocking facade — done per the BMAD tracker: `grep -Eq '^ +7-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
