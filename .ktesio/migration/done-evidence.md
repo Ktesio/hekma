@@ -85,3 +85,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-x4ynd0 Agents in CI — the GitHub Actions recipe and dogfood lane — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-20-2-agents-in-ci.md`
 - int-4bdnvt Story 1.6: Survive agent crashes: detection, restart policy, and orphan adoption — done per the BMAD tracker: `grep -Eq '^ +1-6-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-42fb3h Story 18.5: A service-mode gateway as a manifest adapter — done per the BMAD tracker: `grep -Eq '^ +18-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-9ntm6e Story 7.5: Benchmark the performance budgets — done per the BMAD tracker: `grep -Eq '^ +7-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
