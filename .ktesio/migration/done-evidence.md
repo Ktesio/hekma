@@ -66,3 +66,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-kn4whm Story 19.1: Governance conformance vectors — FOUNDATION, runs first (D5, FR-44) — done per the BMAD tracker: `grep -Eq '^ +19-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-7vnyk0 Story 12.1: Detached start survives the CLI exit (AI-20, ratified option b) — done per the BMAD tracker: `grep -Eq '^ +12-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-n529bv Story 18.3: Exit-code classes and the stable-window reset — done per the BMAD tracker: `grep -Eq '^ +18-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-5hjbke Story 5.1: Attach a managed filesystem Memory Backing — done per the BMAD tracker: `grep -Eq '^ +5-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
