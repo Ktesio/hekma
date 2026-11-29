@@ -70,3 +70,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-vzj5z3 11-2 Config & secrets batch — atomic writes, env-shadow warning, secret-to-flag steer, leading-dash values — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-11-2-config-and-secrets-batch.md`
 - int-y4fpft Story 6.2: Run the real Hermes Agent under Ktesio lifecycle — done per the BMAD tracker: `grep -Eq '^ +6-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-p3tvgh 2.1: Set configuration once — with deterministic layers — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/2-1-set-configuration-once-with-deterministic-layers.md`
+- int-1mejcd Story 3.2: Enforce token budgets at the runner level — done per the BMAD tracker: `grep -Eq '^ +3-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
