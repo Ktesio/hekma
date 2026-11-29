@@ -115,3 +115,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-hrprxm Story 17.3: Control API v0 (D3) — done per the BMAD tracker: `grep -Eq '^ +17-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-m6v87y 1.6: Survive agent crashes — detection, restart policy, and orphan adoption — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/1-6-survive-agent-crashes-detection-restart-policy-and-orphan-adoption.md`
 - int-fafyvf Subscribe to engine events with stable schemas — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-7-2-subscribe-to-engine-events-with-stable-schemas.md`
+- int-yhnbbk OTLP telemetry export (AD-21) + restore the 95% coverage gate — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-20-1-otlp-telemetry-export.md`
