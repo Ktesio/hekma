@@ -99,3 +99,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-p6xd0z Story 21.6: Selectors on every verb and `hekma budget` (FR-50) — done per the BMAD tracker: `grep -Eq '^ +21-6-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-ck39m0 Prove the boundary and publish the crates (prepare-only under the deployment hold) — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-7-4-prove-the-boundary-and-publish-the-crates.md`
 - int-rg006a Story 17.4: Export for ephemeral hosts — the outbox and log capture modes — done per the BMAD tracker: `grep -Eq '^ +17-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-sf5hy4 Story 2.1: Set configuration once, with deterministic layers — done per the BMAD tracker: `grep -Eq '^ +2-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
