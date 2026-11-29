@@ -43,3 +43,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-tgzx00 Story 1.4: Start and stop any registered agent identically on all three OSes — done per the BMAD tracker: `grep -Eq '^ +1-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-d9s8ak Story 3.4: Observe usage when the agent can't report it — done per the BMAD tracker: `grep -Eq '^ +3-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-1ymd6f Story 9.3: Reconcile the stale architecture and skill-manager docs (architect-owned) — done per the BMAD tracker: `grep -Eq '^ +9-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-7pys50 Story 4.2: Attach to live output and read retained logs — done per the BMAD tracker: `grep -Eq '^ +4-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
