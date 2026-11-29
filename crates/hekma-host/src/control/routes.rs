@@ -1844,12 +1844,12 @@ pub(crate) async fn binding_credential_revoke(
 /// into its class. A blank body names no class, so it is refused the same
 /// way as an unknown one.
 fn credential_class(body: &[u8]) -> ApiResult<hekma_engine::BindingCredentialClass> {
-    let request: dto::BindingCredentialRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        dto::BindingCredentialRequest::default()
-    } else {
-        serde_json::from_slice(body)
-            .map_err(|err| ApiError::invalid_body(format!("invalid credential body: {err}")))?
-    };
+    // Parsed through the shared optional-body reader, so every route's
+    // body takes one path; whitespace alone counts as no body.
+    let request: dto::BindingCredentialRequest = optional_body(
+        &Bytes::copy_from_slice(body.trim_ascii()),
+        "{\"class\":\"announce\"}",
+    )?;
     hekma_engine::BindingCredentialClass::from_wire(&request.class).ok_or_else(|| {
         ApiError::invalid_body(format!(
             "unknown credential class `{}` (announce or proxy-access)",
