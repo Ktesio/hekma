@@ -62,3 +62,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-9c2ge6 Embed clean — no TTY, no prompts, blocking facade — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-7-3-embed-clean-no-tty-no-prompts-blocking-facade.md`
 - int-ww7sg7 Story 14.1: ACP transport core — the builtin `acp` kind (D1, D3, D6) — done per the BMAD tracker: `grep -Eq '^ +14-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-bb5nae Story 11.3: Memory robustness batch — done per the BMAD tracker: `grep -Eq '^ +11-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-dt31j5 Validate the contract against opencode on paper — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-6-5-validate-the-contract-against-opencode-on-paper.md`
