@@ -85,7 +85,7 @@ A revocation is committed and published before the command returns, so the very 
 
 A call held at the metering proxy is checked again when it is released: if its Run Key was revoked while it waited, it is refused with `401 hekma_credential_revoked`, never forwarded.
 
-A Run that ends revokes its own keys; its child Runs that outlive it keep theirs. When a supervised agent's process exits and its Run ends, the in-process child Runs that end with it lose their keys in the same write as the exit. Removing an instance (`hekma rm --force`) removes its Runs and their keys with it.
+A Run that ends revokes its own keys; its child Runs that outlive it keep theirs. When a supervised agent's process exits and its Run ends, the in-process child Runs that end with it lose their keys in the same write as the exit. Removing an instance (`hekma agent remove --force`) removes its Runs and their keys with it.
 
 ### Never in a URL
 
