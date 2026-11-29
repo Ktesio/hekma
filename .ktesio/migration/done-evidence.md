@@ -105,3 +105,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-t7bdwc 1.5: Pause and resume with honest, per-OS semantics — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/1-5-pause-and-resume-with-honest-per-os-semantics.md`
 - int-1yp8ev Story 11.6: Supervision & operations decisions — done per the BMAD tracker: `grep -Eq '^ +11-6-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-wa2rpq Story 1.5: Pause and resume with honest, per-OS semantics — done per the BMAD tracker: `grep -Eq '^ +1-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-71f8g8 Story 9.2: Reposition the top-level `kt` identity to the agent runner — done per the BMAD tracker: `grep -Eq '^ +9-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
