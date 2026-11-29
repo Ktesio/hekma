@@ -65,3 +65,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-dt31j5 Validate the contract against opencode on paper — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-6-5-validate-the-contract-against-opencode-on-paper.md`
 - int-kn4whm Story 19.1: Governance conformance vectors — FOUNDATION, runs first (D5, FR-44) — done per the BMAD tracker: `grep -Eq '^ +19-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-7vnyk0 Story 12.1: Detached start survives the CLI exit (AI-20, ratified option b) — done per the BMAD tracker: `grep -Eq '^ +12-1-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-n529bv Story 18.3: Exit-code classes and the stable-window reset — done per the BMAD tracker: `grep -Eq '^ +18-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
