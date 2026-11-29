@@ -73,3 +73,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-1mejcd Story 3.2: Enforce token budgets at the runner level — done per the BMAD tracker: `grep -Eq '^ +3-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-s5tq34 Story 20.2: Agents in CI — the GitHub Actions recipe (FR-47) — done per the BMAD tracker: `grep -Eq '^ +20-2-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-xtw2qa Story 6.6: Freeze and publish the Adapter Contract v1 — done per the BMAD tracker: `grep -Eq '^ +6-6-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-jppj0j Story 12.3: HTTPS upstream via vendored rustls+ring (AI-47a) — done per the BMAD tracker: `grep -Eq '^ +12-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
