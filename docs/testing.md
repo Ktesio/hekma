@@ -378,9 +378,24 @@ to the upstream, and the same number through the proxy, a third each on
 the binding's Run, a split Run and a keyed Run. The gate is the proxied
 p99 minus the direct p99; in CI mode a miss is measured once more before
 the gate reads it. The `proxy` report block carries both sides' p50 and
-p99 and the added figures. The `perf-budgets` job runs `perf-budgets
---proxy` as its own blocking step, and its report,
+p99 and the added figures, plus the target call rate and the rate each
+side achieved (calls divided by wall time). The `perf-budgets` job runs
+`perf-budgets --proxy` as its own blocking step, and its report,
 `perf-budgets-proxy-report.json`, rides the job's artifact.
+
+Calls start at a fixed pace, not back to back: the `i`-th call is due
+`i / rate` seconds after the start, at `PERF_BUDGETS_PROXY_RATE` calls per
+second across all clients together (default 3 000). The direct and the
+proxied side use the same pace, so the subtraction stays fair. Each
+latency is still measured from the call's own start; a client that falls
+behind its schedule starts the late call at once and is not charged for
+the lateness, so a shortfall shows as an achieved rate below the target.
+The pace is there because the gate asks what the proxy adds at a sustained
+rate the store writer can keep up with. 64 clients with no think time
+offer about 14 000 calls per second, while the writer records about 6 000
+to 8 000: the proxy's record permits then run dry and calls wait for batch
+commits, so a full-speed closed loop measures writer back-pressure, not
+the proxy.
 
 Responses through the proxy are buffered whole, so the added latency of a
 large or streamed response grows with its size; the scenario measures the
