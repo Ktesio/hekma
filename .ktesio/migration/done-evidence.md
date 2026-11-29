@@ -75,3 +75,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-xtw2qa Story 6.6: Freeze and publish the Adapter Contract v1 — done per the BMAD tracker: `grep -Eq '^ +6-6-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-jppj0j Story 12.3: HTTPS upstream via vendored rustls+ring (AI-47a) — done per the BMAD tracker: `grep -Eq '^ +12-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-gecjyx The store writer and Run-scale storage — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-21-1-the-store-writer-and-run-scale-storage.md`
+- int-vc66h7 Story 11.5: Cross-platform & CI batch — done per the BMAD tracker: `grep -Eq '^ +11-5-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
