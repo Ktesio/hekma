@@ -117,3 +117,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-fafyvf Subscribe to engine events with stable schemas — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-7-2-subscribe-to-engine-events-with-stable-schemas.md`
 - int-yhnbbk OTLP telemetry export (AD-21) + restore the 95% coverage gate — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-20-1-otlp-telemetry-export.md`
 - int-84q98n 6.2: Run the real Hermes Agent under Ktesio lifecycle — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/6-2-run-the-real-hermes-agent-under-ktesio-lifecycle.md`
+- int-6z4fbp Freeze and publish the Adapter Contract v1 — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-6-6-freeze-and-publish-the-adapter-contract-v1.md`
