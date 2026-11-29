@@ -132,3 +132,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-dax5g7 1.2: Register and remove Agent Instances with isolated Agent Homes — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/1-2-register-and-remove-agent-instances-with-isolated-agent-homes.md`
 - int-vmkwck Story 14.4: Verification & docs — done per the BMAD tracker: `grep -Eq '^ +14-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-20dmwq Story 2.3: Inspect the effective config with per-value provenance — done per the BMAD tracker: `grep -Eq '^ +2-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-za8y8v TCK hardening: public seams where they exist, error honesty, stage-differentiated failures, configurability — done per the BMAD tracker: `grep -Eq '^ +15-3-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
