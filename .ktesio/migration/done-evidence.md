@@ -82,3 +82,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-9q7s7g Static Linux release and the container recipe — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-17-5-static-linux-release-and-the-container-recipe.md`
 - int-wrmweg 1.4: Start and stop any registered agent identically on all three OSes — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/1-4-start-and-stop-any-registered-agent-identically-on-all-three-oses.md`
 - int-pr3tqz Set the Ktesio Noncommercial-Attribution License — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-set-the-noncommercial-attribution-license.md`
+- int-x4ynd0 Agents in CI — the GitHub Actions recipe and dogfood lane — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-20-2-agents-in-ci.md`
