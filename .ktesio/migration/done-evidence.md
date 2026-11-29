@@ -137,3 +137,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-gqqg91 The wire fence — a `block` Breach Action — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-19-2-the-wire-fence-block-breach-action.md`
 - int-prhmtq Story 7.4: Prove the boundary and publish the crates — done per the BMAD tracker: `grep -Eq '^ +7-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-dsh0dk 2.3: Inspect the effective config with per-value provenance — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/2-3-inspect-the-effective-config-with-per-value-provenance.md`
+- int-xbqgwq Story 11.7: Orchestration & review process batch — done per the BMAD tracker: `grep -Eq '^ +11-7-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
