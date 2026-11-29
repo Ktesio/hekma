@@ -41,3 +41,4 @@ re-reads that status line, so the claim rests on the record BMAD kept, not on a 
 - int-4jr7r8 Prove any adapter with the conformance test-kit — done per its spec's status: `grep -Eiq "^status: *['\"]?done" _bmad-output/implementation-artifacts/spec-6-4-prove-any-adapter-with-the-conformance-test-kit.md`
 - int-tyfadf Story 21.4: One data-path owner — the CLI routes through a local Service Host (FR-41, AD-20) — done per the BMAD tracker: `grep -Eq '^ +21-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
 - int-tgzx00 Story 1.4: Start and stop any registered agent identically on all three OSes — done per the BMAD tracker: `grep -Eq '^ +1-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
+- int-d9s8ak Story 3.4: Observe usage when the agent can't report it — done per the BMAD tracker: `grep -Eq '^ +3-4-[a-z0-9-]+: +done' _bmad-output/implementation-artifacts/sprint-status.yaml`
