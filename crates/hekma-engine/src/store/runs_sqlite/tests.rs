@@ -1658,12 +1658,16 @@ fn the_v17_step_aside_leaves_no_open_transaction() {
          VALUES (zeroblob(32), 'ok', 'run', 'run_T', 'active', 't');",
         )
         .unwrap();
+    let user_version = || -> i64 {
+        store
+            .conn()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    // Already migrated past 17 (to the current schema), so the step stands aside.
+    let before = user_version();
     migrate_v17(store.conn()).unwrap();
-    let version: i64 = store
-        .conn()
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 17, "the step-aside stamps nothing new");
+    assert_eq!(user_version(), before, "the step-aside stamps nothing new");
     assert_eq!(
         store.run_tokens(&RunId::from_wire("run_T")).unwrap().len(),
         1,

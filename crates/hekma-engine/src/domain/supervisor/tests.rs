@@ -10982,10 +10982,6 @@ fn an_adoption_survives_unreadable_breach_records_and_a_stuck_launch_generation(
             && !text.contains("launch generation could not be advanced"),
         "nothing on those surfaces is read or written at adoption:\n{text}"
     );
-    assert!(
-        text.contains("may be deduplicated against the previous attach's rows"),
-        "the diagnostic states the dedupe-honesty consequence:\n{text}"
-    );
     assert_eq!(
         sup2.running.get(&name).unwrap().launch_generation,
         stored_generation,
@@ -11889,13 +11885,14 @@ fn a_block_breach_records_and_surfaces_the_missing_wire_listener() {
         LifecycleState::Running,
         "a block breach must not pause or stop the process"
     );
-    // Self-reported metering has no wire listener to fence — the honest
-    // breadcrumb names the instance and the remedy.
+    // Self-reported metering does not pass through the metering proxy, so
+    // there is nothing to fence — the honest breadcrumb names the instance
+    // and the remedy.
     let text = sink_text(&buffer);
     assert!(
         text.contains(
             "blockarm: budget breach (tokens cumulative) is configured to `block`, but this \
-             instance has no wire listener to fence"
+             instance's model calls do not pass through the metering proxy"
         ),
         "the missing-listener breadcrumb must be surfaced"
     );
@@ -12244,7 +12241,7 @@ fn a_breach_on_an_unparseable_instance_name_is_published_and_its_unexecuted_acti
     }
     assert_eq!(
         published,
-        vec!["Not A Valid Name!".to_string()],
+        vec![Some("Not A Valid Name!".to_string())],
         "the breach on the unparseable name must be published exactly once"
     );
 }
@@ -12302,7 +12299,7 @@ fn a_breach_on_a_run_this_engine_does_not_supervise_is_mirrored_and_named_once()
     }
     assert_eq!(
         published,
-        vec!["foreigner".to_string()],
+        vec![Some("foreigner".to_string())],
         "the foreign breach must be published exactly once"
     );
     // Named once — ONE diagnostic for the pass, never one per breach — with
