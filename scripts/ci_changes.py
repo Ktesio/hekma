@@ -18,6 +18,10 @@ Which commits are compared (the first base that applies wins):
 3. Otherwise, or on any error, or for a non-push event (schedule,
    workflow_dispatch): everything runs. When in doubt, run the Rust jobs.
 
+Fail-safe: the Rust steps run unless the output is exactly `rust=false`,
+and the gated jobs run even when this job fails (`!cancelled()`), so a
+crash here can only make CI slower, never wave Rust through.
+
 Usage in CI: `python3 scripts/ci_changes.py` (reads GITHUB_EVENT_NAME,
 GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_OUTPUT; GH_TOKEN for `gh`).
 Locally: `python3 scripts/ci_changes.py --paths FILE...` classifies paths.
@@ -78,8 +82,10 @@ def _ci_green_on(sha: str) -> bool:
     proc = subprocess.run(
         [
             "gh", "api",
-            f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=success&per_page=1",
-            "--jq", ".total_count",
+            # Only this repository's own push runs count: a fork PR's run
+            # executes the fork's edited ci.yml and proves nothing here.
+            f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=success&event=push&per_page=20",
+            "--jq", f'[.workflow_runs[] | select(.head_repository.full_name == "{repo}")] | length',
         ],
         capture_output=True,
         text=True,
@@ -119,7 +125,9 @@ def decide(
     base, why = choose_base(event, before, git, green)
     if base is None:
         return True, why
-    diff = git("diff", "--name-only", base, "HEAD")
+    # --no-renames: a rename must list BOTH paths, or `git mv` of a Rust
+    # file into docs/ would read as a docs-only change.
+    diff = git("diff", "--name-only", "--no-renames", base, "HEAD")
     if diff is None:
         return True, f"git diff failed {why}: full CI"
     files = [f for f in diff.splitlines() if f]
@@ -140,10 +148,16 @@ def main(argv: list[str]) -> int:
     event = os.environ.get("GITHUB_EVENT_NAME", "")
     before = ""
     event_path = os.environ.get("GITHUB_EVENT_PATH")
-    if event_path and os.path.exists(event_path):
-        with open(event_path, encoding="utf-8") as fh:
-            before = json.load(fh).get("before") or ""
-    rust, why = decide(event, before)
+    try:
+        if event_path and os.path.exists(event_path):
+            with open(event_path, encoding="utf-8") as fh:
+                before = json.load(fh).get("before") or ""
+    except (OSError, ValueError, AttributeError):
+        before = ""  # no `before`: falls back to the merge-base or full CI
+    try:
+        rust, why = decide(event, before)
+    except Exception as exc:  # noqa: BLE001 - any failure means run everything
+        rust, why = True, f"change detection failed ({exc!r}): full CI"
     print(f"rust={'true' if rust else 'false'}: {why}")
     if not rust:
         # Surfaced, not silent (AI-18): the skip shows on the run page.

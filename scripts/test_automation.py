@@ -575,7 +575,7 @@ class ReleaseDocsTests(unittest.TestCase):
         # A docs/records-only push (changes job: rust=false) runs every leg's
         # skipped steps on ubuntu; a Rust push runs each leg on its own OS.
         self.assertIn(
-            "runs-on: ${{ needs.changes.outputs.rust == 'true' && matrix.os || 'ubuntu-latest' }}",
+            "runs-on: ${{ needs.changes.outputs.rust != 'false' && matrix.os || 'ubuntu-latest' }}",
             ci,
         )
         self.assertIn("fail-fast: false", ci)
@@ -861,7 +861,7 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("id: semver_version", ci)
         self.assertIn("echo \"installed=true\" >> \"$GITHUB_OUTPUT\"", ci)
         self.assertIn(
-            "if: needs.changes.outputs.rust == 'true' && (steps.semver_check.outputs.installed == 'true')",
+            "if: needs.changes.outputs.rust != 'false' && (steps.semver_check.outputs.installed == 'true')",
             ci,
         )
         self.assertIn("uses: actions/cache/restore@", ci)
@@ -1444,7 +1444,7 @@ class ReleaseDocsTests(unittest.TestCase):
             step = steps_by_name[handle]
             self.assertIs(step.get("continue-on-error"), True, handle)
             self.assertEqual(
-                step.get("if"), "needs.changes.outputs.rust == 'true' && (always())", handle
+                step.get("if"), "needs.changes.outputs.rust != 'false' && (always())", handle
             )
             self.assertTrue(
                 str(step.get("uses", "")).startswith("actions/upload-artifact@"),
@@ -1662,7 +1662,7 @@ class CiChangesTests(unittest.TestCase):
         "clippy", "test", "build", "perf-budgets", "agents-in-ci", "boundary",
         "semver", "audit", "msrv", "governance-vectors", "coverage",
     )
-    GATE = "needs.changes.outputs.rust == 'true'"
+    GATE = "needs.changes.outputs.rust != 'false'"
 
     def test_classifier(self) -> None:
         docs_only = [
@@ -1729,7 +1729,7 @@ class CiChangesTests(unittest.TestCase):
             if args[:1] == ("merge-base",):
                 return main_base
             if args[:1] == ("diff",):
-                return diffs.get(args[2])
+                return diffs.get(args[-2])
             raise AssertionError(args)
 
         return ci_changes.decide(event, before, git=git, green=lambda sha: sha in green)
@@ -1755,6 +1755,55 @@ class CiChangesTests(unittest.TestCase):
         # Empty diff or a failed git diff: full CI.
         self.assertTrue(self._decide("push", "0" * 40, diffs={m: ""})[0])
         self.assertTrue(self._decide("push", "0" * 40, diffs={})[0])
+        # Any exception in detection is a full run, never a skip.
+        def boom(*_args):
+            raise RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            ci_changes.decide("push", b, git=boom, green=lambda _s: True)
+
+    def test_main_fails_safe_to_full_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            event = Path(tmp) / "event.json"
+            event.write_text("not json", encoding="utf-8")
+            env = dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_EVENT_PATH=str(event),
+                       GITHUB_OUTPUT=str(out), GITHUB_REPOSITORY="", GH_TOKEN="")
+            env.pop("GITHUB_STEP_SUMMARY", None)
+            proc = subprocess.run(
+                ["python3", str(release_docs.ROOT / "scripts" / "ci_changes.py")],
+                cwd=tmp, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out.read_text(encoding="utf-8"), "rust=true\n")
+
+    def test_a_rename_out_of_rust_needs_rust(self) -> None:
+        # git diff detects renames by default and then lists only the
+        # destination: `git mv crates/x.rs docs/x.rs` must not read as docs.
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.run(["git", "-C", tmp, *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "t@example.invalid")
+            git("config", "user.name", "t")
+            (Path(tmp) / "crates").mkdir()
+            (Path(tmp) / "docs").mkdir()
+            (Path(tmp) / "crates" / "m.rs").write_text("fn main() {}\n" * 20, encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("mv", "crates/m.rs", "docs/m.md")
+            git("commit", "-qm", "rename")
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                rust, why = ci_changes.decide(
+                    "push", base, green=lambda sha: sha == base
+                )
+            finally:
+                os.chdir(cwd)
+            self.assertTrue(rust, why)
+            self.assertIn("crates/m.rs", why)
 
     def test_rust_jobs_skip_steps_never_the_job(self) -> None:
         if yaml is None:
@@ -1770,10 +1819,19 @@ class CiChangesTests(unittest.TestCase):
         for name in ("fmt", "docs", "changes"):
             needs = jobs[name].get("needs") or []
             self.assertNotIn("changes", needs if isinstance(needs, list) else [needs], name)
-        for name, job in jobs.items():
-            # No job-level `if:` anywhere: a skipped job leaves a required
-            # check unreported.
-            self.assertNotIn("if", job, name)
+        for name in ("fmt", "docs", "changes"):
+            self.assertNotIn("if", jobs[name], name)
+        # A failed `changes` job must not skip a Rust job (a skipped
+        # required check counts as passing): each runs unless cancelled.
+        for name in self.GATED:
+            cond = str(jobs[name].get("if", ""))
+            self.assertIn("!cancelled()", cond, name)
+            self.assertNotIn("needs.changes.result", cond, name)
+            self.assertNotIn("needs.changes.outputs", cond, name)
+        coverage_if = str(jobs["coverage"]["if"])
+        for gate in ("fmt", "clippy", "test", "build", "docs", "boundary", "semver",
+                     "governance-vectors"):
+            self.assertIn(f"needs.{gate}.result == 'success'", coverage_if)
         for name in self.GATED:
             job = jobs[name]
             needs = job.get("needs")
@@ -1781,7 +1839,7 @@ class CiChangesTests(unittest.TestCase):
             self.assertIn("changes", needs, name)
             steps = job["steps"]
             first = steps[0]
-            self.assertEqual(first.get("if"), "needs.changes.outputs.rust != 'true'", name)
+            self.assertEqual(first.get("if"), "needs.changes.outputs.rust == 'false'", name)
             for step in steps[1:]:
                 cond = str(step.get("if", ""))
                 self.assertTrue(
