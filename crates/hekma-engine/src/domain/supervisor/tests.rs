@@ -12029,7 +12029,7 @@ fn a_custodied_start_hands_the_agent_its_run_key_and_never_the_provider_key() {
     let api_key = env("OPENAI_API_KEY").expect("the API-key variable is set");
     assert!(
         api_key.starts_with("hk_run_"),
-        "the agent holds its Run Key: {api_key}"
+        "the agent's API-key variable does not hold a Run Key"
     );
     assert_eq!(env("HEKMA_RUN_KEY").as_deref(), Some(api_key.as_str()));
     assert_eq!(
@@ -12099,14 +12099,29 @@ fn a_second_delivery_of_the_custodied_key_refuses_the_start_and_changes_nothing(
         let mut sup = custody_supervisor(&rt);
         let err = sup.start(&registry, &name).unwrap_err();
         let EngineError::Custody { detail, .. } = &err else {
-            panic!("{case}: expected a custody refusal, got {err:?}");
+            panic!("{case}: expected a custody refusal");
         };
+        // The messages name the case, never the refusal text: a test log
+        // must not carry anything a secret flowed through (CodeQL
+        // rust/cleartext-logging).
         match case {
-            "leaf" => assert!(detail.contains("agent.SOME_OTHER_VAR"), "{detail}"),
-            "pass" => assert!(detail.contains("agent.OPENAI_API_KEY"), "{detail}"),
-            _ => assert!(detail.contains("ANTHROPIC_API_KEY"), "{detail}"),
+            "leaf" => assert!(
+                detail.contains("agent.SOME_OTHER_VAR"),
+                "{case}: the refusal does not name the delivery"
+            ),
+            "pass" => assert!(
+                detail.contains("agent.OPENAI_API_KEY"),
+                "{case}: the refusal does not name the delivery"
+            ),
+            _ => assert!(
+                detail.contains("ANTHROPIC_API_KEY"),
+                "{case}: the refusal does not name the delivery"
+            ),
         }
-        assert!(!detail.contains(CUSTODY_SENTINEL), "{detail}");
+        assert!(
+            !detail.contains(CUSTODY_SENTINEL),
+            "{case}: the refusal carries the custodied key"
+        );
         assert_eq!(
             state_of(&registry, &name),
             before,
@@ -12142,13 +12157,16 @@ fn an_engine_observed_agent_whose_key_hekma_does_not_hold_is_refused_and_a_self_
     let mut sup = custody_supervisor(&rt);
     let err = sup.start(&registry, "keyless_obs").unwrap_err();
     let EngineError::Custody { detail, .. } = &err else {
-        panic!("expected a custody refusal, got {err:?}");
+        panic!("expected a custody refusal");
     };
     assert!(
         detail.contains("set 'provider.api_key' to a secret:NAME reference"),
-        "{detail}"
+        "the refusal does not carry the held-key remediation"
     );
-    assert!(detail.contains("self-reported"), "{detail}");
+    assert!(
+        detail.contains("self-reported"),
+        "the refusal does not name the self-reported alternative"
+    );
     assert_ne!(state_of(&registry, "keyless_obs"), LifecycleState::Running);
 
     let manifest = tempfile::tempdir().unwrap();
@@ -12222,7 +12240,7 @@ fn an_origin_the_key_cannot_be_pinned_to_refuses_the_start() {
     let err = sup.start(&registry, name.as_str()).unwrap_err();
     assert!(
         matches!(err, EngineError::Custody { .. }),
-        "expected a custody refusal, got {err:?}"
+        "expected a custody refusal for the unpinned origin"
     );
     assert!(registry.spawn_record(&name).unwrap().is_none());
 }
