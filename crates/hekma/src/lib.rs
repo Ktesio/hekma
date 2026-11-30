@@ -2010,9 +2010,133 @@ pub fn handle_error_and_exit(err: Box<dyn std::error::Error>) -> ! {
     std::process::exit(code.code());
 }
 
+/// Stack reserved for the thread the CLI runs on ([`run_on_cli_stack`]).
+///
+/// The OS main thread cannot be trusted with the CLI: it is 8 MiB on
+/// Linux/macOS but only 1 MiB on Windows, and clap's derive expands every
+/// subcommand tree into ONE builder function per enum whose UNOPTIMIZED
+/// (dev-profile) frame holds all the `Command` temporaries at once — the
+/// `Commands` enum alone is ~600 KiB, its `agent` child ~330 KiB, nested
+/// calls on top of each other. That sum crossed 1 MiB on Windows when two
+/// stories each added subcommands (24-1's shim + 19-5's flags passed CI
+/// separately; the merge overflowed the stack inside `Cli::parse()` before
+/// a single line of `main` logic ran, e.g. `hekma agent register`). Every
+/// further subcommand grows it again, so the CLI gets a stack sized for the
+/// growth, not for today. Reserved, not committed: pages are touched only
+/// as used (Unix `mmap`, Windows reserve-then-commit).
+pub const CLI_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Run `work` on a thread with [`CLI_STACK_BYTES`] of stack and wait for it.
+///
+/// Surfaced, not silent (AI-18): when the big-stack thread cannot be created
+/// the fact is noted on stderr and `work` runs on the calling thread
+/// instead (a smaller stack, but the command still runs). A panic in `work`
+/// is re-raised on the caller, so the process keeps Rust's own panic exit.
+/// The worker is named `main`, so a panic message names the same thread it
+/// always did.
+pub fn run_on_cli_stack<F>(work: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    // The closure moves into the thread; hand it back through a shared slot
+    // so a failed spawn can still run it inline.
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
+    let worker_slot = std::sync::Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(move || {
+            let work = worker_slot.lock().ok().and_then(|mut taken| taken.take());
+            if let Some(work) = work {
+                work();
+            }
+        });
+    match spawned {
+        Ok(handle) => {
+            if let Err(panic) = handle.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(err) => {
+            ui::warning(format!(
+                "could not start the {} MiB command thread ({err}); running on the default \
+                 stack, which may be too small for this command",
+                CLI_STACK_BYTES / (1024 * 1024)
+            ));
+            let work = slot.lock().ok().and_then(|mut taken| taken.take());
+            if let Some(work) = work {
+                work();
+            }
+        }
+    }
+}
+
+/// The body of both shipped binaries' `main`: [`run`] on the CLI stack
+/// ([`run_on_cli_stack`]), a failure mapped to its exit code
+/// ([`handle_error_and_exit`]).
+#[cfg(not(tarpaulin_include))]
+pub fn main_entry() {
+    run_on_cli_stack(|| {
+        if let Err(err) = run() {
+            handle_error_and_exit(err);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_stack_runs_work_deeper_than_a_windows_main_thread_allows() {
+        // A Windows main thread has 1 MiB; the CLI thread must hold a frame
+        // several times that (the dev-profile clap builders are ~1 MiB deep
+        // today and grow with every subcommand).
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_on_cli_stack(move || {
+            let big = [7u8; 4 * 1024 * 1024];
+            tx.send(
+                std::hint::black_box(&big)
+                    .iter()
+                    .map(|b| u64::from(*b))
+                    .sum::<u64>(),
+            )
+            .unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), 7 * 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn the_cli_stack_thread_is_named_main_and_reraises_a_panic() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_on_cli_stack(move || {
+            tx.send(std::thread::current().name().map(str::to_owned))
+                .unwrap();
+        });
+        assert_eq!(rx.recv().unwrap().as_deref(), Some("main"));
+
+        let outcome = std::panic::catch_unwind(|| {
+            run_on_cli_stack(|| panic!("boom from the command thread"));
+        });
+        let payload = outcome.expect_err("the worker's panic must reach the caller");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("boom from the command thread")
+        );
+    }
+
+    #[test]
+    fn parsing_the_whole_command_tree_works_on_the_cli_stack() {
+        // The overflow happened inside clap's builder expansion: build the
+        // full tree and parse a deep command on the same kind of thread the
+        // binaries use.
+        run_on_cli_stack(|| {
+            Cli::command().debug_assert();
+            let cli = Cli::try_parse_from(["hekma", "agent", "register", "demo", "--kind", "mock"])
+                .expect("a registered command parses");
+            assert!(cli.command.is_some());
+        });
+    }
 
     #[test]
     fn test_cli_struct_valid() {

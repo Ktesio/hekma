@@ -487,6 +487,8 @@ The former Linux-only `_live` tests run on all three legs too. Their spawn+obser
 
 Only the `test` job matrixes; the other jobs (fmt, clippy, build, docs, boundary, semver, msrv, audit, coverage) stay Linux-only.
 
+The CLI's own stack budget is the one cross-OS difference that no backend `cfg` covers: a Windows main thread has 1 MiB (Unix 8 MiB), and clap's derive expands the whole subcommand tree into builder functions whose dev-profile (unoptimized) frames add up to about 1 MiB and grow with every subcommand. The two binaries therefore run the CLI on its own 16 MiB thread (`hekma::main_entry` → `run_on_cli_stack`), and `tests/cli_stack.rs` pins it on the Unix legs by running the real dev-profile binary under `ulimit -s 1024` (the Windows main-thread size), so a subcommand that tips the sum fails on every leg, not only on `windows-latest` (where an overflow reads as an empty-stderr exit on `agent register`).
+
 ## Coverage
 
 The coverage gate is a workspace-aggregate **line coverage `>= 95%`**, measured with `cargo tarpaulin --engine llvm`, on Linux only. Locally a single `--workspace` pass is the simplest way to reproduce it:
