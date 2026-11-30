@@ -689,13 +689,13 @@ mod tests {
     const OLD: &str = "run_01JZ6Q9G3S8V2X7K4M1N5P0R2W";
 
     /// A call id whose embedded time is `unix_millis` and whose random half
-    /// differs by `nonce` (the ULID's last character carries the low bits).
-    fn call_id_at(unix_millis: u64, nonce: u8) -> String {
+    /// differs by `tail` (the ULID's last character carries the low bits).
+    fn call_id_at(unix_millis: u64, tail: u8) -> String {
         let floor = crate::domain::ulid_floor(unix_millis);
         let mut chars: Vec<char> = floor.chars().collect();
         let last = chars.len() - 1;
         let alphabet = crate::domain::CROCKFORD;
-        chars[last] = alphabet[((nonce as usize) % 32) & 0x1F] as char;
+        chars[last] = alphabet[((tail as usize) % 32) & 0x1F] as char;
         format!("call_{}", chars.into_iter().collect::<String>())
     }
 
@@ -1056,7 +1056,7 @@ mod tests {
     /// segment (direct SQL: the shapes the proxy writes).
     fn seed_more_problems(dir: &Path) {
         let conn = Connection::open(dir.join("2026-11-12.db")).unwrap();
-        for (nonce, outcome, status, class) in [
+        for (tail, outcome, status, class) in [
             (11u8, "completed", 429i64, "4xx"),
             (12u8, "crash", 500, "5xx"),
             (13u8, "recovered", 503, "5xx"),
@@ -1065,7 +1065,7 @@ mod tests {
                 outcome,
                 status: Some(status),
                 status_class: class,
-                ..Row::new(&call_id_at(BASE_MS + 5_000, nonce), PARENT)
+                ..Row::new(&call_id_at(BASE_MS + 5_000, tail), PARENT)
             }
             .insert(&conn);
         }
@@ -1150,10 +1150,10 @@ mod tests {
         // T0.999999s, and T1 exactly (exclusive).
         {
             let conn = Connection::open(dir.join("2026-11-12.db")).unwrap();
-            for (nonce, micros) in [(21u8, 0u32), (22, 500_000), (23, 999_999)] {
+            for (tail, micros) in [(21u8, 0u32), (22, 500_000), (23, 999_999)] {
                 Row {
                     started_at: crate::time::format_rfc3339_micros(BASE_MS / 1000, micros),
-                    ..Row::new(&call_id_at(BASE_MS, nonce), CHILD)
+                    ..Row::new(&call_id_at(BASE_MS, tail), CHILD)
                 }
                 .insert(&conn);
             }
@@ -1282,8 +1282,8 @@ mod tests {
     }
 
     /// A row whose stored start agrees with its id (`BASE_MS + offset`).
-    fn row_at(offset: u64, nonce: u8, model: &'static str) -> Row {
-        let mut row = Row::new(&call_id_at(BASE_MS + offset, nonce), PARENT);
+    fn row_at(offset: u64, tail: u8, model: &'static str) -> Row {
+        let mut row = Row::new(&call_id_at(BASE_MS + offset, tail), PARENT);
         let micros = (offset % 60_000) * 1_000;
         row.started_at = format!(
             "2026-11-12T00:{:02}:{:02}.{:06}Z",
@@ -1306,10 +1306,10 @@ mod tests {
         let newest = [100, 96, 92, 91, 90];
         let between = [95, 94, 93];
         let above = [120, 110];
-        let seed = |name: &str, offsets: &[u64], nonce: u8, model: &'static str| {
+        let seed = |name: &str, offsets: &[u64], tail: u8, model: &'static str| {
             let rows: Vec<Row> = offsets
                 .iter()
-                .map(|offset| row_at(offset * 1_000, nonce, model))
+                .map(|offset| row_at(offset * 1_000, tail, model))
                 .collect();
             seed_segment(&dir, name, 2, &rows);
         };
@@ -1317,9 +1317,9 @@ mod tests {
         seed("2026-11-11.db", &between, 2, "needle");
         seed("2026-11-10.db", &above, 3, "hay");
         let mut expected: Vec<String> = Vec::new();
-        for (offsets, nonce) in [(&newest[..], 1), (&between[..], 2), (&above[..], 3)] {
+        for (offsets, tail) in [(&newest[..], 1), (&between[..], 2), (&above[..], 3)] {
             for offset in offsets {
-                expected.push(call_id_at(BASE_MS + offset * 1_000, nonce));
+                expected.push(call_id_at(BASE_MS + offset * 1_000, tail));
             }
         }
         expected.sort_by(|a, b| b.cmp(a));

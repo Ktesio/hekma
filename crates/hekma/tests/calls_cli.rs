@@ -60,11 +60,11 @@ fn seed(base: &Path, rows: &[(&str, Option<i64>, &str)]) -> Vec<String> {
     ids
 }
 
-/// A ULID at `unix_millis` whose random half varies by `nonce`.
-fn ulid_at(unix_millis: u64, nonce: u8) -> String {
+/// A ULID at `unix_millis` whose random half varies by `tail`.
+fn ulid_at(unix_millis: u64, tail: u8) -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let mut value: u128 = u128::from(unix_millis & ((1 << 48) - 1)) << 80;
-    value |= u128::from(nonce as u64) << 40;
+    value |= u128::from(tail as u64) << 40;
     (0..26)
         .rev()
         .map(|group| ALPHABET[((value >> (5 * group)) & 0x1F) as usize] as char)
