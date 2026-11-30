@@ -5096,6 +5096,281 @@ mod tests {
         });
     }
 
+    /// A state directory holding one open, announced Run `run_ROOT` — the
+    /// parent the credential fixtures open a child under.
+    fn state_dir_with_a_root_run() -> tempfile::TempDir {
+        let tmp = tempfile::TempDir::new().unwrap();
+        drop(Engine::open(Some(tmp.path().to_path_buf())).unwrap());
+        rusqlite::Connection::open(tmp.path().join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 process_owner, created_at, updated_at) \
+                 VALUES ('run_ROOT', 'announced', 0, 'active', '', 0, 't', 't');",
+            )
+            .unwrap();
+        tmp
+    }
+
+    /// Open a credentialed child of `parent` as the Operator: the Run Key
+    /// and refresh credential it issued.
+    fn credentialed_child(engine: &Engine, parent: &str) -> crate::domain::IssuedCredentials {
+        let mut request = crate::domain::ChildRunRequest::under(crate::domain::RunParent::Run(
+            RunId::from_wire(parent),
+        ));
+        request.issue_credentials = true;
+        engine
+            .blocking()
+            .open_child_run_as(crate::domain::RunActor::Operator, request)
+            .unwrap()
+            .credentials
+            .expect("credentials are issued once")
+    }
+
+    #[test]
+    fn a_presentation_that_is_not_token_shaped_is_unknown() {
+        // Cites int-b9fve6#ac1.
+        // Story 22-1: `credential_state` shape-checks a presentation on
+        // public structure before anything is hashed or read — a value that
+        // is not a token is unknown, whichever way it misses the shape.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let body = "A".repeat(52);
+        for presented in [
+            String::new(),
+            format!("hk_run_{}", &body[..51]),
+            format!("hk_run_{}", body.to_ascii_lowercase()),
+            format!("Bearer hk_run_{body}"),
+            format!(" hk_run_{body}"),
+        ] {
+            assert_eq!(
+                facade.credential_state(&presented).unwrap(),
+                crate::domain::PresentedState::Unknown,
+                "a presentation that is not token-shaped is unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn a_revoked_refresh_credential_is_refused_as_revoked_before_any_job() {
+        // Cites int-b9fve6#ac2.
+        // Story 22-1: the refresh route resolves a presentation on the
+        // credential reader first. A refresh credential the Operator has
+        // revoked since answers `credential-revoked` there — the refusal
+        // that tells its holder it is gone — and costs no writer job.
+        use std::sync::atomic::Ordering;
+        let tmp = state_dir_with_a_root_run();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let issued = credentialed_child(&engine, "run_ROOT");
+        facade
+            .revoke_run_keys(issued.run_id().as_str(), false)
+            .unwrap();
+        assert_eq!(
+            facade
+                .credential_state(issued.refresh_credential().expose_secret())
+                .unwrap(),
+            crate::domain::PresentedState::Revoked
+        );
+        let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
+        let before = jobs(&engine.inner.registry.lock().unwrap());
+        assert!(matches!(
+            facade.refresh_credentials(issued.refresh_credential()),
+            Err(RunError::CredentialRevoked)
+        ));
+        assert_eq!(
+            jobs(&engine.inner.registry.lock().unwrap()),
+            before,
+            "no writer job ran for a revoked refresh credential"
+        );
+    }
+
+    #[test]
+    fn an_active_run_key_on_the_refresh_route_is_unknown_and_costs_no_job() {
+        // Cites int-b9fve6#ac3.
+        // Story 22-1: only a refresh credential goes on to mint. A Run Key
+        // — issued, active and indexed — presented on the refresh route is
+        // refused as unknown on the credential reader, before the engine's
+        // locks and the store writer; it stays honoured and its Run's
+        // refresh credential still rotates once afterwards.
+        use std::sync::atomic::Ordering;
+        let tmp = state_dir_with_a_root_run();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let issued = credentialed_child(&engine, "run_ROOT");
+        let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
+        let before = jobs(&engine.inner.registry.lock().unwrap());
+        assert!(matches!(
+            facade.refresh_credentials(issued.run_key()),
+            Err(RunError::CredentialUnknown)
+        ));
+        assert_eq!(
+            jobs(&engine.inner.registry.lock().unwrap()),
+            before,
+            "no writer job ran for a Run Key on the refresh route"
+        );
+        assert!(
+            engine
+                .authenticate(issued.run_key().expose_secret())
+                .is_some(),
+            "the Run Key is still honoured"
+        );
+        let rotated = facade
+            .refresh_credentials(issued.refresh_credential())
+            .unwrap();
+        assert_ne!(rotated.token_id(), issued.token_id());
+    }
+
+    #[test]
+    fn a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock() {
+        // Cites int-b9fve6#ac4.
+        // Story 21-3: the engine checks the name against the registry's
+        // Policy cache before it takes the supervisor mutex or submits a
+        // job. A change naming no Policy is answered `policy-not-found`
+        // (the dry run and the real one alike) while the supervisor is held
+        // elsewhere, and writes nothing.
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let ghost = PolicyChange {
+            name: "ghost".to_string(),
+            selector: None,
+            set: Default::default(),
+            clear: Vec::new(),
+            rates: Default::default(),
+        };
+        let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
+        let before = jobs(&engine.inner.registry.lock().unwrap());
+        for dry_run in [true, false] {
+            assert!(
+                matches!(
+                    facade.change_policy(ghost.clone(), dry_run),
+                    Err(RunError::PolicyNotFound { name }) if name == "ghost"
+                ),
+                "a change naming no Policy is not found by name"
+            );
+        }
+        assert_eq!(
+            jobs(&engine.inner.registry.lock().unwrap()),
+            before,
+            "no writer job ran for a change naming no Policy"
+        );
+        // Answered while the supervisor mutex is held elsewhere.
+        let supervisor = engine.inner.supervisor.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let engine = &engine;
+            let ghost = &ghost;
+            scope.spawn(move || {
+                let _ = tx.send(engine.blocking().change_policy(ghost.clone(), false));
+            });
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(supervisor);
+            let refused = answered
+                .expect("refused while the supervisor lock was held")
+                .unwrap_err();
+            assert!(
+                matches!(refused, RunError::PolicyNotFound { name } if name == "ghost"),
+                "a change naming no Policy is not found by name"
+            );
+        });
+    }
+
+    #[test]
+    fn a_traded_refresh_credential_presented_again_is_reuse_and_disarms_its_run() {
+        // Cites int-b9fve6#ac5.
+        // Story 22-1: a refresh credential traded once stays behind as a
+        // `retired` row, so presenting it again is reuse. The engine route
+        // forwards it to the job — it is refused as `credential-revoked`,
+        // never as unknown — where the reuse response revokes the Run's
+        // live pair.
+        let tmp = state_dir_with_a_root_run();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let issued = credentialed_child(&engine, "run_ROOT");
+        let rotated = facade
+            .refresh_credentials(issued.refresh_credential())
+            .unwrap();
+        let state = facade
+            .credential_state(issued.refresh_credential().expose_secret())
+            .unwrap();
+        assert!(
+            matches!(
+                state,
+                crate::domain::PresentedState::Used(ref matched)
+                    if matched.class == crate::domain::TokenClass::Refresh
+            ),
+            "a traded refresh credential reads as used"
+        );
+        assert!(
+            matches!(
+                facade.refresh_credentials(issued.refresh_credential()),
+                Err(RunError::CredentialRevoked)
+            ),
+            "a traded refresh credential presented again is refused as revoked"
+        );
+        assert!(
+            engine
+                .authenticate(rotated.run_key().expose_secret())
+                .is_none(),
+            "the reuse response revoked the Run's live pair"
+        );
+        assert_eq!(
+            facade
+                .credential_state(rotated.run_key().expose_secret())
+                .unwrap(),
+            crate::domain::PresentedState::Revoked
+        );
+    }
+
+    #[test]
+    fn the_blocking_select_run_summaries_is_the_async_selectors_twin() {
+        // Cites int-b9fve6#ac6.
+        // Story 21-6: the blocking facade's `select_run_summaries` is the
+        // async method's twin — the same matched Runs, each assembled as its
+        // listing row, beside `select_runs`' bare rows.
+        use crate::domain::Selector;
+        let tmp = state_dir_with_a_root_run();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let mut request = crate::domain::ChildRunRequest::under(crate::domain::RunParent::Run(
+            RunId::from_wire("run_ROOT"),
+        ));
+        request.labels = vec![("team".to_string(), "credentials".to_string())];
+        let child = engine
+            .blocking()
+            .open_child_run_as(crate::domain::RunActor::Operator, request)
+            .unwrap()
+            .view
+            .record
+            .run_id;
+        let facade = engine.blocking();
+        let selector = Selector::parse("team=credentials").unwrap();
+        let summaries = facade.select_run_summaries(&selector).unwrap();
+        let runs = facade.select_runs(&selector).unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|summary| &summary.record.run_id)
+                .collect::<Vec<_>>(),
+            vec![&child],
+            "the blocking twin answers the matched Run as its listing row"
+        );
+        assert!(
+            summaries[0]
+                .labels
+                .iter()
+                .any(|label| label.key == "team" && label.value == "credentials"),
+            "the listing row carries the Run's labels"
+        );
+        assert_eq!(
+            runs.iter().map(|run| &run.run_id).collect::<Vec<_>>(),
+            vec![&child],
+            "beside the bare rows"
+        );
+    }
+
     #[test]
     fn config_facade_round_trip_and_invalid_name_arms() {
         // Story 2-1: cover the engine config facade end-to-end through the
