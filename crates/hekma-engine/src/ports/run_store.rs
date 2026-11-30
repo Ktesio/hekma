@@ -435,6 +435,20 @@ pub(crate) trait RunRecords: PolicyRecords {
     /// 23-2): every identified proxied call.
     fn touch_run_activity(&self, run_id: &RunId, at: &str) -> Result<(), StoreError>;
 
+    /// The hot path of [`touch_run_activity`](Self::touch_run_activity) for a
+    /// proxied call (story 23-2): ONE cached statement that records `at` as
+    /// the Run's last activity, extends a held Lease on a non-process-owning
+    /// Run to `lease_until`, and reports `true` — but only for a Run whose
+    /// call needs nothing more (not `silent`, not ended, and not an
+    /// `observed` Run holding a Lease, which the call moves to `announced`).
+    /// `false` means nothing was written and the caller takes the full path.
+    fn touch_wire_activity(
+        &self,
+        run_id: &RunId,
+        at: &str,
+        lease_until: &str,
+    ) -> Result<bool, StoreError>;
+
     /// The sweep's first pass (story 23-2): open, ACTIVE, non-process-
     /// owning Runs whose Lease expired before `now`, or that hold no Lease
     /// and saw no activity since `inactive_before` — at most `limit`, read

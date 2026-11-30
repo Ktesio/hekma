@@ -2,7 +2,7 @@
 title: 'The shared Metering Proxy'
 type: 'feature'
 created: '2026-11-12'
-status: 'ready-for-dev'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '2d96652d6be1e9d44b9889005ef5c2d0981a388f'
 context:
