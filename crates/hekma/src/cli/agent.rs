@@ -2341,7 +2341,10 @@ pub fn config_get(
                 None,
             )
             .map_err(RoutedError::into_diagnostic)?;
-            let secrets = routed
+            // The NAMES of the held references the Service Host recorded
+            // (never a value; the binding is not called `secrets` so a
+            // name-based scan does not mistake it for one).
+            let held_names = routed
                 .value
                 .as_ref()
                 .and_then(|body| body.get("secrets"))
@@ -2354,9 +2357,9 @@ pub fn config_get(
                         .join(", ")
                 })
                 .unwrap_or_default();
-            if !secrets.is_empty() {
+            if !held_names.is_empty() {
                 ui::note(format!(
-                    "revealing the custodied provider key {secrets}: a secret_revealed event \
+                    "revealing the custodied provider key {held_names}: a secret_revealed event \
                      was recorded"
                 ));
             }
