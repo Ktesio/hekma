@@ -1,8 +1,14 @@
 name: CI
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  # No `pull_request` trigger (2026-11-30): a PR push used to start TWO full
+  # runs — this `push` run and a `pull_request` run on the merge ref — and
+  # their different `github.ref`s kept the concurrency group below from
+  # deduping them, so every PR push ran ~15 jobs twice. The `push` run alone
+  # reports the required checks (fmt, clippy, test, build, docs, coverage) on
+  # the PR's head commit, which is what the ruleset and the PR page read.
+  # Trade-off: a PR from a FORK gets no CI run from here (a fork's pushes
+  # land in the fork); a maintainer pushes the branch to this repo to run it.
   push:
     # AI-37/AI-54 (story 11-5): the FULL CI — the 3-OS test matrix and the
     # coverage job included — runs on EVERY branch push, not only main and not
