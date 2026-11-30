@@ -2,7 +2,7 @@
 title: 'Self-announce, run identities and Leases'
 type: 'feature'
 created: '2026-11-12'
-status: 'ready-for-dev'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '20e618a65578a1403e2281b66dccea1a6aecdf7c'
 context:
