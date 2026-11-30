@@ -326,157 +326,90 @@ class ReleaseDocsTests(unittest.TestCase):
         # the identical reason — assert its rm + rebuild pair in BOTH jobs too.
         self.assertIn("rm -f target/debug/hermes_shim target/debug/hermes_shim.exe", ci)
         self.assertIn("cargo +stable build -p hekma-conformance --bin hermes_shim", ci)
-        # The COVERAGE job needs the very same guard, for the same reason, and a
-        # workspace-wide assertIn cannot tell the two jobs apart — so scope this
-        # pair to the coverage step's own script. The stale-helper defect has now
-        # bitten twice: first the test job (macOS/Windows metering), then the
-        # coverage job, whose `target/` cache key is Cargo.lock-derived, so a
-        # helper-only change cannot bust it and the frozen binary silently
-        # ignores flags added since (unknown args are `_ => {}`), making the
-        # spawning tests wait out deadlines for output that can never arrive.
-        # (The step name is QUOTED in ci.yml — its `#101` provenance marker
-        # would otherwise parse as a YAML comment and truncate the name.)
-        coverage_step = ci[ci.index('- name: "Enforce coverage') :]
-        self.assertIn(
-            "rm -f target/debug/fake_agent target/debug/fake_agent.exe",
-            coverage_step,
-        )
-        self.assertIn(
-            "cargo +stable build -p hekma-conformance --bin fake_agent",
-            coverage_step,
-        )
-        # hermes_shim's pair is asserted in the coverage job's own script too.
-        self.assertIn(
-            "rm -f target/debug/hermes_shim target/debug/hermes_shim.exe",
-            coverage_step,
-        )
-        self.assertIn(
-            "cargo +stable build -p hekma-conformance --bin hermes_shim",
-            coverage_step,
-        )
-        # The pinned-prebuilt install: exact version + per-OS sha256 pins +
-        # the release-tarball URL + the hash gate. The old floating source
-        # install and the obsolete nextest-bin cache key must both stay GONE
-        # (that cache was the eviction victim that forced the ~6m rebuilds).
+        # The pinned-prebuilt nextest install: exact version + per-OS sha256
+        # pins in the job env, the release-tarball URL, and the verified,
+        # cached, retried fetch (scripts/ci_fetch_verified.sh, 2026-11-30:
+        # GitHub's release downloads throttled four test jobs to failure with
+        # HTTP 618 in one day). The old floating source install and the
+        # evicted ~/.cargo/bin cache key must both stay GONE.
         self.assertIn('NEXTEST_VERSION: "0.9.149"', ci)
+        self.assertIn("cargo-nextest-${NEXTEST_VERSION}-${art}.tar.gz", ci)
         self.assertIn(
-            "cargo-nextest-${NEXTEST_VERSION}-${art}.tar.gz",
-            ci,
+            "key: ${{ runner.os }}-cargo-nextest-tarball-${{ env.NEXTEST_VERSION }}", ci
         )
-        self.assertIn('sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp"', ci)
-        # The Windows path normalization: Git Bash's $RUNNER_TEMP is a
-        # Windows drive-letter path whose colon GNU tar parses as a REMOTE
-        # HOST spec ("Cannot connect to D:") — without this guard the
-        # extract can never succeed on windows-latest. Digest marker strip:
-        # MSYS sha256sum prefixes digests of backslash paths with '\'.
-        self.assertIn('tmp="$(cygpath -u "$RUNNER_TEMP")/cargo-nextest.tar.gz"', ci)
-        self.assertIn('got="${got#\\\\}"', ci)
+        self.assertIn('bash scripts/ci_fetch_verified.sh "$url" "$want" "$tarball"', ci)
+        # The Windows path normalization (a drive-letter colon is a REMOTE
+        # HOST to GNU tar) and the MSYS digest-marker strip.
+        self.assertIn('cache_dir="$(cygpath -u "$cache_dir")"', ci)
+        fetch = (release_docs.ROOT / "scripts" / "ci_fetch_verified.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"', fetch)
+        self.assertIn('printf \'%s\' "${got#\\\\}"', fetch)
         self.assertNotIn("cargo +stable install cargo-nextest", ci)
         self.assertNotIn("${{ runner.os }}-cargo-nextest-bin", ci)
         # The old plain-`cargo test` suite command must be GONE — the only
         # remaining `cargo +stable test` in the test job is the `--doc` pass.
         self.assertNotIn("cargo +stable test --workspace --all-targets", ci)
-        # Coverage runs tarpaulin ONCE PER CRATE (#101), not one --workspace pass:
-        # the --workspace instrumented run OOM'd the 7 GB runner even after the
-        # AI-23 fixes. Each per-crate run keeps its resident set small; the UNION of
-        # the per-crate LCOV tracefiles reproduces the --workspace result exactly
-        # (tarpaulin reports coverage for ALL workspace source each test binary
-        # touches, so cross-crate coverage is credited), and the merged aggregate is
-        # gated at the SAME workspace >= 95. Assert the whole structure so a
-        # regression to the OOM-prone single --workspace pass — or a dropped merge /
-        # gate — is caught. The old `--workspace --fail-under 95` command must be
-        # GONE (tarpaulin's own per-run fail-under is replaced by the merged gate).
-        self.assertNotIn("--workspace --fail-under 95", ci)
-        # The per-crate tarpaulin invocation shape (llvm + skip-clean + the
-        # per-crate --timeout budget + verbose preserved; -p "$pkg" + Lcov out
-        # into cov/$pkg replaces --workspace).
-        # Whitespace-normalized (line-continuation backslashes and indentation
-        # collapsed): the 2026-09-28 bounded retry loop (#239) wraps the
-        # invocation in an `if`, which necessarily re-indents the continuation
-        # lines — the STRUCTURE (the full flag sequence, in order) is the pin,
-        # not the column it starts at.
-        ci_flat = " ".join(ci.replace("\\\n", " ").split())
+
+        # Coverage: cargo-llvm-cov + nextest (2026-11-30; tarpaulin before).
+        # Pin the whole shape, scoped to the coverage step's own script.
+        coverage_step = ci[ci.index("- name: Enforce coverage (cargo-llvm-cov") :]
+        coverage_step = coverage_step[: coverage_step.index("- name: Upload the coverage")]
+        flat = " ".join(coverage_step.replace("\\\n", " ").split())
+        self.assertNotIn("tarpaulin --", ci)
+        self.assertIn('eval "$(cargo +stable llvm-cov show-env --sh </dev/null)"', flat)
+        self.assertIn("cargo +stable llvm-cov clean --workspace", flat)
+        self.assertIn("cargo +stable nextest run --workspace --all-targets --no-run", flat)
+        # The PLAIN helpers (a SIGKILLed instrumented helper leaves a partial
+        # profile that breaks the merge): built outside the coverage env,
+        # copied over the instrumented copies, and the suite then runs from
+        # reuse-build metadata written BEFORE the copy, so no later cargo
+        # build re-uplifts the instrumented helpers.
         self.assertIn(
-            'cargo +stable tarpaulin --engine llvm --skip-clean --timeout "$tarp_timeout" '
-            "--verbose --exclude-files 'crates/hekma-conformance/src/bin/*' "
-            "--exclude-files 'crates/hekma-engine/examples/*' "
-            '-p "$pkg" --out Lcov --output-dir "cov/$pkg"',
-            ci_flat,
+            "cargo +stable build -p hekma-conformance --target-dir target/plain-helpers "
+            "--bin fake_agent --bin hermes_shim --bin fake_acp_agent",
+            flat,
         )
-        # Per-crate tarpaulin budget (#334): --timeout is tarpaulin's
-        # PER-TEST-BINARY cap, and the engine's wall-clock-bound integration
-        # suites (exit_codes/drain/liveness/readiness, serial under
-        # RUST_TEST_THREADS=1) outgrew the flat 180 s — killed at exactly
-        # 180 s mid-suite, deterministically, on 8/8 attempts across two
-        # stacked PRs. The case arm is the budget: the engine gets 420 s,
-        # every other crate keeps 180 s. Pin BOTH arms so a future edit
-        # cannot silently drop the engine budget (back to the deterministic
-        # overrun) or inflate the default for every crate.
-        self.assertIn('case "$pkg" in', ci)
-        self.assertIn("hekma-engine) tarp_timeout=420 ;;", ci)
-        self.assertIn("*) tarp_timeout=180 ;;", ci)
-        # The exact six workspace crates, lightest → heaviest with hekma-engine
-        # LAST (so a heavy-crate OOM still leaves the lighter crates' numbers
-        # logged). Story 17-2 added hekma-host before the engines.
+        self.assertIn("env -u RUSTC_WRAPPER -u RUSTFLAGS -u LLVM_PROFILE_FILE", flat)
+        self.assertLess(
+            flat.index("--list-type binaries-only"), flat.index("target/plain-helpers")
+        )
         self.assertIn(
-            "set -- hekma-adapter-api hekma-conformance hekma-adapters-hermes "
-            "hekma-host hekma hekma-engine",
-            ci,
+            "cargo +stable nextest run --profile default "
+            "--binaries-metadata target/nextest-binaries.json "
+            "--cargo-metadata target/nextest-cargo-metadata.json",
+            flat,
         )
-        # Each per-crate run is grouped and dumps free/df first, so a per-crate OOM
-        # is diagnosable (which crate, at what memory/disk) instead of one opaque
-        # --workspace failure.
-        self.assertIn("::group::tarpaulin -p $pkg", ci)
-        self.assertIn("free -h || true", ci)
-        self.assertIn("df -h / || true", ci)
-        # lcov merges the per-crate tracefiles into the workspace aggregate; apt
-        # installs it. --ignore-errors inconsistent tolerates lcov 2.x's benign
-        # cross-run FN-start-line drift (line data unaffected).
-        self.assertIn("sudo apt-get install -y -qq lcov", ci)
-        self.assertIn("-o cov/merged.info --ignore-errors inconsistent", ci)
-        # The merged aggregate is gated at the SAME workspace >= 95: parse the
-        # `(<hit> of <found> lines)` fraction from `lcov --summary` and fail (exit 1,
-        # ::error::) below 95, else pass.
-        self.assertIn("lcov --summary cov/merged.info", ci)
+        self.assertLess(flat.index("cp -f"), flat.index("--binaries-metadata target"))
+        # The same denominator as before: helper bins, engine examples and
+        # test code excluded; the tarpaulin_include cfg still drops the items
+        # no test can honestly run.
         self.assertIn(
-            r"sed -E 's/.*\(([0-9]+) of ([0-9]+) lines\).*/\1 \2/'", ci
+            "ignore='crates/hekma-conformance/src/bin/|crates/hekma-engine/examples/"
+            "|(^|/)tests(/|\\.rs$)'",
+            flat,
         )
-        self.assertIn("BEGIN { exit (p + 0 >= 95) ? 0 : 1 }", ci)
+        self.assertIn('RUSTFLAGS: "--cfg tarpaulin_include"', coverage_step)
+        # The >= 95 gate (AGENTS.md), on the workspace line total.
+        self.assertIn("BEGIN { exit (p + 0 >= 95) ? 0 : 1 }", coverage_step)
         self.assertIn(
-            "::error::Merged workspace coverage ${pct}% (${hit}/${found} lines) "
-            "is below the 95% gate",
-            ci,
+            "::error::Workspace line coverage ${pct}% (${hit}/${found} lines) "
+            "is below the 95% gate.",
+            coverage_step,
         )
-        # --engine llvm: parity with the local macOS gate (ptrace is unavailable
-        # there). llvm-tools-preview supplies the llvm-profdata/llvm-cov it shells
-        # out to. --timeout "$tarp_timeout" lifts tarpaulin's 60 s per-test-binary
-        # default (per-crate budget: 180 s, 420 s for the engine — see the
-        # case-arm pin above) so a heavy survival suite under instrumentation is
-        # not killed spuriously.
-        self.assertIn("rustup component add llvm-tools-preview", ci)
-        # The coverage TIMEOUT fix (AI-23): a DEDICATED cache key so the instrumented
-        # target — whose fingerprints differ from the other jobs' normal-profile
-        # build — actually persists. The shared key gave coverage nothing reusable
-        # and, running last, never saved its own, so every run recompiled the graph
-        # cold and blew the cap — not the engine, not the tarpaulin binary install.
+        # Tools: pinned, verified, cached tarballs for nextest + llvm-cov, and
+        # llvm-tools-preview for the +stable toolchain the commands run on.
+        self.assertIn('LLVM_COV_VERSION: "0.9.2"', ci)
+        self.assertIn("rustup toolchain install stable --profile minimal --component llvm-tools-preview", ci)
+        self.assertIn('"$LLVM_COV_SHA_LINUX" "$llvmcov"', ci)
+        # A DEDICATED instrumented-target cache key (AI-23), not shared with
+        # tarpaulin's old entries or the normal-profile jobs.
         self.assertIn(
-            "${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}", ci
+            "${{ runner.os }}-cargo-llvm-cov-${{ hashFiles('**/Cargo.lock') }}", ci
         )
-        # The source-installed tarpaulin binary is still cached and its install made
-        # idempotent (hygiene, mirroring the semver gate's binary cache, AI-1).
-        self.assertIn("${{ runner.os }}-cargo-tarpaulin-bin", ci)
-        self.assertIn(
-            "command -v cargo-tarpaulin >/dev/null 2>&1 "
-            "|| cargo +stable install cargo-tarpaulin --locked",
-            ci,
-        )
-        # The instrumented run is serialised, given swap headroom, has `/` disk
-        # reclaimed, and builds with line-tables-only debuginfo — the OOM ("runner
-        # lost communication", AI-23) came from RAM+disk pressure of the instrumented
-        # build (coverage counters + full debuginfo + subprocess-spawning tests), not
-        # the engine. CARGO_PROFILE_DEV_DEBUG=1 leaves coverage unchanged (llvm needs
-        # only line tables); the SDK cleanup frees ~30 GB on `/` where target/ lives.
-        self.assertIn('RUST_TEST_THREADS: "1"', ci)
+        self.assertNotIn("cargo-tarpaulin", ci)
+        # Kept insurance from AI-23: line-tables debuginfo, swap, disk reclaim.
         self.assertIn('CARGO_PROFILE_DEV_DEBUG: "1"', ci)
         self.assertIn("swapon /mnt/covswap", ci)
         self.assertIn("rm -rf /usr/share/dotnet", ci)
@@ -1401,7 +1334,7 @@ class ReleaseDocsTests(unittest.TestCase):
             "perf-budgets/Run the perf harness (NFR-4 budgets; regressions fail this job)",
             "perf-budgets/Run the serve-shape scenario (story 17-1; regressions fail this job)",
             "perf-budgets/Run the Run-scale listing scenario (story 21-5; regressions fail this job)",
-            "coverage/Enforce coverage (per-crate split + merged aggregate gate, #101)",
+            "coverage/Enforce coverage (cargo-llvm-cov + nextest, >= 95% lines)",
         ]
 
         carriers = []

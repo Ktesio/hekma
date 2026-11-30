@@ -123,7 +123,7 @@ jobs:
     # (Unix process groups / Windows Job Objects) is UNVERIFIABLE on a single OS —
     # cfg(windows) code does not even compile on Linux, so the Windows Job-Object
     # backend's behavior is proven ONLY by the windows-latest runner here. Linux +
-    # macOS prove the Unix backend on both Unixes. Coverage (tarpaulin, Linux-only)
+    # macOS prove the Unix backend on both Unixes. Coverage (llvm-cov, Linux-only)
     # measures the OS-agnostic core + the Unix backend; the Windows backend's
     # correctness rides on this matrix, its lines cfg-excluded from the Linux
     # coverage denominator (see docs/testing.md — coverage-honesty reconciliation).
@@ -219,6 +219,13 @@ jobs:
     # 653–818s runs cited above), while the 30m
     # in-step supervisor cap (the class-1 quarantine) still binds.
     timeout-minutes: ${{ matrix.test_job_timeout_minutes || 50 }}
+    env:
+      # One cargo-nextest pin for the test and coverage jobs' installs (and
+      # their cache keys). Bump the version and all three sha256s together.
+      NEXTEST_VERSION: "0.9.149"
+      NEXTEST_SHA_LINUX: "32d1d8c0567b7a80bee2bad8bb09125c846da96bc009b2de11ec08557290c770"
+      NEXTEST_SHA_MACOS: "47b9941765a9ff94e304a3fe5444ac1c7593da655525b8b69f8f2b31a9217507"
+      NEXTEST_SHA_WINDOWS: "8e7609fffb5a938c9b48d8788a89699fc83c39d07a9d9dbc61554f661b51d9d8"
     steps:
       - name: Rust jobs skipped (docs/records-only change)
         # The changes job proved this push touches no Rust input; every
@@ -243,33 +250,29 @@ jobs:
             ~/.cargo/git
             target/
           restore-keys: ${{ runner.os }}-cargo-
+      - name: Restore the cached cargo-nextest tarball
+        # The verified release tarball is cached per OS and nextest version
+        # (2026-11-30): GitHub's release downloads throttled four test jobs
+        # to failure in one day (HTTP 618). The sha256 is still checked on
+        # every run, cached copy included (scripts/ci_fetch_verified.sh).
+        # Not load-bearing: the old source build's ~/.cargo/bin cache was
+        # LRU-evicted by the multi-GB Cargo.lock-keyed caches (#347), which is
+        # why the prebuilt tarball replaced it. This entry is ~10 MB; when it
+        # is evicted the step below just downloads again, with retries.
+        if: needs.changes.outputs.rust != 'false'
+        id: nextest_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ runner.os }}-cargo-nextest-tarball-${{ env.NEXTEST_VERSION }}
+          path: ~/.cache/hekma-ci/nextest
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust != 'false'
-        # Pinned prebuilt from the official nextest release artifacts: version
-        # in the URL + the release's own sha256 sidecar value verified below
-        # (values cross-checked against cargo-nextest-0.9.149-<target>.sha256).
-        # This DELIBERATELY replaces the previous source-install idiom and its
-        # ~/.cargo/bin cache: the source build cost ~5.5-6.5m per cold leg, and
-        # the cache shielding it was repeatedly LRU-evicted by the multi-GB
-        # Cargo.lock-keyed cargo caches each deps bump mints (10GB budget) —
-        # run 121784584407 paid the full 6m37s rebuild after a 0s cache
-        # restore, and every >50m windows-latest completion includes that
-        # rebuild (the cap-kill family on #350 and main; see #347). The
-        # tarball download is ~15s, so the flaky cache is no longer
-        # load-bearing and the eviction class disappears entirely. macOS uses
-        # the universal-apple-darwin artifact (arm64 macos-latest today, both
-        # arches covered); Windows uses the tar.gz (not the zip) so one
-        # extract idiom serves all three legs (GNU tar in the bash shell reads
-        # tar.gz everywhere). Supply-chain posture matches the SHA-pinned
-        # actions: first-party artifacts, version + content hash pinned,
-        # nothing floating.
+        # Pinned prebuilt from the official nextest release artifacts:
+        # NEXTEST_VERSION and the per-OS sha256 sit in the job env (values
+        # cross-checked against cargo-nextest-<version>-<target>.sha256). On
+        # a cache miss the download retries with backoff; the tarball is
+        # verified before it is unpacked either way.
         shell: bash
-        env:
-          NEXTEST_VERSION: "0.9.149"
-          # sha256 of cargo-nextest-0.9.149-<target>.tar.gz, from the release
-          NEXTEST_SHA_LINUX: "32d1d8c0567b7a80bee2bad8bb09125c846da96bc009b2de11ec08557290c770"
-          NEXTEST_SHA_MACOS: "47b9941765a9ff94e304a3fe5444ac1c7593da655525b8b69f8f2b31a9217507"
-          NEXTEST_SHA_WINDOWS: "8e7609fffb5a938c9b48d8788a89699fc83c39d07a9d9dbc61554f661b51d9d8"
         run: |
           set -euo pipefail
           case "${{ runner.os }}" in
@@ -279,33 +282,23 @@ jobs:
             *) echo "unsupported runner OS: ${{ runner.os }}" >&2; exit 2 ;;
           esac
           url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-${art}.tar.gz"
-          # Git Bash quirks with $RUNNER_TEMP (a Windows D:\... path): MSYS
-          # sha256sum prints a '\' digest marker for backslash paths, and GNU
-          # tar reads the drive-letter colon as a REMOTE-HOST spec
-          # ("Cannot connect to D: resolve failed"). Normalize to a POSIX
-          # path ONCE, Windows only — every consumer below then sees a
-          # colon-free path (no-op on Linux/macOS runners).
+          cache_dir="$HOME/.cache/hekma-ci/nextest"
+          # Git Bash on windows-latest: a drive-letter path's colon makes GNU
+          # tar read `C:` as a REMOTE HOST ("Cannot connect to C:").
           if command -v cygpath >/dev/null 2>&1; then
-            tmp="$(cygpath -u "$RUNNER_TEMP")/cargo-nextest.tar.gz"
-          else
-            tmp="$RUNNER_TEMP/cargo-nextest.tar.gz"
+            cache_dir="$(cygpath -u "$cache_dir")"
           fi
-          curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp"
-          got="$(sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp")"
-          got="${got%% *}"
-          # coreutils' sha256sum on Windows (Git Bash) prefixes the digest
-          # field with '\' (binary-mode marker for backslash paths) — strip
-          # one leading backslash so the compare is digest-only on every OS
-          # (no-op on Linux/macOS, where no marker is printed).
-          got="${got#\\}"
-          if [ "$got" != "$want" ]; then
-            echo "cargo-nextest tarball sha256 mismatch for $art: want $want, got $got" >&2
-            echo "  $url" >&2
-            exit 2
-          fi
+          tarball="$cache_dir/cargo-nextest-${NEXTEST_VERSION}-${art}.tar.gz"
+          bash scripts/ci_fetch_verified.sh "$url" "$want" "$tarball"
           mkdir -p "$HOME/.cargo/bin"
-          tar -xzf "$tmp" -C "$HOME/.cargo/bin"
+          tar -xzf "$tarball" -C "$HOME/.cargo/bin"
           cargo-nextest --version
+      - name: Save the cargo-nextest tarball to the cache
+        if: needs.changes.outputs.rust != 'false' && (steps.nextest_cache.outputs.cache-hit != 'true')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ runner.os }}-cargo-nextest-tarball-${{ env.NEXTEST_VERSION }}
+          path: ~/.cache/hekma-ci/nextest
       - name: Build test binaries (nextest --no-run)
         if: needs.changes.outputs.rust != 'false'
         # SPLIT build from run (#106): the fused compile+run step could not
@@ -361,6 +354,12 @@ jobs:
           rm -f target/debug/fake_acp_agent target/debug/fake_acp_agent.exe
           cargo +stable build -p hekma-conformance --bin fake_acp_agent
           cargo +stable nextest run --workspace --all-targets --no-run
+          #    The reuse-build metadata for step 3, written NOW: `nextest
+          #    list` runs a cargo build too, which would re-uplift the
+          #    instrumented helpers if it ran after step 2.
+          cargo +stable nextest list --workspace --all-targets \
+            --list-type binaries-only --message-format json > target/nextest-binaries.json
+          cargo +stable metadata --format-version 1 > target/nextest-cargo-metadata.json
       - name: Run tests (nextest)
         if: needs.changes.outputs.rust != 'false'
         # Single unified run for all three OSes (#106). The x86-ubuntu `adoption`
@@ -1999,17 +1998,22 @@ jobs:
       && needs.docs.result == 'success' && needs.boundary.result == 'success'
       && needs.semver.result == 'success'
       && needs.governance-vectors.result == 'success' }}
-    # 90: the FIRST run on a cold coverage cache must compile the ENTIRE dependency
-    # graph WITH coverage instrumentation — a separate fingerprint from the other
-    # jobs' normal-profile target, so nothing is reusable. That one-time cold build
-    # (not the test run) is what repeatedly blew the 20- then 40-min caps (AI-23);
-    # llvm did not help because the cost is compile, not execution. The dedicated
-    # coverage cache below persists the instrumented target so every later run is
-    # warm; 90 is generous headroom because coverage now runs tarpaulin ONCE PER
-    # CRATE (5 sequential runs, #101) instead of one --workspace pass — the split
-    # keeps each instrumented run's live process tree small enough to fit the 7 GB
-    # runner, but the sum of the sequential runs is longer than a single pass.
-    timeout-minutes: 90
+    # cargo-llvm-cov + nextest (2026-11-30; tarpaulin before). The wrapper
+    # instruments ONLY the workspace crates (dependencies build plain), so the
+    # instrumented build and the test processes are far lighter than
+    # tarpaulin's whole-graph instrumentation, which needed a per-crate split
+    # (#101), serial tests, swap and a 90-min wall to fit the 7 GB runner.
+    # nextest runs each test in its own process under the same profile as the
+    # `test` job. The cold first build on a new cache key is the long pole.
+    timeout-minutes: 60
+    env:
+      # Same cargo-nextest pin as the `test` job (bump both together).
+      NEXTEST_VERSION: "0.9.149"
+      NEXTEST_SHA_LINUX: "32d1d8c0567b7a80bee2bad8bb09125c846da96bc009b2de11ec08557290c770"
+      # cargo-llvm-cov prebuilt (taiki-e/cargo-llvm-cov release asset
+      # cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz and its sha256).
+      LLVM_COV_VERSION: "0.9.2"
+      LLVM_COV_SHA_LINUX: "1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff"
     steps:
       - name: Rust jobs skipped (docs/records-only change)
         # The changes job proved this push touches no Rust input; every
@@ -2021,70 +2025,67 @@ jobs:
         if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        # llvm-tools-preview provides the llvm-profdata / llvm-cov that
+        # cargo-llvm-cov drives; installed for the +stable toolchain the
+        # coverage commands below run on (the root rust-toolchain.toml pins
+        # only local bare cargo).
         if: needs.changes.outputs.rust != 'false'
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install stable --profile minimal --component llvm-tools-preview
       - name: Cache cargo (coverage-specific)
         if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # DEDICATED key — not the shared ${{ runner.os }}-cargo-<lock> the other
-          # jobs use. Tarpaulin builds the whole graph with coverage instrumentation
-          # (different rustflags → different fingerprints), so it can NEVER reuse the
-          # other jobs' normal-profile target. Sharing the key also meant coverage
-          # restored useless artifacts and — the key already existing when this job
-          # (which `needs` the others) ran — never SAVED its own instrumented target,
-          # so every run recompiled the graph cold and blew the timeout (AI-23). This
-          # key persists the instrumented target; only the first run builds it cold.
-          key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
+          # DEDICATED key (AI-23): the instrumented workspace crates have
+          # their own fingerprints, so this job can never reuse the other
+          # jobs' normal-profile target, and sharing their key meant it never
+          # saved its own. `llvm-cov` in the key: tarpaulin's old entries are
+          # instrumented differently and must not seed this one.
+          key: ${{ runner.os }}-cargo-llvm-cov-${{ hashFiles('**/Cargo.lock') }}
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target/
-          restore-keys: ${{ runner.os }}-cargo-coverage-
-      - name: Cache cargo-tarpaulin binary
+          restore-keys: ${{ runner.os }}-cargo-llvm-cov-
+      - name: Restore the cached coverage tool tarballs
+        # Same posture as the `test` job's nextest cache: verified release
+        # tarballs cached per version, sha256 checked on every run
+        # (scripts/ci_fetch_verified.sh), a miss downloads with retries.
         if: needs.changes.outputs.rust != 'false'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: covtools_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Persist the source-installed cargo-tarpaulin so coverage does not
-          # rebuild it (~10 min) on every fresh runner (AI-23) — mirrors the
-          # semver job's cargo-semver-checks-bin cache (AI-1). restore-keys lets a
-          # partial-key match seed ~/.cargo/bin so a bumped exact key still warms
-          # from the prior binary instead of a cold rebuild (AI-3: a constant key
-          # can freeze an empty entry).
-          key: ${{ runner.os }}-cargo-tarpaulin-bin
-          path: |
-            ~/.cargo/bin
-          restore-keys: ${{ runner.os }}-cargo-tarpaulin-bin
-      - name: Add llvm coverage tooling
+          key: ${{ runner.os }}-coverage-tools-nextest-${{ env.NEXTEST_VERSION }}-llvm-cov-${{ env.LLVM_COV_VERSION }}
+          path: ~/.cache/hekma-ci/coverage-tools
+      - name: Install cargo-nextest and cargo-llvm-cov
         if: needs.changes.outputs.rust != 'false'
-        # --engine llvm (below) shells out to llvm-profdata / llvm-cov to merge the
-        # profraw output; llvm-tools-preview provides them for the stable toolchain.
-        run: rustup component add llvm-tools-preview
-      - name: Install cargo-tarpaulin
-        if: needs.changes.outputs.rust != 'false'
-        # Explicit +stable (see fmt job): coverage runs on latest stable; the root
-        # rust-toolchain.toml pins only local bare cargo. Idempotent install: on a
-        # cache hit the binary is already on PATH, so the `command -v` guard skips
-        # the rebuild (matches the semver gate's guarded install, AI-23).
-        run: command -v cargo-tarpaulin >/dev/null 2>&1 || cargo +stable install cargo-tarpaulin --locked
-      - name: "Install lcov (per-crate coverage merge, #101)"
-        if: needs.changes.outputs.rust != 'false'
-        # The per-crate split (#101) writes one LCOV tracefile per crate; lcov
-        # merges them into the workspace-aggregate the --fail-under 95 gate is
-        # enforced on. apt's lcov is enough — only `lcov -a`/`--summary` are used.
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq lcov
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/hekma-ci/coverage-tools"
+          nextest="$dir/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          llvmcov="$dir/cargo-llvm-cov-${LLVM_COV_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          bash scripts/ci_fetch_verified.sh \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            "$NEXTEST_SHA_LINUX" "$nextest"
+          bash scripts/ci_fetch_verified.sh \
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" \
+            "$LLVM_COV_SHA_LINUX" "$llvmcov"
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$nextest" -C "$HOME/.cargo/bin"
+          tar -xzf "$llvmcov" -C "$HOME/.cargo/bin"
+          cargo-nextest --version
+          cargo-llvm-cov --version
+      - name: Save the coverage tool tarballs to the cache
+        if: needs.changes.outputs.rust != 'false' && (steps.covtools_cache.outputs.cache-hit != 'true')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ runner.os }}-coverage-tools-nextest-${{ env.NEXTEST_VERSION }}-llvm-cov-${{ env.LLVM_COV_VERSION }}
+          path: ~/.cache/hekma-ci/coverage-tools
       - name: Reclaim disk + add swap for the instrumented run
+        # Kept from the tarpaulin era (AI-23: an instrumented run once OOM'd
+        # the runner with no log). Cheap insurance: free the big unused SDKs
+        # on `/` where target/ lives and give RAM spikes an 8 GB swap file.
         if: needs.changes.outputs.rust != 'false'
-        # The instrumented build is far heavier than the normal `test` job (coverage
-        # counters + the fleet/adoption tests each spawning several instrumented
-        # children), and the runner "lost communication" ~49 min in — an OOM that
-        # drops the job with no log (AI-23). Two pressures, addressed together:
-        #   * DISK — the instrumented target + profraw sit on `/` (~14 GB free); an
-        #     earlier swap file on /mnt did NOT relieve `/`. Free the big unused
-        #     preinstalled SDKs (~30 GB) so the instrumented target has room.
-        #   * RAM — an 8 GB swap file on the roomy /mnt temp disk lets a spike page
-        #     instead of OOM-ing. (CARGO_PROFILE_DEV_DEBUG=1 below also shrinks the
-        #     instrumented binaries, cutting both RAM and `/` disk — coverage same.)
         run: |
           set -euo pipefail
           echo "before:"; df -h / /mnt; free -h
@@ -2094,330 +2095,102 @@ jobs:
           sudo mkswap /mnt/covswap
           sudo swapon /mnt/covswap
           echo "after:"; df -h / /mnt; free -h
-      - name: "Enforce coverage (per-crate split + merged aggregate gate, #101)"
+      - name: Enforce coverage (cargo-llvm-cov + nextest, >= 95% lines)
         if: needs.changes.outputs.rust != 'false'
-        # NOTE for future env additions: RUST_BACKTRACE rode this step's env
-        # block 2026-09-26/27 to pin the llvm_profparser partial-profraw
-        # panic; it is GONE now (root-caused — see the fake_acp_agent guard
-        # below). Adding a SECOND `env:` key on one step is a duplicate
-        # mapping key: GitHub does not deduplicate the way PyYAML does, and
-        # the workflow STARTUP-FAILS with zero jobs, taking every required
-        # check down with it (#238/#239).
-        # WHY the split (#101): a single `cargo tarpaulin --workspace` instruments
-        # the ENTIRE graph (tokio + bundled-SQLite C + a 13-crate hyper stack) and
-        # runs all ~1075 tests instrumented; even after the AI-23 fixes (dedicated
-        # cache, --engine llvm, serial tests, 8 GB swap, disk reclaim, line-tables
-        # debuginfo) the instrumented run's live process tree still OOM'd the 7 GB
-        # runner ("runner lost communication", no log). Running tarpaulin ONCE PER
-        # CRATE (`-p <crate>`) keeps each run's resident set small enough to fit.
-        #
-        # CORRECTNESS (de-risked locally before this landed): tarpaulin reports
-        # coverage for ALL workspace source each built test binary touches, NOT just
-        # the `-p` crate's own source — so a hekma-engine line covered only by a
-        # `hekma` CLI test IS credited under `-p hekma`. The UNION of the five
-        # per-crate tracefiles therefore reproduces the --workspace result exactly:
-        # locally the merged aggregate is 95.22% (5718/6005), identical to
-        # --workspace to the line (0 lines lost, 0 gained). No report-scope flag is
-        # needed; the merge just needs `lcov --ignore-errors inconsistent` because
-        # lcov 2.x rejects the benign FN-start-line drift tarpaulin emits across
-        # runs (function metadata only — it does not touch DA/LF/LH line data).
-        #
-        # ORDER: lightest → heaviest, hekma-engine LAST. If the heavy crate still
-        # OOMs the runner, the lighter crates' tracefiles + per-crate numbers are
-        # already printed, so a per-crate OOM is diagnosable (which crate, at what
-        # `free`/`df`) instead of one opaque --workspace failure.
-        #
-        # Flags unchanged from the --workspace gate: --engine llvm (parity with
-        # the local macOS gate, see docs/testing.md), --skip-clean (reuse the cached
-        # instrumented target), --timeout "$tarp_timeout" (a per-crate budget —
-        # see the case arm in the loop below — raising tarpaulin's 60 s
-        # per-test-binary cap),
-        # --verbose (progress). Env unchanged (AI-23): RUST_TEST_THREADS=1 runs the
-        # instrumented tests serially; CARGO_PROFILE_DEV_DEBUG=1 builds line-tables-
-        # only debuginfo (smaller instrumented binaries, coverage unchanged). The
-        # merged aggregate replaces tarpaulin's per-run --fail-under 95 with the SAME
-        # workspace >= 95 gate enforced on the union (a per-crate --fail-under would
-        # wrongly fail the lighter crates, which see only part of the workspace).
         env:
-          RUST_TEST_THREADS: "1"
+          # line-tables-only debuginfo: smaller instrumented binaries, same
+          # coverage (llvm needs only line tables).
           CARGO_PROFILE_DEV_DEBUG: "1"
+          CARGO_PROFILE_TEST_DEBUG: "1"
+          # `#[cfg(not(tarpaulin_include))]` marks code that no test can
+          # honestly run (the process entry points, the self-update network
+          # calls, the helper locator's on-demand build). The cfg name is the
+          # historical marker; setting it here keeps those items out of the
+          # denominator exactly as before. cargo-llvm-cov passes RUSTFLAGS
+          # through and adds its own instrumentation flags.
+          RUSTFLAGS: "--cfg tarpaulin_include"
         shell: bash
         run: |
           set -euo pipefail
-          # STALE `fake_agent` GUARD -- the ROOT CAUSE of this job's long red
-          # streak, and the SAME defect class already fixed in the `test` job (see
-          # its "Build test binaries" step, which carries the fuller write-up).
-          # This job's `target/` cache key is derived from
-          # `hashFiles('**/Cargo.lock')`, so a change touching ONLY the
-          # `fake_agent` test helper CANNOT bust it: the entry stays frozen at
-          # whatever helper was built the last time Cargo.lock moved, which here
-          # predated the `--echo-stdin` / `--heartbeat-stderr-ms` flags.
-          # `fake_agent`'s arg parser ignores unknown args (`_ => {}`), so the
-          # stale binary silently never echoes stdin and never writes stderr, and
-          # the tests then wait out their deadlines for output that can never
-          # arrive -- surfacing as deadline-miss asserts ("never observed ... in
-          # agent.log" / "echoed stdin line never appeared") that LOOK like slow
-          # IO but are a missing feature. Compounding it: tarpaulin compiles the
-          # helper only as a `--test` artifact and never uplifts it to
-          # target/debug/fake_agent, while `hekma_conformance::fake_agent_bin()`
-          # accepts that path when the file merely EXISTS (no freshness check) --
-          # so the frozen copy is exactly what every spawning test runs.
-          #
-          # Proven, not inferred: swapping the pre-6afac99 helper in locally
-          # reproduces the exact CI assertion with NO instrumentation at all,
-          # while a freshly built helper passes under real tarpaulin in 0.35s.
-          # Instrumentation latency was NOT the cause.
-          #
-          # `rm` + an EXPLICIT build (not just `rm`) for the same reason the test
-          # job needs both: nothing in the tarpaulin path ever places that
-          # top-level hardlink, so without the build the spawning tests would race
-          # on the lib's on-demand `cargo build` fallback (concurrent cargo
-          # invocations contend on the build-dir lock -- an observed flake). The
-          # plain profile also keeps the helper OUT of the coverage denominator,
-          # which is the documented posture (docs/testing.md: `fake_agent` runs
-          # only as a spawned subprocess and is excluded from coverage).
-          rm -f target/debug/fake_agent target/debug/fake_agent.exe
-          rm -f target/debug/hermes_shim target/debug/hermes_shim.exe
-          cargo +stable build -p hekma-conformance --bin fake_agent
-          # hermes_shim: same freshness + lock-contention rationale as
-          # fake_agent above (review-of-6-2, vg-o1) — its locator also accepts
-          # a merely-EXISTING target/debug/hermes_shim.
-          cargo +stable build -p hekma-conformance --bin hermes_shim
-          # fake_acp_agent: ONE of TWO sources of the llvm_profparser panic
-          # that killed this job through 2026-09-27 ("parser failure:
-          # Nom(Eof)" / "llvm_profparsers works on complete data", diagnosed
-          # 2026-09-26, backtrace pinned to parse_bytes on 2026-09-27). This
-          # job pre-built fake_agent and hermes_shim plain, but NOT
-          # fake_acp_agent — so the acp_lifecycle suite's locator fell to the
-          # ON-DEMAND build, which inherits the ambient instrumented
-          # RUSTFLAGS from tarpaulin. Every spawned ACP child was therefore
-          # instrumented; the stop ladder's SIGKILL rung left a PARTIAL
-          # profraw per killed child; the merge parse hit it and panicked.
-          # The explicit PLAIN build below puts an UNINSTRUMENTED helper at
-          # target/debug/fake_acp_agent BEFORE the tarpaulin runs:
-          # tarpaulin compiles the bin only as a --test artifact and never
-          # uplifts it to that path, so the plain copy survives and spawned
-          # children write NO profraws at all. (The bin stays excluded from
-          # the coverage denominator via --exclude-files — the documented
-          # helper posture, docs/testing.md — so plain vs instrumented is
-          # gate-neutral.) Freshness guard for the same Cargo.lock-keyed
-          # cache reason as fake_agent above.
-          # The SECOND source was the re-exec'd HELPER SUBPROCESSES of the
-          # crash-shape suites (adoption/acp_lifecycle/interaction/logs/
-          # agent_cli): the helper IS the instrumented test binary, and a
-          # profraw of its writing ends up in the binary's merge set — where
-          # it parsed as INCOMPLETE on a loaded runner (run-to-run flip on
-          # the same SHA, 2026-09-28). An explicit in-helper profile write
-          # BEFORE its forced exit did NOT stop the panic (the next push
-          # still lost an attempt) — so the fix is at the SPAWN: every
-          # re-exec site redirects LLVM_PROFILE_FILE to a scratch path via
-          # hekma_conformance::helper_profile_env() (the runtime reads the
-          # path at INIT, so the parent must set it), and the helper's
-          # profraw never enters the merge set at all. DETERMINISTIC.
-          # RESIDUAL (surfaced, not silent): two SIGKILL channels cannot
-          # pre-write their profile — agent_cli.rs's hung-CLI harness kill
-          # and acp_lifecycle.rs's real-agent probe kill. Both fire only on
-          # a timeout that a healthy run never hits; if a future panic
-          # points at one of those files, revisit the kill paths, not the
-          # merge.
-          rm -f target/debug/fake_acp_agent target/debug/fake_acp_agent.exe
-          cargo +stable build -p hekma-conformance --bin fake_acp_agent
-          # NO RETRY WRAPPER for the STALE-HELPER failure: that failure (the
-          # guard above) is DETERMINISTIC — a stale binary re-fails every
-          # attempt, so retrying could never converge. It stays removed.
-          # The tarpaulin invocations below DO carry a bounded per-crate
-          # retry (see the loop) for the SEPARATE llvm_profparser panic
-          # family — a proven same-SHA flip (2026-09-28, #239), where a
-          # bounded retry converges.
-          rm -rf cov && mkdir -p cov
-          # Crate list as positional params (portable, no word-split reliance):
-          # lightest → heaviest, hekma-engine LAST (see the WHY comment above).
-          # hekma-host (story 17-2) rides before the engines: its lib is
-          # small (lock/drain/signals/serve), and its tests spawn REAL
-          # agents — coverage must include it (the ≥95% gate is aggregate).
-          set -- hekma-adapter-api hekma-conformance hekma-adapters-hermes hekma-host hekma hekma-engine
-          # The conformance test-support BINS (fake_agent, fake_acp_agent,
-          # hermes_shim) and the engine's EXAMPLE targets (perf-budgets, the
-          # committed-baseline ratchet harness the perf-budgets job builds
-          # --release and RUNS under its own gate; embedding-quickstart, the
-          # docs artifact the build job smoke-runs) are excluded from
-          # instrumentation: their lines are exercised by the lanes that own
-          # them, never by a unit test, so counting them in the unit-coverage
-          # denominator is cross-lane noise (the same documented posture as
-          # the helpers, docs/testing.md). This exclusion is the REPORT-side
-          # defense; the PANIC-side defenses are the explicit plain build of
-          # all three helpers above (a killed instrumented child leaves a
-          # PARTIAL profraw that crashes llvm_profparser at the merge) AND
-          # the test crates' exit_helper_subprocess (the re-exec'd helper's
-          # own profile write; root-caused 2026-09-28 — see the
-          # fake_acp_agent guard).
-          for pkg in "$@"; do
-            echo "::group::tarpaulin -p $pkg"
-            echo "--- resources before $pkg ---"
-            free -h || true
-            df -h / || true
-            # Per-crate tarpaulin budget (#334): --timeout is tarpaulin's
-            # PER-TEST-BINARY cap, and the flat 180 s held every crate until
-            # the epic-18 engine suites landed — exit_codes/drain/liveness/
-            # readiness are wall-clock-bound (real stability windows, restart
-            # ladders, sleeps) and run SERIALLY (RUST_TEST_THREADS=1), so the
-            # exit_codes binary alone needs >180 s under llvm instrumentation.
-            # Observed: killed at exactly 180 s mid-suite, deterministically,
-            # on 8/8 attempts across two stacked PRs — a wall-clock overrun
-            # the 4-attempt retry loop below can never converge. The engine
-            # gets 420 s (≈2× the observed need); every other crate keeps the
-            # 180 s default. Bounded either way: a genuinely hung engine
-            # binary still fails in 4 × 420 s = 28 min worst case, inside the
-            # 90-min job wall.
-            case "$pkg" in
-              hekma-engine) tarp_timeout=420 ;;
-              *) tarp_timeout=180 ;;
-            esac
-            # Bounded per-crate retry (2026-09-28, #239): the llvm_profparser
-            # merge intermittently dies on "llvm_profparsers works on complete
-            # data" — a same-SHA run-to-run flip, so this converges. Each
-            # attempt starts with a CLEAN profraw set: tarpaulin's merge walks
-            # the WHOLE directory (minus pre-existing files), so a prior
-            # attempt's partial file would poison every later merge. Earlier
-            # crates' tracefiles are already safe in cov/. The root-cause loop
-            # stays open: panics ship the profraws in the diagnostics
-            # artifact below.
-            attempt=1
-            while true; do
-              rm -rf target/tarpaulin/profraws
-              # Re-assert the PLAIN helpers before EVERY attempt. Evidence
-              # (2026-09-29, the #239 diagnostics artifact): on CI the
-              # helpers are INSTRUMENTED by the time the spawning suites run
-              # — tarpaulin's own builds of the conformance package's bins
-              # during the job leave uplifted instrumented copies at
-              # target/debug/fake_* (the artifact census: 13 hekma_engine-
-              # prefixed profraws, 3040-byte child profiles, multi-pid
-              # families in every spawning suite — versus exactly ONE file
-              # per binary on a local run). An instrumented agent spawned by
-              # the ENGINE inherits the TEST's LLVM_PROFILE_FILE (the
-              # spawn-time redirect only covers the test-binary re-execs),
-              # writes into the merge set, and the stop ladder's SIGKILL
-              # leaves it partial. The top-of-job guard above is therefore
-              # NOT enough; every attempt re-asserts plain helpers. Their
-              # own coverage stays excluded (--exclude-files, docs/testing.md
-              # posture), so plain vs instrumented is gate-neutral.
-              rm -f target/debug/fake_agent target/debug/fake_agent.exe
-              rm -f target/debug/hermes_shim target/debug/hermes_shim.exe
-              rm -f target/debug/fake_acp_agent target/debug/fake_acp_agent.exe
-              cargo +stable build -p hekma-conformance --bin fake_agent \
-                --bin hermes_shim --bin fake_acp_agent
-              if cargo +stable tarpaulin --engine llvm --skip-clean --timeout "$tarp_timeout" --verbose \
-                  --exclude-files 'crates/hekma-conformance/src/bin/*' \
-                  --exclude-files 'crates/hekma-engine/examples/*' \
-                  -p "$pkg" --out Lcov --output-dir "cov/$pkg"; then
-                break
-              elif [ "$attempt" -lt 4 ]; then
-                attempt=$((attempt + 1))
-                echo "::warning::tarpaulin -p $pkg failed (attempt $((attempt - 1))/4) — retrying with a clean profraw set"
-              else
-                echo "::error::tarpaulin -p $pkg failed on all 4 attempts"
-                exit 1
-              fi
-            done
-            echo "::endgroup::"
+          # Instrumented environment for every cargo call below (a rustc
+          # wrapper that instruments only the workspace crates).
+          eval "$(cargo +stable llvm-cov show-env --sh </dev/null)"
+          cargo +stable llvm-cov clean --workspace </dev/null
+          # 1. Build every test binary instrumented.
+          cargo +stable nextest run --workspace --all-targets --no-run
+          #    The reuse-build metadata for step 3, written NOW: `nextest
+          #    list` runs a cargo build too, which would re-uplift the
+          #    instrumented helpers if it ran after step 2.
+          cargo +stable nextest list --workspace --all-targets \
+            --list-type binaries-only --message-format json > target/nextest-binaries.json
+          cargo +stable metadata --format-version 1 > target/nextest-cargo-metadata.json
+          # 2. Put PLAIN test helpers where the suites look for them
+          #    (target/debug/<name>, resolved from the test binary's path).
+          #    An instrumented helper killed by the stop ladder's SIGKILL
+          #    mid-exit leaves a PARTIAL profile that breaks the merge (the
+          #    2026-09 llvm_profparser panics under tarpaulin). Built in a
+          #    separate target dir with the coverage environment removed,
+          #    then copied over the instrumented copies step 1 uplifted. The
+          #    helpers' own lines are excluded from the report (below) — the
+          #    documented posture in docs/testing.md.
+          env -u RUSTC_WRAPPER -u RUSTFLAGS -u LLVM_PROFILE_FILE \
+            $(env | sed -n 's/^\(__CARGO_LLVM_COV[A-Z_]*\|CARGO_LLVM_COV[A-Z_]*\)=.*/-u \1/p') \
+            cargo +stable build -p hekma-conformance --target-dir target/plain-helpers \
+              --bin fake_agent --bin hermes_shim --bin fake_acp_agent
+          covdir="${CARGO_LLVM_COV_TARGET_DIR:-target}/debug"
+          for bin in fake_agent hermes_shim fake_acp_agent; do
+            cp -f "target/plain-helpers/debug/$bin" "$covdir/$bin"
           done
-          # Merge the per-crate tracefiles into the workspace aggregate. The
-          # `hermes` crate is a tiny mapping-only lib (no coverable logic of its
-          # own) -- it may legitimately produce no lcov.info; it is the ONLY crate
-          # allowed to skip the merge with no lcov.info. --ignore-errors
-          # inconsistent: tolerate lcov 2.x's benign cross-run FN-start-line drift
-          # (line data is unaffected).
-          #
-          # PR #117 fix pass: this used to skip ANY crate with no lcov.info, not
-          # just hermes. That silently swallowed a real failure mode -- when a
-          # crate's OWN tarpaulin run fails (e.g. hekma-engine hitting one of this
-          # job's real-IO tests), it produces no lcov.info too, and the old
-          # code merged the aggregate from whatever crates DID succeed anyway. The
-          # resulting gate failure ("merged coverage NN% is below 95%") read like a
-          # genuine coverage shortfall across the whole workspace, when the real
-          # story was "hekma-engine's measurement is entirely missing, so the
-          # smaller remaining slice can't possibly clear a 95% bar sized for the
-          # full workspace" -- confusing, and it silently accepted a
-          # SUBSET-OF-THE-WORKSPACE gate as if it were the real one. Any crate
-          # OTHER than the known doc-only stub missing its lcov.info now fails the
-          # gate LOUDLY and immediately, before the misleading percentage math
-          # ever runs.
-          add_args=""
-          for pkg in "$@"; do
-            if [ -s "cov/$pkg/lcov.info" ]; then
-              add_args="$add_args -a cov/$pkg/lcov.info"
-            elif [ "$pkg" = "hekma-adapters-hermes" ]; then
-              echo "::notice::no coverable lines for $pkg (expected for the mapping-only hermes lib); skipping in merge."
-            else
-              echo "::error::$pkg produced no lcov.info -- its tarpaulin run above almost certainly failed (a crashed/failed test suite, not a legitimately-empty crate). Failing the coverage gate rather than silently merging a partial, misleading aggregate."
-              exit 1
-            fi
-          done
-          echo "::group::merge tracefiles"
-          # shellcheck disable=SC2086
-          lcov $add_args -o cov/merged.info --ignore-errors inconsistent,inconsistent
-          echo "::endgroup::"
-          # Enforce the SAME workspace >= 95 gate on the MERGED aggregate. Parse the
-          # `(<hit> of <found> lines)` FRACTION from `lcov --summary` (version-stable
-          # across lcov 1.x/2.x) and compute the exact percentage — more robust than
-          # the 1-decimal rounded `NN.N%` near the boundary. `lines_pair` is the two
-          # integers "<hit> <found>"; a single awk both extracts and decides, so
-          # there is no heredoc / read indentation fragility.
-          echo "::group::merged coverage summary"
-          lcov --summary cov/merged.info --ignore-errors inconsistent 2>&1 | tee cov/summary.txt
-          echo "::endgroup::"
-          # The gate number MUST survive a failed job: the step LOG blob for a
-          # failed step can truncate (observed 2026-09-28 — the merged number
-          # was unrecoverable from the #239 gate failure). The step SUMMARY is
-          # a separate surface that does not truncate, and the per-crate lines
-          # make a local-vs-CI gap attributable to a specific crate.
+          # 3. Run the suite WITHOUT another cargo build (the reuse-build
+          #    metadata from step 1): a build would re-uplift the
+          #    instrumented helpers over the plain ones. Same nextest profile
+          #    as the test job.
+          cargo +stable nextest run --profile default \
+            --binaries-metadata target/nextest-binaries.json \
+            --cargo-metadata target/nextest-cargo-metadata.json
+          # 4. Report and gate. Excluded from the denominator, as before:
+          #    the conformance test-support bins and the engine's example
+          #    targets (exercised by their own lanes, never a unit test), and
+          #    test code (`tests/` directories and `tests.rs` modules).
+          ignore='crates/hekma-conformance/src/bin/|crates/hekma-engine/examples/|(^|/)tests(/|\.rs$)'
+          mkdir -p cov
+          cargo +stable llvm-cov report --ignore-filename-regex "$ignore" \
+            --lcov --output-path cov/lcov.info
+          cargo +stable llvm-cov report --ignore-filename-regex "$ignore" \
+            --summary-only | tee cov/summary.txt
+          cargo +stable llvm-cov report --ignore-filename-regex "$ignore" \
+            --json --summary-only --output-path cov/summary.json
+          read -r hit found pct < <(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["data"][0]["totals"]["lines"]; print(t["covered"], t["count"], "%.4f" % t["percent"])' cov/summary.json)
+          # The gate number survives a failed step: the step summary does
+          # not truncate the way a failed step's log blob can (#239).
           {
-            echo "## Coverage gate (per-crate split, #101)"
+            echo "## Coverage gate (cargo-llvm-cov, lines)"
+            echo "**${pct}%** (${hit}/${found} lines), gate >= 95%"
             echo '```'
             cat cov/summary.txt
-            for pkg in "$@"; do
-              if [ -s "cov/$pkg/lcov.info" ]; then
-                echo "$pkg: $(lcov --summary "cov/$pkg/lcov.info" --ignore-errors inconsistent 2>&1 | grep -E 'lines\.\.\.' | sed 's/^ *//')"
-              fi
-            done
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-          lines_pair="$(grep -E '^[[:space:]]*lines[.]*:' cov/summary.txt \
-            | sed -E 's/.*\(([0-9]+) of ([0-9]+) lines\).*/\1 \2/' | head -1)"
-          hit="${lines_pair%% *}"
-          found="${lines_pair##* }"
-          if [ -z "${found:-}" ] || ! [ "${found}" -gt 0 ] 2>/dev/null; then
-            echo "::error::Could not parse merged line coverage from lcov --summary; aborting the coverage gate (#101)."
-            exit 1
-          fi
-          pct="$(awk -v h="$hit" -v f="$found" 'BEGIN { printf "%.4f", (h / f) * 100 }')"
-          echo "Merged workspace coverage: ${pct}% (${hit}/${found} lines) across the per-crate split (#101)."
+          echo "Workspace line coverage: ${pct}% (${hit}/${found} lines)."
           if awk -v p="$pct" 'BEGIN { exit (p + 0 >= 95) ? 0 : 1 }'; then
-            echo "Coverage gate green: merged ${pct}% >= 95% on the per-crate union (#101)."
+            echo "Coverage gate green: ${pct}% >= 95%."
           else
-            echo "::error::Merged workspace coverage ${pct}% (${hit}/${found} lines) is below the 95% gate (#101 per-crate split + lcov merge)."
+            echo "::error::Workspace line coverage ${pct}% (${hit}/${found} lines) is below the 95% gate."
             exit 1
           fi
       - name: Upload the coverage measurement (diagnostics)
-        # ALWAYS — a gate failure ships its own evidence: merged.info carries
-        # the per-line DA records, so a CI-vs-local uncovered gap is diffable
-        # instead of guessed at (the failed-step log blob truncates; observed
-        # 2026-09-28, #239). The PROFRAWS ride along for the llvm_profparser
-        # panic family: a panic job's directory holds the partial file(s)
-        # themselves — header-declared size vs actual bytes answers WHO wrote
-        # an incomplete profile, which the logs cannot (the panicking job's
-        # runner discards them otherwise).
-        # Diagnostics-only rider (same 2026-11-11 artifact-service
-        # degradation): the 95% gate above enforces; a failed upload
-        # must not red a green coverage leg.
+        # ALWAYS — a gate failure ships its own evidence: lcov.info carries
+        # the per-line records, so a CI-vs-local uncovered gap is diffable.
+        # Diagnostics-only rider (the 2026-11-11 artifact-service
+        # degradation): the 95% gate above enforces; a failed upload must
+        # not red a green coverage leg.
         continue-on-error: true
         if: needs.changes.outputs.rust != 'false' && (always())
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-measurement
           path: |
-            cov/merged.info
+            cov/lcov.info
             cov/summary.txt
-            target/tarpaulin/profraws/
+            cov/summary.json
           retention-days: 7
           if-no-files-found: ignore
