@@ -229,7 +229,7 @@ development_status:
   23-1-the-shared-metering-proxy: done  # 2026-11-29 MERGED as 72193d99 (PR #402)
   23-2-self-announce-run-identities-and-leases: review  # 2026-11-13 built by the orchestrator (GLM out until Nov 19); draft PR, awaiting the independent adversarial review and the O1–O8 rulings
   23-3-inbound-otlp-and-observed-runs: review  # 2026-11-13 built by the orchestrator (GLM out until Nov 19), stacked on 23-2; draft PR, awaiting the independent review and the O1–O8 rulings
-  23-4-wire-hold-release-reroute-and-reject: backlog  # reject reuses 19-2's block response
+  23-4-wire-hold-release-reroute-and-reject: review  # 2026-11-14 built by the orchestrator (GLM out until Nov 19), stacked on 23-3; partial — see the spec change log and deferred-work
   epic-23-retrospective: optional
   epic-24: backlog  # Operability at Scale (FR-55, FR-59, NFR-4, NFR-9; AD-18, AD-21, AD-23)
   24-1-one-shim-per-supervised-process: backlog
