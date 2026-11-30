@@ -501,16 +501,17 @@ mod tests {
     async fn an_invalid_header_value_surfaces_terminal_named_at_the_builder() {
         // A header VALUE the HTTP builder rejects (a CR/LF is
         // response-splitting material): the flag-time P4b parse refuses
-        // such values on the CLI path, but `OtlpClient::new` is a public
+        // such values on the CLI path, but `OtlpClient::with_ca` is a public
         // lib surface taking arbitrary pairs — for a library caller the
         // builder's own error state is the defense, and the failure is
         // TERMINAL for the batch, named at the builder, BEFORE anything is
         // dialed (port 1 is never contacted: the request build fails
         // first; a non-ASCII letter such as é is legal obs-text and
         // passes the builder).
-        let client = OtlpClient::new(
+        let client = OtlpClient::with_ca(
             "http://127.0.0.1:1",
             vec![("x-tenant".to_string(), "bad\r\nvalue".to_string())],
+            None,
         )
         .expect("the endpoint itself is valid");
         match client.post_once("{}".to_string()).await {
@@ -536,7 +537,7 @@ mod tests {
                 held.push(stream);
             }
         });
-        let client = OtlpClient::new(&format!("http://{addr}"), Vec::new()).unwrap();
+        let client = OtlpClient::with_ca(&format!("http://{addr}"), Vec::new(), None).unwrap();
         let start = std::time::Instant::now();
         let outcome = client.post_once("{}".to_string()).await;
         assert_eq!(
