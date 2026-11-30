@@ -111,6 +111,30 @@ pub(crate) fn note_activity<S: RunRecords + ?Sized>(
     Ok(())
 }
 
+/// An identified proxied call on a Run (story 23-2): the wire move and the
+/// activity note of [`note_wire_call`] and [`note_activity`] without a Lease
+/// grant. Almost every call finds an `active` Run that needs only its
+/// activity recorded and a held Lease extended, so that is ONE statement in
+/// the store writer, which every call's record waits behind; a Run that
+/// needs more (`silent`, `observed` under a Lease) or that the statement
+/// does not match (ended, missing, or a row the code cannot read) takes the
+/// full path, which moves it, leaves it alone, or refuses it as corrupt.
+pub(crate) fn note_call_activity<S: RunRecords + ?Sized>(
+    store: &S,
+    changes: &mut RunChanges,
+    run_id: &RunId,
+    options: &LeaseOptions,
+    now_unix: u64,
+) -> Result<(), StoreError> {
+    let at = crate::time::format_rfc3339(now_unix);
+    let lease_until = plus(now_unix, options.lease_secs);
+    if store.touch_wire_activity(run_id, &at, &lease_until)? {
+        return Ok(());
+    }
+    note_wire_call(store, changes, run_id, now_unix)?;
+    note_activity(store, changes, run_id, options, now_unix, false)
+}
+
 /// A proxied call on a Run that announced without traffic (story 23-2):
 /// its first identified call gives it a wire path, so it moves `observed →
 /// announced` (one `depth-changed`, id kept). Only a Run that holds a Lease

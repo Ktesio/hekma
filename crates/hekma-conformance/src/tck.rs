@@ -5618,6 +5618,18 @@ impl UpstreamStub {
     /// Content-Length; agents and engines both read it).
     fn serve_one(mut stream: std::net::TcpStream) {
         use std::io::{Read, Write};
+        // The accepted stream must be BLOCKING. The listener is non-blocking
+        // (the stop-flag poll above), and macOS and Windows hand `accept` a
+        // socket that INHERITS that mode (Linux does not): the request read
+        // below then fails with `WouldBlock` whenever the request bytes lag
+        // the accept by a scheduler tick, the loop breaks on that error, and
+        // the stub answers a request it never read. The proxy's upstream
+        // client sees a response on a connection it has not yet written to
+        // ("received unexpected message from connection"), the call is
+        // recorded as an upstream transport error with no usage, and the
+        // section times out with `have N-1` rows — the loaded-runner flake
+        // that survived the whole-request-read fix (377d38ff).
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = Vec::with_capacity(8 * 1024);
         let mut chunk = [0u8; 4096];
