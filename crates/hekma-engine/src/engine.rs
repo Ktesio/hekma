@@ -5112,6 +5112,24 @@ mod tests {
         tmp
     }
 
+    /// An engine opened WITHOUT its Metering Proxy (story 23-2). The proxy's
+    /// Lease sweeper queues one writer job as it starts and one more on every
+    /// sweep interval, so a test that counts the store writer's jobs opens
+    /// the engine this way: the counter then sees only the calls under test.
+    fn engine_without_proxy(base: Option<PathBuf>) -> Engine {
+        Engine::open_with_options(
+            base,
+            EngineOptions {
+                metering_proxy: crate::metering::proxy::MeteringProxyOptions {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
     /// Open a credentialed child of `parent` as the Operator: the Run Key
     /// and refresh credential it issued.
     fn credentialed_child(engine: &Engine, parent: &str) -> crate::domain::IssuedCredentials {
@@ -5161,7 +5179,7 @@ mod tests {
         // that tells its holder it is gone — and costs no writer job.
         use std::sync::atomic::Ordering;
         let tmp = state_dir_with_a_root_run();
-        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let engine = engine_without_proxy(Some(tmp.path().to_path_buf()));
         let facade = engine.blocking();
         let issued = credentialed_child(&engine, "run_ROOT");
         facade
@@ -5173,15 +5191,35 @@ mod tests {
                 .unwrap(),
             crate::domain::PresentedState::Revoked
         );
+        // Count with both engine locks held: the refusal is answered on the
+        // credential reader before either lock, and the reaper's tick (which
+        // takes the registry lock first) can queue no job meanwhile. A
+        // barrier job lets anything already queued land before the count.
+        // The call runs on a thread with a bounded wait, and the locks are
+        // released on every path before the scope joins — a refusal that
+        // went on to mint would fail on the wait, not hang.
+        let registry = engine.inner.registry.lock().unwrap();
+        let supervisor = engine.inner.supervisor.lock().unwrap();
+        registry.writer().call(|_| Ok(())).unwrap();
         let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
-        let before = jobs(&engine.inner.registry.lock().unwrap());
-        assert!(matches!(
-            facade.refresh_credentials(issued.refresh_credential()),
-            Err(RunError::CredentialRevoked)
-        ));
+        let before = jobs(&registry);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let facade = &facade;
+        let presented = issued.refresh_credential();
+        let (answered, after) = std::thread::scope(move |scope| {
+            scope.spawn(move || {
+                let _ = tx.send(facade.refresh_credentials(presented));
+            });
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(5));
+            let after = jobs(&registry);
+            drop(supervisor);
+            drop(registry);
+            (answered, after)
+        });
+        let answered = answered.expect("answered while both engine locks were held");
+        assert!(matches!(answered, Err(RunError::CredentialRevoked)));
         assert_eq!(
-            jobs(&engine.inner.registry.lock().unwrap()),
-            before,
+            after, before,
             "no writer job ran for a revoked refresh credential"
         );
     }
@@ -5196,18 +5234,38 @@ mod tests {
         // refresh credential still rotates once afterwards.
         use std::sync::atomic::Ordering;
         let tmp = state_dir_with_a_root_run();
-        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let engine = engine_without_proxy(Some(tmp.path().to_path_buf()));
         let facade = engine.blocking();
         let issued = credentialed_child(&engine, "run_ROOT");
+        // Count with both engine locks held: the refusal is answered on the
+        // credential reader before either lock, and the reaper's tick (which
+        // takes the registry lock first) can queue no job meanwhile. A
+        // barrier job lets anything already queued land before the count.
+        // The call runs on a thread with a bounded wait, and the locks are
+        // released on every path before the scope joins — a refusal that
+        // went on to mint would fail on the wait, not hang.
+        let registry = engine.inner.registry.lock().unwrap();
+        let supervisor = engine.inner.supervisor.lock().unwrap();
+        registry.writer().call(|_| Ok(())).unwrap();
         let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
-        let before = jobs(&engine.inner.registry.lock().unwrap());
-        assert!(matches!(
-            facade.refresh_credentials(issued.run_key()),
-            Err(RunError::CredentialUnknown)
-        ));
+        let before = jobs(&registry);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let facade = &facade;
+        let presented = issued.run_key();
+        let (answered, after) = std::thread::scope(move |scope| {
+            scope.spawn(move || {
+                let _ = tx.send(facade.refresh_credentials(presented));
+            });
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(5));
+            let after = jobs(&registry);
+            drop(supervisor);
+            drop(registry);
+            (answered, after)
+        });
+        let answered = answered.expect("answered while both engine locks were held");
+        assert!(matches!(answered, Err(RunError::CredentialUnknown)));
         assert_eq!(
-            jobs(&engine.inner.registry.lock().unwrap()),
-            before,
+            after, before,
             "no writer job ran for a Run Key on the refresh route"
         );
         assert!(
@@ -5232,7 +5290,7 @@ mod tests {
         // elsewhere, and writes nothing.
         use std::sync::atomic::Ordering;
         let tmp = tempfile::TempDir::new().unwrap();
-        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let engine = engine_without_proxy(Some(tmp.path().to_path_buf()));
         let facade = engine.blocking();
         let ghost = PolicyChange {
             name: "ghost".to_string(),
@@ -5242,6 +5300,17 @@ mod tests {
             rates: Default::default(),
         };
         let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
+        // A barrier job first, so anything the open already queued lands
+        // before the count (with the proxy off, nothing else produces jobs
+        // on a fresh state directory).
+        engine
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .writer()
+            .call(|_| Ok(()))
+            .unwrap();
         let before = jobs(&engine.inner.registry.lock().unwrap());
         for dry_run in [true, false] {
             assert!(
