@@ -1928,3 +1928,217 @@ fn the_v17_step_aside_leaves_no_open_transaction() {
         .execute_batch("BEGIN IMMEDIATE; COMMIT;")
         .unwrap();
 }
+
+#[test]
+fn touch_wire_activity_extends_a_held_lease_and_leaves_a_process_owners_alone() {
+    let (_tmp, store) = store();
+    insert(
+        &store,
+        record("run_wire", None, "a", false),
+        Vec::new(),
+        RunLimits::default(),
+    );
+    insert(
+        &store,
+        record("run_owner", None, "b", true),
+        Vec::new(),
+        RunLimits::default(),
+    );
+    let (wire, owner) = (RunId::from_wire("run_wire"), RunId::from_wire("run_owner"));
+    for run in [&wire, &owner] {
+        store
+            .set_run_lease(run, Some("2026-11-02T00:10:00Z"), None)
+            .unwrap();
+    }
+    for run in [&wire, &owner] {
+        assert!(store
+            .touch_wire_activity(run, "2026-11-02T00:01:00Z", "2026-11-02T00:02:00Z")
+            .unwrap());
+    }
+    // The announced Run's Lease follows the call; the process owner's is its
+    // supervision's and only its activity moves.
+    assert_eq!(
+        store.run_lease(&wire).unwrap(),
+        (
+            Some("2026-11-02T00:02:00Z".to_string()),
+            Some("2026-11-02T00:01:00Z".to_string())
+        )
+    );
+    assert_eq!(
+        store.run_lease(&owner).unwrap(),
+        (
+            Some("2026-11-02T00:10:00Z".to_string()),
+            Some("2026-11-02T00:01:00Z".to_string())
+        )
+    );
+    // Nothing is written for a Run that does not exist.
+    assert!(!store
+        .touch_wire_activity(&RunId::from_wire("run_nope"), "t", "t")
+        .unwrap());
+}
+
+/// Insert one Run in the given shape (a Lease is set when `lease` names one).
+fn shaped_run(
+    store: &SqliteStore,
+    id: &str,
+    status: &str,
+    depth: ControlDepth,
+    owner: bool,
+    lease: Option<&str>,
+) {
+    let mut run = record(id, None, "a", owner);
+    run.instance = None;
+    run.control_depth = depth;
+    insert(store, run, Vec::new(), RunLimits::default());
+    // The status is written raw so a value the code does not know can be
+    // stored too.
+    store
+        .conn()
+        .execute(
+            "UPDATE runs SET status = ?2 WHERE run_id = ?1",
+            rusqlite::params![id, status],
+        )
+        .unwrap();
+    store
+        .set_run_lease(&RunId::from_wire(id), lease, None)
+        .unwrap();
+}
+
+#[test]
+fn touch_wire_activity_takes_only_the_runs_that_need_nothing_more() {
+    const AT: &str = "2026-11-02T00:01:00Z";
+    const UNTIL: &str = "2026-11-02T00:02:00Z";
+    const LEASE: &str = "2026-11-02T00:00:30Z"; // already expired
+    let (_tmp, store) = store();
+    let run = |id: &str| RunId::from_wire(id);
+    // (status, depth, owner, lease, takes the fast path)
+    let observed = ControlDepth::Observed;
+    let announced = ControlDepth::Announced;
+    let cases = [
+        ("active", announced, false, None, true),
+        ("active", announced, false, Some(LEASE), true),
+        ("active", observed, false, None, true),
+        ("active", observed, true, Some(LEASE), true),
+        ("held", announced, false, Some(LEASE), true),
+        ("stale", announced, false, Some(LEASE), true),
+        ("silent", announced, false, None, false),
+        ("silent", announced, false, Some(LEASE), false),
+        ("ended", announced, false, Some(LEASE), false),
+        ("active", observed, false, Some(LEASE), false),
+        ("bogus", announced, false, None, false),
+    ];
+    for (n, (status, depth, owner, lease, fast)) in cases.into_iter().enumerate() {
+        let id = format!("run_case{n}");
+        shaped_run(&store, &id, status, depth, owner, lease);
+        let before = store.run_lease(&run(&id)).unwrap();
+        let took = store.touch_wire_activity(&run(&id), AT, UNTIL).unwrap();
+        assert_eq!(
+            took, fast,
+            "{status} {depth:?} owner={owner} lease={lease:?}"
+        );
+        let after = store.run_lease(&run(&id)).unwrap();
+        if !fast {
+            assert_eq!(after, before, "a refused Run is written nothing: {id}");
+        } else {
+            let extended = lease.is_some() && !owner;
+            assert_eq!(after.1.as_deref(), Some(AT));
+            assert_eq!(
+                after.0.as_deref(),
+                if extended { Some(UNTIL) } else { lease }
+            );
+        }
+    }
+    // A row with a depth the code does not know is left for the full path,
+    // which refuses it as corrupt.
+    shaped_run(
+        &store,
+        "run_depth",
+        "active",
+        ControlDepth::Wire,
+        false,
+        None,
+    );
+    store
+        .conn()
+        .execute(
+            "UPDATE runs SET control_depth = 'deep' WHERE run_id = 'run_depth'",
+            [],
+        )
+        .unwrap();
+    assert!(!store
+        .touch_wire_activity(&run("run_depth"), AT, UNTIL)
+        .unwrap());
+    assert!(store.run_record(&run("run_depth")).is_err());
+}
+
+/// Every status, depth, owner and Lease shape: the one-statement path and
+/// the full path (`note_wire_call` then `note_activity`) leave a twin store
+/// with the same rows and the same events.
+#[test]
+fn the_fast_activity_path_matches_the_full_path_on_every_shape() {
+    use crate::domain::runs::lease::{
+        note_activity, note_call_activity, note_wire_call, LeaseOptions,
+    };
+    use crate::domain::runs::ops::RunChanges;
+    const NOW: u64 = 1_800_000_000;
+    let options = LeaseOptions::default();
+    let (_t1, fast) = store();
+    let (_t2, full) = store();
+    let mut ids = Vec::new();
+    let statuses = ["active", "held", "silent", "stale", "ended", "bogus"];
+    let leases = [None, Some("2026-11-02T00:00:30Z")];
+    for (s, status) in statuses.into_iter().enumerate() {
+        for (d, depth) in ControlDepth::ALL.into_iter().enumerate() {
+            for (o, owner) in [false, true].into_iter().enumerate() {
+                for (l, lease) in leases.into_iter().enumerate() {
+                    let id = format!("run_{s}_{d}_{o}_{l}");
+                    for store in [&fast, &full] {
+                        shaped_run(store, &id, status, depth, owner, lease);
+                    }
+                    ids.push(RunId::from_wire(&id));
+                }
+            }
+        }
+    }
+    for id in &ids {
+        let (mut a, mut b) = (RunChanges::default(), RunChanges::default());
+        let one = note_call_activity(&fast, &mut a, id, &options, NOW);
+        let two = note_wire_call(&full, &mut b, id, NOW)
+            .and_then(|()| note_activity(&full, &mut b, id, &options, NOW, false));
+        assert_eq!(one.is_err(), two.is_err(), "{id:?}");
+        if one.is_ok() {
+            assert_eq!(a.events.len(), b.events.len(), "{id:?}");
+            assert_eq!(a.entries.len(), b.entries.len(), "{id:?}");
+        }
+        assert_eq!(
+            fast.run_lease(id).unwrap(),
+            full.run_lease(id).unwrap(),
+            "{id:?}"
+        );
+        let status = |store: &SqliteStore| {
+            store
+                .conn()
+                .query_row(
+                    "SELECT status, control_depth FROM runs WHERE run_id = ?1",
+                    [id.as_str()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(status(&fast), status(&full), "{id:?}");
+    }
+}
+
+#[test]
+fn the_fast_path_sql_lists_every_control_depth() {
+    let depths = crate::domain::runs::ControlDepth::ALL
+        .iter()
+        .map(|depth| format!("'{}'", depth.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        super::TOUCH_WIRE_ACTIVITY_SQL.contains(&format!("control_depth IN ({depths})")),
+        "the fast activity statement must list exactly ControlDepth::ALL: {}",
+        super::TOUCH_WIRE_ACTIVITY_SQL
+    );
+}
