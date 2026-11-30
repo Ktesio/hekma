@@ -2,7 +2,7 @@
 title: 'The Run Key in the API-key slot — key custody by default'
 type: 'feature'
 created: '2026-11-12'
-status: 'ready-for-dev'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '8894c9fee312eccd2e61a0b80e727ee38c08febc'
 context:

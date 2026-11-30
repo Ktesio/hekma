@@ -12,4 +12,4 @@ description: "Show the one Ktesio Build screen - what was built, assumptions to 
    - reject: ask once whether to revert the commits built on it. Then `digest {reject: "<asm-id>", note, revert}` (CLI: `ktb reject <id> --note T [--revert]`). The note says why it was wrong; it becomes a decision so the mistake is not repeated. Without revert, list the commits it returns.
 4. Drift lines: offer ktb-check. Open questions: offer to answer them now.
 
-Cost lines marked estimates are estimates; say so if asked. Reply after settling in at most 4 lines.
+A cost row that says estimated holds the tier's default figure for tasks that reported no count; say so if asked. Reply after settling in at most 4 lines.
