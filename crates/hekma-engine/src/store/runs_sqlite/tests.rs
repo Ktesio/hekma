@@ -2092,3 +2092,17 @@ fn the_fast_activity_path_matches_the_full_path_on_every_shape() {
         assert_eq!(status(&fast), status(&full), "{id:?}");
     }
 }
+
+#[test]
+fn the_fast_path_sql_lists_every_control_depth() {
+    let depths = crate::domain::runs::ControlDepth::ALL
+        .iter()
+        .map(|depth| format!("'{}'", depth.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        super::TOUCH_WIRE_ACTIVITY_SQL.contains(&format!("control_depth IN ({depths})")),
+        "the fast activity statement must list exactly ControlDepth::ALL: {}",
+        super::TOUCH_WIRE_ACTIVITY_SQL
+    );
+}
