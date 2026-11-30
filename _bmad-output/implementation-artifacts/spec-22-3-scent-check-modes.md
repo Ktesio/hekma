@@ -2,7 +2,7 @@
 title: 'Scent-Check Modes'
 type: 'feature'
 created: '2026-11-12'
-status: 'ready-for-dev'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '653bb660955b107bab412332e70642dff856c8b7'
 context:
