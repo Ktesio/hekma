@@ -12754,7 +12754,7 @@ fn a_breach_on_an_unparseable_instance_name_is_published_and_its_unexecuted_acti
     let registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
     let mut sup = Supervisor::with_backoff(fast_backoff());
     let buffer = install_capture_sink(&mut sup);
-    let mut receiver = sup.events.subscribe();
+    let mut receiver = sup.shared.events.subscribe();
 
     sup.publish_and_act(
         &registry,
@@ -12811,7 +12811,7 @@ fn a_breach_on_a_run_this_engine_does_not_supervise_is_mirrored_and_named_once()
     let name = InstanceName::new("foreigner").unwrap();
     let mut sup = Supervisor::with_backoff(fast_backoff());
     let buffer = install_capture_sink(&mut sup);
-    let mut receiver = sup.events.subscribe();
+    let mut receiver = sup.shared.events.subscribe();
     let before = state_of(&registry, "foreigner");
 
     sup.publish_and_act(
