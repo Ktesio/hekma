@@ -116,7 +116,9 @@ pub(crate) fn note_activity<S: RunRecords + ?Sized>(
 /// grant. Almost every call finds an `active` Run that needs only its
 /// activity recorded and a held Lease extended, so that is ONE statement in
 /// the store writer, which every call's record waits behind; a Run that
-/// needs more (`silent`, `observed` under a Lease) takes the full path.
+/// needs more (`silent`, `observed` under a Lease) or that the statement
+/// does not match (ended, missing, or a row the code cannot read) takes the
+/// full path, which moves it, leaves it alone, or refuses it as corrupt.
 pub(crate) fn note_call_activity<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,
