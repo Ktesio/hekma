@@ -466,3 +466,86 @@ fn an_endpoint_announced_run_moves_to_announced_on_its_first_proxied_call() {
     super::super::lease::note_wire_call(&store, &mut again, &ghost, NOW).unwrap();
     assert!(again.events.is_empty());
 }
+
+/// Story 23-2: every identified call runs `note_call_activity` in the store
+/// writer, so an ordinary one is a single statement. It must leave each Run
+/// exactly where the full path (`note_wire_call` then `note_activity`) would.
+#[test]
+fn a_proxied_calls_activity_takes_one_statement_and_matches_the_full_path() {
+    use super::super::lease::note_call_activity;
+    let store = store();
+    let options = LeaseOptions::default();
+    let cred = credential(&store, "openai");
+    let touch = |run: &RunId, now: u64| {
+        let mut changes = RunChanges::default();
+        note_call_activity(&store, &mut changes, run, &options, now).unwrap();
+        changes
+    };
+    // Whether the one-statement path took a call: a probe on the same Run
+    // writes the same activity, so it is asked just before the real touch.
+    let takes_fast_path = |run: &RunId, now: u64| {
+        store
+            .touch_wire_activity(run, &at(now).unwrap(), &at(now + 60).unwrap())
+            .unwrap()
+    };
+    // A wire Run (no Lease): activity recorded, no Lease granted, no event.
+    let (Ensured::Run(wire), _) = ensure_wire_run(
+        &store,
+        &WireIdentity::Split {
+            binding: "openai".into(),
+            external: "split".into(),
+            labels: Vec::new(),
+        },
+        RunId::mint(),
+        "t",
+    )
+    .unwrap() else {
+        panic!("no split")
+    };
+    assert!(
+        takes_fast_path(&wire, NOW + 4),
+        "an active wire Run is one statement"
+    );
+    assert!(touch(&wire, NOW + 5).events.is_empty());
+    assert_eq!(store.run_lease(&wire).unwrap(), (None, at(NOW + 5)));
+    // An announced Run holding a Lease: first call moves `observed →
+    // announced` through the full path; the next ones extend the Lease in
+    // one statement.
+    let run = created(&store, &endpoint(&cred, "job-7"));
+    assert!(
+        !takes_fast_path(&run, NOW + 9),
+        "an observed Run under a Lease needs its depth moved"
+    );
+    let first = touch(&run, NOW + 10);
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].change, RunEventKind::DepthChanged);
+    assert_eq!(store.run_lease(&run).unwrap().0, at(NOW + 70));
+    assert!(takes_fast_path(&run, NOW + 19));
+    let next = touch(&run, NOW + 20);
+    assert!(next.events.is_empty());
+    assert_eq!(store.run_lease(&run).unwrap(), (at(NOW + 80), at(NOW + 20)));
+    // A `silent` Run is lifted back to `active` through the full path.
+    let mut silent = store.run_record(&wire).unwrap().unwrap();
+    silent.status = RunStatus::Silent;
+    store.save_run(&silent).unwrap();
+    assert!(!takes_fast_path(&wire, NOW + 39), "a silent Run is lifted");
+    let lifted = touch(&wire, NOW + 40);
+    assert_eq!(lifted.events.len(), 1);
+    assert_eq!(lifted.events[0].change, RunEventKind::StatusChanged);
+    assert_eq!(
+        store.run_record(&wire).unwrap().unwrap().status,
+        RunStatus::Active
+    );
+    // An ended Run, and a Run that does not exist, are left alone.
+    let mut ended = store.run_record(&wire).unwrap().unwrap();
+    ended.status = RunStatus::Ended;
+    store.save_run(&ended).unwrap();
+    let before = store.run_lease(&wire).unwrap();
+    assert!(
+        !takes_fast_path(&wire, NOW + 49),
+        "an ended Run is left alone"
+    );
+    assert!(touch(&wire, NOW + 50).events.is_empty());
+    assert_eq!(store.run_lease(&wire).unwrap(), before);
+    assert!(touch(&RunId::from_wire("run_GHOST"), NOW).events.is_empty());
+}
