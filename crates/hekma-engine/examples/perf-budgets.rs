@@ -3443,12 +3443,12 @@ const CALLS_DEFAULT_ITERATIONS: u64 = 40;
 /// The seed's distinct Runs; the measured Run holds 1% of the records.
 const CALLS_SEED_RUNS: u64 = 1_000;
 
-/// A Crockford ULID body at `unix_millis` with `nonce` in its random half:
+/// A Crockford ULID body at `unix_millis` with `tail` in its random half:
 /// deterministic, order-preserving ids.
-fn bench_ulid(unix_millis: u64, nonce: u64) -> String {
+fn bench_ulid(unix_millis: u64, tail: u64) -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let mut value: u128 = u128::from(unix_millis & ((1 << 48) - 1)) << 80;
-    value |= u128::from(nonce);
+    value |= u128::from(tail);
     (0..26)
         .rev()
         .map(|group| ALPHABET[((value >> (5 * group)) & 0x1F) as usize] as char)
