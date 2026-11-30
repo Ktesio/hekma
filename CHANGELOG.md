@@ -4,6 +4,32 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — inbound OTLP: `observed` Runs from their own telemetry (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **`POST /v1/metrics` on the Control API listener**, OTLP/HTTP+JSON only, under a binding's announce credential (every other class `403`; none, unknown or revoked `401`). Always on; inert until an announce credential is issued.
+> - **Exactly three inputs are read:** the resource attribute `hekma.run.external_id`, `hekma.label.*` Caller labels (a key the binding sets is skipped), and cumulative `gen_ai.client.token_usage` sums by `gen_ai.token.type` (`input`, `output`, `cached`; the point's `gen_ai.request.model` prices it and is never stored). Nothing else is stored.
+> - **The third announce channel.** The identity is claimed beneath the credential's binding (one identity, one Run across the header, the endpoint and telemetry), created at depth `observed` or renewed, with a Lease and **no Run Key, ever**. Telemetry never moves a Run's depth.
+> - **Counted once.** The last cumulative value per Run and token type is stored; only the increase becomes a usage row (`metering_source: "telemetry-reported"`, always estimated), in the same transaction, so a retried batch records nothing twice. A lower value re-bases.
+> - **Budgets at `observed`:** telemetry usage counts; `warn` executes; a Policy's `block`, `pause` or `stop` acts as `warn` with the `depth-fallback` Anomaly. A Run whose calls pass through the metering proxy keeps per-call metering: its telemetry is skipped and reported in `partialSuccess`, never summed.
+> - **Answers:** `200` (with `partialSuccess` and fixed messages for skipped points), `400`, `409 too-many-children`, `413` over 4 MiB, `415` for protobuf or gRPC (a Collector translates), `503` with `x-should-retry: true`. Bounds: 8 resources and 64 token-usage points per batch, 16 labels.
+> - **Governance vectors stay 1.4.0** and gain three `policy-observed-*` cases appended after every earlier case (79 in all; new checksum).
+> - **One-way upgrade.** The first open migrates `state.db` to schema 21 (`telemetry_counters`).
+> - **Engine surface within the unreleased `hekma-engine` 0.12.0** (no version bump): `Engine::ingest_telemetry` and its `Blocking` twin; `TelemetryReport`, `TelemetryPoint`, `TelemetryTokenType`, `TelemetryOutcome`.
+
+> **Unreleased — announce and Leases: Runs for clients Hekma did not start (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **Two announce channels, one identity.** A proxied call carrying `x-hekma-announce: <id>` claims `<id>` beneath its binding (labelled or not), or a child beneath a Run Key or Run route; `POST /v0/runs/announce` claims it beneath the presented announce credential's binding (`{"external_id", "labels"?}`). Both use the namespaces `x-hekma-run` hints use, so a Run discovered on the wire and announced later stays one Run (depth `wire → announced`, one `depth-changed` event). An announce wins over a hint on the same call.
+> - **Issued once per Run.** The announce that creates a Run returns its Run Key and refresh credential once: in the `201` of the endpoint, or in the new `proxy-wire v1` response headers `x-hekma-run-key` and `x-hekma-refresh` on the announcing call (whatever status it answers, a fenced `402` included), with `cache-control: no-store`. Announcing an open identity again renews it and updates its Caller labels (`200`, no headers) and issues nothing, so a revoked key stays revoked. The endpoint's key can draw key custody; the header's never does.
+> - **Leases and `silent`.** An announced Run holds a Lease (60 s), renewed by every attributed call, a refused one included, and by the new `POST /v0/runs/{id}/heartbeat` (`204`; `409 run-ended`). The Service Host that owns the metering proxy sweeps every 5 s: a lapsed Lease, or 15 minutes without traffic for a Run with no Lease, marks the Run `silent` (one `status-changed` event); 60 minutes silent ends it with cause `silent-window`, its keys revoked at once. Silence never stops anything, and its next call or heartbeat brings it back. A binding's Run and the unattributed Run now end this way too and are recreated by the next call. Supervised Runs are never swept.
+> - **The authority matrix opens.** The announce credential (`hk_ann_`) announces beneath its binding and heartbeats or closes only the Runs it created; a Run Key heartbeats its own subtree. Every other class on the announce route is `403 forbidden`.
+> - **A per-root cap.** A Run's whole subtree holds at most 1,000 open Runs that Callers opened or announced (`409 too-many-children`; the header channel stays on the parent instead). The Operator and Hosts are not capped.
+> - **Scent-Check:** an announcing call is served under every mode, `enforce` included; under `shadow` the announced Run gets the `unscented` Anomaly.
+> - **Visible.** `hekma run show` prints LEASE and LAST SEEN; Run documents gain `lease_expires_at` and `last_activity_at`.
+> - **One-way upgrade.** The first open migrates `state.db` to schema 20 (`runs.last_activity_at`, seeded from `updated_at` for open Runs, `runs.created_by_hash`, and two partial indexes for the sweeper). No Run's status or depth changes at upgrade.
+> - **Engine surface within the unreleased `hekma-engine` 0.12.0** (no version bump): `Engine::announce_credential`, `announce`, `heartbeat` and `close_run_by` with their `Blocking` twins; `AnnounceCredential`, `AnnounceCredentialState`, `Announced`, `LeaseActor`, `LeaseOptions` (on `MeteringProxyOptions.leases`) and its default constants; `RunError::TooManyCallerRuns`; `MAX_ROOT_OPEN_DESCENDANTS`; `RunView.lease_expires_at` and `last_activity_at`.
+
 > **Unreleased — Scent-Check Modes act at the metering proxy (hekma-engine 0.12.0).**
 > Announced ahead of the release that ships it:
 >
