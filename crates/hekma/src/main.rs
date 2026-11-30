@@ -3,7 +3,5 @@
 
 #[cfg(not(tarpaulin_include))]
 fn main() {
-    if let Err(err) = hekma::run() {
-        hekma::handle_error_and_exit(err);
-    }
+    hekma::main_entry();
 }
