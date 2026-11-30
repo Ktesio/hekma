@@ -32,8 +32,7 @@ fn the_cli_runs_with_a_one_mebibyte_main_thread_stack() {
             let mut shell = Command::new("sh");
             shell
                 .arg("-c")
-                .arg(format!("ulimit -s 1024 && exec \"$0\" {args}"))
-                .arg(exe);
+                .arg(format!("ulimit -s 1024 && exec '{exe}' {args}"));
             shell
         };
         let output = command
