@@ -1892,3 +1892,51 @@ fn the_v17_step_aside_leaves_no_open_transaction() {
         .execute_batch("BEGIN IMMEDIATE; COMMIT;")
         .unwrap();
 }
+
+#[test]
+fn touch_wire_activity_extends_a_held_lease_and_leaves_a_process_owners_alone() {
+    let (_tmp, store) = store();
+    insert(
+        &store,
+        record("run_wire", None, "a", false),
+        Vec::new(),
+        RunLimits::default(),
+    );
+    insert(
+        &store,
+        record("run_owner", None, "b", true),
+        Vec::new(),
+        RunLimits::default(),
+    );
+    let (wire, owner) = (RunId::from_wire("run_wire"), RunId::from_wire("run_owner"));
+    for run in [&wire, &owner] {
+        store
+            .set_run_lease(run, Some("2026-11-02T00:10:00Z"), None)
+            .unwrap();
+    }
+    for run in [&wire, &owner] {
+        assert!(store
+            .touch_wire_activity(run, "2026-11-02T00:01:00Z", "2026-11-02T00:02:00Z")
+            .unwrap());
+    }
+    // The announced Run's Lease follows the call; the process owner's is its
+    // supervision's and only its activity moves.
+    assert_eq!(
+        store.run_lease(&wire).unwrap(),
+        (
+            Some("2026-11-02T00:02:00Z".to_string()),
+            Some("2026-11-02T00:01:00Z".to_string())
+        )
+    );
+    assert_eq!(
+        store.run_lease(&owner).unwrap(),
+        (
+            Some("2026-11-02T00:10:00Z".to_string()),
+            Some("2026-11-02T00:01:00Z".to_string())
+        )
+    );
+    // Nothing is written for a Run that does not exist.
+    assert!(!store
+        .touch_wire_activity(&RunId::from_wire("run_nope"), "t", "t")
+        .unwrap());
+}

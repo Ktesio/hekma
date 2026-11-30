@@ -734,15 +734,7 @@ pub(crate) fn commit_proxied_call(
     {
         let mut changes = RunChanges::default();
         let now = crate::time::now_unix_secs();
-        runs::lease::note_wire_call(store, &mut changes, &close.record.run_id, now)?;
-        runs::lease::note_activity(
-            store,
-            &mut changes,
-            &close.record.run_id,
-            leases,
-            now,
-            false,
-        )?;
+        runs::lease::note_call_activity(store, &mut changes, &close.record.run_id, leases, now)?;
         if !changes.events.is_empty() || !changes.entries.is_empty() {
             let events = runs::ops::commit(ctx, runs, changes)?;
             let inbox = Arc::clone(inbox);

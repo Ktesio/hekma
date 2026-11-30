@@ -1486,6 +1486,31 @@ impl RunRecords for SqliteStore {
             .map(|_| ())
     }
 
+    fn touch_wire_activity(
+        &self,
+        run_id: &RunId,
+        at: &str,
+        lease_until: &str,
+    ) -> Result<bool, StoreError> {
+        // Every identified call runs this in the writer: one cached
+        // statement (no re-parse, no read-back), where the full path took
+        // six (two Run reads with a join, two Lease reads, the update).
+        let mut stmt = self
+            .conn()
+            .prepare_cached(
+                "UPDATE runs SET last_activity_at = ?2, \
+                 lease_expires_at = CASE WHEN process_owner = 0 \
+                 AND lease_expires_at IS NOT NULL THEN ?3 ELSE lease_expires_at END \
+                 WHERE run_id = ?1 AND status NOT IN ('silent', 'ended') \
+                 AND NOT (process_owner = 0 AND lease_expires_at IS NOT NULL \
+                 AND control_depth = 'observed')",
+            )
+            .map_err(backend)?;
+        stmt.execute(rusqlite::params![run_id.as_str(), at, lease_until])
+            .map_err(backend)
+            .map(|changed| changed == 1)
+    }
+
     fn runs_going_silent(
         &self,
         now: &str,
