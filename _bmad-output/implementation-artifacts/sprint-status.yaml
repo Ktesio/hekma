@@ -227,7 +227,7 @@ development_status:
   epic-22-retrospective: optional
   epic-23: backlog  # Attach and Wire Control (FR-51, FR-52, FR-56; AD-26, AD-28)
   23-1-the-shared-metering-proxy: done  # 2026-11-29 MERGED as 72193d99 (PR #402)
-  23-2-self-announce-run-identities-and-leases: backlog
+  23-2-self-announce-run-identities-and-leases: review  # 2026-11-13 built by the orchestrator (GLM out until Nov 19); draft PR, awaiting the independent adversarial review and the O1–O8 rulings
   23-3-inbound-otlp-and-observed-runs: backlog
   23-4-wire-hold-release-reroute-and-reject: backlog  # reject reuses 19-2's block response
   epic-23-retrospective: optional
