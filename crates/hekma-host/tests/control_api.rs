@@ -4240,19 +4240,20 @@ fn the_policy_routes_serve_crud_with_typed_refusals_on_every_os() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(json_body(&mut response)["error"]["code"], "policy-default");
 
-    // A Scent-Check Mode before Scent-Check ships is 400
-    // scent-unavailable (never stored-and-ignored).
-    let mut response = call(
-        &client,
-        "PATCH",
-        &format!("{base}/default"),
-        Some(serde_json::json!({"set": {"scent_check": "enforce"}})),
-    );
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(&mut response)["error"]["code"],
-        "scent-unavailable"
-    );
+    // Story 22-3: every Scent-Check Mode is accepted and stored (no more
+    // scent-unavailable); the default goes back to `off` for the steps
+    // below.
+    for mode in ["enforce", "shadow", "off"] {
+        let mut response = call(
+            &client,
+            "PATCH",
+            &format!("{base}/default"),
+            Some(serde_json::json!({"set": {"scent_check": mode}})),
+        );
+        assert_eq!(response.status(), StatusCode::OK, "{mode}");
+        let body = json_body(&mut response);
+        assert_eq!(body["policy"]["limits"]["scent_check"], mode, "{body}");
+    }
 
     // The Rate table edits through PATCH's `rates`: set, read back, remove.
     let response = call(
@@ -4666,6 +4667,24 @@ fn set_tokens_are_single_use_credential_bound_expiring_and_forgotten_by_a_restar
         assert_eq!(status, 404, "{path}: {response}");
         assert_eq!(response["error"]["code"], "run-not-found");
     }
+    // Story 22-3: an unknown Scent-Check Mode is refused before any Run is
+    // read.
+    let mut response = call_as(
+        &client,
+        BEARER_VALUE,
+        "PATCH",
+        &format!("http://{addr}/v0/runs/run_ghost/limits"),
+        r#"{"scent_check": "loud"}"#,
+    );
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(&mut response);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not a Scent-Check Mode"),
+        "{body}"
+    );
     let mut response = get_ok(&client, &addr, "/v0/runs/run_ghost/limits");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     drop(json_body(&mut response));
@@ -5588,11 +5607,25 @@ fn the_binding_routes_serve_crud_credentials_and_typed_codes() {
         json_body(&mut response)["error"]["code"],
         "binding-not-found"
     );
+    // Story 22-2: a custodied key must be pinnable to the binding's https
+    // upstream — `api.example.com` is neither declared nor built in.
     let mut response = call(
         &client,
         "PATCH",
         &format!("{base}/alpha"),
-        Some(serde_json::json!({"labels": [], "custodied_key": "secret:KEY"})),
+        Some(serde_json::json!({"custodied_key": "secret:KEY"})),
+    );
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&mut response)["error"]["code"], "binding-invalid");
+    let mut response = call(
+        &client,
+        "PATCH",
+        &format!("{base}/alpha"),
+        Some(serde_json::json!({
+            "labels": [],
+            "upstream": "https://api.openai.com/v1",
+            "custodied_key": "secret:KEY"
+        })),
     );
     assert_eq!(response.status(), StatusCode::OK);
     let patched = json_body(&mut response);
@@ -6190,4 +6223,63 @@ fn the_calls_routes_refuse_every_credential_class_but_the_operator_bearer() {
     }
 
     server.stop().unwrap();
+}
+
+#[test]
+fn the_reveal_route_records_a_custodied_key_and_nothing_else() {
+    // Story 22-2: `POST /v0/instances/{name}/config/revealed` commits one
+    // `secret_revealed` event and answers the secret names; an instance
+    // that custodies nothing answers an empty list. Operator bearer only.
+    let state = tempfile::tempdir().unwrap();
+    let _held = registered_fake_agent(state.path(), "held");
+    let _plain = registered_fake_agent(state.path(), "plain");
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle);
+    let client = client();
+    let base = format!("http://{}/v0/instances", server.addr);
+    let mut response = call(
+        &client,
+        "PUT",
+        &format!("{base}/held/config"),
+        Some(serde_json::json!({"key": "provider.api_key", "value": "secret:HELD_KEY"})),
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        json_body(&mut response)
+    );
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/held/config/revealed"),
+        None,
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(&mut response);
+    assert_eq!(body["secrets"], serde_json::json!(["HELD_KEY"]));
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/plain/config/revealed"),
+        None,
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(&mut response)["secrets"], serde_json::json!([]));
+    // An unknown instance is the config read's own 404.
+    let response = call(
+        &client,
+        "POST",
+        &format!("{base}/ghost/config/revealed"),
+        None,
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // A Run Key is refused on the Operator route.
+    let run_key = format!("hk_run_{}", "9".repeat(52));
+    let response = client
+        .post(format!("{base}/held/config/revealed"))
+        .header("Authorization", format!("Bearer {run_key}"))
+        .send_empty()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

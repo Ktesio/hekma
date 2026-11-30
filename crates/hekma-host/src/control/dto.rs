@@ -181,6 +181,16 @@ pub(crate) struct ConfigLeaf {
     pub unvalidated: bool,
 }
 
+/// `POST /v0/instances/{name}/config/revealed` (story 22-2): the
+/// custodied secret names whose reveal was just committed as a
+/// `secret_revealed` event (empty when the instance custodies nothing, and
+/// no event was written). Names only, never a value.
+#[derive(Serialize)]
+pub(crate) struct RevealedDocument {
+    pub schema_version: u32,
+    pub secrets: Vec<String>,
+}
+
 /// `GET /v0/instances/{name}/config` — the effective config, the SAME
 /// document `config get --json` renders ([`CONFIG_GET_SCHEMA_VERSION`]).
 #[derive(Serialize)]
@@ -1013,6 +1023,10 @@ pub(crate) struct RunLimitsPatch {
     /// The Run's Breach Action (`warn`, `pause`, `stop`, `block`).
     #[serde(default)]
     pub breach_action: Option<String>,
+    /// Story 22-3: the Run's Scent-Check Mode (`off`, `shadow`, `enforce`)
+    /// — a Caller field, tighten-only; the Operator sets modes on Policies.
+    #[serde(default)]
+    pub scent_check: Option<String>,
     /// Limits to clear.
     #[serde(default)]
     pub clear: Vec<String>,
@@ -1043,6 +1057,10 @@ pub(crate) struct SetLimitsRequest {
     /// The Run's Breach Action (`warn`, `pause`, `stop`, `block`).
     #[serde(default)]
     pub breach_action: Option<String>,
+    /// Story 22-3: the Run's Scent-Check Mode (`off`, `shadow`, `enforce`)
+    /// — a Caller field, tighten-only; the Operator sets modes on Policies.
+    #[serde(default)]
+    pub scent_check: Option<String>,
     /// Limits to clear.
     #[serde(default)]
     pub clear: Vec<String>,
@@ -1059,6 +1077,7 @@ impl SetLimitsRequest {
                 dollars_per_run: self.dollars_per_run,
                 dollars_cumulative: self.dollars_cumulative,
                 breach_action: self.breach_action,
+                scent_check: self.scent_check,
                 clear: self.clear,
                 dry_run: false,
             },

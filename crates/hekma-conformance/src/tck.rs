@@ -1450,6 +1450,15 @@ fn conformance_inner_evidence(
             // A provisioning failure is not fatal here: the affected sections
             // report the engine's own fail-fast reason (machine-readable).
             let _ = facade.set_config("tck-subject", "metering.upstream_base_url", &stub.base_url);
+            // Story 22-2: an engine-observed agent starts only when Hekma holds its
+            // provider key (FR-19); this metering test holds one with custody off.
+            std::env::set_var("HEKMA_TCK_PROVIDER_KEY", "sk-test-held-provider-key");
+            let _ = facade.set_config(
+                "tck-subject",
+                "provider.api_key",
+                "secret:HEKMA_TCK_PROVIDER_KEY",
+            );
+            let _ = facade.set_config("tck-subject", "provider.custody", "off");
             Some(stub)
         } else {
             None
@@ -5019,6 +5028,19 @@ fn engine_observed_metering_inner(
     facade
         .set_config(probe_kind, "metering.upstream_base_url", &stub.base_url)
         .map_err(|e| format!("set upstream url failed: {e}"))?;
+    // Story 22-2: an engine-observed agent starts only when Hekma holds its
+    // provider key (FR-19); this metering test holds one with custody off.
+    std::env::set_var("HEKMA_TCK_PROVIDER_KEY", "sk-test-held-provider-key");
+    facade
+        .set_config(
+            probe_kind,
+            "provider.api_key",
+            "secret:HEKMA_TCK_PROVIDER_KEY",
+        )
+        .map_err(|e| format!("set upstream url failed: {e}"))?;
+    facade
+        .set_config(probe_kind, "provider.custody", "off")
+        .map_err(|e| format!("set upstream url failed: {e}"))?;
     facade
         .start(probe_kind)
         .map_err(|e| format!("probe start failed: {e}"))?;
@@ -5596,6 +5618,18 @@ impl UpstreamStub {
     /// Content-Length; agents and engines both read it).
     fn serve_one(mut stream: std::net::TcpStream) {
         use std::io::{Read, Write};
+        // The accepted stream must be BLOCKING. The listener is non-blocking
+        // (the stop-flag poll above), and macOS and Windows hand `accept` a
+        // socket that INHERITS that mode (Linux does not): the request read
+        // below then fails with `WouldBlock` whenever the request bytes lag
+        // the accept by a scheduler tick, the loop breaks on that error, and
+        // the stub answers a request it never read. The proxy's upstream
+        // client sees a response on a connection it has not yet written to
+        // ("received unexpected message from connection"), the call is
+        // recorded as an upstream transport error with no usage, and the
+        // section times out with `have N-1` rows — the loaded-runner flake
+        // that survived the whole-request-read fix (377d38ff).
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = Vec::with_capacity(8 * 1024);
         let mut chunk = [0u8; 4096];

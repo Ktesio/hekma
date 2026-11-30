@@ -155,6 +155,9 @@ pub(crate) struct EntryExtras {
     pub upstream: Option<Arc<str>>,
     /// The Run's `(namespace, external id)` identity, when it has one.
     pub identity: Option<(String, String)>,
+    /// The Run's held-key custody (story 22-2): the reference and the
+    /// frozen origin, when custody is on.
+    pub custody: Option<crate::domain::custody::CustodyInfo>,
 }
 
 /// One Operator endpoint binding as the data path sees it (story 23-1).
@@ -166,6 +169,10 @@ pub(crate) struct BindingEntry {
     pub upstream: Arc<str>,
     /// The bound labels its Runs carry (sorted by key).
     pub labels: Vec<(String, String)>,
+    /// The binding's inert custodied-key reference (story 22-2: a
+    /// `secret:NAME` string, never a value; the swap never draws on it
+    /// without a custody-eligible credential).
+    pub custodied_key: Option<String>,
 }
 
 impl BindingEntry {
@@ -208,8 +215,7 @@ impl BindingTable {
             .find_map(|entry| entry.strip(path).map(|rest| (entry, rest)))
     }
 
-    /// The binding named `name` (the tests' lookup).
-    #[cfg(test)]
+    /// The binding named `name` (the custody lookup and the tests').
     pub(crate) fn by_name(&self, name: &str) -> Option<&Arc<BindingEntry>> {
         self.entries.iter().find(|entry| entry.name == name)
     }
@@ -235,6 +241,11 @@ pub(crate) struct RunEntry {
     pub upstream: Option<Arc<str>>,
     /// Its `(namespace, external id)` identity (story 23-1).
     pub identity: Option<(String, String)>,
+    /// Its held-key custody (story 22-2): the `secret:NAME` reference and
+    /// the frozen origin, when custody is on. A child Run reads up the
+    /// chain ([`RunSnapshot::custody_of`]) — a child of a custodied
+    /// supervised Run keeps custody.
+    pub custody: Option<crate::domain::custody::CustodyInfo>,
 }
 
 /// Build one snapshot entry: the record, its labels and limits, its stored
@@ -254,6 +265,7 @@ pub(crate) fn entry_of(
         disposition: extras.disposition,
         upstream: extras.upstream,
         identity: extras.identity,
+        custody: extras.custody,
     }
 }
 
@@ -354,6 +366,25 @@ impl RunSnapshot {
         over
     }
 
+    /// The effective Scent-Check Mode for a call attributed to `run_id`
+    /// (story 22-3): the strictest stored mode over the Run's own and its
+    /// ancestors' resolutions — a Caller-opened child under an `enforce`
+    /// parent is `enforce`, whatever Policies its own labels select. An
+    /// entry with no stored resolution counts as `off`.
+    pub(crate) fn scent_over(&self, run_id: &RunId) -> super::policy::ScentCheckMode {
+        use super::policy::{scent_tightness, ScentCheckMode};
+        self.chain(run_id)
+            .iter()
+            .map(|entry| {
+                entry
+                    .policy
+                    .as_ref()
+                    .map_or(ScentCheckMode::Off, |resolution| resolution.scent_check)
+            })
+            .max_by_key(|mode| scent_tightness(*mode))
+            .unwrap_or(ScentCheckMode::Off)
+    }
+
     /// The upstream a Run route forwards to: the first recorded upstream up
     /// the Run's chain, else its pending route's (story 23-1).
     pub(crate) fn route_upstream(&self, run_id: &RunId) -> Option<Arc<str>> {
@@ -365,6 +396,36 @@ impl RunSnapshot {
                     .get(run_id)
                     .map(|(up, _)| Arc::clone(up))
             })
+    }
+
+    /// The custody a call attributed to `run_id` may draw on (story 22-2):
+    /// the FIRST held-key custody up the Run's chain — a supervised Run's
+    /// own, or the process-owning ancestor's for its in-process children
+    /// (a child of a custodied supervised Run keeps custody) — else, for a
+    /// binding's Run, a split beneath it or a Run beneath either, the
+    /// binding's custodied key, pinned to the binding's upstream. The
+    /// caller draws on it ONLY for a call authenticated by a
+    /// custody-eligible Run Key (P4): a binding's Run reached with no
+    /// credential never does.
+    pub(crate) fn custody_of(&self, run_id: &RunId) -> Option<crate::domain::custody::CustodyInfo> {
+        let chain = self.chain(run_id);
+        if let Some(found) = chain.iter().find_map(|entry| entry.custody.clone()) {
+            return Some(found);
+        }
+        chain.iter().find_map(|entry| {
+            let (namespace, external) = entry.identity.as_ref()?;
+            let binding = if namespace == super::bindings::BINDING_NAMESPACE {
+                external.as_str()
+            } else {
+                namespace.strip_prefix("binding:")?
+            };
+            let binding = self.bindings.by_name(binding)?;
+            let key_ref = binding.custodied_key.as_deref()?;
+            Some(crate::domain::custody::CustodyInfo {
+                key_ref: Arc::from(key_ref),
+                origin: Arc::clone(&binding.upstream),
+            })
+        })
     }
 
     /// The next snapshot with `changes` applied: an ended entry leaves the
@@ -468,7 +529,8 @@ pub(crate) fn subject_labels(
         EngineEvent::Credential(event) => snapshot.run(&event.run_id),
         EngineEvent::Policy(_)
         | EngineEvent::BreachDefaultUpgraded(_)
-        | EngineEvent::Binding(_) => return SubjectLabels::NoSubject,
+        | EngineEvent::Binding(_)
+        | EngineEvent::SecretRevealed(_) => return SubjectLabels::NoSubject,
     };
     match entry {
         Some(entry) => SubjectLabels::Found(entry.labels.clone()),
@@ -642,7 +704,50 @@ mod tests {
             disposition: Disposition::default(),
             upstream: None,
             identity: None,
+            custody: None,
         }
+    }
+
+    #[test]
+    fn the_scent_mode_over_a_chain_is_the_strictest_of_its_entries() {
+        use crate::domain::runs::policy::{resolve, ResolutionInput, ScentCheckMode as M};
+        let with = |id: &str, parent: Option<&str>, mode: Option<M>| {
+            let mut e = entry(id, Some("a"), parent.is_none(), RunStatus::Active);
+            e.record.parent_run_id = parent.map(RunId::from_wire);
+            e.policy = mode.map(|mode| {
+                let mut resolution = resolve(&ResolutionInput::default());
+                resolution.scent_check = mode;
+                resolution
+            });
+            e
+        };
+        for (root, child, grandchild, expected) in [
+            (None, None, None, M::Off),
+            (Some(M::Enforce), Some(M::Off), Some(M::Off), M::Enforce),
+            (Some(M::Shadow), Some(M::Enforce), None, M::Enforce),
+            (Some(M::Off), None, Some(M::Shadow), M::Shadow),
+            (Some(M::Shadow), Some(M::Off), Some(M::Off), M::Shadow),
+        ] {
+            let publisher = SnapshotPublisher::default();
+            publisher.publish(vec![
+                with("root", None, root),
+                with("child", Some("root"), child),
+                with("grand", Some("child"), grandchild),
+            ]);
+            let snapshot = publisher.current();
+            assert_eq!(
+                snapshot.scent_over(&RunId::from_wire("grand")),
+                expected,
+                "{root:?} {child:?} {grandchild:?}"
+            );
+        }
+        // An unknown Run reads `off`.
+        assert_eq!(
+            SnapshotPublisher::default()
+                .current()
+                .scent_over(&RunId::from_wire("ghost")),
+            M::Off
+        );
     }
 
     #[test]
