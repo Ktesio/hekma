@@ -281,6 +281,14 @@ pub struct Registry {
     /// they may bump the counter too, and an extra reload publish is
     /// harmless).
     pub(crate) data_version: std::sync::Mutex<i64>,
+    /// The WRITER connection's `PRAGMA data_version` as of its last initial
+    /// load or reload. That counter advances only for commits by OTHER
+    /// connections, never for the writer's own, so a reader-side advance
+    /// caused by this engine's own commits (already published by their
+    /// post-commit hooks) is told apart from a foreign one inside the
+    /// reload job and costs one pragma instead of a full re-read of every
+    /// open Run.
+    pub(crate) writer_data_version: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Registry {
@@ -362,7 +370,12 @@ impl Registry {
         // An unreadable Run row degrades the snapshot to empty with a note
         // rather than refusing the open (graceful degradation).
         let publisher = std::sync::Arc::clone(&run_snapshot);
+        let writer_version = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let anchor = std::sync::Arc::clone(&writer_version);
         if let Err(err) = writer.call(move |ctx| {
+            if let Ok(version) = ctx.store().data_version() {
+                anchor.store(version, std::sync::atomic::Ordering::Relaxed);
+            }
             let entries = crate::domain::runs::ops::open_entries(ctx.store())?;
             // Story 22-1: the key index loads with the Runs.
             let keys = crate::domain::runs::keys::open_keys(ctx.store())?;
@@ -388,6 +401,7 @@ impl Registry {
             policies: std::sync::Arc::new(crate::domain::runs::policy::PolicyCache::default()),
             open_events: std::sync::Mutex::new(Vec::new()),
             data_version: std::sync::Mutex::new(0),
+            writer_data_version: writer_version,
         };
         // Story 23-1: anchor the reader's change counter so the engine's own
         // open-time jobs (the policy sweep below) never read as a foreign
@@ -783,6 +797,7 @@ impl Registry {
             policies: std::sync::Arc::new(crate::domain::runs::policy::PolicyCache::default()),
             open_events: std::sync::Mutex::new(Vec::new()),
             data_version: std::sync::Mutex::new(0),
+            writer_data_version: std::sync::Arc::default(),
         };
         // Fingerprint first, then load (see the writer open above).
         let baseline = registry.store.policies_fingerprint();
@@ -937,11 +952,20 @@ impl Registry {
         *seen = version;
         drop(seen);
         let publisher = std::sync::Arc::clone(&self.run_snapshot);
+        let writer_seen = std::sync::Arc::clone(&self.writer_data_version);
         let reloaded = self.writer.call(move |ctx| {
+            // Only a commit by ANOTHER connection moves the writer's own
+            // counter: when it has not moved, the reader's advance was this
+            // engine's own commits, already published by their hooks.
+            let mine = ctx.store().data_version()?;
+            if mine == writer_seen.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
             let entries = crate::domain::runs::ops::open_entries(ctx.store())?;
             let keys = crate::domain::runs::keys::open_keys(ctx.store())?;
             let bindings = crate::domain::runs::bindings::published_table(ctx.store())?;
             ctx.after_commit(move || {
+                writer_seen.store(mine, std::sync::atomic::Ordering::Relaxed);
                 publisher.publish_reload(entries, keys);
                 publisher.publish_bindings(bindings);
             });

@@ -857,6 +857,11 @@ const SCHEMA_V23: &str = "\
 ALTER TABLE proxy_state ADD COLUMN identity_headers INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE run_bindings ADD COLUMN identity_headers TEXT
     CHECK (identity_headers IN ('on','off') OR identity_headers IS NULL);
+-- A Run's identity is looked up by run_id for every open Run on each snapshot
+-- reload (`entry_extras`); the UNIQUE (binding, external_id) index cannot
+-- serve that, so the lookup scanned the table once per Run (O(n^2) per
+-- reload, which starved the writer at ~1,000 wire Runs).
+CREATE INDEX run_identities_by_run ON run_identities (run_id);
 ";
 
 /// Undo v23 on a fully migrated store, for the older upgrade tests.
@@ -864,6 +869,7 @@ ALTER TABLE run_bindings ADD COLUMN identity_headers TEXT
 pub(crate) const UNDO_V23_FOR_TEST: &str = "\
 ALTER TABLE proxy_state DROP COLUMN identity_headers;
 ALTER TABLE run_bindings DROP COLUMN identity_headers;
+DROP INDEX run_identities_by_run;
 ";
 
 /// Run the v23 step.
