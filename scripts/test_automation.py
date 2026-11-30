@@ -17,6 +17,7 @@ from pathlib import Path
 
 import generate_release_docs as release_docs
 import generate_homebrew_formula as homebrew_formula
+import ci_changes
 
 try:  # the upload-rider guard parses ci.yml through PyYAML
     import yaml  # noqa: F401
@@ -268,7 +269,7 @@ class ReleaseDocsTests(unittest.TestCase):
         # governance-vectors job story 19-1 added, so a vectors artifact that
         # fails Host-side verification blocks coverage too.
         self.assertIn(
-            "needs: [fmt, clippy, test, build, docs, boundary, semver, governance-vectors]",
+            "needs: [changes, fmt, clippy, test, build, docs, boundary, semver, governance-vectors]",
             ci,
         )
         # Wedge forensics (2026-10-17, #292; UNIFIED 2026-11-20): the
@@ -571,7 +572,12 @@ class ReleaseDocsTests(unittest.TestCase):
         )
 
         self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", ci)
-        self.assertIn("runs-on: ${{ matrix.os }}", ci)
+        # A docs/records-only push (changes job: rust=false) runs every leg's
+        # skipped steps on ubuntu; a Rust push runs each leg on its own OS.
+        self.assertIn(
+            "runs-on: ${{ needs.changes.outputs.rust == 'true' && matrix.os || 'ubuntu-latest' }}",
+            ci,
+        )
         self.assertIn("fail-fast: false", ci)
         # Only the `test` job matrixes; the other jobs stay ubuntu-only. The
         # coverage job still stays Linux-only (now a per-crate tarpaulin split
@@ -854,7 +860,10 @@ class ReleaseDocsTests(unittest.TestCase):
         )
         self.assertIn("id: semver_version", ci)
         self.assertIn("echo \"installed=true\" >> \"$GITHUB_OUTPUT\"", ci)
-        self.assertIn("if: steps.semver_check.outputs.installed == 'true'", ci)
+        self.assertIn(
+            "if: needs.changes.outputs.rust == 'true' && (steps.semver_check.outputs.installed == 'true')",
+            ci,
+        )
         self.assertIn("uses: actions/cache/restore@", ci)
         self.assertIn("uses: actions/cache/save@", ci)
         # AI-3 hardening (review of 6-6): a resolved version is VALIDATED
@@ -1434,7 +1443,9 @@ class ReleaseDocsTests(unittest.TestCase):
             )
             step = steps_by_name[handle]
             self.assertIs(step.get("continue-on-error"), True, handle)
-            self.assertEqual(step.get("if"), "always()", handle)
+            self.assertEqual(
+                step.get("if"), "needs.changes.outputs.rust == 'true' && (always())", handle
+            )
             self.assertTrue(
                 str(step.get("uses", "")).startswith("actions/upload-artifact@"),
                 handle,
@@ -1640,6 +1651,145 @@ class ReleaseDocsTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn('channel = "1.96.1"', toolchain_toml)
+
+
+class CiChangesTests(unittest.TestCase):
+    """The records/docs-only fast path (scripts/ci_changes.py + the
+    `changes` job in ci.yml): what counts as docs-only, which base a push
+    is diffed against, and that the Rust jobs skip STEPS, never the job."""
+
+    GATED = (
+        "clippy", "test", "build", "perf-budgets", "agents-in-ci", "boundary",
+        "semver", "audit", "msrv", "governance-vectors", "coverage",
+    )
+    GATE = "needs.changes.outputs.rust == 'true'"
+
+    def test_classifier(self) -> None:
+        docs_only = [
+            ".ktesio/intents/int-x.md",
+            ".ktesio/decisions/dec-x.md",
+            "_bmad-output/implementation-artifacts/sprint-status.yaml",
+            "docs/testing.md",
+            "docs/runner.md",
+            "README.md",
+            "AGENTS.md",
+            "crates/hekma/README.md",
+        ]
+        rust = [
+            "crates/hekma/src/main.rs",
+            "Cargo.lock",
+            "Cargo.toml",
+            ".github/workflows/ci.yml",
+            ".config/nextest.toml",
+            "scripts/ci_changes.py",
+            "rust-toolchain.toml",
+            "docs/adapters/manifests/hermes.toml",
+            "docs/adapters.md",
+            "docs/manifest.md",
+            "docs/meta.json",
+            "docs/source.config.ts",
+        ]
+        for path in docs_only:
+            self.assertFalse(ci_changes.needs_rust(path), path)
+        for path in rust:
+            self.assertTrue(ci_changes.needs_rust(path), path)
+
+    def test_every_docs_path_a_crate_reads_runs_rust(self) -> None:
+        # A crate test that reads a docs file must not be skipped when that
+        # file changes. Scan every Rust source for a docs/ path literal and
+        # require the classifier to send it (and anything under it) to Rust.
+        import re
+
+        literal = re.compile(r'"(?:\.\./)*(docs/[^"\s{}]+)"')
+        found: dict[str, str] = {}
+        for rs in (release_docs.ROOT / "crates").rglob("*.rs"):
+            text = rs.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                if not re.search(r"\bjoin\(|read_to_string|include_str!|read_dir", line):
+                    continue
+                for m in literal.finditer(line):
+                    found.setdefault(m.group(1), str(rs.relative_to(release_docs.ROOT)))
+        self.assertTrue(found, "expected the gallery/gateway docs reads to be found")
+        for path, source in sorted(found.items()):
+            probe = path if "." in path.rsplit("/", 1)[-1] else path.rstrip("/") + "/x"
+            self.assertTrue(
+                ci_changes.needs_rust(probe),
+                f"{source} reads {path}; add it to RUST_READS_GLOBS in scripts/ci_changes.py",
+            )
+
+    def _decide(self, event, before, *, ancestors=(), green=(), main_base="m" * 40,
+                head="h" * 40, diffs=None):
+        diffs = diffs or {}
+
+        def git(*args):
+            if args[:1] == ("rev-parse",):
+                return head
+            if args[:2] == ("merge-base", "--is-ancestor"):
+                return "" if args[2] in ancestors else None
+            if args[:1] == ("merge-base",):
+                return main_base
+            if args[:1] == ("diff",):
+                return diffs.get(args[2])
+            raise AssertionError(args)
+
+        return ci_changes.decide(event, before, git=git, green=lambda sha: sha in green)
+
+    def test_base_choice(self) -> None:
+        b, m = "b" * 40, "m" * 40
+        diffs = {b: "docs/testing.md", m: "docs/testing.md\ncrates/hekma/src/lib.rs"}
+        # Non-push events always run everything.
+        for event in ("schedule", "workflow_dispatch"):
+            self.assertTrue(self._decide(event, b, diffs=diffs)[0])
+        # Green ancestor `before`: only this push's docs change counts.
+        rust, why = self._decide("push", b, ancestors=[b], green=[b], diffs=diffs)
+        self.assertFalse(rust, why)
+        # `before` not green (cancelled/failed/in progress): whole branch.
+        self.assertTrue(self._decide("push", b, ancestors=[b], diffs=diffs)[0])
+        # Force-push (before not an ancestor): whole branch.
+        self.assertTrue(self._decide("push", b, green=[b], diffs=diffs)[0])
+        # New branch (zero before), docs-only against main: skipped.
+        rust, _ = self._decide("push", "0" * 40, diffs={m: ".ktesio/intents/x.md"})
+        self.assertFalse(rust)
+        # On main with no green before (merge-base == HEAD): full CI.
+        self.assertTrue(self._decide("push", b, main_base="h" * 40, diffs=diffs)[0])
+        # Empty diff or a failed git diff: full CI.
+        self.assertTrue(self._decide("push", "0" * 40, diffs={m: ""})[0])
+        self.assertTrue(self._decide("push", "0" * 40, diffs={})[0])
+
+    def test_rust_jobs_skip_steps_never_the_job(self) -> None:
+        if yaml is None:
+            self.skipTest("PyYAML not installed")
+        ci = yaml.safe_load(
+            (release_docs.ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        jobs = ci["jobs"]
+        self.assertEqual(
+            jobs["changes"]["outputs"]["rust"], "${{ steps.decide.outputs.rust }}"
+        )
+        self.assertEqual(jobs["changes"]["permissions"].get("actions"), "read")
+        for name in ("fmt", "docs", "changes"):
+            needs = jobs[name].get("needs") or []
+            self.assertNotIn("changes", needs if isinstance(needs, list) else [needs], name)
+        for name, job in jobs.items():
+            # No job-level `if:` anywhere: a skipped job leaves a required
+            # check unreported.
+            self.assertNotIn("if", job, name)
+        for name in self.GATED:
+            job = jobs[name]
+            needs = job.get("needs")
+            needs = needs if isinstance(needs, list) else [needs]
+            self.assertIn("changes", needs, name)
+            steps = job["steps"]
+            first = steps[0]
+            self.assertEqual(first.get("if"), "needs.changes.outputs.rust != 'true'", name)
+            for step in steps[1:]:
+                cond = str(step.get("if", ""))
+                self.assertTrue(
+                    cond == self.GATE or cond.startswith(self.GATE + " && ("),
+                    f"{name}/{step.get('name')}: if: {cond!r}",
+                )
+        # A new job must choose: gated (Rust) or always-on (fmt, docs).
+        self.assertEqual(set(jobs), set(self.GATED) | {"fmt", "docs", "changes"})
 
 
 class InstallerScriptTests(unittest.TestCase):
