@@ -1129,6 +1129,17 @@ impl SqliteStore {
     }
 }
 
+/// The fast activity update `touch_wire_activity` runs for every identified
+/// call. Its Control Depth list must equal `ControlDepth::ALL` in wire form;
+/// `the_fast_path_sql_lists_every_control_depth` pins that.
+const TOUCH_WIRE_ACTIVITY_SQL: &str = "UPDATE runs SET last_activity_at = ?2, \
+     lease_expires_at = CASE WHEN process_owner = 0 \
+     AND lease_expires_at IS NOT NULL THEN ?3 ELSE lease_expires_at END \
+     WHERE run_id = ?1 AND status IN ('active', 'held', 'stale') \
+     AND control_depth IN ('observed', 'wire', 'announced', 'supervised') \
+     AND NOT (process_owner = 0 AND lease_expires_at IS NOT NULL \
+     AND control_depth = 'observed')";
+
 impl RunRecords for SqliteStore {
     fn insert_run(&self, run: &NewRun) -> Result<(), StoreError> {
         let record = &run.record;
@@ -1589,6 +1600,29 @@ impl RunRecords for SqliteStore {
             )
             .map_err(backend)
             .map(|_| ())
+    }
+
+    fn touch_wire_activity(
+        &self,
+        run_id: &RunId,
+        at: &str,
+        lease_until: &str,
+    ) -> Result<bool, StoreError> {
+        // Every identified call runs this in the writer: one cached
+        // statement (no re-parse, no read-back), where the full path took
+        // six (two Run reads with a join, two Lease reads, the update). A
+        // row whose status or depth the code does not know never matches,
+        // so the full path's `read_record` still refuses it as corrupt
+        // (surfaced, not silent). The depth list is spelled out because the
+        // engine holds no global cell; a test keeps it equal to
+        // `ControlDepth::ALL`.
+        let mut stmt = self
+            .conn()
+            .prepare_cached(TOUCH_WIRE_ACTIVITY_SQL)
+            .map_err(backend)?;
+        stmt.execute(rusqlite::params![run_id.as_str(), at, lease_until])
+            .map_err(backend)
+            .map(|changed| changed == 1)
     }
 
     fn runs_going_silent(
