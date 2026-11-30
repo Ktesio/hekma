@@ -221,7 +221,7 @@ development_status:
   epic-22: backlog  # Run Identity and Key Custody (FR-53, FR-54; AD-22)
   22-1-run-keys-minting-hashing-refresh-and-revocation: done  # 2026-11-19 MERGED as 6a1bed67 (PR #400)
   22-2-the-run-key-in-the-api-key-slot-key-custody-by-default: done  # 2026-11-30 MERGED as b347bfbf (PR #405). 2026-11-13 built (GLM delegate, then the orchestrator after GLM's weekly limit); independent review pending (GLM back Nov 19). Earlier note: security review before docs say supported
-  22-3-scent-check-modes: backlog  # decides PRD Q9
+  22-3-scent-check-modes: done  # 2026-11-30 MERGED as 1dc4f688 (PR #406). 2026-11-13 build started by the orchestrator (GLM out until Nov 19). Earlier note:  decides PRD Q9
   22-4-bypass-detection-in-the-shim: backlog  # after 24-1
   22-5-an-authenticated-proxy-beyond-loopback: backlog
   epic-22-retrospective: optional
