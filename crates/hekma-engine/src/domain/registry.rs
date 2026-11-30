@@ -4912,6 +4912,42 @@ source = "self-reported"
     }
 
     #[test]
+    fn a_file_at_the_managed_memory_dir_path_fails_after_the_row_commits() {
+        // Cites int-ykv4k5#ac6.
+        // The symlink refusal is a pure read BEFORE the transaction; a
+        // regular FILE at the path passes it, the row commits, and only the
+        // post-commit directory ensure fails — surfaced as the
+        // row-committed partial failure (the row IS in place), never as a
+        // bare I/O error that reads as "the attach failed".
+        let (_tmp, reg) = open_temp();
+        reg.register("demo", "mock").unwrap();
+        let name = InstanceName::new("demo").unwrap();
+        let dir = reg.paths().agent_memory_dir(&name);
+        std::fs::write(&dir, "not a directory").unwrap();
+        let err = reg
+            .attach_memory("demo", MemoryBackingKind::Filesystem)
+            .unwrap_err();
+        match &err {
+            RegistryError::MemoryBackingRowCommittedDirFailed {
+                name: row,
+                path,
+                detail,
+            } => {
+                assert_eq!(row, "demo");
+                assert_eq!(std::path::Path::new(path), dir.as_path());
+                assert!(!detail.is_empty(), "the directory problem is named");
+            }
+            other => panic!("expected the row-committed partial failure, got {other:?}"),
+        }
+        let status = reg
+            .memory_status("demo")
+            .unwrap()
+            .expect("the backing row IS committed");
+        assert_eq!(status.kind, MemoryBackingKind::Filesystem);
+        assert!(dir.is_file(), "the planted file is left in place");
+    }
+
+    #[test]
     fn re_attaching_the_same_kind_is_an_idempotent_success() {
         let (_tmp, reg) = open_temp();
         reg.register("demo", "mock").unwrap();
@@ -5490,6 +5526,42 @@ source = "self-reported"
     }
 
     #[test]
+    fn a_legacy_log_that_cannot_be_read_is_named_in_a_note_and_its_sibling_still_imports() {
+        // Cites int-ykv4k5#ac7.
+        // A legacy log file that is a DIRECTORY is a read error other than
+        // NotFound: the open succeeds, ONE note names the file and says its
+        // records were not imported, the file stays in place, and the
+        // readable sibling file still imports.
+        let (tmp, paths) = legacy_state_dir();
+        let name = InstanceName::new("legacy").unwrap();
+        let breaches = paths.agent_home(&name).join("logs").join("breaches.log");
+        std::fs::remove_file(&breaches).unwrap();
+        std::fs::create_dir(&breaches).unwrap();
+        let reg = Registry::open(Some(tmp.path().to_path_buf())).unwrap();
+        let notes = reg.take_open_notes();
+        let named: Vec<&String> = notes
+            .iter()
+            .filter(|note| {
+                note.contains("the upgrade could not read")
+                    && note.contains("breaches.log")
+                    && note.contains("its records were not imported")
+            })
+            .collect();
+        assert_eq!(
+            named.len(),
+            1,
+            "one note names the unreadable file: {notes:?}"
+        );
+        assert!(reg.breach_events(&name).unwrap().is_empty());
+        assert_eq!(
+            reg.transition_events(&name).unwrap().len(),
+            2,
+            "the readable sibling file still imports"
+        );
+        assert!(breaches.is_dir(), "the file is left in place");
+    }
+
+    #[test]
     fn an_unreadable_legacy_journal_refuses_the_open_and_leaves_v11() {
         let (tmp, paths) = legacy_state_dir();
         std::fs::write(paths.outbox_journal(), "{\"seq\":\"not a record\"}\n").unwrap();
@@ -5589,6 +5661,38 @@ source = "self-reported"
         assert_eq!(events.len(), total, "every page is read");
         assert_eq!(events[0].run_id, "run-0");
         assert_eq!(events[total - 1].run_id, format!("run-{}", total - 1));
+    }
+
+    #[test]
+    fn policy_and_breach_default_upgrade_events_name_no_subject_run() {
+        // Cites int-ykv4k5#ac5.
+        // The SSE Selector filter's subject read: a Policy event and the
+        // FR-21 upgrade event belong to no Run — a `run=` filter must never
+        // claim them, so they are delivered only without a Selector.
+        use crate::domain::runs::policy::{
+            BreachDefaultUpgradedEvent, PolicyEvent, PolicyEventKind, POLICY_EVENT_SCHEMA_VERSION,
+        };
+        use crate::domain::EngineEvent;
+        let (_tmp, reg) = open_temp();
+        let policy = EngineEvent::Policy(Box::new(PolicyEvent {
+            schema_version: POLICY_EVENT_SCHEMA_VERSION,
+            kind: PolicyEventKind::Changed,
+            name: "cap".to_string(),
+            selector: Some("team=core".parse().unwrap()),
+            limits: None,
+            prior_limits: None,
+            rates: std::collections::BTreeMap::new(),
+            matched: 1,
+            fallbacks: 0,
+            at: "t".to_string(),
+        }));
+        assert_eq!(reg.event_subject_run(&policy), None);
+        let upgraded = EngineEvent::BreachDefaultUpgraded(BreachDefaultUpgradedEvent {
+            schema_version: POLICY_EVENT_SCHEMA_VERSION,
+            instances: Vec::new(),
+            at: "t".to_string(),
+        });
+        assert_eq!(reg.event_subject_run(&upgraded), None);
     }
 
     #[test]
