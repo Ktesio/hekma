@@ -429,6 +429,24 @@ fn serve_help_and_bad_stop_window_parse_pins() {
     );
 }
 
+#[test]
+fn serve_help_describes_the_otlp_endpoint_as_it_is_today() {
+    // The help once called the exporter v1-only and https "a documented
+    // deferral". It exports `otlp-metrics v2` by default and takes both
+    // schemes, as `hekma-host`'s usage text and docs/telemetry.md say.
+    let help = run_hekma_agent(["serve", "--help"].as_slice(), &ctx_dir(), &ctx_dir());
+    assert!(help.success, "serve --help must succeed: {}", help.stderr);
+    let text = help.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("--otlp-endpoint <URL>"), "{text}");
+    assert!(
+        text.contains("http:// or https:// URL") && text.contains("v2 unless --otlp-exposition"),
+        "{text}"
+    );
+    for stale in ["deferral", "in v1", "otlp-metrics v1 metric batches"] {
+        assert!(!text.contains(stale), "stale help text {stale:?}: {text}");
+    }
+}
+
 /// A throwaway cwd for the parse pins (they open nothing).
 fn ctx_dir() -> std::path::PathBuf {
     std::env::temp_dir()

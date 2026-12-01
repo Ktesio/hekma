@@ -547,10 +547,11 @@ enum Commands {
         /// captures nothing and disables usage reported in logs.
         #[arg(long, value_name = "MODE")]
         log_capture: Option<hekma_engine::LogCaptureMode>,
-        /// OPT-IN OTLP telemetry export: POST otlp-metrics v1 metric batches
-        /// to this collector over OTLP/HTTP+JSON (http:// in v1 — https is a
-        /// documented deferral). Default: off — no export task exists, no
-        /// socket is dialed, nothing leaves the machine.
+        /// OPT-IN OTLP telemetry export: POST otlp-metrics metric batches
+        /// (v2 unless --otlp-exposition says v1) to this collector over
+        /// OTLP/HTTP+JSON; an http:// or https:// URL. Default: off — no
+        /// export task exists, no socket is dialed, nothing leaves the
+        /// machine.
         #[arg(long, value_name = "URL")]
         otlp_endpoint: Option<String>,
         /// Headers for every OTLP POST, `name=value[,name=value...]`; a value
