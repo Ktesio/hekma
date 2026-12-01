@@ -905,4 +905,22 @@ mod tests {
         .unwrap();
         assert_eq!(change_body(&change)["dollars_per_run"], "0.500000");
     }
+
+    #[test]
+    fn a_planned_change_on_a_ghost_run_is_refused_as_run_not_found() {
+        // Cites int-mca2t2#ac1.
+        // The dry-run answer carries a per-run Err when the engine does
+        // not know the id — plan_one surfaces it as a refusal naming the
+        // Run (the Some(Err) arm of the answer match).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let change = change_from(&SetArgs {
+            tokens_per_run: Some(500_000),
+            ..set_args()
+        })
+        .unwrap();
+        let refusal = plan_one(&engine, "run_ghost", &change).unwrap_err();
+        assert_eq!(refusal.code, "run-not-found");
+        assert_eq!(refusal.message, "no Run has the id `run_ghost`");
+    }
 }
