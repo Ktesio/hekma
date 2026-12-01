@@ -731,7 +731,7 @@ pub(crate) struct CompactedRunDocument {
 #[serde(untagged)]
 pub(crate) enum RunShown {
     /// A Run the store still holds in full.
-    Live(RunDocument),
+    Live(Box<RunDocument>),
     /// A Run reduced to its summary by compaction.
     Compacted(CompactedRunDocument),
 }

@@ -828,10 +828,10 @@ pub(crate) async fn run_show(
     Path(run_id): Path<String>,
 ) -> ApiResult<Json<dto::RunShown>> {
     match state.engine.run(&run_id).await {
-        Ok(view) => Ok(Json(dto::RunShown::Live(dto::RunDocument {
+        Ok(view) => Ok(Json(dto::RunShown::Live(Box::new(dto::RunDocument {
             schema_version: dto::CONTROL_API_SCHEMA_VERSION,
             run: view,
-        }))),
+        })))),
         Err(not_found @ hekma_engine::RunError::NotFound { .. }) => {
             match state.engine.compacted_run(&run_id).await {
                 Ok(Some(compacted)) => {
