@@ -2,7 +2,7 @@
 title: 'Reconciliation ingestion — the `reconciled` label''s first producer'
 type: 'feature'
 created: '2026-11-14'
-status: 'in-progress'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '8f6e91c'
 context:

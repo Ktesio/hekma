@@ -2,7 +2,7 @@
 title: 'Bypass detection in the Shim'
 type: 'feature'
 created: '2026-11-12'
-status: 'review'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '25ab9641f393dcf050f268e769b2259c84104b0e'
 context:

@@ -2,7 +2,7 @@
 title: 'An authenticated proxy beyond loopback'
 type: 'feature'
 created: '2026-11-12'
-status: 'review'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: 'f440d420fb0dd99334340ccac044e19a52317188'
 context:

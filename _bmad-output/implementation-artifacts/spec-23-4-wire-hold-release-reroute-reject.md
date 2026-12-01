@@ -2,7 +2,7 @@
 title: 'Wire hold, release, reroute and reject'
 type: 'feature'
 created: '2026-11-12'
-status: 'ready-for-dev'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: 'f45611bcffb2fec049601880ca314e6e6580ba12'
 context:

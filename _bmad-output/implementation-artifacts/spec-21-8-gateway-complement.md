@@ -2,7 +2,7 @@
 title: 'Gateway complement — identity headers and recipes'
 type: 'feature'
 created: '2026-11-12'
-status: 'review'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: 'e89b7254dce936b328543275bc962540b453803c'
 context:

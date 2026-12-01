@@ -1000,3 +1000,9 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-24-3-crash-recovery-and-registry-completeness.md` (found while building phase 9)
   summary: Some test runs leave `fake_agent` processes behind, SIGSTOPped (state `T`), so they never reach their `--linger-ms` exit. 19 were found on the build machine, up to three days old, all with `--emit-usage 1 --linger-ms 600000`. A paused agent whose test ends without a stop keeps running stopped forever.
   evidence: `ps -eo pid,etime,stat,command | grep debug/fake_agent`. Trigger: the next test-harness pass; a `TestContext` drop that SIGCONTs and kills its agents, or `fake_agent` exiting when its parent dies.
+
+## From the 2026-11-30 merge cascade (21-8 into 24-4)
+
+- source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (merge of 21-8's reload fix)
+  summary: Two indexes cover `run_identities(run_id)`: 21-8's schema v23 adds `run_identities_by_run` and 24-4's retention schema adds `idx_run_identities_run`. Both are correct; one is redundant write cost. 21-8's own-commit reload skip was dropped in favour of 24-4's equivalent `writer_data_version` check.
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`SCHEMA_V23`), `crates/hekma-engine/src/store/retention_sqlite.rs`. Trigger: the next schema step after 24-4 lands (drop one index).

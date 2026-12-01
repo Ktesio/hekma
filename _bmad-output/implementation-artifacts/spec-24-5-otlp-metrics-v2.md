@@ -2,7 +2,7 @@
 title: 'otlp-metrics v2: no run id on metrics, depth/policy/allow-listed labels, exemplars, https collectors'
 type: 'feature'
 created: '2026-11-13'
-status: 'review'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '38eae602a5add5e9c1f6216a324ff92abc30b96a'
 context:

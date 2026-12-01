@@ -2,7 +2,7 @@
 title: 'Inbound OTLP and `observed` Runs'
 type: 'feature'
 created: '2026-11-12'
-status: 'ready-for-dev'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '33fbf0d60ee6ee0ffaf95b24156d087c4df5035c'
 context:
