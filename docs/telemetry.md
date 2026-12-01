@@ -37,9 +37,22 @@ The export above sends Hekma's metrics out. The **receiver** takes a client's me
 |---|---|---|
 | The Run's identity | the resource attribute `hekma.run.external_id` | 1 to 128 visible ASCII characters. It is claimed beneath the credential's binding, the same identity an `x-hekma-run` split or an announce uses, so one identity is one Run on every channel. |
 | Caller labels | resource attributes `hekma.label.<key>` | At most 16, each a valid label. A key the binding sets is skipped, never written. |
-| Token usage | the metric `gen_ai.client.token_usage`, a **cumulative sum**, one point per `gen_ai.token.type` (`input`, `output` or `cached`) | The point's `gen_ai.request.model` attribute is read to price the usage, and never stored. |
+| Token usage | the metric `gen_ai.client.token_usage`, as a **cumulative sum** or a **cumulative histogram** (see **Which forms are read**, below), with a `gen_ai.token.type` attribute of `input`, `output` or `cached` on each point | The point's `gen_ai.request.model` attribute is read to price the usage, and never stored. |
 
-**Cumulative counts, counted once.** OpenTelemetry SDKs export running totals. Hekma keeps the last total it saw per Run and token type, and records only the increase as usage, in the same transaction that updates the total. A batch sent twice therefore records nothing the second time, so a retry is always safe. A total that goes down means the client restarted: the new total is recorded as the increase, and the host notes it.
+**Which forms are read.** The OpenTelemetry GenAI semantic conventions define `gen_ai.client.token_usage` as a **histogram** of tokens per operation, split by `gen_ai.token.type`. Hekma reads the metric in the two forms a client exports it, and nothing else:
+
+| Form | What is read | Notes |
+|---|---|---|
+| **Histogram**, cumulative | Each data point's `sum`: the running total of the tokens observed. | The form the conventions define. `count`, the buckets, `min` and `max` are not read; a point with no `sum` and a `count` of `0` reads as `0`, and a point with no `sum` and any other `count` is skipped. |
+| **Sum**, cumulative | Each data point's `asInt`, or its `asDouble` when there is no `asInt`. | The form of a counter. |
+
+A histogram's `sum` and a sum's `asDouble` are doubles, and tokens are whole: the value is read only when it is a finite whole number from 0 to 2^53 (`1200` and `1200.0` read as 1200; `1200.5`, a negative number, `NaN` and anything larger do not). A point whose value cannot be read is skipped and counted in `partialSuccess`, like a point with no `gen_ai.token.type` or an unknown one.
+
+**Cumulative only.** The metric's `aggregationTemporality` must be cumulative: `2`, or `AGGREGATION_TEMPORALITY_CUMULATIVE` (OTLP's `1`, delta, is not read, and neither is an unspecified one). A **delta** series is skipped and counted, never summed: a delta batch looks the same whether it is new usage or a retry of the last one, so reading it would count the same tokens twice, and Hekma meters money. To send from a client that exports delta, set it to cumulative (for the SDKs that follow the specification: `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative`), or put an OpenTelemetry Collector between them whose `deltatocumulative` processor makes the series cumulative. Exponential histograms, gauges and summaries are skipped too.
+
+**Cumulative counts, counted once.** Hekma keeps the last total it saw per Run and token type, and records only the increase as usage, in the same transaction that updates the total. A histogram's `sum` is diffed against the stored previous total exactly as a sum's value is. The total is the sum over the batch's points of that token type, so a client that exports several series for one type (several models, say) must send all of them in every batch. A batch sent twice therefore records nothing the second time. A total that goes down means the client restarted: the new total is recorded as the increase, and the host notes it.
+
+**Retries.** Sending a batch again is safe: its totals are the stored ones, so nothing more is recorded. A retry after a `503` is safe too: nothing was recorded, so the batch is recorded once. Only a batch that arrives **after a newer one** is counted again: its total is lower than the stored one, which looks exactly like a client restart, so it is recorded in full and those tokens are counted twice. That happens when a client or Collector delivers batches out of order, for example by retrying an old batch while newer ones go through. Hekma cannot tell a late batch from a restart, so deliver batches in order.
 
 **What the usage is.** Each increase is one usage row with metering source `telemetry-reported`, priced like any Run the proxy found (the Run's Policy flat Rate, else the default Policy's entry for the model). Its dollars are always **estimated**. It counts toward the Run's budgets. An `observed` Run has no wire path and no process, so `warn` is the only Breach Action that executes there: a Policy's `block`, `pause` or `stop` acts as `warn` with the `depth-fallback` Anomaly. Telemetry never moves a Run's depth.
 
@@ -57,7 +70,7 @@ The export above sends Hekma's metrics out. The **receiver** takes a client's me
 | `403` | Any credential class other than an announce credential. |
 | `409 too-many-children` | The binding already has 1,000 open announced Runs. |
 | `413` | The body is over 4 MiB. Nothing is read. |
-| `415` | The body is not JSON (`application/x-protobuf`, gRPC). |
+| `415` | The `Content-Type` header is not `application/json` (`application/x-protobuf`, gRPC, or none). The header decides, never the body. |
 | `503` | The state store did not take the batch within one second, with `x-should-retry: true`. Retrying is safe. |
 
 A batch carries at most 8 resources and 64 token-usage points; the rest are skipped and counted. Batches without `hekma.run.external_id` create nothing.

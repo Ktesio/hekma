@@ -181,3 +181,157 @@ fn partial_success_carries_fixed_messages_only() {
         assert!(!reason.message().is_empty());
     }
 }
+
+fn histogram_point(token_type: &str, sum: serde_json::Value) -> serde_json::Value {
+    json!({
+        "attributes": [kv("gen_ai.token.type", token_type), kv("gen_ai.request.model", "gpt-demo")],
+        "count": "4",
+        "sum": sum,
+        "bucketCounts": ["0", "4", "0"],
+        "explicitBounds": [1000.0, 10000.0],
+        "min": 10.0,
+        "max": 500.0,
+    })
+}
+
+fn token_histogram(
+    points: Vec<serde_json::Value>,
+    temporality: serde_json::Value,
+) -> serde_json::Value {
+    json!({
+        "name": "gen_ai.client.token_usage",
+        "unit": "{token}",
+        "histogram": {"dataPoints": points, "aggregationTemporality": temporality},
+    })
+}
+
+fn one_run(metrics: Vec<serde_json::Value>) -> IntakeBatch {
+    read(json!({"resourceMetrics": [resource(
+        vec![kv("hekma.run.external_id", "job-7")],
+        metrics,
+    )]}))
+}
+
+fn values(batch: &IntakeBatch) -> Vec<(TelemetryTokenType, u64)> {
+    batch
+        .identities
+        .iter()
+        .flat_map(|identity| identity.points.iter())
+        .map(|point| (point.token_type, point.value))
+        .collect()
+}
+
+#[test]
+fn a_cumulative_histogram_is_read_by_its_sum_per_token_type() {
+    // The GenAI semantic conventions' own form: a histogram whose `sum` is
+    // the running total of the tokens observed. The model prices; the
+    // buckets, bounds, min and max are never read.
+    let batch = one_run(vec![token_histogram(
+        vec![
+            histogram_point("input", json!(1200.0)),
+            histogram_point("output", json!(40)),
+            histogram_point("cached", json!(100.0)),
+        ],
+        json!(2),
+    )]);
+    assert_eq!(
+        values(&batch),
+        vec![
+            (TelemetryTokenType::Input, 1200),
+            (TelemetryTokenType::Output, 40),
+            (TelemetryTokenType::Cached, 100),
+        ]
+    );
+    assert_eq!(
+        batch.identities[0].points[0].model.as_deref(),
+        Some("gpt-demo")
+    );
+    assert!(batch.skipped.is_empty(), "{:?}", batch.skipped);
+    // The string form of cumulative reads too, and a histogram beside a sum
+    // for the same Run adds to the same identity.
+    let batch = one_run(vec![
+        token_histogram(
+            vec![histogram_point("input", json!("1200"))],
+            json!("AGGREGATION_TEMPORALITY_CUMULATIVE"),
+        ),
+        token_usage(vec![usage_point("output", json!("7"))], json!(2)),
+    ]);
+    assert_eq!(
+        values(&batch),
+        vec![
+            (TelemetryTokenType::Input, 1200),
+            (TelemetryTokenType::Output, 7)
+        ]
+    );
+}
+
+#[test]
+fn only_cumulative_histograms_are_read() {
+    // Delta (`1`), unspecified (`0` or absent) and exponential histograms
+    // are skipped, every point counted.
+    let point = || histogram_point("input", json!(10.0));
+    let batch = one_run(vec![
+        token_histogram(vec![point(), point()], json!(1)),
+        token_histogram(vec![point()], json!(0)),
+        token_histogram(vec![point()], json!(null)),
+        token_histogram(vec![point()], json!("AGGREGATION_TEMPORALITY_DELTA")),
+        json!({"name": "gen_ai.client.token_usage",
+               "exponentialHistogram": {"dataPoints": [{}, {}], "aggregationTemporality": 2}}),
+    ]);
+    assert!(batch.identities.is_empty());
+    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&7));
+}
+
+#[test]
+fn a_total_that_is_not_a_whole_token_count_is_skipped() {
+    // Tokens are whole: a double is read only when it is a finite whole
+    // number from 0 to 2^53; `asInt` wins over `asDouble` when both are set.
+    let double = |token_type: &str, value: serde_json::Value| json!({"attributes": [kv("gen_ai.token.type", token_type)], "asDouble": value});
+    let batch = one_run(vec![token_usage(
+        vec![
+            double("input", json!(1200.0)),
+            double("input", json!("1500")),
+            double("input", json!(1200.5)),
+            double("input", json!(-1.0)),
+            double("input", json!("NaN")),
+            double("input", json!("Infinity")),
+            double("input", json!(1.0e16)),
+            double("input", json!(true)),
+            json!({"attributes": [kv("gen_ai.token.type", "output")], "asInt": "5", "asDouble": 9.0}),
+            json!({"attributes": [kv("gen_ai.token.type", "output")]}),
+        ],
+        json!(2),
+    )]);
+    assert_eq!(
+        values(&batch),
+        vec![
+            (TelemetryTokenType::Input, 1200),
+            (TelemetryTokenType::Input, 1500),
+            (TelemetryTokenType::Output, 5),
+        ]
+    );
+    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&7));
+    // The same rule for a histogram's `sum`; a point with no `sum` is
+    // `0` only when it counts no observation.
+    let no_sum = |count: serde_json::Value| json!({"attributes": [kv("gen_ai.token.type", "input")], "count": count});
+    let batch = one_run(vec![token_histogram(
+        vec![
+            histogram_point("input", json!(1200.5)),
+            histogram_point("input", json!(-3)),
+            no_sum(json!("0")),
+            no_sum(json!("3")),
+            no_sum(json!(null)),
+        ],
+        json!(2),
+    )]);
+    assert_eq!(values(&batch), vec![(TelemetryTokenType::Input, 0)]);
+    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&4));
+}
+
+#[test]
+fn the_shape_message_names_both_forms_and_delta() {
+    let message = SkipReason::Shape.message();
+    for word in ["cumulative", "sums", "histograms", "delta"] {
+        assert!(message.contains(word), "{message}");
+    }
+}

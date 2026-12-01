@@ -467,7 +467,8 @@ are revoked.
 binding's announce credential, the only class allowed there (`403
 forbidden` for every other; `401` with none, or an unknown or revoked one).
 It reads `hekma.run.external_id`, `hekma.label.*` and cumulative
-`gen_ai.client.token_usage` sums, claims the identity beneath the
+`gen_ai.client.token_usage` sums or histograms (a histogram's `sum`; delta
+series are skipped), claims the identity beneath the
 credential's binding as an `observed` Run (never issuing a Run Key), and
 records the increase in each count as `telemetry-reported` usage. It
 answers `200`, with OTLP's `partialSuccess` (`rejectedDataPoints` and a

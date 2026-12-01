@@ -7139,6 +7139,280 @@ fn the_otlp_intake_accepts_announce_credentials_only_and_meters_forward_differen
     }
 }
 
+/// A histogram-form `gen_ai.client.token_usage` batch for `id`: one point
+/// per token type, each carrying its running `sum`.
+fn otlp_histogram_batch(id: &str, input: f64, output: f64, temporality: i32) -> serde_json::Value {
+    let point = |kind: &str, sum: f64| {
+        serde_json::json!({
+            "attributes": [{"key": "gen_ai.token.type", "value": {"stringValue": kind}}],
+            "count": "3",
+            "sum": sum,
+            "bucketCounts": ["0", "3", "0"],
+            "explicitBounds": [1000.0, 10000.0],
+        })
+    };
+    serde_json::json!({"resourceMetrics": [{
+        "resource": {"attributes": [
+            {"key": "hekma.run.external_id", "value": {"stringValue": id}},
+        ]},
+        "scopeMetrics": [{"metrics": [
+            {"name": "gen_ai.client.token_usage", "histogram": {
+                "aggregationTemporality": temporality,
+                "dataPoints": [point("input", input), point("output", output)]}},
+        ]}],
+    }]})
+}
+
+#[test]
+fn the_otlp_intake_reads_the_histogram_form_and_skips_delta_series() {
+    // The GenAI conventions define `gen_ai.client.token_usage` as a
+    // histogram: its cumulative `sum` per token type is read, diffed
+    // against the stored previous total like a sum's value, and a restart
+    // re-bases. A delta series (either form) is skipped and counted.
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let base = format!("http://{}", server.addr);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings"),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai", "upstream": "https://api.example.com/v1",
+        })),
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        json_body(&mut response)
+    );
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings/openai/credentials"),
+        Some(serde_json::json!({"class": "announce"})),
+    );
+    let announce = json_body(&mut response)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url = format!("{base}/v1/metrics");
+    let usage = |run_id: &str| {
+        let mut shown = get_ok(&client, &server.addr, &format!("/v0/runs/{run_id}"));
+        let usage = json_body(&mut shown)["run"]["usage"].clone();
+        (
+            usage["input_tokens"].as_u64().unwrap(),
+            usage["output_tokens"].as_u64().unwrap(),
+        )
+    };
+
+    // First batch: the sums are the first totals.
+    let response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_histogram_batch("h-1", 1200.0, 40.0, 2)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut listing = get_ok(&client, &server.addr, "/v0/runs?view=all");
+    let listing = json_body(&mut listing);
+    let run_id = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["identity"][1] == "h-1")
+        .unwrap_or_else(|| panic!("{listing}"))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(usage(&run_id), (1200, 40));
+    // A larger running total records only the difference; the same total
+    // again records nothing.
+    for (input, output, expected) in [(1500.0, 40.0, (1500, 40)), (1500.0, 40.0, (1500, 40))] {
+        let mut response = as_bearer(
+            &client,
+            "POST",
+            &url,
+            &announce,
+            Some(otlp_histogram_batch("h-1", input, output, 2)),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.body_mut().read_to_string().unwrap().is_empty(),
+            "every point was read"
+        );
+        assert_eq!(usage(&run_id), expected);
+    }
+    // A lower total is a client restart: re-based, so the new total is the
+    // increase.
+    let response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_histogram_batch("h-1", 200.0, 10.0, 2)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(usage(&run_id), (1700, 50));
+    // A fractional or negative total is not a token count: skipped, named.
+    let mut response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_histogram_batch("h-1", 1200.5, -1.0, 2)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(&mut response)["partialSuccess"]["rejectedDataPoints"],
+        "2"
+    );
+    assert_eq!(usage(&run_id), (1700, 50));
+    // A delta histogram is skipped whole, and says why.
+    let mut response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_histogram_batch("h-1", 900.0, 9.0, 1)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(&mut response);
+    assert_eq!(body["partialSuccess"]["rejectedDataPoints"], "2");
+    assert!(
+        body["partialSuccess"]["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("delta"),
+        "{body}"
+    );
+    assert_eq!(usage(&run_id), (1700, 50));
+    // A delta sum is skipped the same way.
+    let mut delta_sum = otlp_batch("h-1", 900, 9);
+    delta_sum["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"]
+        ["aggregationTemporality"] = 1.into();
+    let mut response = as_bearer(&client, "POST", &url, &announce, Some(delta_sum));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(json_body(&mut response)["partialSuccess"]["errorMessage"]
+        .as_str()
+        .unwrap()
+        .contains("delta"));
+    assert_eq!(usage(&run_id), (1700, 50));
+    // A sum with `asDouble` and a whole number is read.
+    let mut as_double = otlp_batch("h-1", 0, 0);
+    let points = as_double["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"]
+        ["dataPoints"]
+        .as_array_mut()
+        .unwrap();
+    for (point, value) in points.iter_mut().zip([2000.0, 60.0]) {
+        point.as_object_mut().unwrap().remove("asInt");
+        point["asDouble"] = value.into();
+    }
+    let response = as_bearer(&client, "POST", &url, &announce, Some(as_double));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(usage(&run_id), (3500, 100));
+    server.stop().unwrap();
+}
+
+#[test]
+fn the_otlp_intake_renews_a_lease_only_for_a_run_with_a_readable_point() {
+    // A post is a sign of life for each Run it names a readable token-usage
+    // point for: a repeated total renews the Lease; a batch whose points are
+    // all skipped (a delta series, other metrics, no identity) renews
+    // nothing.
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let base = format!("http://{}", server.addr);
+    let response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings"),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai", "upstream": "https://api.example.com/v1",
+        })),
+    );
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings/openai/credentials"),
+        Some(serde_json::json!({"class": "announce"})),
+    );
+    let announce = json_body(&mut response)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url = format!("{base}/v1/metrics");
+    let response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_batch("lease-1", 100, 5)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut listing = get_ok(&client, &server.addr, "/v0/runs?view=all");
+    let listing = json_body(&mut listing);
+    let run_id = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["identity"][1] == "lease-1")
+        .unwrap_or_else(|| panic!("{listing}"))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let activity = || {
+        let mut shown = get_ok(&client, &server.addr, &format!("/v0/runs/{run_id}"));
+        let shown = json_body(&mut shown);
+        (
+            shown["run"]["last_activity_at"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            shown["run"]["lease_expires_at"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    };
+    let first = activity();
+    // Timestamps are whole seconds.
+    std::thread::sleep(Duration::from_millis(1_200));
+    // A delta series and a gauge: no readable point, nothing renewed.
+    let mut skipped = otlp_batch("lease-1", 100, 5);
+    skipped["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"]
+        ["aggregationTemporality"] = 1.into();
+    let mut response = as_bearer(&client, "POST", &url, &announce, Some(skipped));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(json_body(&mut response)["partialSuccess"]["rejectedDataPoints"] == "3");
+    assert_eq!(
+        activity(),
+        first,
+        "a post with no readable point renews nothing"
+    );
+    // The same totals again: nothing to record, but the Run is alive.
+    let response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_batch("lease-1", 100, 5)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let renewed = activity();
+    assert!(
+        renewed.0 > first.0 && renewed.1 > first.1,
+        "{first:?} then {renewed:?}"
+    );
+    server.stop().unwrap();
+}
+
 #[test]
 fn the_hold_family_routes_act_on_wire_runs_and_refuse_everything_else() {
     // Story 23-4: POST /v0/runs/{id}/hold|release|reject|reroute and the

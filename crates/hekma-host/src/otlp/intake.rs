@@ -8,9 +8,14 @@
 //! * the resource attribute `hekma.run.external_id` (the Run's identity,
 //!   1 to 128 visible ASCII characters);
 //! * `hekma.label.*` resource attributes (Caller labels, at most 16);
-//! * cumulative `gen_ai.client.token_usage` sum points carrying
+//! * cumulative `gen_ai.client.token_usage` points carrying
 //!   `gen_ai.token.type` = `input`, `output` or `cached` (and, for pricing
-//!   only, `gen_ai.request.model`).
+//!   only, `gen_ai.request.model`), in either of the two forms an OpenTelemetry
+//!   client writes them: a SUM (`asInt`, or a whole-number `asDouble`) or a
+//!   HISTOGRAM (the point's `sum`, which is the running total of the
+//!   observations; the GenAI semantic conventions define the metric as a
+//!   histogram). Delta temporality is not read: a delta cannot be told from
+//!   a retry, so reading it could count the same tokens twice.
 //!
 //! Nothing else is read and nothing else is stored. Every other point is
 //! skipped, counted, and named in the response's `partialSuccess` with a
@@ -55,8 +60,8 @@ pub(crate) const TOKEN_USAGE_METRIC: &str = "gen_ai.client.token_usage";
 pub(crate) enum SkipReason {
     /// No valid `hekma.run.external_id` on the resource.
     Identity,
-    /// Not a cumulative `gen_ai.client.token_usage` sum point with a known
-    /// `gen_ai.token.type`.
+    /// Not a cumulative `gen_ai.client.token_usage` sum or histogram point
+    /// with a known `gen_ai.token.type` and a whole-number total.
     Shape,
     /// Past the batch bounds.
     Bounds,
@@ -71,8 +76,9 @@ impl SkipReason {
                 "points without a valid hekma.run.external_id resource attribute were skipped"
             }
             SkipReason::Shape => {
-                "only cumulative gen_ai.client.token_usage sums with gen_ai.token.type input, \
-                 output or cached are read; other points were skipped"
+                "only cumulative gen_ai.client.token_usage sums and histograms with \
+                 gen_ai.token.type input, output or cached and a whole-number total are read; \
+                 other points, delta temporality included, were skipped"
             }
             SkipReason::Bounds => {
                 "points past the batch bounds (8 resources, 64 points per metric, 16 labels) \
@@ -163,7 +169,7 @@ struct Metric {
     #[serde(default)]
     gauge: Option<PointCount>,
     #[serde(default)]
-    histogram: Option<PointCount>,
+    histogram: Option<Histogram>,
     #[serde(default, rename = "exponentialHistogram")]
     exponential_histogram: Option<PointCount>,
     #[serde(default)]
@@ -194,6 +200,31 @@ struct NumberDataPoint {
     attributes: Vec<KeyValue>,
     #[serde(default)]
     as_int: Option<serde_json::Value>,
+    #[serde(default)]
+    as_double: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Histogram {
+    #[serde(default)]
+    data_points: Vec<HistogramDataPoint>,
+    #[serde(default)]
+    aggregation_temporality: Option<serde_json::Value>,
+}
+
+/// A histogram point: only its attributes, its `sum` (the running total of
+/// the observations) and its `count` are read; buckets, bounds, min and max
+/// are not.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct HistogramDataPoint {
+    #[serde(default)]
+    attributes: Vec<KeyValue>,
+    #[serde(default)]
+    sum: Option<serde_json::Value>,
+    #[serde(default)]
+    count: Option<serde_json::Value>,
 }
 
 /// The cumulative temporality, in either JSON form.
@@ -215,6 +246,43 @@ fn as_u64(value: Option<&serde_json::Value>) -> Option<u64> {
     }
 }
 
+/// The largest whole number a JSON double holds exactly (2^53). A token
+/// total past it cannot be trusted to the unit, so it is not read.
+const MAX_EXACT_DOUBLE: f64 = 9_007_199_254_740_992.0;
+
+/// A token total written as a double (`asDouble`, or a histogram's `sum`):
+/// a JSON number, or the proto3 JSON string form of one. Only a finite,
+/// non-negative whole number up to 2^53 is a token count; `1200.0` is read
+/// as 1200, while `1200.5`, a negative, `NaN` or `Infinity` is not.
+fn whole_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    let double = match value? {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (double.is_finite() && (0.0..=MAX_EXACT_DOUBLE).contains(&double) && double.fract() == 0.0)
+        .then_some(double as u64)
+}
+
+/// A sum point's total: `asInt`, else a whole-number `asDouble`.
+fn sum_value(point: &NumberDataPoint) -> Option<u64> {
+    match point.as_int {
+        Some(_) => as_u64(point.as_int.as_ref()),
+        None => whole_u64(point.as_double.as_ref()),
+    }
+}
+
+/// A histogram point's total: its `sum`. A point with no `sum` and a `count`
+/// of zero has observed nothing, so its total is 0; with no `sum` and any
+/// other `count` there is no total to read.
+fn histogram_value(point: &HistogramDataPoint) -> Option<u64> {
+    match point.sum {
+        Some(_) => whole_u64(point.sum.as_ref()),
+        None if as_u64(point.count.as_ref()) == Some(0) => Some(0),
+        None => None,
+    }
+}
+
 fn string_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str> {
     attributes
         .iter()
@@ -225,9 +293,12 @@ fn string_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str
 
 fn points_of(metric: &Metric) -> usize {
     metric.sum.as_ref().map_or(0, |sum| sum.data_points.len())
+        + metric
+            .histogram
+            .as_ref()
+            .map_or(0, |histogram| histogram.data_points.len())
         + [
             &metric.gauge,
-            &metric.histogram,
             &metric.exponential_histogram,
             &metric.summary,
         ]
@@ -273,19 +344,41 @@ pub(crate) fn read_batch(body: &[u8]) -> Result<IntakeBatch, ()> {
         let mut points = Vec::new();
         for metric in metrics {
             let total = points_of(metric);
-            let readable = metric.name == TOKEN_USAGE_METRIC
-                && metric
-                    .sum
-                    .as_ref()
-                    .is_some_and(|sum| cumulative(sum.aggregation_temporality.as_ref()));
-            if !readable {
+            if metric.name != TOKEN_USAGE_METRIC {
                 batch.skip(SkipReason::Shape, total);
                 continue;
             }
-            for point in &metric.sum.as_ref().expect("readable").data_points {
-                let token_type = string_attribute(&point.attributes, "gen_ai.token.type")
+            // The two readable forms of the one metric, each only when its
+            // temporality is cumulative; everything else about it (a delta
+            // series, a gauge, an exponential histogram) is skipped.
+            let mut readable: Vec<(&[KeyValue], Option<u64>)> = Vec::new();
+            if let Some(sum) = metric
+                .sum
+                .as_ref()
+                .filter(|sum| cumulative(sum.aggregation_temporality.as_ref()))
+            {
+                readable.extend(
+                    sum.data_points
+                        .iter()
+                        .map(|point| (point.attributes.as_slice(), sum_value(point))),
+                );
+            }
+            if let Some(histogram) = metric
+                .histogram
+                .as_ref()
+                .filter(|histogram| cumulative(histogram.aggregation_temporality.as_ref()))
+            {
+                readable.extend(
+                    histogram
+                        .data_points
+                        .iter()
+                        .map(|point| (point.attributes.as_slice(), histogram_value(point))),
+                );
+            }
+            batch.skip(SkipReason::Shape, total - readable.len());
+            for (attributes, value) in readable {
+                let token_type = string_attribute(attributes, "gen_ai.token.type")
                     .and_then(TelemetryTokenType::from_wire);
-                let value = as_u64(point.as_int.as_ref());
                 let (Some(token_type), Some(value)) = (token_type, value) else {
                     batch.skip(SkipReason::Shape, 1);
                     continue;
@@ -298,8 +391,7 @@ pub(crate) fn read_batch(body: &[u8]) -> Result<IntakeBatch, ()> {
                 points.push(TelemetryPoint {
                     token_type,
                     value,
-                    model: string_attribute(&point.attributes, "gen_ai.request.model")
-                        .map(str::to_string),
+                    model: string_attribute(attributes, "gen_ai.request.model").map(str::to_string),
                 });
             }
         }
