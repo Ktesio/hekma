@@ -303,7 +303,7 @@ Run refusals carry a stable `error.code` beside the `kind`:
 | `action-unavailable` | 400 | The Breach Action cannot execute at the child's depth; the message names the depth and the Metering Source |
 | `invalid-request` | 400 | A malformed label or field |
 | `run-ended` | 409 | The Run has ended, so it cannot change |
-| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (a Run with no process acts on its calls otherwise); the message names the depth, or the parent that holds a held child |
+| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (a Run with no process acts on its calls otherwise); the message names the depth, or, for a child with no wire path, the parent that holds it |
 | `scope-unavailable` | 400 | A cumulative ceiling on a child Run (the cumulative scope is the agent's lifetime usage) |
 | `raise-forbidden` | 403 | A Caller loosening a limit (a Caller may only tighten) |
 | `too-many-runs` | 400 | A Selector matches more than 1000 Runs |
@@ -799,7 +799,7 @@ layer: without a valid bearer, any path answers `401` first.
 | `kind` | Status | When |
 |--------|--------|------|
 | `unauthorized` | 401 | Missing or wrong bearer (with the `WWW-Authenticate: Bearer` challenge) — including an ambiguous request carrying MULTIPLE `Authorization` headers (refused, never first-wins; the scheme itself is case-insensitive per RFC 9110) |
-| `forbidden` | 403 | A valid credential whose class the route's family does not allow (a Run Key, refresh credential or announce credential on an Operator route, or the operator bearer on `POST /v0/runs/refresh`, `POST /v0/runs/announce` or `POST /v0/runs/{id}/heartbeat`), or a Run Key outside its subtree (`run-out-of-scope`) |
+| `forbidden` | 403 | A valid credential whose class the route's family does not allow (for example a Run Key, refresh credential or announce credential on an Operator route; an announce credential on run open, limits or refresh; or the operator bearer on `POST /v0/runs/refresh`, `POST /v0/runs/announce`, `POST /v0/runs/{id}/heartbeat` or `POST /v1/metrics`), or a Run Key outside its subtree (`run-out-of-scope`) |
 | `unavailable` | 503 | No credential could be issued: the operating system's random source failed (`credential-unavailable`) |
 | `invalid_body` | 400 | A body/query failed validation: malformed JSON, a non-object body on start/stop/drain, `kind`+`manifest` together, `window_secs` out of bounds, malformed cursor, a RELATIVE `manifest` path, an unknown memory kind or restart policy, a `disposition`/`force` value outside its set |
 | `invalid_body` | 415 / 422 | A body the extractors reject: no usable content-type (415), or JSON that does not fit the route's type (422) |
