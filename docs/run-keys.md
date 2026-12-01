@@ -5,7 +5,7 @@ description: "Each Run's own credential: issued per launch, shown once, stored a
 
 # Run Keys and key custody
 
-> **On main, not yet released.** Run Keys ship with the next release. Key custody is on main as a preview, not yet supported. Scent-Check Modes are on main too. Bypass detection and the authenticated proxy beyond loopback are still planned; see [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **On main, not yet released.** Run Keys ship with the next release. Key custody is on main as a preview, not yet supported. Scent-Check Modes are on main too. The authenticated proxy beyond loopback is on main too. Bypass detection is still planned; see [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/run-keys/](https://hekma.ktesio.dev/docs/run-keys/), where it is kept current.
 
@@ -82,6 +82,8 @@ hekma run revoke-keys run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --no-cascade
 ```
 
 A revocation is committed and published before the command returns, so the very next request presenting the key is refused, and a hard kill of the Service Host cannot undo it. Like every write to `state.db`, it is not forced to disk on each commit: an operating-system crash or a power loss can lose the last moment of writes, a revocation included. After one, check with `hekma run keys` and revoke again if needed. By default it cascades: keys of child Runs opened with the revoked keys, and their refresh chains, are revoked too. Revocation never ends a Run; children opened under a revoked key stay open.
+
+A call held at the metering proxy is checked again when it is released: if its Run Key was revoked while it waited, it is refused with `401 hekma_credential_revoked`, never forwarded.
 
 A Run that ends revokes its own keys; its child Runs that outlive it keep theirs. When a supervised agent's process exits and its Run ends, the in-process child Runs that end with it lose their keys in the same write as the exit. Removing an instance (`hekma agent remove --force`) removes its Runs and their keys with it.
 
@@ -219,8 +221,8 @@ A call is **scented** when a valid Run Key identifies it: sent in `x-hekma-run-k
 | Mode | An unscented call is |
 |---|---|
 | `off` | Served, unchecked. |
-| `shadow` | Served. The Run it lands on gets the `unscented` **Anomaly** on the first such call (one event; `hekma ps` lists the Run), and the proxy counts it. |
-| `enforce` | Refused with `401 hekma_unscented_call`, before anything is forwarded. The per-call record says `enforce`. |
+| `shadow` | Served. The Run it lands on gets the `unscented` **Anomaly** on the first such call (one event; `hekma ps` lists the Run), and the proxy counts it (the `hekma.calls.unscented` OTLP counter, `outcome=served`). |
+| `enforce` | Refused with `401 hekma_unscented_call`, before anything is forwarded. The per-call record says `enforce`, and `hekma.calls.unscented` counts it under `outcome=refused`. |
 
 - **The default is `off`, everywhere.** The default Policy is seeded `off`, and Hekma never changes it on upgrade, so a default Policy you edited stays as you left it. There is no per-environment default: to check identities, write a Policy, for example `hekma policy create prod --selector env=prod --scent-check shadow`.
 - **The strictest mode up the chain applies.** A call is checked under the strictest mode of its Run and every Run above it, so a child Run under an `enforce` parent is `enforce`, whatever Policies its own labels select.
@@ -243,7 +245,7 @@ The small supervisor that will own each supervised process (the Shim) will watch
 
 ### An authenticated proxy beyond loopback
 
-A proxy reachable from other machines will require TLS and a credential, and will not start without them. Clients that can only change their base URL will get a proxy-access credential per endpoint binding, shown once and stored as a hash; it is not a Run's identity for Scent-Check.
+On main. A metering proxy bound beyond loopback (`--metering-listen 0.0.0.0:<port>`) requires TLS (`--proxy-tls-cert`, `--proxy-tls-key`) and does not start without it. Every call from another machine carries a credential: a Run Key of a Run Hekma did not start, or the endpoint binding's **proxy-access credential** (`hk_pxy_`) in the API-key slot. That credential is shown once and stored as a hash, works only on its binding's prefix, is swapped for the binding's custodied key and never forwarded, and is not a Run's identity for Scent-Check. A supervised agent's Run Key is refused from another machine. Key custody through a proxy beyond loopback is a preview like the rest of custody: it is called supported only once its security criteria pass in CI. See [the metering proxy](metering-proxy.md#beyond-loopback), including [port squatting](metering-proxy.md#port-squatting).
 
 ## What it does not promise
 

@@ -114,6 +114,25 @@ pub use adapter::{AdapterRef, ResolvedAdapter};
 /// Service Host (the engine owns process control; the OS parts live in
 /// `backends/`).
 pub use backends::spawn_detached_process;
+// Story 22-5: the host's port-squatting warning and its TLS key check.
+pub use backends::interactive_users_hint;
+/// Make a file readable only by its owner (mode `0600` on Unix; the
+/// per-user access control on Windows) — the rule [`check_owner_only_file`]
+/// checks, for an embedder or a test writing TLS material.
+pub use backends::restrict_to_owner;
+
+/// Story 22-5: refuse a file that other users can read (the secrets-file
+/// rule: owner-only, mode `0600` on Unix; a documented no-op on Windows,
+/// where a profile's default access control applies). The message names
+/// the path and the remediation, never the file's contents.
+pub fn check_owner_only_file(path: &std::path::Path) -> Result<(), String> {
+    backends::check_secrets_file_permissions(path).map_err(|err| match err {
+        ports::SecretError::FilePermissions { path, detail } => format!(
+            "{path} must be readable only by its owner ({detail}); fix it with: chmod 600 '{path}'"
+        ),
+        other => other.to_string(),
+    })
+}
 pub use domain::custody::{SecretRevealedEvent, SECRET_REVEALED_SCHEMA_VERSION};
 
 /// Story 22-2 (P10): harden the calling process's memory — on Linux it
@@ -144,11 +163,11 @@ pub use domain::{
 // Story 21-9: bound labels — the label verb's request and outcome, label
 // origins, and Selectors.
 pub use domain::{
-    parse_dollars_to_micros, validate_label_key, validate_label_value, verb_cell, Anomaly,
-    CellBehavior, ChildRunRequest, ControlDepth, Label, LabelChange, LabelOrigin, LabelOutcome,
-    LabelSource, RunError, RunEvent, RunEventKind, RunLimits, RunParent, RunRecord, RunStatus,
-    RunUsage, RunVerb, RunView, Selector, SelectorScope, VerbCell, HOST_IDENTITY_BINDING,
-    MAX_RUN_NESTING, MAX_SELECTED_RUNS, RUN_EVENT_SCHEMA_VERSION, RUN_VERBS,
+    disposition_for, parse_dollars_to_micros, validate_label_key, validate_label_value, verb_cell,
+    Anomaly, CellBehavior, ChildRunRequest, ControlDepth, Label, LabelChange, LabelOrigin,
+    LabelOutcome, LabelSource, RunError, RunEvent, RunEventKind, RunLimits, RunParent, RunRecord,
+    RunStatus, RunUsage, RunVerb, RunView, Selector, SelectorScope, VerbCell,
+    HOST_IDENTITY_BINDING, MAX_RUN_NESTING, MAX_SELECTED_RUNS, RUN_EVENT_SCHEMA_VERSION, RUN_VERBS,
 };
 // Story 21-6: Selectors on every verb and `hekma budget` — the Run-grain
 // lifecycle verbs, Run-level limits as one actor, and the budget read.
@@ -162,6 +181,20 @@ pub use domain::{
     ListingCounts, ListingView, PerfRunRow, RunBudgetView, RunListing, RunListingDocument,
     RunSummary, ENDED_RUN_RETENTION_DAYS, LISTING_DEFAULT_LIMIT, LISTING_MAX_LIMIT,
     RUN_LISTING_SCHEMA_VERSION,
+};
+// Story 24-4 (AD-18 Step 1): lock hold timing, a diagnostic surface.
+pub use domain::timed_mutex::LockHoldStats;
+// Story 19-5: reconciliation — a Run's confirmed usage beside its
+// estimated figures.
+pub use domain::runs::reconcile::{
+    ReconcileDrift, ReconcileOutcome, ReconcileRequest, ReconcileSource, ReconciledView,
+    Reconciliation, RECONCILE_NOTE_MAX, RECONCILE_REFERENCE_MAX,
+};
+// Story 24-4: the retention windows, the compaction state and what a
+// compacted Run keeps.
+pub use domain::runs::retention::{
+    CompactedRun, CompactionState, RetentionChange, RetentionError, RetentionSettings,
+    RetentionView, RETENTION_DEFAULT_DAYS, RETENTION_MAX_DAYS, RETENTION_MIN_DAYS,
 };
 // The per-call read surface over the calls store: the query, the record,
 // the listing and its document, the forward-compatible enums, the cursor
@@ -183,7 +216,9 @@ pub use domain::{
     PolicyEventKind, PolicyLimits, PolicyOutcome, PolicyRecord, PolicyResolution, RunPolicy,
     ScentCheckMode, UpgradedInstance, DEFAULT_POLICY_NAME, POLICY_EVENT_SCHEMA_VERSION,
 };
-pub use engine::{Blocking, DrainReport, Engine, EngineOptions, EventSubscription, InstanceStatus};
+pub use engine::{
+    Blocking, DrainReport, Engine, EngineOptions, EventSubscription, ExportCounters, InstanceStatus,
+};
 // Story 22-1: Run Keys — the credential classes, the one-time issued pair,
 // the snapshot's match, the metadata listing and revocation report, the
 // credential event, and the actor a Caller acts as.
@@ -200,11 +235,14 @@ pub use domain::{
 };
 // Story 23-3: inbound telemetry (the Control API's `/v1/metrics`).
 pub use domain::{TelemetryOutcome, TelemetryPoint, TelemetryReport, TelemetryTokenType};
+// Story 23-4: wire dispositions (hold, release, reroute, reject).
+pub use domain::{DispositionOutcome, DispositionVerb};
 // Story 23-1: the shared Metering Proxy's endpoint bindings.
 pub use domain::{
     Binding, BindingChange, BindingCredential, BindingCredentialClass, BindingError, BindingEvent,
-    BindingOutcome, BindingPatch, BindingRoute, BindingSpec, IssuedBindingCredential, RouteSpec,
-    BINDING_EVENT_SCHEMA_VERSION, MAX_BINDINGS, MAX_BINDING_ROUTES,
+    BindingOutcome, BindingPatch, BindingRoute, BindingSpec, IssuedBindingCredential,
+    ProxySettingEvent, ProxySettings, RouteSpec, BINDING_EVENT_SCHEMA_VERSION, MAX_BINDINGS,
+    MAX_BINDING_ROUTES, PROXY_SETTING_EVENT_SCHEMA_VERSION,
 };
 // Story 23-1: the shared Metering Proxy's options and address (the type of
 // `EngineOptions::metering_proxy` and `Engine::metering_proxy`).
@@ -214,7 +252,7 @@ pub use domain::runs::lease::{
 /// Story 22-1: the reserved credential config keys and the variable every
 /// supervised agent receives its Run Key in.
 pub use domain::{RUN_KEY_ENV, RUN_KEY_KEY, RUN_KEY_MARKER_PREFIX, RUN_REFRESH_KEY_KEY};
-pub use metering::proxy::{MeteringProxyOptions, ProxyInfo, ProxyStartError};
+pub use metering::proxy::{MeteringProxyOptions, ProxyInfo, ProxyStartError, ProxyTls};
 // The shutdown drain's public surface (issue #328 item 3): the planner, the
 // per-instance outcome vocabulary, and (via `Engine::shutdown` / its
 // `blocking()` twin) the drain itself.

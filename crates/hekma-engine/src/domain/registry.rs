@@ -281,6 +281,11 @@ pub struct Registry {
     /// they may bump the counter too, and an extra reload publish is
     /// harmless).
     pub(crate) data_version: std::sync::Mutex<i64>,
+    /// Story 24-4: the `PRAGMA data_version` the WRITER's connection last
+    /// saw. It changes only when another connection commits, so it tells a
+    /// foreign commit from this engine's own (the reader's counter moves
+    /// for both); `None` until the first check anchors it.
+    pub(crate) writer_data_version: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
 }
 
 impl Registry {
@@ -330,6 +335,15 @@ impl Registry {
                 let probe = |fingerprint: &crate::ports::ProcessFingerprint| {
                     crate::ports::ProcessBackend::probe_alive(&backend, fingerprint)
                 };
+                // Story 24-4: open calls a dead owner left in an older daily
+                // file move to the head first, so the closure below closes
+                // them too.
+                if let Err(err) = write_store.absorb_open_calls(&paths.calls_dir(), &probe) {
+                    notes.push(format!(
+                        "the proxied calls left open in older per-call record files could not \
+                         all be read ({err}); they are closed at a later start"
+                    ));
+                }
                 match write_store.close_orphaned_calls(&probe) {
                     Ok((0, 0)) => {}
                     Ok((crashed, recovered)) => notes.push(format!(
@@ -367,7 +381,7 @@ impl Registry {
             // Story 22-1: the key index loads with the Runs.
             let keys = crate::domain::runs::keys::open_keys(ctx.store())?;
             // Story 23-1: the endpoint bindings load with them.
-            let bindings = crate::domain::runs::bindings::table_of(&ctx.store().bindings()?);
+            let bindings = crate::domain::runs::bindings::published_table(ctx.store())?;
             ctx.after_commit(move || {
                 publisher.publish_changes(entries, keys);
                 publisher.publish_bindings(bindings);
@@ -388,6 +402,7 @@ impl Registry {
             policies: std::sync::Arc::new(crate::domain::runs::policy::PolicyCache::default()),
             open_events: std::sync::Mutex::new(Vec::new()),
             data_version: std::sync::Mutex::new(0),
+            writer_data_version: std::sync::Arc::default(),
         };
         // Story 23-1: anchor the reader's change counter so the engine's own
         // open-time jobs (the policy sweep below) never read as a foreign
@@ -395,6 +410,14 @@ impl Registry {
         if let Ok(version) = registry.store.data_version() {
             *registry.data_version.lock().expect("data version mutex") = version;
         }
+        // Story 24-4: and the writer's, so the first tick tells a foreign
+        // commit from this engine's own.
+        let anchor = std::sync::Arc::clone(&registry.writer_data_version);
+        let _ = registry.writer.call(move |ctx| {
+            let version = ctx.store().data_version()?;
+            *anchor.lock().unwrap_or_else(|p| p.into_inner()) = Some(version);
+            Ok(())
+        });
         // Story 21-3: the cached policy set loads, the FR-21 upgrade
         // finishes (pending list → config writes → markers + one event),
         // and every open Run resolves once so the stored resolutions and
@@ -500,6 +523,7 @@ impl Registry {
             EngineEvent::Binding(_) => None,
             // Story 22-2: a reveal names an instance and secrets, no Run.
             EngineEvent::SecretRevealed(_) => None,
+            EngineEvent::ProxySetting(_) => None,
         }
     }
 
@@ -553,13 +577,151 @@ impl Registry {
             .map_err(crate::domain::RunError::Store)?
     }
 
-    /// One Run's facade view, read on the read-only connection.
+    /// One Run's facade view, read on the read-only connection. Story
+    /// 19-5: with its newest reconciled figure and the drift, when it has
+    /// one.
     pub(crate) fn run_view(
         &self,
         run_id: &crate::domain::RunId,
     ) -> Result<crate::domain::RunView, crate::domain::RunError> {
-        self.store
-            .snapshot(|store| Ok(crate::domain::runs::ops::view(store, run_id)))?
+        self.store.snapshot(|store| {
+            Ok(
+                crate::domain::runs::ops::view(store, run_id).and_then(|mut view| {
+                    view.reconciled =
+                        store
+                            .current_reconciliation(run_id)?
+                            .map(|(current, submissions)| {
+                                crate::domain::runs::reconcile::ReconciledView::of(
+                                    current,
+                                    submissions,
+                                    &view.usage,
+                                )
+                            });
+                    Ok(view)
+                }),
+            )
+        })?
+    }
+
+    /// Accept a Run's confirmed usage (story 19-5): one writer job. An
+    /// unknown Run is `NotFound`; a stored `(run, reference)` with the same
+    /// figures is a replay (nothing stored, no event), with different
+    /// figures `ReconciliationConflict`; an accepted one is stored and
+    /// commits one `reconciled` Run event.
+    pub(crate) fn reconcile_run(
+        &self,
+        run_id: &crate::domain::RunId,
+        request: crate::domain::runs::reconcile::ReconcileRequest,
+        submitted_by: &'static str,
+    ) -> Result<
+        (
+            crate::domain::runs::reconcile::ReconcileOutcome,
+            Vec<crate::domain::runs::ops::CommittedRunEvent>,
+        ),
+        crate::domain::RunError,
+    > {
+        use crate::domain::runs::reconcile::{ReconcileOutcome, Reconciliation};
+        use crate::ports::RunRecords as _;
+        request.validate()?;
+        let id = run_id.clone();
+        self.run_job(move |store| {
+            let mut changes = crate::domain::runs::ops::RunChanges::default();
+            let record =
+                store
+                    .run_record(&id)?
+                    .ok_or_else(|| crate::domain::RunError::NotFound {
+                        run_id: id.as_str().to_string(),
+                    })?;
+            if let Some(stored) = store.reconciliation(&id, &request.reference)? {
+                if stored.figures == request {
+                    return Ok((
+                        ReconcileOutcome {
+                            reconciliation: stored,
+                            replayed: true,
+                        },
+                        changes,
+                    ));
+                }
+                return Err(crate::domain::RunError::ReconciliationConflict {
+                    run_id: id.as_str().to_string(),
+                    reference: request.reference.clone(),
+                });
+            }
+            let row = Reconciliation {
+                run_id: id.clone(),
+                figures: request,
+                submitted_by: submitted_by.to_string(),
+                submitted_at: crate::time::now_rfc3339(),
+                estimate: crate::domain::cost::EstimateLabel::Reconciled,
+            };
+            store.insert_reconciliation(&row)?;
+            crate::domain::runs::ops::note_reconciled(
+                store,
+                &mut changes,
+                &record,
+                format!("{} {}", row.figures.source.as_str(), row.figures.reference),
+            )?;
+            Ok((
+                ReconcileOutcome {
+                    reconciliation: row,
+                    replayed: false,
+                },
+                changes,
+            ))
+        })
+    }
+
+    /// Every submission for a Run, newest first (story 19-5). An unknown
+    /// Run is `NotFound`.
+    pub(crate) fn run_reconciliations(
+        &self,
+        run_id: &crate::domain::RunId,
+    ) -> Result<Vec<crate::domain::runs::reconcile::Reconciliation>, crate::domain::RunError> {
+        use crate::ports::RunRecords as _;
+        let found = self.store.snapshot(|store| {
+            if store.run_record(run_id)?.is_none() {
+                return Ok(None);
+            }
+            store.reconciliations(run_id).map(Some)
+        })?;
+        found.ok_or_else(|| crate::domain::RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })
+    }
+
+    /// The retention windows and the compaction state (story 24-4), read
+    /// on the read-only connection.
+    pub(crate) fn retention_view(
+        &self,
+    ) -> Result<crate::domain::runs::retention::RetentionView, StoreError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::retention::RetentionView {
+                settings: store.retention_settings()?,
+                compaction: store.compaction_state()?,
+            })
+        })
+    }
+
+    /// Change the retention windows (story 24-4): one writer job.
+    pub(crate) fn set_retention(
+        &self,
+        change: crate::domain::runs::retention::RetentionChange,
+    ) -> Result<crate::domain::runs::retention::RetentionView, StoreError> {
+        let at = crate::time::now_rfc3339();
+        self.writer().call(move |ctx| {
+            ctx.store().set_retention(&change, &at)?;
+            Ok(())
+        })?;
+        self.retention_view()
+    }
+
+    /// A compacted Run's summary (story 24-4), read on the read-only
+    /// connection; `None` when the id was never compacted.
+    pub(crate) fn compacted_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::domain::runs::retention::CompactedRun>, StoreError> {
+        self.store.snapshot(|store| store.compacted_run(run_id))
     }
 
     /// One Run's row, read on the read-only connection (story 21-9).
@@ -711,11 +873,19 @@ impl Registry {
         query: &crate::domain::runs::ListRunsQuery,
     ) -> Result<crate::domain::runs::RunListing, crate::domain::RunError> {
         use crate::domain::runs::listing;
-        let cutoff = listing::ended_run_cutoff(crate::time::now_unix_secs());
+        let now = crate::time::now_unix_secs();
         let after = query.after_key()?;
         self.store
             .snapshot(|store| {
                 use crate::ports::RunRecords as _;
+                // Story 24-4: the stored Run window drives the listing's
+                // cutoff (the compaction pass reads the same row); an
+                // unreadable row keeps the 7-day default.
+                let days = store
+                    .retention_settings()
+                    .map(|settings| settings.run_retention_days)
+                    .unwrap_or(crate::domain::runs::retention::RETENTION_DEFAULT_DAYS);
+                let cutoff = crate::domain::runs::retention::cutoff_for(now, days);
                 let limit = query.clamped_limit();
                 let (records, next_key) = store.list_runs(
                     query.view,
@@ -782,6 +952,7 @@ impl Registry {
             policies: std::sync::Arc::new(crate::domain::runs::policy::PolicyCache::default()),
             open_events: std::sync::Mutex::new(Vec::new()),
             data_version: std::sync::Mutex::new(0),
+            writer_data_version: std::sync::Arc::default(),
         };
         // Fingerprint first, then load (see the writer open above).
         let baseline = registry.store.policies_fingerprint();
@@ -917,8 +1088,12 @@ impl Registry {
     /// it advanced, one writer job re-reads the Runs, the key index and the
     /// bindings and REPLACES the published snapshot (never on the hot path;
     /// ≤ 1 s pickup for a foreign revocation, a foreign binding change or a
-    /// foreign Run end). The O(changed-entries) refinement is deferred (24-4).
-    /// A failed reload keeps the last good snapshot serving; the caller
+    /// foreign Run end). Story 24-4: the reader's counter moves for this
+    /// engine's own commits too, so the writer job first reads ITS
+    /// connection's counter, which moves only for another connection's
+    /// commit: unchanged, nothing is reloaded (a write costs O(1) here, not
+    /// a re-read of every open Run — the Run-scale ladder's finding). A
+    /// failed reload keeps the last good snapshot serving; the caller
     /// surfaces it. A reload that only met a busy store (another connection
     /// holding the write transaction) is not a failure: the seen version
     /// stays behind so the next tick retries, and nothing is reported —
@@ -936,10 +1111,20 @@ impl Registry {
         *seen = version;
         drop(seen);
         let publisher = std::sync::Arc::clone(&self.run_snapshot);
+        let writer_seen = std::sync::Arc::clone(&self.writer_data_version);
         let reloaded = self.writer.call(move |ctx| {
+            let version = ctx.store().data_version()?;
+            {
+                let mut seen = writer_seen.lock().unwrap_or_else(|p| p.into_inner());
+                let foreign = seen.is_none_or(|last| last != version);
+                *seen = Some(version);
+                if !foreign {
+                    return Ok(());
+                }
+            }
             let entries = crate::domain::runs::ops::open_entries(ctx.store())?;
             let keys = crate::domain::runs::keys::open_keys(ctx.store())?;
-            let bindings = crate::domain::runs::bindings::table_of(&ctx.store().bindings()?);
+            let bindings = crate::domain::runs::bindings::published_table(ctx.store())?;
             ctx.after_commit(move || {
                 publisher.publish_reload(entries, keys);
                 publisher.publish_bindings(bindings);

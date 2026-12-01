@@ -1300,3 +1300,99 @@ fn served_clean_exit_lands_stopped_and_show_reports_it() {
         logs.stderr
     );
 }
+
+#[test]
+fn a_serve_flag_overrides_the_stored_identity_header_setting_and_says_so() {
+    // Story 21-8: a stored `off`, then `hekma serve --identity-headers`:
+    // the started notice names the disagreement, `hekma proxy show` reports
+    // the flag, and `hekma proxy set` stores the value while noting that the
+    // flag still decides this run.
+    if is_windows() {
+        return; // POSIX `kill`-based stop, as the other serve legs.
+    }
+    let ctx = TestContext::new();
+    let state_dir = ctx.project_dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    {
+        let engine = hekma_engine::Engine::open(Some(state_dir.clone())).unwrap();
+        engine.blocking().set_proxy_identity_headers(false).unwrap();
+    }
+    let (mut child, drainer) = spawn_serve_with(&state_dir, &["--identity-headers"]);
+
+    let shown = run_hekma_agent(&["proxy", "show"], &ctx.project_dir, &state_dir);
+    assert!(shown.success, "{}", shown.stderr);
+    assert!(
+        shown
+            .stdout
+            .contains("identity-headers on (forced by a serve flag; the stored setting is off)"),
+        "{}",
+        shown.stdout
+    );
+    let set = run_hekma_agent(
+        &["proxy", "set", "identity-headers", "off"],
+        &ctx.project_dir,
+        &state_dir,
+    );
+    assert!(set.success, "{}", set.stderr);
+    assert!(
+        set.stderr.contains("keeps identity headers on"),
+        "{}",
+        set.stderr
+    );
+
+    let status = signal_and_wait(&mut child, "identity-header flag");
+    assert!(status.success());
+    let stderr = drainer.join().unwrap();
+    assert!(
+        stderr.contains("outbound identity headers are on for this run (a serve flag)"),
+        "{stderr}"
+    );
+    // The flag was never stored: the stored setting is still off.
+    let engine = hekma_engine::Engine::open(Some(state_dir.clone())).unwrap();
+    assert!(
+        !engine
+            .blocking()
+            .proxy_settings()
+            .unwrap()
+            .stored_identity_headers
+    );
+}
+
+#[test]
+fn the_otlp_exposition_flags_are_usage_refusals_when_they_cannot_apply() {
+    // Story 24-5: the real binary exits 2 naming the flag, before anything
+    // opens.
+    let ctx = TestContext::new();
+    let state_dir = ctx.project_dir.join("state");
+    let endpoint = ["--otlp-endpoint", "http://127.0.0.1:4318"];
+    let missing_ca = ctx.project_dir.join("missing-ca.pem");
+    let missing_ca = missing_ca.to_str().unwrap();
+    for (extra, expected) in [
+        (vec!["--otlp-exposition", "x"], "v1 or v2"),
+        (
+            vec!["--otlp-exposition", "v1", "--otlp-label-keys", "team"],
+            "v1 carries no label",
+        ),
+        (vec!["--otlp-label-cardinality", "1"], "2 to 10000"),
+        (vec!["--otlp-label-cardinality", "10001"], "2 to 10000"),
+        (vec!["--otlp-ca-file", missing_ca], "missing-ca.pem"),
+    ] {
+        let args: Vec<&str> = ["serve"]
+            .into_iter()
+            .chain(endpoint)
+            .chain(extra.iter().copied())
+            .collect();
+        let run = run_hekma_agent(&args, &ctx.project_dir, &state_dir);
+        assert_eq!(run.code, Some(2), "{args:?}: {}", run.stderr);
+        assert!(run.stderr.contains(expected), "{args:?}: {}", run.stderr);
+    }
+    // Without an endpoint, every exposition flag is a usage refusal.
+    let run = run_hekma_agent(
+        &["serve", "--otlp-label-keys", "team"],
+        &ctx.project_dir,
+        &state_dir,
+    );
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(run.stderr.contains("--otlp-endpoint"), "{}", run.stderr);
+    assert!(!state_dir.exists(), "a refused serve created nothing");
+}

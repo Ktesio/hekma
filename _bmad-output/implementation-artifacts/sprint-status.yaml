@@ -194,7 +194,7 @@ development_status:
   19-1-governance-conformance-vectors: done  # PR #334 merged 2026-10-25 (f7ba049)
   19-2-the-wire-fence-block-breach-action: done  # 2026-10-31 MERGED as fda3844 (PR #358): `block` Breach Action, proxy-wire v1 402 refusal, governance vectors 1.1.0, hekma-engine 0.10.0; site mirror Ktesio/ktesio.dev#35. Semver baseline left at 1e71389 (the #358 semver check passed against it). AC 2026-10-30: never a default; once configured always refuses whatever the Scent-Check Mode; built on today's listener; its refusal response is the first slice of proxy-wire v1; carried into the shared snapshot by 23-1; lands before 21-3
   19-4-per-call-records-for-hosts: done  # 2026-11-30 MERGED as f8477a6b (PR #403). 2026-11-13 built (orchestrator + GLM), gates green; independent review pending. 2026-11-12 spec drafted on ktesio/19-4-per-call-records (spec-19-4-per-call-records-for-hosts.md, status draft, base ab1cab2 = 23-1 approved spec): Host read surface over the calls store — GET /v0/calls + /v0/calls/{call_id} (operator bearer only), Engine::list_calls/call (+ blocking), `hekma calls list|show`, keyset on call id with 21-5's cursor codec, scan budget, problems view, calls-store schema 2 (two indexes), no subscription; awaiting orchestrator review + Islam rulings O1-O2. AC 2026-10-30: Host read surface for the shared proxy's per-call records (run id, Control Depth, token id); runs after 22-1 and 23-1, before 19-5
-  19-5-reconciliation-ingestion: backlog
+  19-5-reconciliation-ingestion: review  # spec written and built 2026-11-14; O1-O4 await Islam; independent review pending
   epic-19-retrospective: optional
   epic-20: done  # 🎉 COMPLETE 2026-10-25: all three stories merged (20-3 76e13e7/#340 gallery, 20-2 83b32b5/#341 CI recipe + dogfood lane with ktesio.dev #29 the same day, 20-1 81aa8e5/#346 OTLP export AD-21 + the coverage-gate repair 94.0183%→95.3168% after 3 CI rounds). Retro per convention (same closeout): epic-20-retro-2026-10-25.md — accepted-with-open-items, DECLARED criteria (proposal §5, all five met), pending_stories []; findings F1-F6, action items AI-72..AI-78; behavior verified live (OTLP off-by-default + degradation + semconv metrics through the real host; gallery lane; deployed site). Open: story-spec closeout + CHANGELOG banners (AI-72), telemetry site port (AI-74).
   20-1-otlp-telemetry-export: done  # 2026-10-25 MERGED as 81aa8e5 (PR #346): AD-21 OTLP/HTTP+JSON exporter in hekma-host (zero new deps) + the 95% coverage gate restored (94.0183% → 95.3168%); ~230 fault-arm lines across 3 passes; 19.4/19.5-dependent metrics join as follow-ups
@@ -215,7 +215,7 @@ development_status:
   21-5-hekma-ps-and-run-listing: done  # 2026-11-19 MERGED as ceb7efc0 (PR #398)
   21-6-selectors-on-every-verb-and-hekma-budget: done  # 2026-11-19 MERGED as 98379b0d (PR #399)
   21-7-hekma-top: backlog  # after 23-4
-  21-8-gateway-complement-identity-headers-and-recipes: backlog
+  21-8-gateway-complement-identity-headers-and-recipes: review  # built before 21-7 (21-7 waits on a spine ruling)
   21-9-bound-labels-hekma-label: done  # 2026-11-11 MERGED as 0ba9d4b (PR #391). added 2026-10-30 by the readiness gate (D3); runs after 21-2, before 21-3. 2026-11-03 built on ktesio/determined-antonelli-d69505 (spec-21-9-bound-labels.md): `hekma label set|remove` + `--selector/--dry-run/--yes/--json` (writes routed through the local Service Host, reads and dry runs read-only), `GET/PATCH /v0/runs/{id}/labels`, label origins (schema v14), the Caller guard, the no-op Policy hook for 21-3; hekma-engine stays 0.12.0. One independent review pass done; one PR; merged origin/main 78a6534; all gates green; changed-line coverage 95.91%
   epic-21-retrospective: optional
   epic-22: backlog  # Run Identity and Key Custody (FR-53, FR-54; AD-22)
@@ -223,20 +223,20 @@ development_status:
   22-2-the-run-key-in-the-api-key-slot-key-custody-by-default: done  # 2026-11-30 MERGED as b347bfbf (PR #405). 2026-11-13 built (GLM delegate, then the orchestrator after GLM's weekly limit); independent review pending (GLM back Nov 19). Earlier note: security review before docs say supported
   22-3-scent-check-modes: done  # 2026-11-30 MERGED as 1dc4f688 (PR #406). 2026-11-13 build started by the orchestrator (GLM out until Nov 19). Earlier note:  decides PRD Q9
   22-4-bypass-detection-in-the-shim: backlog  # after 24-1
-  22-5-an-authenticated-proxy-beyond-loopback: backlog
+  22-5-an-authenticated-proxy-beyond-loopback: review
   epic-22-retrospective: optional
   epic-23: backlog  # Attach and Wire Control (FR-51, FR-52, FR-56; AD-26, AD-28)
   23-1-the-shared-metering-proxy: done  # 2026-11-29 MERGED as 72193d99 (PR #402)
   23-2-self-announce-run-identities-and-leases: review  # 2026-11-13 built by the orchestrator (GLM out until Nov 19); draft PR, awaiting the independent adversarial review and the O1–O8 rulings
   23-3-inbound-otlp-and-observed-runs: review  # 2026-11-13 built by the orchestrator (GLM out until Nov 19), stacked on 23-2; draft PR, awaiting the independent review and the O1–O8 rulings
-  23-4-wire-hold-release-reroute-and-reject: backlog  # reject reuses 19-2's block response
+  23-4-wire-hold-release-reroute-and-reject: review  # 2026-11-14 built by the orchestrator (GLM out until Nov 19), stacked on 23-3; partial — see the spec change log and deferred-work
   epic-23-retrospective: optional
   epic-24: backlog  # Operability at Scale (FR-55, FR-59, NFR-4, NFR-9; AD-18, AD-21, AD-23)
   24-1-one-shim-per-supervised-process: backlog
   24-2-handoff-mode-and-in-place-upgrades: backlog  # flips Handoff Mode to default on acceptance
   24-3-crash-recovery-and-registry-completeness: backlog
-  24-4-scale-substrate-and-the-run-scale-benchmark: backlog
-  24-5-otlp-metrics-v2: backlog  # AI-55 two-pass review
+  24-4-scale-substrate-and-the-run-scale-benchmark: in-progress  # phases 1-3, 4a and 4b built (retention and compaction; the delta-log snapshot; the Run-scale ladder; AD-18 Steps 0 and 1); Steps 2-4 remain; built before 24-1 phase 2 (it waits on the O3 ruling)
+  24-5-otlp-metrics-v2: review  # AI-55 two-pass review; built before 24-1 (only its bypass counter needs 22-4)
   epic-24-retrospective: optional
   epic-25: backlog  # Nodes and Hub (FR-58; AD-24 reserved) — placeholder; stories after Epic 24 closes
   epic-25-retrospective: optional

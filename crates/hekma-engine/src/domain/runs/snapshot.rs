@@ -14,6 +14,8 @@
 //! publishes its own snapshot from its own writer.
 
 use std::collections::HashMap;
+
+use super::layered::Layered;
 use std::sync::{Arc, RwLock};
 
 use super::{Label, PolicyResolution, RunLimits, RunRecord};
@@ -98,16 +100,54 @@ impl RevokedSet {
     }
 }
 
-/// The `block` and breach reasons of a Run (story 23-1, AD-25): one bit
-/// per `(dimension, scope)` in [`crate::domain::FENCE_REASON_ORDER`].
-/// Shaped for the hold/reject/reroute reasons a later story adds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Where a rerouted Run's calls go (story 23-4): a route an Operator
+/// configured on a binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RerouteTarget {
+    pub binding: String,
+    pub route: String,
+    /// The route's upstream base URL.
+    pub upstream: Arc<str>,
+    /// The route's own custodied-key reference (`secret:NAME`), when set.
+    pub custodied_key: Option<String>,
+}
+
+/// What the proxy does with a call (story 23-4, AD-25's precedence).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Effective<'a> {
+    /// Refused: a verb reject, or a breach latched under `block` or `stop`.
+    Reject,
+    /// Parked: a verb hold, or a breach latched under `pause`.
+    Hold,
+    /// Forwarded to the route.
+    Reroute(&'a RerouteTarget),
+    /// Forwarded as usual.
+    Pass,
+}
+
+/// A Run's disposition reasons (story 23-1, AD-25; story 23-4 fills the
+/// verb reasons): breach bits — one per `(dimension, scope)` in
+/// [`crate::domain::FENCE_REASON_ORDER`], by the latch's action — and the
+/// verb reasons from `run_dispositions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Disposition {
     /// Reasons latched under `block`: the proxy refuses the Run's (and its
     /// descendants') non-safe calls while any is set.
     pub breach_block: u8,
+    /// Reasons latched under `pause` at a depth with a wire path (story
+    /// 23-4): the Run's calls are held.
+    pub breach_pause: u8,
+    /// Reasons latched under `stop` at a depth with a wire path (story
+    /// 23-4): the Run's calls are refused, as under `block`.
+    pub breach_stop: u8,
     /// Reasons latched under any action: `x-hekma-breach` names them.
     pub breach_latched: u8,
+    /// An Operator's hold (story 23-4).
+    pub verb_hold: bool,
+    /// An Operator's reject (story 23-4).
+    pub verb_reject: bool,
+    /// An Operator's reroute (story 23-4).
+    pub reroute: Option<Arc<RerouteTarget>>,
 }
 
 impl Disposition {
@@ -130,19 +170,45 @@ impl Disposition {
             .collect()
     }
 
-    /// The disposition of a Run's latch rows.
+    /// The disposition of a Run's latch rows. Story 23-4: a latch under
+    /// `pause` holds and one under `stop` refuses — the proxy only reads
+    /// these for a Run with a wire path (a process-owning Run's own
+    /// `pause`/`stop` act on its process).
     pub(crate) fn of_latches(
         latches: &[(crate::domain::LatchKey, crate::domain::BreachAction)],
     ) -> Self {
+        use crate::domain::BreachAction;
         let mut disposition = Self::default();
         for (key, action) in latches {
             let bit = Self::bit(*key);
             disposition.breach_latched |= bit;
-            if *action == crate::domain::BreachAction::Block {
-                disposition.breach_block |= bit;
+            match action {
+                BreachAction::Block => disposition.breach_block |= bit,
+                BreachAction::Pause => disposition.breach_pause |= bit,
+                BreachAction::Stop => disposition.breach_stop |= bit,
+                BreachAction::Warn => {}
             }
         }
         disposition
+    }
+
+    /// The breach reasons that refuse a call (`block`, and `stop`).
+    pub(crate) fn refusing_breaches(&self) -> u8 {
+        self.breach_block | self.breach_stop
+    }
+
+    /// What the proxy does with a call (AD-25's precedence: reject and
+    /// breach `block`/`stop` > hold and breach `pause` > reroute > pass).
+    pub(crate) fn effective(&self) -> Effective<'_> {
+        if self.verb_reject || self.refusing_breaches() != 0 {
+            Effective::Reject
+        } else if self.verb_hold || self.breach_pause != 0 {
+            Effective::Hold
+        } else if let Some(target) = &self.reroute {
+            Effective::Reroute(target)
+        } else {
+            Effective::Pass
+        }
     }
 }
 
@@ -173,6 +239,9 @@ pub(crate) struct BindingEntry {
     /// `secret:NAME` string, never a value; the swap never draws on it
     /// without a custody-eligible credential).
     pub custodied_key: Option<String>,
+    /// Story 21-8: this binding's outbound identity-header override
+    /// (`None` inherits the root setting).
+    pub identity_headers: Option<bool>,
 }
 
 impl BindingEntry {
@@ -188,14 +257,31 @@ impl BindingEntry {
     }
 }
 
-/// Every binding, longest prefix first (so the first match is the longest).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Every binding, longest prefix first (so the first match is the longest),
+/// and the root outbound identity-header setting (story 21-8), published
+/// together so a call resolves both from the one snapshot it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BindingTable {
     entries: Vec<Arc<BindingEntry>>,
+    /// The stored root setting: on unless the Operator turned it off.
+    identity_headers: bool,
+    /// Story 22-5: the active proxy-access credentials, by hash: the
+    /// binding each belongs to and its token id. Published with the
+    /// bindings, so a rotate or revoke binds on the next call.
+    proxy_access: Arc<HashMap<TokenHash, (String, String)>>,
+    /// Story 22-5: proxy-access credentials revoked in the last 24 hours
+    /// (at most [`RECENTLY_REVOKED_MAX`]): their holders are told revoked.
+    revoked_proxy_access: Arc<std::collections::HashSet<TokenHash>>,
+}
+
+impl Default for BindingTable {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl BindingTable {
-    /// A table from `entries` in any order.
+    /// A table from `entries` in any order, the root setting on.
     pub(crate) fn new(mut entries: Vec<BindingEntry>) -> Self {
         entries.sort_by(|a, b| {
             b.prefix
@@ -205,7 +291,61 @@ impl BindingTable {
         });
         Self {
             entries: entries.into_iter().map(Arc::new).collect(),
+            identity_headers: true,
+            proxy_access: Arc::default(),
+            revoked_proxy_access: Arc::default(),
         }
+    }
+
+    /// The same table with the proxy-access credentials (story 22-5).
+    pub(crate) fn with_proxy_access(
+        mut self,
+        active: Vec<(TokenHash, String, String)>,
+        revoked: Vec<TokenHash>,
+    ) -> Self {
+        self.proxy_access = Arc::new(
+            active
+                .into_iter()
+                .map(|(hash, binding, token_id)| (hash, (binding, token_id)))
+                .collect(),
+        );
+        self.revoked_proxy_access = Arc::new(revoked.into_iter().collect());
+        self
+    }
+
+    /// A presented proxy-access credential's verdict (story 22-5): its
+    /// binding and token id when active, else whether it was recently
+    /// revoked.
+    pub(crate) fn proxy_access(&self, hash: &TokenHash) -> Result<(&str, &str), bool> {
+        match self.proxy_access.get(hash) {
+            Some((binding, token_id)) => Ok((binding.as_str(), token_id.as_str())),
+            None => Err(self.revoked_proxy_access.contains(hash)),
+        }
+    }
+
+    /// Whether any proxy-access credential is active (the started notice's
+    /// "none yet" note).
+    pub(crate) fn has_proxy_access(&self) -> bool {
+        !self.proxy_access.is_empty()
+    }
+
+    /// The same table with the stored root identity-header setting.
+    pub(crate) fn with_identity_headers(mut self, on: bool) -> Self {
+        self.identity_headers = on;
+        self
+    }
+
+    /// Whether a call carries the outbound identity headers (story 21-8):
+    /// its binding's override when the call went through a binding that
+    /// sets one; else this host run's serve flag when one was passed; else
+    /// the stored root setting. A Run-route call and the legacy root route
+    /// have no binding and follow the root.
+    pub(crate) fn identity_headers_for(&self, flag: Option<bool>, binding: Option<&str>) -> bool {
+        binding
+            .and_then(|name| self.by_name(name))
+            .and_then(|entry| entry.identity_headers)
+            .or(flag)
+            .unwrap_or(self.identity_headers)
     }
 
     /// The longest binding matching `path` and the rest of the path.
@@ -274,20 +414,21 @@ pub(crate) fn entry_of(
 pub(crate) struct RunSnapshot {
     /// Bumped on every publish.
     pub generation: u64,
-    /// Every non-ended Run by id.
-    pub runs: HashMap<RunId, Arc<RunEntry>>,
+    /// Every non-ended Run by id. Story 24-4: a delta-log map, so a
+    /// publish copies only the changed entries.
+    pub runs: Layered<RunId, Arc<RunEntry>>,
     /// Each instance's open process-owning Run.
-    pub owners: HashMap<String, RunId>,
+    pub owners: Layered<String, RunId>,
     /// Story 22-1: the active Run Keys and announce credentials of
     /// non-ended Runs, by hash. Refresh credentials are never here (a
     /// refresh is a write, and reuse detection reads retired rows).
-    pub keys: HashMap<TokenHash, Arc<KeyEntry>>,
+    pub keys: Layered<TokenHash, Arc<KeyEntry>>,
     /// Story 23-1: the Run Keys revoked in the last 24 hours (bounded).
     pub revoked: Arc<RevokedSet>,
     /// Story 23-1: the Operator endpoint bindings.
     pub bindings: Arc<BindingTable>,
     /// Story 23-1: open Runs by their `(namespace, external id)` identity.
-    pub identities: HashMap<(String, String), RunId>,
+    pub identities: Layered<(String, String), RunId>,
     /// Story 23-1: the one adopted pre-proxy observed Run that receives
     /// calls matching no binding and no Run route (the legacy root route).
     pub legacy_root: Option<RunId>,
@@ -354,6 +495,19 @@ impl RunSnapshot {
         for entry in &chain {
             over.breach_block |= entry.disposition.breach_block;
             over.breach_latched |= entry.disposition.breach_latched;
+            // Story 23-4: the hold, reject and reroute reasons apply
+            // beneath their Run too; the nearest reroute wins.
+            // A process-owning Run's own breach `pause`/`stop` act on its
+            // process (the supervisor's ladder), not on its calls.
+            if !entry.record.process_owner {
+                over.breach_pause |= entry.disposition.breach_pause;
+                over.breach_stop |= entry.disposition.breach_stop;
+            }
+            over.verb_hold |= entry.disposition.verb_hold;
+            over.verb_reject |= entry.disposition.verb_reject;
+            if over.reroute.is_none() {
+                over.reroute.clone_from(&entry.disposition.reroute);
+            }
             if let Some((_, bits)) = self.pending_routes.get(&entry.record.run_id) {
                 over.breach_block |= bits;
             }
@@ -495,7 +649,17 @@ impl RunSnapshot {
                 next.runs.insert(id, Arc::new(entry));
             }
         }
+        next.seal();
         next
+    }
+
+    /// Share every map's pending layer (story 24-4), folding a map whose
+    /// deltas outgrew their bound.
+    fn seal(&mut self) {
+        self.runs.seal();
+        self.owners.seal();
+        self.keys.seal();
+        self.identities.seal();
     }
 }
 
@@ -530,7 +694,8 @@ pub(crate) fn subject_labels(
         EngineEvent::Policy(_)
         | EngineEvent::BreachDefaultUpgraded(_)
         | EngineEvent::Binding(_)
-        | EngineEvent::SecretRevealed(_) => return SubjectLabels::NoSubject,
+        | EngineEvent::SecretRevealed(_)
+        | EngineEvent::ProxySetting(_) => return SubjectLabels::NoSubject,
     };
     match entry {
         Some(entry) => SubjectLabels::Found(entry.labels.clone()),
@@ -673,6 +838,11 @@ impl SnapshotPublisher {
             }
         }
         next.revoked = Arc::new(revoked);
+        // A reload is a fresh base by design (off the hot path).
+        next.runs.fold();
+        next.owners.fold();
+        next.keys.fold();
+        next.identities.fold();
         *guard = Arc::new(next);
     }
 }
@@ -785,6 +955,75 @@ mod tests {
         // An empty publish is a no-op.
         publisher.publish(Vec::new());
         assert_eq!(publisher.current().generation, third.generation);
+    }
+
+    #[test]
+    fn a_publish_over_many_open_runs_copies_only_its_changes() {
+        // Story 24-4: 100,000 open Runs, then publishes of 8 changed entries
+        // each — the base map is shared (no whole-map copy), old readers
+        // keep their view, an ended entry is gone from the next one, and a
+        // reload is a fresh base.
+        let publisher = SnapshotPublisher::default();
+        let seeded: Vec<RunEntry> = (0..100_000)
+            .map(|i| entry(&format!("run_{i}"), None, false, RunStatus::Active))
+            .collect();
+        publisher.publish_reload(seeded, Vec::new());
+        let base = publisher.current();
+        assert_eq!(base.runs.len(), 100_000);
+        let mut previous = Arc::clone(&base);
+        for round in 0..20u32 {
+            let mut changes: Vec<RunEntry> = (0..8)
+                .map(|i| {
+                    entry(
+                        &format!("run_{}", round * 8 + i),
+                        None,
+                        false,
+                        RunStatus::Held,
+                    )
+                })
+                .collect();
+            changes.push(entry(
+                &format!("run_{}", 50_000 + round),
+                None,
+                false,
+                RunStatus::Ended,
+            ));
+            publisher.publish(changes);
+            let next = publisher.current();
+            assert!(
+                next.runs.shares_base_with(&base.runs),
+                "round {round} copied the base"
+            );
+            assert_eq!(
+                next.run(&RunId::from_wire(format!("run_{}", round * 8)))
+                    .unwrap()
+                    .record
+                    .status,
+                RunStatus::Held
+            );
+            assert!(next
+                .run(&RunId::from_wire(format!("run_{}", 50_000 + round)))
+                .is_none());
+            assert_eq!(
+                previous
+                    .run(&RunId::from_wire(format!("run_{}", round * 8)))
+                    .unwrap()
+                    .record
+                    .status,
+                RunStatus::Active,
+                "an older reader keeps its view"
+            );
+            previous = next;
+        }
+        assert_eq!(previous.runs.len(), 100_000 - 20);
+        assert!(previous.runs.layers() <= crate::domain::runs::layered::MAX_LAYERS);
+        publisher.publish_reload(
+            vec![entry("run_only", None, false, RunStatus::Active)],
+            Vec::new(),
+        );
+        let reloaded = publisher.current();
+        assert_eq!(reloaded.runs.len(), 1);
+        assert_eq!(reloaded.runs.layers(), 0);
     }
 
     #[test]

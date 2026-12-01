@@ -73,6 +73,8 @@ pub struct SetArgs {
     pub clear_labels: bool,
     pub custodied_key: Option<String>,
     pub clear_custodied_key: bool,
+    /// `--identity-headers on|off|inherit` (story 21-8).
+    pub identity_headers: Option<String>,
     pub json: bool,
 }
 
@@ -150,17 +152,30 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     // names the remediation instead of guessing.
     let port = engine.recorded_metering_port();
     let base = port.map(|port| format!("http://127.0.0.1:{port}{}", binding.prefix));
+    // Story 22-5: a running host bound beyond loopback records the address
+    // clients on other machines use (`https://`, its public host).
+    let remote = super::agent::state_root()
+        .ok()
+        .and_then(|root| hekma_host::read_discovery(&root).ok())
+        .and_then(|discovery| discovery.metering_proxy_public_url)
+        .map(|url| format!("{url}{}", binding.prefix));
     let value = serde_json::to_value(&binding).unwrap();
     if json {
-        let document = json!({
+        let mut document = json!({
             "schema_version": BINDING_DOCUMENT_SCHEMA_VERSION,
             "binding": value,
             "client_base_url": base,
         });
+        if let Some(remote) = &remote {
+            document["remote_base_url"] = json!(remote);
+        }
         println!("{}", serde_json::to_string_pretty(&document).unwrap());
         return Ok(());
     }
     print_summary(&value, base.as_deref());
+    if let Some(remote) = &remote {
+        println!("  from other machines {remote} (with its proxy-access credential)");
+    }
     for route in &binding.routes {
         println!(
             "  route {} -> {}{}",
@@ -189,10 +204,11 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
         && args.labels.is_empty()
         && args.custodied_key.is_none()
         && !args.clear_custodied_key
+        && args.identity_headers.is_none()
     {
         return Err(invalid(
-            "nothing to set: pass --prefix, --upstream, --label, --clear-labels or \
-             --custodied-key",
+            "nothing to set: pass --prefix, --upstream, --label, --clear-labels, \
+             --custodied-key or --identity-headers",
         ));
     }
     let mut patch = json!({});
@@ -217,6 +233,13 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.clear_custodied_key {
         patch["custodied_key"] = Value::Null;
+    }
+    // Story 21-8: `inherit` (null) returns the binding to the proxy setting.
+    match args.identity_headers.as_deref() {
+        Some("on") => patch["identity_headers"] = json!(true),
+        Some("off") => patch["identity_headers"] = json!(false),
+        Some(_) => patch["identity_headers"] = Value::Null,
+        None => {}
     }
     let path = format!("/v0/bindings/{}", args.name);
     let routed = route("PATCH", &path, Some(patch)).map_err(routed_error)?;
@@ -300,8 +323,9 @@ pub fn credential_issue(
              `{name}` on POST /v0/runs/announce, and heartbeats or closes the Runs it creates."
         ),
         BindingCredentialClass::ProxyAccess => eprintln!(
-            "This credential is shown once and is not stored. Nothing accepts it yet; the \
-             release that does will say so."
+            "This credential is shown once and is not stored. Clients on other machines send it \
+             as their API key to the metering proxy bound beyond loopback (--metering-listen \
+             with --proxy-tls-cert and --proxy-tls-key), on binding `{name}`'s prefix only."
         ),
     }
     Ok(())
@@ -383,7 +407,13 @@ fn print_summary(binding: &Value, base_url: Option<&str>) {
     let base = base_url
         .map(|url| format!("  client base URL {url}"))
         .unwrap_or_default();
-    println!("{name}: {prefix} -> {upstream}{labels}{base}");
+    // Story 21-8: a binding's own identity-header override, when it has one.
+    let headers = match binding["identity_headers"].as_bool() {
+        Some(true) => "  identity headers on",
+        Some(false) => "  identity headers off",
+        None => "",
+    };
+    println!("{name}: {prefix} -> {upstream}{labels}{base}{headers}");
 }
 
 fn print_document(key: &str, value: &Value) {
