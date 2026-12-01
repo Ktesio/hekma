@@ -906,15 +906,28 @@ pub fn validate_write(key: &str, value: &str) -> Result<(), ConfigError> {
 fn validate_provider_value(key: &str, value: &str) -> Result<(), ConfigError> {
     match key {
         PROVIDER_API_KEY_KEY => {
-            if !is_secret_ref(value.trim()) {
+            let typed = value.trim();
+            if !is_secret_ref(typed) {
+                // The refusal names what the operator typed WITHOUT echoing
+                // it: anything but an empty value or a bare `secret:` is
+                // taken for a raw key, and a key must never come back in a
+                // message, a log or a terminal's scrollback.
+                let (shown, what) = if typed.is_empty() {
+                    ("(empty)", "an empty value")
+                } else if typed == SECRET_PREFIX {
+                    ("secret:", "a `secret:` reference with no name")
+                } else {
+                    ("(a raw key, not shown)", "a raw key")
+                };
                 return Err(ConfigError::InvalidValue {
                     key: key.to_string(),
-                    value: SECRET_MASK.to_string(),
-                    reason: "the provider key must be named, never pasted: set it to a \
-                             \"secret:NAME\" reference that resolves in Hekma's secrets file \
-                             or environment, and Hekma will hold the key while the agent \
-                             receives a Run Key"
-                        .to_string(),
+                    value: shown.to_string(),
+                    reason: format!(
+                        "that is {what}, and Hekma never stores a provider key you paste: \
+                         name it instead. Put the key in Hekma's secrets file or environment \
+                         and set this to \"secret:NAME\" (for example secret:OPENAI_API_KEY); \
+                         Hekma will hold the key while the agent receives a Run Key"
+                    ),
                 });
             }
             Ok(())
@@ -2118,18 +2131,37 @@ mod tests {
     fn the_provider_key_must_be_named_never_pasted() {
         // Only a `secret:NAME` reference is accepted — a pasted key value is
         // refused at write with a remediation, and the value is never echoed
-        // back (the mask stands in).
+        // back, and the refusal never names a value the operator did not type
+        // (the old `secret:****` mask).
         assert!(validate_write("provider.api_key", "secret:PROVIDER").is_ok());
         for pasted in ["sk-live-abc123", "secret:", ""] {
             let err = validate_write("provider.api_key", pasted).unwrap_err();
+            let text = err.to_string();
             match err {
-                ConfigError::InvalidValue { key, value, .. } => {
+                ConfigError::InvalidValue { key, value, reason } => {
                     assert_eq!(key, "provider.api_key");
-                    assert_eq!(value, SECRET_MASK, "the offending value is never echoed");
+                    assert_ne!(value, SECRET_MASK, "the mask was never typed");
+                    assert!(!value.contains("sk-live-abc123"), "{value}");
+                    assert!(!reason.contains("sk-live-abc123"), "{reason}");
+                    assert!(reason.contains("secret:NAME"), "{reason}");
                 }
                 other => panic!("expected InvalidValue, got {other:?}"),
             }
+            assert!(!text.contains("secret:****"), "{text}");
+            assert!(!text.contains("sk-live-abc123"), "{text}");
         }
+        let raw = validate_write("provider.api_key", "sk-live-abc123")
+            .unwrap_err()
+            .to_string();
+        assert!(raw.contains("a raw key"), "{raw}");
+        assert!(validate_write("provider.api_key", "secret:")
+            .unwrap_err()
+            .to_string()
+            .contains("no name"));
+        assert!(validate_write("provider.api_key", "  ")
+            .unwrap_err()
+            .to_string()
+            .contains("empty"));
         // The switch keys take exactly on/off.
         for key in [PROVIDER_CUSTODY_KEY, PROVIDER_ISOLATE_HOME_KEY] {
             assert!(validate_write(key, "on").is_ok());

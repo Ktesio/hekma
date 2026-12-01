@@ -826,8 +826,8 @@ pub(crate) fn plan_limits(
         }
     }
     // The Breach Action through the verb × depth table's data (21-2's
-    // `action_refusal`): a child's `pause`/`stop`/`block` until wire hold
-    // exists; `block` anywhere with no wire path, naming the Metering
+    // `action_refusal`): `pause`/`stop`/`block` need a wire path on a child
+    // Run, and `block` anywhere with no wire path, naming the Metering
     // Source.
     if let Some(action) = change.set.breach_action {
         let metering_source = context

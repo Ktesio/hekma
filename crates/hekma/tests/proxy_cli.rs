@@ -79,6 +79,14 @@ fn show_reads_without_starting_a_host_and_set_stores_the_switch_through_one() {
     ]));
     assert_eq!(set["identity_headers"], true, "{set}");
     assert_eq!(set["stored_identity_headers"], true);
+    // The same shape `show --json` prints: the proxy's address rides along.
+    assert!(set["port"].as_u64().is_some(), "{set}");
+    assert!(
+        set["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:")),
+        "{set}"
+    );
     let shown = json(&hekma(&["proxy", "show", "--json"]));
     assert_eq!(shown["identity_headers"], true);
     assert!(shown["port"].as_u64().is_some());

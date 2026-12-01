@@ -515,7 +515,8 @@ skip the metering proxy), its CUSTODY when it owns a process (`on`, or `off`
 with the reason: `no-held-key`, `opted-out` or `pre-custody`; see
 [key custody](run-keys.md#key-custody-preview--not-yet-supported)), status, LEASE and LAST SEEN when it has them (an
 [announced](announce.md) Run's Lease, and its last call or heartbeat), Anomalies, parent, instance, labels with
-their source (`bound, config`, `bound, label-verb` or `caller`), limits, subtree usage and open children. A child's usage counts
+their source (`bound, config`, `bound, label-verb` or `caller`), limits, subtree usage (the dollar figure is `—` when no Rate prices the Run, never a
+`$0.00 (estimated)`) and open children. A child's usage counts
 on every ancestor, and every ancestor's ceilings apply to it. `close` ends a
 child Run (closing an ended one changes nothing); a Run that owns an agent's
 process is stopped with `hekma agent stop`, never closed. Exit codes: `3` when
@@ -644,7 +645,9 @@ columns: **RUN** (the agent's name on process-owning rows, the run id on
 child Runs), **CONTROL** (the depth; `supervised (no wire)` for an agent
 whose model calls skip the metering proxy; on a process-owning row it adds
 the Run's [key custody](run-keys.md#key-custody-preview--not-yet-supported),
-`· custody on` or `· custody off (<reason>)`), **STATUS**, **ANOMALIES**
+`· custody on` or `· custody off (<reason>)`), **STATUS** (a held Run with
+parked calls shows how many and how long the oldest has waited, whole, as
+`held (3 calls, oldest 12s)`), **ANOMALIES**
 (the `breach` Anomaly with each latched Breach Action — `breach[block]`),
 **LABELS** (a caller label is suffixed `(caller)`), **Usage** (the Run's
 subtree tokens and derived dollars — an estimate; a dollar figure appears
@@ -797,16 +800,16 @@ hekma calls show call_01KD7Q4A2B3C4D5E6F7G8H9J0K
 | Flag | Meaning |
 |---|---|
 | `--run <run-id>` | Only this Run's calls; a listing never includes its child Runs' calls |
-| `--token-id <id>` | Only calls that presented the Run Key with this 12-hex token id |
+| `--token-id <id>` | Only calls that presented the Run Key with this token id: 12 lowercase hex characters, as `hekma run keys` lists them. Any other value exits `2` (and is not repeated in the message, in case it is a key) |
 | `--outcome`, `--disposition`, `--status-class`, `--depth` | Only calls with this value. A value this build does not know is refused |
 | `--model <name>`, `--binding <name>` | Only calls that named this model, or came through this binding |
-| `--from <time>`, `--to <time>` | Only calls that started in this window (RFC 3339): `--from` inclusive, `--to` exclusive |
+| `--from <time>`, `--to <time>` | Only calls that started in this window (RFC 3339, with a `Z` or a numeric offset such as `+01:00`, read as the same instant in UTC and no later than `9999-12-31T23:59:59Z`; `--json` echoes it as that UTC instant): `--from` inclusive, `--to` exclusive |
 | `--problems` | Only the calls that did not pass cleanly |
 | `--limit <n>` | Page size: default 50, at most 1000; `0` means the maximum; above the cap it clamps with a note |
 | `--cursor <c>` | Continue after a previous page (stderr prints the exact command, every filter repeated) |
 | `--json` | Print the same document as `GET /v0/calls`: `{"schema_version": 1, "filters", "skipped_segments", "items", "next_cursor", "scan_limited", "searched_back_to"}`, plus `skipped_files` when a calls file was skipped |
 
-The table's columns are **CALL**, **RUN**, **OUTCOME** (with the disposition when the proxy did not pass the call, as in `refused (block)`), **STATUS**, **MODEL**, **TOKENS** (in/out, `?` when unknown) and **STARTED**. A page the scan budget stopped says so on stderr, with the command that continues the search. `hekma calls show <call-id>` prints one record field by field; `--json` prints the record as the listing's item.
+The table's columns are **CALL**, **RUN**, **OUTCOME** (with the disposition when the proxy did not pass the call, as in `refused (block)`), **STATUS**, **MODEL**, **TOKENS** (in/out, `?` when unknown) and **STARTED** (to the whole second, in UTC; `show` and `--json` carry the microseconds). The call id, the run id and the start time are never cut, so an id can be copied into `--run` or `calls show` and a time into `--from`; a narrow terminal takes the width from OUTCOME, MODEL and TOKENS first and wraps a row too wide for it. A model name over 28 characters is cut in the table with `…`; `show` prints it whole. A page the scan budget stopped says so on stderr, with the command that continues the search, and an empty one does not claim that no calls match: it found none in the part it searched. `hekma calls show <call-id>` prints one record field by field; `--json` prints the record as the listing's item.
 
 Exit codes: `2` an invalid flag, cursor, call id, Run id or time, or an `--outcome`, `--disposition`, `--status-class` or `--depth` value this build does not know; `1` an unknown call id or a store failure; `0` otherwise, an empty listing included.
 
@@ -852,7 +855,8 @@ hekma proxy set identity-headers off [--json]
 ```
 
 - `show` reads the state directory read-only and starts nothing. It prints the proxy's recorded address and `identity-headers on|off`. When a running host was started with a flag that overrides the stored setting, it says so.
-- `set identity-headers on|off` goes through the local Service Host, like every write. The setting is stored in the state directory, so an auto-started host reads it too, and under a host started without a serve flag it applies to the very next forwarded call, with no restart. Under a host started with `--identity-headers` or `--no-identity-headers` the flag keeps winning until that host stops, and the stored change applies from the next start without it (the command's note says so). It is one `proxy_setting` event.
+- `set identity-headers on|off` goes through the local Service Host, like every write. The setting is stored in the state directory, so an auto-started host reads it too, and under a host started without a serve flag it applies to the very next forwarded call, with no restart. Under a host started with `--identity-headers` or `--no-identity-headers` the flag keeps winning until that host stops, and the stored change applies from the next start without it (the command's first line and a note on stderr say so). It is one `proxy_setting` event.
+- `set --json` prints the same document as `show --json` (`schema_version`, `url`, `port`, `identity_headers`, `stored_identity_headers`, `forced_by_flag`). While no proxy is running, `url` and `port` are the recorded address, as `show` prints it, and `null` only when none was ever recorded.
 - A binding's own setting (`hekma binding set <name> --identity-headers`) wins over this one, and `hekma serve --identity-headers` or `--no-identity-headers` overrides it for one run.
 
 The same setting is `PATCH /v0/proxy` on the [Control API](control-api.md#endpoint-bindings-and-the-metering-proxy). See [Hekma in front of a gateway](gateways.md).
