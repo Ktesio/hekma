@@ -50,8 +50,9 @@ pivot and are re-ratified as the PRD and architecture records land:
 
 - **CLI-first** — every feature is reachable via the `kt` CLI; output goes to
   stdout, diagnostics to stderr; all commands support `--help`/`--version`.
-- **Test coverage MUST stay ≥ 95%** — enforced in CI via
-  `cargo tarpaulin --workspace --fail-under 95`. New code ships with tests.
+- **Test coverage MUST stay ≥ 95%** — enforced in CI by the `coverage` job:
+  `cargo-llvm-cov` with nextest, workspace line coverage ≥ 95% (see the
+  Coverage section of `docs/testing.md`). New code ships with tests.
 - **Documentation currency** — update `docs/` and `README.md` in the same
   change as the code they describe; stale docs are treated as a bug.
 - **Cross-platform** — Linux, macOS, and Windows; use path-agnostic std APIs.
