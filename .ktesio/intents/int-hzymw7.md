@@ -13,14 +13,8 @@ best-effort once its last latch re-armed), and `in_immediate_txn` rolling
 back a body that wrote a row and then refused on the long-lived connection.
 
 Acceptance checks:
-- ac1: a clear for a Run id with no row answers Ok with nothing staged — no
-  event, no snapshot entry, no note, no credential or key change — while a
-  breached Run's clear still publishes one anomalies-changed event and one
-  entry and leaves the Run anomaly-free
-  (clearing_the_breach_anomaly_of_a_run_with_no_row_stages_nothing).
-- ac2: a refused immediate transaction returns its own refusal, undoes its
-  write and leaves the connection in autocommit for the next guarded write
-  (a_refused_immediate_transaction_rolls_back_its_writes_and_leaves_the_connection_usable).
+ac1: `cargo test -p hekma-engine --lib clearing_the_breach_anomaly_of_a_run_with_no_row_stages_nothing` passes — a clear for a Run id with no row answers Ok with nothing staged — no event, no snapshot entry, no note, no credential or key change — while a breached Run's clear still publishes one anomalies-changed event and one entry and leaves the Run anomaly-free.
+ac2: `cargo test -p hekma-engine --lib a_refused_immediate_transaction_rolls_back_its_writes_and_leaves_the_connection_usable` passes — a refused immediate transaction returns its own refusal, undoes its write and leaves the connection in autocommit for the next guarded write.
 
 Scope: tests only — crates/hekma-engine/src/domain/runs/tests.rs and
 crates/hekma-engine/src/store/sqlite.rs (mod tests). No production change.
