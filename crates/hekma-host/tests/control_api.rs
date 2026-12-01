@@ -2650,6 +2650,59 @@ fn every_error_is_an_envelope_extractor_rejections_and_routing_included() {
 }
 
 #[test]
+fn a_start_that_key_custody_refuses_answers_409_custody_refused_not_500() {
+    // Docs-port finding 12: `EngineError::Custody` had no arm in the error
+    // mapper and fell through to `500 internal`. An engine-observed agent
+    // with no held provider key is refused before any state change or
+    // spawn, so this holds on every OS (nothing is launched).
+    let state = tempfile::tempdir().unwrap();
+    let base = state.path().to_path_buf();
+    let manifest_dir = tempfile::tempdir().unwrap();
+    ManifestFixture::new("custody", &["--linger-ms", "600000"])
+        .guaranteed_on_all_oses("interaction")
+        .metering("engine-observed")
+        .write(manifest_dir.path());
+    let engine = Engine::open(Some(base.clone())).expect("engine open");
+    engine
+        .blocking()
+        .register_with_adapter(
+            "custody",
+            &AdapterRef::Manifest(manifest_dir.path().to_path_buf()),
+        )
+        .expect("register");
+    drop(engine);
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(base, sink_handle);
+    let client = client();
+    let auth = format!("Bearer {BEARER_VALUE}");
+    let instance = format!("http://{}/v0/instances/custody", server.addr);
+    let mut response = client
+        .post(format!("{instance}/start"))
+        .header("Authorization", &auth)
+        .send("")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let json = json_body(&mut response);
+    assert_eq!(json["error"]["kind"], "conflict", "{json}");
+    assert_eq!(json["error"]["code"], "custody-refused", "{json}");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("provider.api_key"),
+        "the refusal names its remediation: {json}"
+    );
+    // Nothing changed: the instance is still registered.
+    let mut response = client
+        .get(&instance)
+        .header("Authorization", &auth)
+        .call()
+        .unwrap();
+    assert_eq!(json_body(&mut response)["instance"]["state"], "registered");
+    server.stop().unwrap();
+}
+
+#[test]
 fn the_stop_body_must_parse_when_present_and_only_absence_means_the_default() {
     if hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
         return; // the fake agent is POSIX (`sh`); see the lifecycle test.
