@@ -954,8 +954,8 @@ pub(crate) async fn calls_list(
         model: query.model,
         depth: query.depth,
         binding: query.binding,
-        from: query.from,
-        to: query.to,
+        from: query.from.map(restore_plus_zone),
+        to: query.to.map(restore_plus_zone),
         view,
         after: query.cursor,
         limit,
@@ -963,6 +963,28 @@ pub(crate) async fn calls_list(
     let filters = query.echoed_filters();
     let listing = state.engine.list_calls(query).await?;
     Ok(Json(listing.into_document(filters)))
+}
+
+/// An unencoded `+01:00` zone in a query string reaches the handler as a
+/// space (a form decode turns `+` into one), so a trailing ` HH:MM` is the
+/// zone's `+HH:MM` with its sign lost: put it back. Only a `from` or `to`
+/// value passes through here; a value the shape does not match is left as it
+/// came, for the engine to refuse as `invalid-time`.
+fn restore_plus_zone(raw: String) -> String {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let zone_shaped = len >= 6
+        && bytes[len - 6] == b' '
+        && bytes[len - 5].is_ascii_digit()
+        && bytes[len - 4].is_ascii_digit()
+        && bytes[len - 3] == b':'
+        && bytes[len - 2].is_ascii_digit()
+        && bytes[len - 1].is_ascii_digit();
+    if zone_shaped {
+        format!("{}+{}", &raw[..len - 6], &raw[len - 5..])
+    } else {
+        raw
+    }
 }
 
 /// `GET /v0/calls/{call_id}` — one per-call record. The id's shape is

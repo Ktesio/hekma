@@ -5991,7 +5991,7 @@ fn the_calls_routes_read_records_page_and_refuse_every_malformed_value() {
     );
     let windowed = json_body(&mut response);
     assert_eq!(windowed["items"].as_array().unwrap().len(), 2);
-    assert_eq!(windowed["filters"]["from"], "2026-01-02T00:00:01Z");
+    assert_eq!(windowed["filters"]["from"], "2026-01-02T00:00:01.000000Z");
 
     // The by-id record.
     let newest = items[0]["call_id"].as_str().unwrap().to_string();
@@ -6058,6 +6058,52 @@ fn the_calls_routes_read_records_page_and_refuse_every_malformed_value() {
         StatusCode::BAD_REQUEST,
         "invalid-time",
     );
+    // An instant past 9999-12-31T23:59:59Z once normalised (a negative
+    // offset, or a leap second on the last day) is refused, not formatted
+    // with a five-digit year.
+    refusal(
+        "/v0/calls?to=9999-12-31T23:59:59-01:00",
+        StatusCode::BAD_REQUEST,
+        "invalid-time",
+    );
+    refusal(
+        "/v0/calls?to=9999-12-31T23:59:60Z",
+        StatusCode::BAD_REQUEST,
+        "invalid-time",
+    );
+    // A sign-less zone is still not a zone.
+    refusal(
+        "/v0/calls?from=2000-01-01T01:00:00%2001:00x",
+        StatusCode::BAD_REQUEST,
+        "invalid-time",
+    );
+    // A numeric zone, in every spelling a client may send. The unencoded
+    // `+01:00` arrives as a space (a query string decodes `+` so); the
+    // route puts the sign back. The echoed window is the UTC instant.
+    for (query, from, to) in [
+        (
+            "from=2000-01-01T01:00:00+01:00&to=2999-12-31T00:00:00-05:00",
+            "2000-01-01T00:00:00.000000Z",
+            "2999-12-31T05:00:00.000000Z",
+        ),
+        (
+            "from=2000-01-01T01:00:00%2B01:00&to=2999-12-31T00:00:00%2D05:00",
+            "2000-01-01T00:00:00.000000Z",
+            "2999-12-31T05:00:00.000000Z",
+        ),
+        (
+            "from=2000-01-01T01:00:00.25+01:00&to=2999-12-31T00:00:00-05:00",
+            "2000-01-01T00:00:00.250000Z",
+            "2999-12-31T05:00:00.000000Z",
+        ),
+    ] {
+        let mut response = get_ok(&client, &server.addr, &format!("/v0/calls?{query}"));
+        assert_eq!(response.status(), StatusCode::OK, "{query}");
+        let windowed = json_body(&mut response);
+        assert_eq!(windowed["filters"]["from"], from, "{query}");
+        assert_eq!(windowed["filters"]["to"], to, "{query}");
+        assert_eq!(windowed["items"].as_array().unwrap().len(), 4, "{query}");
+    }
     refusal(
         "/v0/calls?view=everything",
         StatusCode::BAD_REQUEST,

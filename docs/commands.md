@@ -803,7 +803,7 @@ hekma calls show call_01KD7Q4A2B3C4D5E6F7G8H9J0K
 | `--token-id <id>` | Only calls that presented the Run Key with this token id: 12 lowercase hex characters, as `hekma run keys` lists them. Any other value exits `2` (and is not repeated in the message, in case it is a key) |
 | `--outcome`, `--disposition`, `--status-class`, `--depth` | Only calls with this value. A value this build does not know is refused |
 | `--model <name>`, `--binding <name>` | Only calls that named this model, or came through this binding |
-| `--from <time>`, `--to <time>` | Only calls that started in this window (RFC 3339, with a `Z` or a numeric offset such as `+01:00`, read as the same instant in UTC): `--from` inclusive, `--to` exclusive |
+| `--from <time>`, `--to <time>` | Only calls that started in this window (RFC 3339, with a `Z` or a numeric offset such as `+01:00`, read as the same instant in UTC and no later than `9999-12-31T23:59:59Z`; `--json` echoes it as that UTC instant): `--from` inclusive, `--to` exclusive |
 | `--problems` | Only the calls that did not pass cleanly |
 | `--limit <n>` | Page size: default 50, at most 1000; `0` means the maximum; above the cap it clamps with a note |
 | `--cursor <c>` | Continue after a previous page (stderr prints the exact command, every filter repeated) |
@@ -855,7 +855,8 @@ hekma proxy set identity-headers off [--json]
 ```
 
 - `show` reads the state directory read-only and starts nothing. It prints the proxy's recorded address and `identity-headers on|off`. When a running host was started with a flag that overrides the stored setting, it says so.
-- `set identity-headers on|off` goes through the local Service Host, like every write. The setting is stored in the state directory, so an auto-started host reads it too, and under a host started without a serve flag it applies to the very next forwarded call, with no restart. Under a host started with `--identity-headers` or `--no-identity-headers` the flag keeps winning until that host stops, and the stored change applies from the next start without it (the command's note says so). It is one `proxy_setting` event.
+- `set identity-headers on|off` goes through the local Service Host, like every write. The setting is stored in the state directory, so an auto-started host reads it too, and under a host started without a serve flag it applies to the very next forwarded call, with no restart. Under a host started with `--identity-headers` or `--no-identity-headers` the flag keeps winning until that host stops, and the stored change applies from the next start without it (the command's first line and a note on stderr say so). It is one `proxy_setting` event.
+- `set --json` prints the same document as `show --json` (`schema_version`, `url`, `port`, `identity_headers`, `stored_identity_headers`, `forced_by_flag`). While no proxy is running, `url` and `port` are the recorded address, as `show` prints it, and `null` only when none was ever recorded.
 - A binding's own setting (`hekma binding set <name> --identity-headers`) wins over this one, and `hekma serve --identity-headers` or `--no-identity-headers` overrides it for one run.
 
 The same setting is `PATCH /v0/proxy` on the [Control API](control-api.md#endpoint-bindings-and-the-metering-proxy). See [Hekma in front of a gateway](gateways.md).

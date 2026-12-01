@@ -68,6 +68,10 @@ pub fn format_rfc3339_micros(unix_secs: u64, micros: u32) -> String {
     format!("{stem}.{micros:06}Z")
 }
 
+/// The last instant the parser holds, 9999-12-31T23:59:59Z: the formatted
+/// shape has a four-digit year.
+const MAX_PARSED_UNIX_SECS: u64 = 253_402_300_799;
+
 /// Parse an RFC 3339 time into the UTC instant `(unix seconds, microseconds)`.
 ///
 /// Accepts `YYYY-MM-DDTHH:MM:SS` with an optional fractional part of up to
@@ -141,6 +145,12 @@ pub fn parse_rfc3339(raw: &str) -> Option<(u64, u32)> {
     // An instant before the epoch (a local time just past it with a positive
     // offset) is not one the engine can hold.
     let secs = u64::try_from(local_secs.checked_sub(offset_secs)?).ok()?;
+    // Nor one past 9999-12-31T23:59:59Z (a negative offset, or a leap second
+    // on the last day, can reach it): it would format with a five-digit year
+    // and break the text comparison the stored shape relies on.
+    if secs > MAX_PARSED_UNIX_SECS {
+        return None;
+    }
     Some((secs, micros))
 }
 
@@ -301,6 +311,27 @@ mod tests {
     }
 
     #[test]
+    fn the_last_formattable_instant_parses_and_round_trips() {
+        assert_eq!(
+            parse_rfc3339("9999-12-31T23:59:59Z"),
+            Some((MAX_PARSED_UNIX_SECS, 0))
+        );
+        assert_eq!(
+            parse_rfc3339("10000-01-01T00:00:00+01:00"),
+            None,
+            "a five-digit year is not RFC 3339"
+        );
+        // An offset that moves the instant earlier keeps it inside the range.
+        assert_eq!(
+            parse_rfc3339("9999-12-31T23:59:59+01:00"),
+            Some((MAX_PARSED_UNIX_SECS - 3_600, 0))
+        );
+        let text = format_rfc3339_micros(MAX_PARSED_UNIX_SECS, 999_999);
+        assert_eq!(text, "9999-12-31T23:59:59.999999Z");
+        assert_eq!(parse_rfc3339(&text), Some((MAX_PARSED_UNIX_SECS, 999_999)));
+    }
+
+    #[test]
     fn the_parser_refuses_shapes_it_cannot_hold() {
         for bad in [
             "",
@@ -325,6 +356,9 @@ mod tests {
             "2026-11-12T00:00:00.Z",     // a bare dot
             "2026-11-12T00:00:00.12x4Z", // a non-digit inside the fraction
             "0000-01-01T00:00:00Z",      // before the formattable range
+            "9999-12-31T23:59:59-00:01", // past the last instant once normalised
+            "9999-12-31T23:59:59-23:59",
+            "9999-12-31T23:59:60Z", // a leap second that lands in year 10000
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad:?}");
         }

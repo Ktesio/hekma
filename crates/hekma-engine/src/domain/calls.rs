@@ -385,12 +385,23 @@ impl CallsQuery {
             model: self.model.clone(),
             depth: self.depth.clone(),
             binding: self.binding.clone(),
-            from: self.from.clone(),
-            to: self.to.clone(),
+            from: echoed_instant(self.from.as_deref()),
+            to: echoed_instant(self.to.as_deref()),
             view: self.view,
             limit: self.clamped_limit(),
         }
     }
+}
+
+/// A `from`/`to` filter as the document echoes it: the UTC instant in the
+/// shape the records' `started_at` has (`2026-11-30T08:00:00.000000Z`), so a
+/// consumer compares like with like whatever offset the filter was sent in.
+/// A value that does not parse is echoed as given (the listing refuses it).
+fn echoed_instant(raw: Option<&str>) -> Option<String> {
+    raw.map(|text| match crate::time::parse_rfc3339(text) {
+        Some((secs, micros)) => crate::time::format_rfc3339_micros(secs, micros),
+        None => text.to_string(),
+    })
 }
 
 /// The calls read's typed refusals (the listing and the by-id probe share
@@ -1044,6 +1055,15 @@ mod tests {
         assert_eq!(value["filters"]["limit"], 2);
         assert!(value["filters"].get("outcome").is_none());
         assert!(value["next_cursor"].is_null());
+        // A `from`/`to` offset is echoed as the UTC instant it names.
+        let mut windowed = CallsQuery::all();
+        windowed.from = Some("2026-11-30T09:00:00+01:00".to_string());
+        windowed.to = Some("2026-11-30T09:00:00.5z".to_string());
+        let echoed = windowed.echoed_filters();
+        assert_eq!(echoed.from.as_deref(), Some("2026-11-30T08:00:00.000000Z"));
+        assert_eq!(echoed.to.as_deref(), Some("2026-11-30T09:00:00.500000Z"));
+        windowed.from = Some("garbage".to_string());
+        assert_eq!(windowed.echoed_filters().from.as_deref(), Some("garbage"));
         assert!(!value["scan_limited"].as_bool().unwrap());
     }
 
