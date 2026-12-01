@@ -1,11 +1,11 @@
 ---
 title: "Runs, Control Depth, ps and top"
-description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget are on main; hekma top is in development."
+description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget are on main; hekma top is planned."
 ---
 
 # Runs, Control Depth, ps and top
 
-> **Partly on main.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` are on main and ship in the next release. Runs Hekma did not start, at depth `wire` and through [announce](announce.md), are on main too. `hekma top` is still being built, and their names, commands and defaults may change before they ship. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **Partly on main.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` are on main and ship in the next release. Runs Hekma did not start, at depth `wire` and through [announce](announce.md), are on main too. `hekma top` is planned, not yet built. Names, commands and defaults may change before these ship. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/runs/](https://hekma.ktesio.dev/docs/runs/), where it is kept current.
 

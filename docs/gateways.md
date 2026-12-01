@@ -13,10 +13,10 @@ description: "Hekma is not a model gateway. Put it in front of LiteLLM, Portkey 
 
 ## What the gateway sees
 
-By default every call the proxy forwards carries two **identity headers**:
+By default every call the proxy forwards carries up to two **identity headers**:
 
 - `x-hekma-run-id`: the Run's id;
-- `x-hekma-labels`: all of the Run's labels, bound and Caller, as sorted, percent-encoded `key=value` items joined by commas (`job=7,team=core`).
+- `x-hekma-labels`: all of the Run's labels, bound and Caller, as sorted, percent-encoded `key=value` items joined by commas (`job=7,team=core`). It is sent only when the Run has at least one label, so a supervised agent with no labels, and the unattributed Run, send `x-hekma-run-id` alone.
 
 The headers are available to the gateway; whether it can use them to attribute a call is up to the gateway (to verify against the gateway's docs).
 
@@ -34,7 +34,7 @@ The headers send each call's Run id and labels to whatever the call already goes
 
 1. **A binding's own setting.** `hekma binding set <name> --identity-headers on|off|inherit`. `inherit` follows the proxy setting. A supervised agent's calls have no binding and follow the proxy setting.
 2. **A serve flag, for one run.** `hekma serve --no-identity-headers` or `--identity-headers` overrides the stored setting until that host stops. It is never stored, and the host's started notice says when it disagrees with the stored setting.
-3. **The proxy setting.** `hekma proxy set identity-headers off` (or `PATCH /v0/proxy`) is stored in the state directory, so an auto-started host reads it too. It applies to the very next forwarded call, with no restart. `hekma proxy show` prints it.
+3. **The proxy setting.** `hekma proxy set identity-headers off` (or `PATCH /v0/proxy`) is stored in the state directory, so an auto-started host reads it too. Under a host started without a serve flag it applies to the very next forwarded call, with no restart. Under a host started with `--identity-headers` or `--no-identity-headers`, the flag wins until that host stops, and the stored change applies from the next start without the flag. `hekma proxy show` prints the setting in force and says when a flag overrides the stored one.
 
 All three are Operator surfaces. An agent cannot change them: none of them is an agent configuration key.
 
@@ -70,7 +70,7 @@ For an agent Hekma starts, metered on the wire (`engine-observed`).
 
 ## Key custody through a gateway
 
-[Key custody](run-keys.md#key-custody-preview--not-yet-supported) is a preview. A held key is only ever sent over `https` to an origin and paths pinned for it. A gateway is not in the built-in provider table, so declare its origin, and the paths it serves, beside the key in the secrets file. A reroute route carries its own key or none.
+[Key custody](run-keys.md#key-custody-preview--not-yet-supported) is a preview. A held key is only ever sent over `https` to an origin and paths pinned for it. A gateway is not in the built-in provider table, so declare its origin, and the paths it serves, beside the key in the secrets file. A reroute route may carry its own custodied key. Under key custody, a route with its own key swaps that key in for the Run's. A route without one takes a custodied Run's calls only on the origin the Run's key is pinned to, with the Run's key; a reroute to any other origin is refused when you set it. A call that is not under custody is forwarded to the route with whatever key the client sent, and a route's own key does not apply.
 
 ## What these recipes are
 
