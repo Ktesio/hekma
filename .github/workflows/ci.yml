@@ -39,6 +39,33 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    # Records/docs-only fast path (2026-11-30). Decides whether this push
+    # touches any Rust input; the Rust jobs below `needs:` it and skip their
+    # STEPS (never the job: a skipped job leaves a required check unreported)
+    # when it says exactly `rust=false`; a failed or empty answer runs them. fmt and docs never wait on it. The rules and
+    # the base commit it diffs against live in scripts/ci_changes.py (pinned
+    # by scripts/test_automation.py); schedule and workflow_dispatch runs
+    # always take the full path.
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # was the CI run on the push's `before` commit green?
+    outputs:
+      rust: ${{ steps.decide.outputs.rust }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Decide whether the Rust jobs run
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_changes.py
+
   fmt:
     name: fmt
     runs-on: ubuntu-latest
@@ -57,14 +84,27 @@ jobs:
 
   clippy:
     name: clippy
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal --component clippy
       - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
@@ -74,12 +114,17 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-
       - name: Run clippy
+        if: needs.changes.outputs.rust != 'false'
         # Explicit +stable (see fmt job): pin covers local bare cargo; CI stays
         # on latest stable here, MSRV floor proven by the `msrv` job.
         run: cargo +stable clippy --workspace --all-targets -- -D warnings
 
   test:
     name: test
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     # 3-OS matrix (spine AD-4, NFR-2): the per-OS ProcessBackend supervision code
     # (Unix process groups / Windows Job Objects) is UNVERIFIABLE on a single OS —
     # cfg(windows) code does not even compile on Linux, so the Windows Job-Object
@@ -132,7 +177,10 @@ jobs:
             nextest_profile: default
           - os: windows-latest
             nextest_profile: parallel-heavy
-    runs-on: ${{ matrix.os }}
+    # A docs/records-only push runs every leg's (skipped) steps on ubuntu:
+    # the check names still come from the matrix (`test (macos-latest)`), and
+    # no macOS slot (the free plan's scarcest runner) is spent on a no-op.
+    runs-on: ${{ needs.changes.outputs.rust != 'false' && matrix.os || 'ubuntu-latest' }}
     # ubuntu is a genuine 2-core runner and Windows' bundled-SQLite/tokio first
     # build is slow; this job builds test binaries, runs the suite, and runs the
     # doctest pass. 25 was calibrated when the suite fit (the heavy hekma-engine
@@ -178,11 +226,20 @@ jobs:
     # in-step supervisor cap (the class-1 quarantine) still binds.
     timeout-minutes: ${{ matrix.test_job_timeout_minutes || 50 }}
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal
       - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # runner.os keys the cache per-OS so the three matrix legs never collide.
@@ -193,6 +250,7 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-
       - name: Install cargo-nextest
+        if: needs.changes.outputs.rust != 'false'
         # Pinned prebuilt from the official nextest release artifacts: version
         # in the URL + the release's own sha256 sidecar value verified below
         # (values cross-checked against cargo-nextest-0.9.149-<target>.sha256).
@@ -255,6 +313,7 @@ jobs:
           tar -xzf "$tmp" -C "$HOME/.cargo/bin"
           cargo-nextest --version
       - name: Build test binaries (nextest --no-run)
+        if: needs.changes.outputs.rust != 'false'
         # SPLIT build from run (#106): the fused compile+run step could not
         # attribute a stall to build-vs-run, and a job-timeout cancel discards the
         # whole job-log blob (BlobNotFound) — so when the 40-min ubuntu leg was
@@ -309,6 +368,7 @@ jobs:
           cargo +stable build -p hekma-conformance --bin fake_acp_agent
           cargo +stable nextest run --workspace --all-targets --no-run
       - name: Run tests (nextest)
+        if: needs.changes.outputs.rust != 'false'
         # Single unified run for all three OSes (#106). The x86-ubuntu `adoption`
         # hang — concurrent heavy re-exec'd process-spawning wedging the genuine
         # 2-core runner into an uninterruptible D-state — is fixed AT THE SOURCE by
@@ -464,7 +524,7 @@ jobs:
         # whole log blob; a failed-step job does not — and the artifact rides
         # along either way). ~2s on a healthy run. Linux gets the deep set
         # (wchan/PSI are procfs); the other OSes echo their plain tables.
-        if: always()
+        if: needs.changes.outputs.rust != 'false' && (always())
         shell: bash
         run: |
           {
@@ -495,13 +555,14 @@ jobs:
         # always() still ships the post-mortem when the service is
         # healthy; the job's verdict comes from the enforcement steps.
         continue-on-error: true
-        if: always()
+        if: needs.changes.outputs.rust != 'false' && (always())
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wedge-postmortem-${{ matrix.os }}
           path: ${{ runner.temp }}/wedge-postmortem.txt
           if-no-files-found: ignore
       - name: Run doctests
+        if: needs.changes.outputs.rust != 'false'
         # nextest does not run doctests, so run them separately to keep the doc
         # examples gated (`--doc` and `--all-targets` cannot combine in one cargo
         # invocation). Explicit +stable (see fmt job).
@@ -509,14 +570,27 @@ jobs:
 
   build:
     name: build
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal
       - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
@@ -526,10 +600,12 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-
       - name: Build release binary
+        if: needs.changes.outputs.rust != 'false'
         # Explicit +stable (see fmt job): CI build sanity on latest stable; the
         # root pin governs only local bare cargo.
         run: cargo +stable build --release
       - name: Build the embedding quickstart example (story 7-4)
+        if: needs.changes.outputs.rust != 'false'
         # The publish capstone's compile-level proof: the quickstart is HOST
         # code — it links only hekma-engine's public facade (no kt, no
         # hekma-conformance) — so building it in CI proves the embedding
@@ -540,6 +616,7 @@ jobs:
         # sees it. Explicit +stable (see fmt job).
         run: cargo +stable build --release --example embedding-quickstart -p hekma-engine
       - name: Run the embedding quickstart (hermetic)
+        if: needs.changes.outputs.rust != 'false'
         # Ubuntu-scoped BY JOB DESIGN: this whole `build` job runs on
         # ubuntu-latest only (the build matrix is the `test` job's), so the
         # run step needs no `runner.os == 'Linux'` guard — the binary path
@@ -573,6 +650,10 @@ jobs:
 
   perf-budgets:
     name: perf-budgets
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     # Story 7-5 (NFR-4): the DESIGNATED performance job. NFR-4's budgets
     # (reads < 1s on a 25-instance Fleet; supervision overhead <= 2% CPU and
     # <= 50MB RSS per running instance) are benchmarked here on every PR —
@@ -610,11 +691,20 @@ jobs:
     # a THIRD run (--ps-seed 10000) grows it again.
     timeout-minutes: 35
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal
       - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
@@ -624,11 +714,13 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-
       - name: Build the perf harness (release profile)
+        if: needs.changes.outputs.rust != 'false'
         # Release profile: the measurement must not pay dev-profile build
         # noise. Explicit +stable (see fmt job): the root rust-toolchain.toml
         # pins only local bare cargo; MSRV floor: the `msrv` job.
         run: cargo +stable build --release -p hekma-engine --example perf-budgets
       - name: Rebuild the fake_agent helper (stale-helper guard)
+        if: needs.changes.outputs.rust != 'false'
         # The SAME stale-helper guard the test + coverage jobs carry (and
         # scripts/test_automation.py enforces for any job that spawns
         # agents): this job's target/ cache key is Cargo.lock-derived, so a
@@ -644,6 +736,7 @@ jobs:
           rm -f target/release/fake_agent target/release/fake_agent.exe
           cargo +stable build --release -p hekma-conformance --bin fake_agent
       - name: Run the perf harness (NFR-4 budgets; regressions fail this job)
+        if: needs.changes.outputs.rust != 'false'
         # Blocking by design: a budget regression (reads p99 over 1s, RSS
         # over 50 MiB/instance or its 2x spike guard, CPU over its applicable
         # budget) exits nonzero and reds this job, per the AC "regressions
@@ -678,6 +771,7 @@ jobs:
           }
           target/release/examples/perf-budgets --baseline benches/baselines/perf-ubuntu-x86_64.json
       - name: Run the serve-shape scenario (story 17-1; regressions fail this job)
+        if: needs.changes.outputs.rust != 'false'
         # The SECOND explicit run (story 17-1): gated budgets CI never runs
         # are not gates, so the serve shape is its own blocking step, not a
         # rider on the default run above. It runs WITHOUT --baseline — the
@@ -700,6 +794,7 @@ jobs:
           }
           target/release/examples/perf-budgets --serve-shape
       - name: Run the Run-scale listing scenario (story 21-5; regressions fail this job)
+        if: needs.changes.outputs.rust != 'false'
         # The THIRD explicit run (story 21-5): gated budgets CI never runs
         # are not gates, so the listing scenario is its own blocking step.
         # It seeds 10 000 Runs straight into the harness's store (no extra
@@ -721,6 +816,7 @@ jobs:
           }
           target/release/examples/perf-budgets --ps-seed 10000
       - name: Run the metering proxy scenario (story 23-1; regressions fail this job)
+        if: needs.changes.outputs.rust != 'false'
         # The FOURTH explicit run (story 23-1): 64 clients make 10 000 calls
         # through the shared metering proxy, over 1 000 open Runs (split and
         # keyed), and the same calls straight to the upstream fake; the gate
@@ -739,6 +835,7 @@ jobs:
           }
           target/release/examples/perf-budgets --proxy
       - name: Run the per-call records listing scenario (story 19-4; regressions fail this job)
+        if: needs.changes.outputs.rust != 'false'
         # The FIFTH explicit run (story 19-4): 100 000 per-call records seeded
         # into two calls segments; the unscoped, Run-scoped and problems
         # first pages and the by-id probe each gate at p99 < 1 s. Standalone
@@ -756,6 +853,7 @@ jobs:
           }
           target/release/examples/perf-budgets --calls-seed 100000
       - name: Run the Run-scale ladder at 100k (story 24-4; regressions fail this job)
+        if: needs.changes.outputs.rust != 'false'
         # The SIXTH explicit run (story 24-4): 10 000 Runs seeded and
         # measured, then 100 000; gates the first hekma ps page (p99 < 1 s),
         # the acked Run write with its snapshot publish (p99 <= 50 ms, p50 <=
@@ -784,7 +882,7 @@ jobs:
         # degradation): a failed upload must not red a green perf leg —
         # the ratchet verdicts live in the run steps above.
         continue-on-error: true
-        if: always()
+        if: needs.changes.outputs.rust != 'false' && (always())
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: perf-budgets-report
@@ -799,6 +897,10 @@ jobs:
 
   agents-in-ci:
     name: agents-in-ci
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     # FR-47's dogfood lane: the agents-in-CI recipe (docs/agents-in-ci.md)
     # run END-TO-END in this repository's own CI, on every PR — the lane is
     # the recipe's test, so the page cannot silently rot. Two deterministic
@@ -825,11 +927,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal
       - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
@@ -839,6 +950,7 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-
       - name: Build the branch hekma + fake_agent (stale-helper guard)
+        if: needs.changes.outputs.rust != 'false'
         # The SAME rm+rebuild freshness guard the test/coverage/perf jobs
         # carry: this job's target/ cache key is Cargo.lock-derived, so a
         # helper-only change cannot bust it and a frozen binary would
@@ -852,6 +964,7 @@ jobs:
           rm -f target/release/fake_agent target/release/fake_agent.exe
           cargo +stable build --release -p hekma -p hekma-conformance --bin hekma --bin fake_agent
       - name: Success leg — generous ceiling, known batch, labeled-dollar summary
+        if: needs.changes.outputs.rust != 'false'
         # The recipe's happy path end to end: register from the checked-in
         # fixture manifest (the __FAKE_AGENT_BIN__ placeholder substituted
         # with the absolute branch-built path), arm a generous ceiling +
@@ -955,6 +1068,7 @@ jobs:
             exit 1
           fi
       - name: Breach leg — the 90-token ceiling stops the agent; the row proves it
+        if: needs.changes.outputs.rust != 'false'
         # The proven recipe: fixed 10-in/20-out sentinels against a cumulative
         # ceiling of 90 tokens crosses at event 3, and the recipe sets the
         # Breach Action to `stop` explicitly (the default is `warn` since
@@ -1071,14 +1185,27 @@ jobs:
 
   boundary:
     name: boundary
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal
       - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
@@ -1088,10 +1215,12 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-
       - name: Check hekma against its declared crate graph
+        if: needs.changes.outputs.rust != 'false'
         # Explicit +stable (see fmt job): boundary gate runs on latest stable; the
         # root rust-toolchain.toml pins only local bare cargo. MSRV floor: `msrv` job.
         run: cargo +stable check -p hekma
       - name: Enforce kt dependency law (AD-2)
+        if: needs.changes.outputs.rust != 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -1131,6 +1260,7 @@ jobs:
           fi
           echo "Boundary gate green: internal edges are exactly the allowlisted hekma-engine / hekma-adapter-api / hekma-adapters-hermes / hekma-host."
       - name: Enforce the one-rustls/ring TLS invariant (story 12-3, NFR-8)
+        if: needs.changes.outputs.rust != 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -1167,6 +1297,7 @@ jobs:
           fi
           echo "TLS invariant gate green: exactly one rustls + one ring, no system-TLS binding, workspace-wide."
       - name: Enforce OS-conditional code location (engine backends only)
+        if: needs.changes.outputs.rust != 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -1267,6 +1398,7 @@ jobs:
           fi
           echo "OS-cfg gate green: hits only in the backends home / grandfathered legacy files / the two enumerated test suites / the host's signals.rs / the host's local.rs / the host's control_api.rs / the host's binary_flags.rs / the hekma serve_cli.rs secrets write."
       - name: Enforce single currency-formatting module (story 3-3, AD-8)
+        if: needs.changes.outputs.rust != 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -1317,10 +1449,21 @@ jobs:
 
   semver:
     name: semver
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The armed in-repo baseline guard (#160, epic-6 retro A1; engine arm
@@ -1333,8 +1476,10 @@ jobs:
           # history for the baseline lookups.
           fetch-depth: 0
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal
       - name: Resolve the cargo-semver-checks version (AI-3)
+        if: needs.changes.outputs.rust != 'false'
         id: semver_version
         run: |
           set -euo pipefail
@@ -1351,6 +1496,7 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || version=unknown
           echo "version=${version}" >> "$GITHUB_OUTPUT"
       - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
@@ -1360,6 +1506,7 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-
       - name: Restore cargo-semver-checks binary
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # Persist the source-installed cargo-semver-checks so the armed gate
@@ -1374,6 +1521,7 @@ jobs:
           path: |
             ~/.cargo/bin
       - name: Check public API semver (hekma-engine, hekma-adapter-api)
+        if: needs.changes.outputs.rust != 'false'
         id: semver_check
         shell: bash
         run: |
@@ -1581,7 +1729,7 @@ jobs:
               ;;
           esac
       - name: Save cargo-semver-checks binary (only when an install ran)
-        if: steps.semver_check.outputs.installed == 'true'
+        if: needs.changes.outputs.rust != 'false' && (steps.semver_check.outputs.installed == 'true')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # AI-3: the save is CONDITIONAL (an install actually ran) and keyed
@@ -1593,6 +1741,10 @@ jobs:
 
   audit:
     name: audit
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     # Story 12-3: the supply-chain teeth for the new TLS dependency family
     # (hyper-rustls/rustls/webpki-roots/ring). `cargo audit` scans Cargo.lock
     # against the RustSec Advisory Database and FAILS the job on a known
@@ -1605,14 +1757,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal
       - name: Date-stamp the scanner cache key
+        if: needs.changes.outputs.rust != 'false'
         id: audit_key
         run: echo "stamp=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - name: Cache cargo-audit binary
+        if: needs.changes.outputs.rust != 'false'
         id: audit_cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -1630,6 +1792,7 @@ jobs:
             ~/.cargo/bin
           restore-keys: ${{ runner.os }}-cargo-audit-bin-
       - name: Install cargo-audit
+        if: needs.changes.outputs.rust != 'false'
         # Install (or refresh) unless TODAY'S cache restored a WORKING binary:
         # a same-day exact-key hit with a runnable `cargo audit --version`
         # skips the rebuild; anything else — a new day (the date-stamped key
@@ -1645,6 +1808,7 @@ jobs:
           fi
           cargo audit --version
       - name: Scan the lockfile (RustSec advisories)
+        if: needs.changes.outputs.rust != 'false'
         # Non-interactive, machine-readable-ish summary. Fails (nonzero exit)
         # on any vulnerability finding → fix it or add a REVIEWED waiver to
         # audit.toml (with a reason + a tracking note); never an undocumented
@@ -1653,17 +1817,30 @@ jobs:
 
   msrv:
     name: msrv
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned MSRV toolchain
+        if: needs.changes.outputs.rust != 'false'
         # Floor set by the bundled-SQLite build: rusqlite 0.40.1 →
         # libsqlite3-sys 0.38.1 uses cfg_select!, stabilized in 1.96.1. Keep in
         # lockstep with rust-version in the root Cargo.toml [workspace.package].
         run: rustup toolchain install 1.96.1 --profile minimal
       - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
@@ -1673,6 +1850,7 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-msrv-
       - name: Check workspace builds on the MSRV
+        if: needs.changes.outputs.rust != 'false'
         # --all-targets (not just the lib graph) so the DEV-dependencies
         # compile on the pinned floor too: the story-7-5 perf harness carries
         # `sysinfo` as a benchmark-gated dev-dep, and a future sysinfo MSRV
@@ -1682,16 +1860,29 @@ jobs:
 
   governance-vectors:
     name: governance-vectors
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify the vectors artifact checksum
+        if: needs.changes.outputs.rust != 'false'
         # The published `.sha256` names the repo-relative path, so this
         # verifies in place: the committed artifact IS the checksummed bytes.
         run: sha256sum -c crates/hekma-engine/governance/vectors-v1.json.sha256
       - name: Parse the vectors artifact (stand-in Host verification)
+        if: needs.changes.outputs.rust != 'false'
         # What a non-Rust Host does with the artifact: parse JSON, pin the
         # header, assert unique ids, every case kind, and full rule coverage.
         # Story 19-2 (vectors 1.1.0) adds the `block-fence` rule and the
@@ -1823,7 +2014,17 @@ jobs:
     # label's jobs now report Image: ubuntu-26.04), so the label IS the
     # pinned image and the pin no longer buys anything.
     runs-on: ubuntu-latest
-    needs: [fmt, clippy, test, build, docs, boundary, semver, governance-vectors]
+    needs: [changes, fmt, clippy, test, build, docs, boundary, semver, governance-vectors]
+    # Every primary gate must have passed; `changes` alone may have failed
+    # (then every step runs). Without this, a failed `changes` would SKIP
+    # coverage, and a skipped required check counts as passing.
+    if: >-
+      ${{ !cancelled()
+      && needs.fmt.result == 'success' && needs.clippy.result == 'success'
+      && needs.test.result == 'success' && needs.build.result == 'success'
+      && needs.docs.result == 'success' && needs.boundary.result == 'success'
+      && needs.semver.result == 'success'
+      && needs.governance-vectors.result == 'success' }}
     # 90: the FIRST run on a cold coverage cache must compile the ENTIRE dependency
     # graph WITH coverage instrumentation — a separate fingerprint from the other
     # jobs' normal-profile target, so nothing is reusable. That one-time cold build
@@ -1836,11 +2037,20 @@ jobs:
     # runner, but the sum of the sequential runs is longer than a single pass.
     timeout-minutes: 90
     steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
       - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
         run: rustup toolchain install stable --profile minimal
       - name: Cache cargo (coverage-specific)
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # DEDICATED key — not the shared ${{ runner.os }}-cargo-<lock> the other
@@ -1858,6 +2068,7 @@ jobs:
             target/
           restore-keys: ${{ runner.os }}-cargo-coverage-
       - name: Cache cargo-tarpaulin binary
+        if: needs.changes.outputs.rust != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # Persist the source-installed cargo-tarpaulin so coverage does not
@@ -1871,21 +2082,25 @@ jobs:
             ~/.cargo/bin
           restore-keys: ${{ runner.os }}-cargo-tarpaulin-bin
       - name: Add llvm coverage tooling
+        if: needs.changes.outputs.rust != 'false'
         # --engine llvm (below) shells out to llvm-profdata / llvm-cov to merge the
         # profraw output; llvm-tools-preview provides them for the stable toolchain.
         run: rustup component add llvm-tools-preview
       - name: Install cargo-tarpaulin
+        if: needs.changes.outputs.rust != 'false'
         # Explicit +stable (see fmt job): coverage runs on latest stable; the root
         # rust-toolchain.toml pins only local bare cargo. Idempotent install: on a
         # cache hit the binary is already on PATH, so the `command -v` guard skips
         # the rebuild (matches the semver gate's guarded install, AI-23).
         run: command -v cargo-tarpaulin >/dev/null 2>&1 || cargo +stable install cargo-tarpaulin --locked
       - name: "Install lcov (per-crate coverage merge, #101)"
+        if: needs.changes.outputs.rust != 'false'
         # The per-crate split (#101) writes one LCOV tracefile per crate; lcov
         # merges them into the workspace-aggregate the --fail-under 95 gate is
         # enforced on. apt's lcov is enough — only `lcov -a`/`--summary` are used.
         run: sudo apt-get update -qq && sudo apt-get install -y -qq lcov
       - name: Reclaim disk + add swap for the instrumented run
+        if: needs.changes.outputs.rust != 'false'
         # The instrumented build is far heavier than the normal `test` job (coverage
         # counters + the fleet/adoption tests each spawning several instrumented
         # children), and the runner "lost communication" ~49 min in — an OOM that
@@ -1906,6 +2121,7 @@ jobs:
           sudo swapon /mnt/covswap
           echo "after:"; df -h / /mnt; free -h
       - name: "Enforce coverage (per-crate split + merged aggregate gate, #101)"
+        if: needs.changes.outputs.rust != 'false'
         # NOTE for future env additions: RUST_BACKTRACE rode this step's env
         # block 2026-09-26/27 to pin the llvm_profparser partial-profraw
         # panic; it is GONE now (root-caused — see the fake_acp_agent guard
@@ -2221,7 +2437,7 @@ jobs:
         # degradation): the 95% gate above enforces; a failed upload
         # must not red a green coverage leg.
         continue-on-error: true
-        if: always()
+        if: needs.changes.outputs.rust != 'false' && (always())
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-measurement
