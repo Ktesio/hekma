@@ -4,6 +4,15 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — retention and compaction corrections (hekma-engine 0.12.0).**
+>
+> - **`GET /v0/runs/{id}` answers a compacted Run** with the summary `hekma run show --json` prints (`{"schema_version": 1, "compacted_run": {…}}`) instead of `404 run-not-found`. A Run never stored is still a `404`; every other route on a compacted Run's id is still a `404`.
+> - **The retention pass runs wherever the engine runs.** It ran only inside the metering proxy's sweeper, so an engine with the proxy off (or one that failed to bind) never compacted a Run or deleted a calls file. It now runs once at start and then daily on its own. A window you change waits for the next pass; the Run listing follows it at once.
+> - **`PUT /v0/retention` refusals carry `error.code` `invalid-retention`** for every refused body: a negative or non-integer window, a wrong type, an unknown field (all `422`), malformed JSON (`400`) and a missing content type (`415`), as `0` already did (`400`).
+> - **The unattributed Run is compacted like any ended Run.** Only the legacy Run (the pre-proxy agent's Run the legacy root route serves) is exempt; the docs said the unattributed Run was. Ruled and pinned by a test.
+> - **The calls file rolls at the first write after the UTC date changes,** not at midnight, and carries only this process's open calls; the docs now say so.
+> - **Engine surface (breaking within the unreleased 0.12.0):** `ended_run_cutoff(now, run_retention_days)` takes the stored Run window (it used a fixed seven days while the listing read the stored one); pass `Engine::retention`'s `settings.run_retention_days`.
+
 > **Unreleased — CLI output and per-call record fixes (hekma-engine 0.12.0).**
 >
 > - **`hekma calls list` keeps what you copy.** The table no longer cuts a call id, a run id or a start time: a narrow terminal takes the width from OUTCOME, MODEL and TOKENS first (and wraps a row rather than clip an id), so the table can now be up to 160 columns wide (the other tables stop at 132). The TOKENS header reads `TOKENS in/out` (it was `TOKENS (in/out)`). STARTED reads to the whole second, in UTC; `show` and `--json` carry the microseconds. A page the scan budget stopped and that found nothing no longer says "no calls match".
