@@ -38,8 +38,8 @@ CI is deliberately explicit the other way: its "latest stable" jobs run `cargo +
 
 The per-commit CI policy is **written down, not emergent**. The full job set — `fmt`, `clippy`, the 3-OS `test` matrix, `build`, `perf-budgets`, `docs`, `boundary`, `semver`, `msrv`, `audit` (the supply-chain job that scans `Cargo.lock` with `cargo audit` and fails on a RustSec finding without a documented waiver), and `coverage` — runs on:
 
-- **Every pull request** (`opened` / `synchronize` / `reopened`).
-- **Every branch push** — the `push` trigger carries no branch filter beyond matching all branches (`branches: ["**"]`), so pushing commits to a feature branch with no PR yet runs the FULL cross-OS + coverage CI, not a reduced subset — the 3-OS matrix and coverage must not wait for the PR. Repeated pushes to the same branch collapse into one run via the workflow's per-ref concurrency group (`cancel-in-progress`).
+- **Every branch push** — the `push` trigger carries no branch filter beyond matching all branches (`branches: ["**"]`), so pushing commits to a feature branch with no PR yet runs the FULL cross-OS + coverage CI, not a reduced subset — the 3-OS matrix and coverage must not wait for the PR. Repeated pushes to the same branch collapse into one run via the workflow's per-ref concurrency group (`cancel-in-progress`). This push run is also a pull request's CI: its checks attach to the branch's head commit, which is the commit the PR shows and the ruleset's required checks (`fmt`, `clippy`, `test`, `build`, `docs`, `coverage`) read.
+- **No `pull_request` trigger** (since 2026-11-30). It used to start a second full run on the PR's merge ref for every push; the two runs had different refs, so the concurrency group could not dedupe them. The cost of dropping it: a pull request from a fork gets no CI here until a maintainer pushes its branch to this repository.
 - **A nightly schedule** (cron `17 7 * * *` on the default branch) — an always-fresh cross-OS + coverage record even when nothing pushed.
 - **Manual dispatch** (`workflow_dispatch`) for an on-demand full run of any ref.
 

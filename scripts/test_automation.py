@@ -483,7 +483,8 @@ class ReleaseDocsTests(unittest.TestCase):
     def test_ci_runs_on_feature_branch_pushes_and_a_nightly_schedule(self) -> None:
         # Story 11-5 (AI-37/AI-54): the full CI — the 3-OS matrix + coverage
         # included — runs on EVERY branch push (not only main, not only PRs)
-        # plus a nightly schedule and manual dispatch. The old
+        # plus a nightly schedule and manual dispatch — and NOT on
+        # `pull_request` (the push run is the PR's CI). The old
         # `branches: [main]` push filter is what let a feature branch reach a
         # PR with locally-verified-only commits (Epic 2's merge-pressure
         # lesson); the `**` glob keeps main's push runs AND covers every
@@ -495,7 +496,13 @@ class ReleaseDocsTests(unittest.TestCase):
 
         self.assertIn('branches:\n      - "**"', ci)
         self.assertNotIn("branches: [main]", ci)
-        self.assertIn("pull_request:", ci)
+        # No `pull_request` trigger (2026-11-30): it started a second full run
+        # on the PR merge ref for every PR push, which the per-ref concurrency
+        # group could not dedupe. The push run reports the required checks on
+        # the PR head commit. Checked per LINE at the trigger indent so the
+        # explanatory comment cannot false-fail (or false-pass) the pin.
+        self.assertNotIn("  pull_request:", [line.rstrip() for line in ci.splitlines()])
+        self.assertNotIn("  pull_request_target:", [line.rstrip() for line in ci.splitlines()])
         self.assertIn('cron: "17 7 * * *"', ci)
         self.assertIn("workflow_dispatch:", ci)
         # The dedupe story stays true: a per-ref concurrency group collapses
