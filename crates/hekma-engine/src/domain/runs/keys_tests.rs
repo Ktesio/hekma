@@ -1128,7 +1128,7 @@ fn a_caller_closing_a_run_that_does_not_exist_is_answered_not_found_by_name() {
     // The close job checks the target exists BEFORE the Caller's scope
     // check: a Run that is not there is its own not-found, named — never
     // an out-of-scope refusal that would hint at a scope the Run never
-    // had — and the job writes nothing for it.
+    // had — and the job writes no credential event for it.
     let w = world();
     let (_, credentials) = w.operator_child();
     let caller = w.caller(credentials.run_key());
@@ -1144,7 +1144,7 @@ fn a_caller_closing_a_run_that_does_not_exist_is_answered_not_found_by_name() {
     assert_eq!(
         w.credential_events().len(),
         events,
-        "nothing is written for a Run that does not exist"
+        "no credential event is written for a Run that does not exist"
     );
 }
 
@@ -1155,19 +1155,21 @@ fn a_credential_revoked_before_the_exposure_job_changes_nothing_in_the_job() {
     // job, but a credential can be revoked in between. The job decides on
     // the row it reads: one already `revoked` is not a used refresh
     // credential — it draws no reuse response, moves no row and notes no
-    // event, so a stale URL cannot disarm a Run's live pair.
+    // event, so a stale URL cannot disarm a Run's live pair. The revoked
+    // credential belongs to the SAME Run as the live pair: its Run Key,
+    // rotated away by the refresh that issued the fresh pair (review round 1
+    // — a sibling Run's pair proves nothing, since the job only ever moves
+    // tokens on the presented row's own Run).
     let w = world();
-    let (_, live) = w.operator_child();
-    let (_, stale) = w.operator_child();
-    w.supervisor
-        .revoke_run_keys(&w.registry, stale.run_id(), false)
-        .unwrap();
+    let (_, rotated_away) = w.operator_child();
+    let fresh = w.refresh(rotated_away.refresh_credential()).unwrap();
     assert_eq!(
-        w.token_state(stale.refresh_credential()),
-        TokenState::Revoked
+        w.token_state(rotated_away.run_key()),
+        TokenState::Revoked,
+        "the refresh revoked the Run Key it rotated away"
     );
     let events = w.credential_events().len();
-    let hash = hash_presented(stale.refresh_credential());
+    let hash = hash_presented(rotated_away.run_key());
     let changes = w
         .registry
         .run_job(move |store| Ok(((), super::keys::revoke_exposed(store, &[hash], "t")?)))
@@ -1182,13 +1184,16 @@ fn a_credential_revoked_before_the_exposure_job_changes_nothing_in_the_job() {
         "no event for a credential that was already revoked"
     );
     assert_eq!(
-        w.token_state(stale.refresh_credential()),
+        w.token_state(rotated_away.run_key()),
         TokenState::Revoked,
         "the revoked credential stays revoked"
     );
-    // The other Run's live pair is untouched.
-    assert!(w.authenticate(live.run_key()).is_some());
-    assert_eq!(w.token_state(live.refresh_credential()), TokenState::Active);
+    // The same Run's live pair — the one the refresh issued — is untouched.
+    assert!(w.authenticate(fresh.run_key()).is_some());
+    assert_eq!(
+        w.token_state(fresh.refresh_credential()),
+        TokenState::Active
+    );
 }
 
 #[test]

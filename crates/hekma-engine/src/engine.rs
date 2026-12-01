@@ -5326,7 +5326,20 @@ mod tests {
             before,
             "no writer job ran for a change naming no Policy"
         );
-        // Answered while the supervisor mutex is held elsewhere.
+        // Answered while the supervisor mutex is held elsewhere. The
+        // crash-detection reaper takes the registry and then the supervisor
+        // every 250 ms; with the supervisor held here, a tick landing in
+        // that window sits on the registry while `change_policy` waits for
+        // it — an intermittent trip of the 5 s budget (review round 1). Stop
+        // it first and let any poll already in flight finish (it lets go of
+        // the registry when its poll returns), so the refusal can wait on
+        // nothing but the supervisor this test holds.
+        engine
+            .reaper
+            .as_ref()
+            .expect("a writable engine runs the reaper")
+            .abort();
+        drop(engine.inner.registry.lock().unwrap());
         let supervisor = engine.inner.supervisor.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
