@@ -352,12 +352,14 @@ Run with no `credentials`.
 **The authority matrix.** Every route belongs to one family, and every
 credential class is allowed on some families only:
 
-| Class | Operator routes | `POST /v0/runs` | `POST /v0/runs/{id}/close` | `PATCH /v0/runs/{id}/limits` | `POST /v0/runs/refresh` | `POST /v0/runs/announce` | `POST /v0/runs/{id}/heartbeat` |
-|---|---|---|---|---|---|---|---|
-| Operator/Host bearer | yes | yes | yes | yes | `403 forbidden` | `403 forbidden` | `403 forbidden` |
-| Run Key | `403 forbidden` | within its subtree | within its subtree | tighten only, within its subtree | `403 forbidden` | `403 forbidden` | within its subtree |
-| Refresh credential | `403 forbidden` | `403 forbidden` | `403 forbidden` | `403 forbidden` | yes | `403 forbidden` | `403 forbidden` |
-| Announce credential | `403 forbidden` | `403 forbidden` | the Runs it created | `403 forbidden` | `403 forbidden` | beneath its binding | the Runs it created |
+| Class | Operator routes | `POST /v0/runs` | `POST /v0/runs/{id}/close` | `PATCH /v0/runs/{id}/limits` | `POST /v0/runs/refresh` | `POST /v0/runs/announce` | `POST /v0/runs/{id}/heartbeat` | `POST /v1/metrics` |
+|---|---|---|---|---|---|---|---|---|
+| Operator/Host bearer | yes | yes | yes | yes | `403 forbidden` | `403 forbidden` | `403 forbidden` | `403 forbidden` |
+| Run Key | `403 forbidden` | within its subtree | within its subtree | tighten only, within its subtree | `403 forbidden` | `403 forbidden` | within its subtree | `403 forbidden` |
+| Refresh credential | `403 forbidden` | `403 forbidden` | `403 forbidden` | `403 forbidden` | yes | `403 forbidden` | `403 forbidden` | `403 forbidden` |
+| Announce credential | `403 forbidden` | `403 forbidden` | the Runs it created | `403 forbidden` | `403 forbidden` | beneath its binding | the Runs it created | yes |
+
+A binding's proxy-access credential (`hk_pxy_`) is in no row: no Control API route accepts it, so every one answers `401 unauthorized`. The same `401` answers a revoked credential of any class (`credential-revoked`), a Run Key whose Run ended, and a refresh credential that was already traded in, on every route but the refresh route, where a traded-in one is reuse.
 
 "Operator routes" is everything else: the fleet, instances, configuration,
 labels, Policies, the listing, `GET /v0/runs/{id}`, events, export, the
@@ -464,8 +466,10 @@ are revoked.
 ### Inbound telemetry
 
 `POST /v1/metrics` takes an OTLP/HTTP+JSON metrics export request under a
-binding's announce credential, the only class allowed there (`403
-forbidden` for every other; `401` with none, or an unknown or revoked one).
+binding's announce credential, the only class allowed there. An active
+operator bearer, Run Key or refresh credential is `403 forbidden`; no
+credential, a value never issued, a revoked or used one and a binding's
+proxy-access credential (which no Control API route accepts) are `401`.
 It reads `hekma.run.external_id`, `hekma.label.*` and cumulative
 `gen_ai.client.token_usage` sums or histograms (a histogram's `sum`; delta
 series are skipped), claims the identity beneath the
@@ -474,7 +478,7 @@ records the increase in each count as `telemetry-reported` usage. It
 answers `200`, with OTLP's `partialSuccess` (`rejectedDataPoints` and a
 fixed message) when points were skipped; `400` for a body that is not an
 OTLP JSON request, `409 too-many-children` past the binding's cap, `413`
-over 4 MiB, `415` for protobuf or gRPC (send them through a Collector), and
+over 4 MiB, `415` when the `Content-Type` header is not `application/json`, whatever the body holds (send protobuf or gRPC through a Collector), and
 `503` with `x-should-retry: true` past the store's one-second bound. The
 [telemetry docs](telemetry.md#inbound-telemetry-v1metrics) have the full
 contract and a Collector recipe.

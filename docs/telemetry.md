@@ -58,7 +58,7 @@ A histogram's `sum` and a sum's `asDouble` are doubles, and tokens are whole: th
 
 **One Run, one source.** A Run whose calls pass through the [metering proxy](metering-proxy.md) is metered per call. Its telemetry is skipped, so the two are never summed. The post still renews its Lease.
 
-**Leases.** Every post is a sign of life: it renews the Run's Lease and brings a `silent` Run back to `active`. A Run whose telemetry stops goes `silent`, then ends after the silent window, as any announced Run does.
+**Leases.** A post is a sign of life for each Run it carries at least one readable token-usage point for: it renews that Run's Lease and brings a `silent` Run back to `active`, whether or not the totals moved, and for a Run the proxy meters too. A post with **no readable point**, such as one carrying only other metrics, a delta series or no identity, renews nothing. A Run whose telemetry stops goes `silent`, then ends after the silent window, as any announced Run does.
 
 **Answers.**
 
@@ -66,14 +66,14 @@ A histogram's `sum` and a sum's `asDouble` are doubles, and tokens are whole: th
 |---|---|
 | `200` | The batch was read. When points were skipped, the body is OTLP's `partialSuccess` with `rejectedDataPoints` and a fixed message naming why: no valid identity, an unread metric shape, a batch bound, or a Run metered by the proxy. |
 | `400` | The body is not an OTLP JSON metrics request. |
-| `401` | No credential, or an unknown or revoked one. |
-| `403` | Any credential class other than an announce credential. |
+| `401` | No credential; a value Hekma never issued; a revoked credential of any class, a Run Key whose Run ended or a refresh credential already traded in (`credential-revoked`); or a binding's proxy-access credential, which no Control API route accepts. |
+| `403` | A credential Hekma recognises and has not revoked, of a class that is not an announce credential: the operator bearer, an active Run Key, an active refresh credential. |
 | `409 too-many-children` | The binding already has 1,000 open announced Runs. |
 | `413` | The body is over 4 MiB. Nothing is read. |
 | `415` | The `Content-Type` header is not `application/json` (`application/x-protobuf`, gRPC, or none). The header decides, never the body. |
-| `503` | The state store did not take the batch within one second, with `x-should-retry: true`. Retrying is safe. |
+| `503` | The state store did not take the batch within one second, with `x-should-retry: true`. Nothing was recorded, so retrying records it once. |
 
-A batch carries at most 8 resources and 64 token-usage points; the rest are skipped and counted. Batches without `hekma.run.external_id` create nothing.
+The credential is judged first, so an unauthenticated protobuf post is `401`, not `415`. A batch carries at most 8 resources and 64 token-usage points; the rest are skipped and counted. Batches without `hekma.run.external_id` create nothing.
 
 **Protobuf and gRPC.** The receiver reads JSON only. To send from a client that exports protobuf or gRPC, run an OpenTelemetry Collector between them: its `otlp` receiver accepts any encoding, and its `otlphttp` exporter posts JSON to Hekma.
 

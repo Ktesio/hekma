@@ -320,7 +320,8 @@ pub fn credential_issue(
     match parsed {
         BindingCredentialClass::Announce => eprintln!(
             "This credential is shown once and is not stored. It announces Runs beneath binding \
-             `{name}` on POST /v0/runs/announce, and heartbeats or closes the Runs it creates."
+             `{name}` on POST /v0/runs/announce, heartbeats or closes the Runs it creates, and \
+             posts OpenTelemetry metrics for them to POST /v1/metrics."
         ),
         BindingCredentialClass::ProxyAccess => eprintln!(
             "This credential is shown once and is not stored. Clients on other machines send it \

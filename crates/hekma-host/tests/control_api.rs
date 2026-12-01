@@ -6743,6 +6743,11 @@ fn the_announce_and_heartbeat_routes_follow_the_matrix_and_show_credentials_once
                 .contains("announces Runs beneath binding"),
             "{issued}"
         );
+        // The note names every route the credential works on.
+        let note = issued["note"].as_str().unwrap();
+        for route in ["/v0/runs/announce", "heartbeats or closes", "/v1/metrics"] {
+            assert!(note.contains(route), "the note names {route}: {note}");
+        }
         issued["token"].as_str().unwrap().to_string()
     };
     let ours = issue("openai", serde_json::json!([["team", "core"]]));
@@ -7410,6 +7415,170 @@ fn the_otlp_intake_renews_a_lease_only_for_a_run_with_a_readable_point() {
         renewed.0 > first.0 && renewed.1 > first.1,
         "{first:?} then {renewed:?}"
     );
+    server.stop().unwrap();
+}
+
+#[test]
+fn the_otlp_intake_refuses_by_credential_class_and_by_the_content_type_header() {
+    // Every credential a client can present at `POST /v1/metrics`, and what
+    // each is answered: an announce credential reads the batch; the other
+    // classes Hekma recognises and has revoked or used, and one it does
+    // not accept anywhere yet, are `401`; an active Run Key, a refresh
+    // credential or the operator bearer is `403`. The `415` is decided by
+    // the `Content-Type` header alone, never by the body.
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let base = format!("http://{}", server.addr);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings"),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai", "upstream": "https://api.example.com/v1",
+        })),
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        json_body(&mut response)
+    );
+    let issue = |class: &str| {
+        let mut response = call(
+            &client,
+            "POST",
+            &format!("{base}/v0/bindings/openai/credentials"),
+            Some(serde_json::json!({"class": class})),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        json_body(&mut response)["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let announce = issue("announce");
+    let proxy_access = issue("proxy-access");
+    assert!(proxy_access.starts_with("hk_pxy_"));
+    let url = format!("{base}/v1/metrics");
+    // An announce creates a Run, and with it a Run Key and a refresh
+    // credential.
+    let mut response = as_bearer(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/announce"),
+        &announce,
+        Some(serde_json::json!({"external_id": "job-1"})),
+    );
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = json_body(&mut response);
+    let run_key = created["credentials"]["run_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let refresh = created["credentials"]["refresh_credential"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let batch = otlp_batch("job-2", 10, 1);
+    let code = |response: &mut ureq::http::Response<ureq::Body>| {
+        json_body(response)["error"]["code"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 200: the announce credential.
+    let response = as_bearer(&client, "POST", &url, &announce, Some(batch.clone()));
+    assert_eq!(response.status(), StatusCode::OK);
+    // 403 `forbidden`: the operator bearer, an active Run Key, an active
+    // refresh credential.
+    for presented in [BEARER_VALUE, run_key.as_str(), refresh.as_str()] {
+        let mut response = as_bearer(&client, "POST", &url, presented, Some(batch.clone()));
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{presented}");
+        assert_eq!(code(&mut response), "forbidden");
+    }
+    // 401 `unauthorized`: nothing, a value never issued, and a binding's
+    // proxy-access credential (nothing accepts it on the Control API).
+    let never = format!("hk_ann_{}", "9".repeat(52));
+    let mut response = client.post(&url).send_json(batch.clone()).unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&mut response), "unauthorized");
+    for presented in [never.as_str(), proxy_access.as_str()] {
+        let mut response = as_bearer(&client, "POST", &url, presented, Some(batch.clone()));
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{presented}");
+        assert_eq!(code(&mut response), "unauthorized");
+    }
+    // 401 `credential-revoked`: a refresh credential already traded in, and
+    // the Run Key of a Run that ended.
+    let mut response = as_bearer(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/refresh"),
+        &refresh,
+        None,
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        json_body(&mut response)
+    );
+    let mut response = as_bearer(&client, "POST", &url, &refresh, Some(batch.clone()));
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&mut response), "credential-revoked");
+    let run_id = created["run"]["run_id"].as_str().unwrap();
+    let response = as_bearer(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/{run_id}/close"),
+        &announce,
+        None,
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut response = as_bearer(&client, "POST", &url, &run_key, Some(batch.clone()));
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&mut response), "credential-revoked");
+
+    // 415: decided by the header. A JSON body sent as protobuf, as plain
+    // text, or with no `Content-Type` is `415`; protobuf bytes sent as
+    // `application/json` are read as JSON, and are a `400`.
+    let post = |content_type: Option<&str>, body: &[u8]| {
+        let mut request = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {announce}"));
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        request.send(body).unwrap()
+    };
+    let json = serde_json::to_vec(&batch).unwrap();
+    for content_type in [
+        Some("application/x-protobuf"),
+        Some("application/grpc"),
+        Some("text/plain"),
+        None,
+    ] {
+        let response = post(content_type, &json);
+        assert_eq!(
+            response.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type:?}"
+        );
+    }
+    let response = post(Some("application/json"), b"\x0a\x04\x0a\x02\x08\x01");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = post(Some("Application/JSON; charset=utf-8"), &json);
+    assert_eq!(response.status(), StatusCode::OK);
+    // The credential is judged first: an unauthenticated protobuf post is
+    // `401`, not `415`.
+    let response = client
+        .post(&url)
+        .header("content-type", "application/x-protobuf")
+        .send(&json[..])
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     server.stop().unwrap();
 }
 

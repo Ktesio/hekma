@@ -349,6 +349,12 @@ fn a_credential_is_printed_once_rotates_on_reissue_and_is_never_stored() {
         );
         assert!(run.success, "{}", run.stderr);
         assert!(run.stderr.contains("shown once"), "{}", run.stderr);
+        if class == "announce" {
+            // The note names every route an announce credential works on.
+            for route in ["/v0/runs/announce", "heartbeats or closes", "/v1/metrics"] {
+                assert!(run.stderr.contains(route), "{route}: {}", run.stderr);
+            }
+        }
         let token = run.stdout.trim().to_string();
         assert!(!run.stderr.contains(&token));
         token

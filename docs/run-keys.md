@@ -103,7 +103,7 @@ A Run Key in the API-key slot (`authorization`, `x-api-key`, `x-goog-api-key` or
 
 ### Heartbeat and close
 
-A Run Key heartbeats its own Run or one beneath it with `POST /v0/runs/{id}/heartbeat`, renewing the Run's [Lease](announce.md#leases-and-the-windows), and closes a child as before. A binding's **announce credential** (`hk_ann_`) announces Runs beneath its binding, and heartbeats or closes only the Runs it created; on any other route, or for another Run, it is refused with `403`.
+A Run Key heartbeats its own Run or one beneath it with `POST /v0/runs/{id}/heartbeat`, renewing the Run's [Lease](announce.md#leases-and-the-windows), and closes a child as before. A binding's **announce credential** (`hk_ann_`) announces Runs beneath its binding, and heartbeats or closes only the Runs it created. It also posts OpenTelemetry metrics to [`/v1/metrics`](telemetry.md#inbound-telemetry-v1metrics); on any other route, or for another Run, it is refused with `403`.
 
 ### External ids
 
