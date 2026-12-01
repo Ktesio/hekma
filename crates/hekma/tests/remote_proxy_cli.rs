@@ -28,6 +28,18 @@ fn a_bind_beyond_loopback_without_tls_and_a_host_name_are_usage_refusals() {
             "--proxy-tls-key",
         ),
         (
+            vec!["serve", "--proxy-public-host", "proxy.example:8400"],
+            "has a port",
+        ),
+        (
+            vec!["serve", "--proxy-public-host", "https://proxy.example"],
+            "has a scheme",
+        ),
+        (
+            vec!["serve", "--proxy-public-host", "fe80::1%eth0"],
+            "IPv6 zone",
+        ),
+        (
             vec![
                 "serve",
                 "--metering-listen",

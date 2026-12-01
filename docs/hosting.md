@@ -511,7 +511,7 @@ binds its own loopback local endpoint inside the container (recorded in
 `/data/control.json`) — that is how a `hekma agent` command run inside the
 container (`docker exec hekma /hekma agent list`) reaches the host. When the
 metering proxy is running, the same file carries its address as
-`metering_proxy_url`, and the host's startup output on stderr names it:
+`metering_proxy_url` (plus `metering_proxy_public_url` for a proxy bound beyond loopback), and the host's startup output on stderr names it:
 `the metering proxy is listening on <url>.` There
 is no built-in health-probe surface yet — and the Control API is not one:
 every route, `/v0/version` included, sits behind the bearer layer (an

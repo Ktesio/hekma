@@ -8,13 +8,15 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > Announced ahead of the release that ships it:
 >
 > - **The proxy's address is the one it is bound to.** `--metering-listen [::1]:4693` names `http://[::1]:4693` in the started notice, `control.json`, `GET /v0/proxy`, `hekma binding show`, `hekma proxy show` and a supervised agent's base URL (it named `127.0.0.1`, which that bind refuses).
-> - **Behaviour change: beyond loopback only `0.0.0.0` and `[::]` are accepted.** Supervised agents reach the one listener on `127.0.0.1`, so a single interface's address is refused at start (exit `2`); `[::]` is refused where it does not answer on IPv4.
+> - **Behaviour change: beyond loopback only `0.0.0.0` and `[::]` are accepted.** Supervised agents reach the one listener on `127.0.0.1`, so a single interface's address is refused at start (exit `2`). A wildcard whose `127.0.0.1` does not reach the proxy (`[::]` where it takes only IPv6, as on Windows by default; or another process holding `127.0.0.1:<port>`, which would receive the agents' calls) does not start the proxy: like a taken port, the host keeps running, says why in the started notice and `GET /v0/proxy`, and refuses `engine-observed` starts. Hekma checks this at start with a connection of its own, which is never a proxied call.
 > - **No invented public address.** Without `--proxy-public-host` the started notice says it has no address to show, and `public_url`, `metering_proxy_public_url` and `hekma binding show`'s remote line are left out (they read `https://0.0.0.0:<port>`).
 > - **A taken port names the address asked for** (`could not listen on [::1]:4693`), not always `127.0.0.1`. The port-squatting note no longer recommends socket activation, which Hekma does not support.
 > - **`401 hekma_credential_revoked` names the credential** (a Run Key, or a proxy-access credential). Its type, code and status are unchanged.
+> - **`401 hekma_unknown_credential`'s message** now reads "Check the Run Key or proxy-access credential you were given" (it said only "Run Key"). Its type, code and status are unchanged.
+> - **`--proxy-public-host` takes a bare host name or IP address**: a scheme, port, path or IPv6 zone is refused (exit `2`), and a bare IPv6 address is bracketed in the URL.
 > - **TLS keys.** A key Hekma cannot use is named as such, not blamed on the certificate. An EC key with explicit curve parameters (macOS's LibreSSL `openssl`) is refused with the command that makes a usable one; EC P-256 and P-384 keys in PKCS#8 and SEC1 form load.
 > - **Docs.** The proxy-access credential reads all four API-key slots (as a Run Key does) and draws its own binding's custodied key; the custody pages now say so.
-> - **Engine surface (breaking within the unreleased 0.12.0):** `ProxyStartError::Bind` carries `addr` instead of `port`; `ProxyStartError` gains `BindMissesLoopback`.
+> - **Engine surface (breaking within the unreleased 0.12.0):** `ProxyStartError::Bind` carries `addr` (not `port`) and `kind`; `ProxyStartError` gains `BindMissesLoopback`, `Ipv6OnlyWildcard` and `LoopbackHeldElsewhere`.
 
 > **Unreleased — after a crash, the next host does what the dead one asked (hekma-engine 0.12.0).**
 > Announced ahead of the release that ships it:

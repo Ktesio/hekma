@@ -7344,7 +7344,30 @@ fn a_proxy_beyond_loopback_needs_its_tls_pair_and_every_refusal_comes_before_any
                 proxy_tls_key: Some(key.clone()),
                 ..Default::default()
             },
-            "takes only a wildcard address (0.0.0.0 or [::])",
+            "--metering-listen [2001:db8::7]: beyond loopback",
+        ),
+        // A public host is a bare name or IP: a port is refused (exit 2).
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                proxy_public_host: Some("proxy.example:8400".into()),
+                ..Default::default()
+            },
+            "has a port",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                proxy_public_host: Some("https://proxy.example".into()),
+                ..Default::default()
+            },
+            "has a scheme",
         ),
         (
             hekma_host::ServeOptions {

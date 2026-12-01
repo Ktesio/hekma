@@ -605,9 +605,10 @@ where
         if proxy_tls.is_none() {
             return Err(refuse(ServeError::InvalidOptions {
                 message: format!(
-                    "the metering proxy cannot bind {addr} beyond loopback without transport \
+                    "the metering proxy cannot bind {} beyond loopback without transport \
                      encryption: pass --proxy-tls-cert and --proxy-tls-key (PEM files), or \
-                     bind 127.0.0.1"
+                     bind 127.0.0.1",
+                    ip_for_display(addr)
                 ),
             }));
         }
@@ -619,13 +620,24 @@ where
     {
         return Err(refuse(ServeError::InvalidOptions {
             message: format!(
-                "--metering-listen {addr}: beyond loopback the metering proxy takes only a \
+                "--metering-listen {}: beyond loopback the metering proxy takes only a \
                  wildcard address (0.0.0.0 or [::]), because it is one listener and supervised \
                  agents reach it on 127.0.0.1; bind 0.0.0.0 and restrict the interface with a \
-                 firewall, or bind a loopback address"
+                 firewall, or bind a loopback address",
+                ip_for_display(addr)
             ),
         }));
     }
+    // The public host is a bare name or IP for display in `https://<host>:<port>`:
+    // checked here too, for embedders that skip the flag parser.
+    let proxy_public_host = match proxy_public_host
+        .as_deref()
+        .map(normalize_proxy_public_host)
+    {
+        None => None,
+        Some(Ok(host)) => Some(host),
+        Some(Err(message)) => return Err(refuse(ServeError::InvalidOptions { message })),
+    };
     if proxy_public_host.is_some() && !proxy_beyond_loopback {
         return Err(refuse(ServeError::InvalidOptions {
             message: "--proxy-public-host requires a --metering-listen address beyond \
@@ -965,8 +977,8 @@ where
     // engine's open note; this stays silent then.)
     let proxy_info = engine.metering_proxy();
     let proxy_url = proxy_info.as_ref().map(|info| info.url.clone());
-    // Story 22-5: beyond loopback, the address other machines use (the
-    // public host when given, else the bind address).
+    // Story 22-5: beyond loopback, the address other machines use: built
+    // from `--proxy-public-host`, so there is none without it.
     let proxy_public_url = proxy_info.as_ref().and_then(|info| info.public_url.clone());
     let beyond_loopback = proxy_info
         .as_ref()
@@ -1672,6 +1684,70 @@ pub fn parse_metering_listen(raw: &str) -> Result<(Option<std::net::IpAddr>, u16
     ))
 }
 
+/// An IP for a message: an IPv6 literal is bracketed (`[2001:db8::7]`).
+fn ip_for_display(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        ip => ip.to_string(),
+    }
+}
+
+/// Validate a `--proxy-public-host` value and return it as it goes into a URL
+/// authority: a bare host name or IP literal (a bare IPv6 literal is
+/// bracketed). A scheme, a path, a port, a credential, a query or an IPv6
+/// zone is refused: the flag names a host, and the proxy's own port is added.
+pub fn normalize_proxy_public_host(raw: &str) -> Result<String, String> {
+    let host = raw.trim();
+    let refuse = |what: &str| {
+        Err(format!(
+            "--proxy-public-host {raw:?} {what}: pass a bare host name or IP address (for \
+             example proxy.example.com); the proxy's port is added for you"
+        ))
+    };
+    if host.is_empty() {
+        return refuse("is empty");
+    }
+    if host.contains("://") {
+        return refuse("has a scheme");
+    }
+    if host.contains(['/', '?', '#', '\\']) {
+        return refuse("has a path, query or fragment");
+    }
+    if host.contains('@') {
+        return refuse("has a credential");
+    }
+    if host.contains('%') {
+        return refuse("has an IPv6 zone (or a percent escape)");
+    }
+    if host.chars().any(char::is_whitespace) {
+        return refuse("has whitespace");
+    }
+    if let Some(inner) = host.strip_prefix('[') {
+        // A bracketed IPv6 literal, with nothing after the bracket.
+        return match inner
+            .strip_suffix(']')
+            .map(str::parse::<std::net::Ipv6Addr>)
+        {
+            Some(Ok(ip)) => Ok(format!("[{ip}]")),
+            _ if inner.contains("]:") => refuse("has a port"),
+            _ => refuse("is not a bracketed IPv6 address"),
+        };
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return Ok(format!("[{ip}]"));
+    }
+    if host.contains(':') {
+        return refuse("has a port");
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        return refuse("is not a host name or IP address");
+    }
+    Ok(host.to_string())
+}
+
 /// The started notice's port-squatting line (story 22-5): whenever the
 /// proxy binds, since its sticky port is what another user could take
 /// while no host holds it.
@@ -1867,5 +1943,62 @@ mod identity_headers_note_tests {
             &[]
         )
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod proxy_public_host_tests {
+    use super::{ip_for_display, normalize_proxy_public_host};
+
+    #[test]
+    fn a_public_host_is_a_bare_name_or_ip_and_an_ipv6_literal_is_bracketed() {
+        for (given, shown) in [
+            ("proxy.example.com", "proxy.example.com"),
+            ("  proxy.example  ", "proxy.example"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("my_host-1", "my_host-1"),
+            ("2001:db8::1", "[2001:db8::1]"),
+            ("[2001:db8::1]", "[2001:db8::1]"),
+            ("::1", "[::1]"),
+        ] {
+            assert_eq!(
+                normalize_proxy_public_host(given).unwrap(),
+                shown,
+                "{given}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_port_scheme_path_credential_or_zone_is_refused_naming_what_is_wrong() {
+        for (given, what) in [
+            ("proxy.example:8400", "has a port"),
+            ("192.0.2.1:8400", "has a port"),
+            ("[2001:db8::1]:8400", "has a port"),
+            ("https://proxy.example", "has a scheme"),
+            ("proxy.example/v1", "has a path"),
+            ("proxy.example?x=1", "has a path"),
+            ("user@proxy.example", "has a credential"),
+            ("fe80::1%eth0", "IPv6 zone"),
+            ("[fe80::1%25eth0]", "IPv6 zone"),
+            ("", "is empty"),
+            ("two words", "has whitespace"),
+            ("[nonsense]", "not a bracketed IPv6"),
+            ("pro\u{e9}xy.example", "not a host name"),
+        ] {
+            let err = normalize_proxy_public_host(given).unwrap_err();
+            assert!(err.contains(what), "{given:?}: {err}");
+            assert!(err.contains("--proxy-public-host"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_address_is_bracketed_in_a_message() {
+        assert_eq!(
+            ip_for_display("2001:db8::7".parse().unwrap()),
+            "[2001:db8::7]"
+        );
+        assert_eq!(ip_for_display("::".parse().unwrap()), "[::]");
+        assert_eq!(ip_for_display("192.0.2.7".parse().unwrap()), "192.0.2.7");
     }
 }

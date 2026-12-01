@@ -665,8 +665,7 @@ fn a_wildcard_bind_without_a_public_host_advertises_no_public_url() {
 #[test]
 fn an_ipv6_wildcard_bind_starts_exactly_where_it_also_answers_on_ipv4() {
     // Whether `[::]` takes IPv4 is the platform's: ask a plain socket, then
-    // expect the proxy to agree (it starts, or says it cannot answer on
-    // 127.0.0.1).
+    // expect the proxy to agree (it starts, or says it takes only IPv6).
     let Ok(probe) = TcpListener::bind("[::]:0") else {
         eprintln!("skipped: this host has no IPv6");
         return;
@@ -693,7 +692,10 @@ fn an_ipv6_wildcard_bind_starts_exactly_where_it_also_answers_on_ipv4() {
         }
         (false, None) => {
             let why = engine.metering_proxy_error().expect("says why");
-            assert!(why.contains("wildcard") && why.contains("0.0.0.0"), "{why}");
+            assert!(
+                why.contains("takes only IPv6") && why.contains("bind 0.0.0.0 instead"),
+                "{why}"
+            );
         }
         (dual_stack, running) => panic!(
             "dual-stack {dual_stack} but the proxy {}",
@@ -824,5 +826,72 @@ fn a_proxy_access_credential_is_read_from_all_four_api_key_slots_and_never_forwa
         upstream.served().len(),
         4,
         "the refusals reached no upstream"
+    );
+}
+
+#[test]
+fn a_wildcard_bind_is_refused_when_another_process_holds_127_0_0_1_on_that_port() {
+    // Another listener holds 127.0.0.1:P. On macOS the proxy may still bind
+    // the wildcard on P (the more specific address wins connections), and a
+    // probe that only checks "something answers on 127.0.0.1:P" would pass
+    // while the agents' calls went to the other process. On Linux the wildcard
+    // bind itself fails. Either way the proxy must not run.
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let state = TempDir::new().unwrap();
+    let engine = open_with(
+        &state,
+        MeteringProxyOptions {
+            port,
+            bind: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            tls: Some(server_config()),
+            ..MeteringProxyOptions::default()
+        },
+    );
+    assert!(
+        engine.metering_proxy().is_none(),
+        "the proxy must not run beside a holder of 127.0.0.1:{port}"
+    );
+    let why = engine.metering_proxy_error().expect("says why");
+    if cfg!(target_os = "macos") {
+        assert!(
+            why.contains(&format!("127.0.0.1:{port} is held by another process")),
+            "{why}"
+        );
+    } else {
+        assert!(
+            why.contains(&format!("127.0.0.1:{port} is held by another process"))
+                || why.contains(&format!("could not listen on 0.0.0.0:{port}")),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn the_start_probe_is_never_a_proxied_call() {
+    let state = TempDir::new().unwrap();
+    let engine = open_with(
+        &state,
+        MeteringProxyOptions {
+            bind: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            tls: Some(server_config()),
+            ..MeteringProxyOptions::default()
+        },
+    );
+    let info = engine
+        .metering_proxy()
+        .expect("a free wildcard port starts");
+    std::thread::sleep(Duration::from_millis(300));
+    let listed = engine
+        .blocking()
+        .list_calls(CallsQuery {
+            limit: 10,
+            ..CallsQuery::default()
+        })
+        .unwrap();
+    assert!(
+        listed.items.is_empty(),
+        "the start-time probe left a call record on port {}",
+        info.port
     );
 }
