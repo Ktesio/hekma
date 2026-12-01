@@ -22,7 +22,8 @@ Details:
   brew upgrade, Cargo installs run cargo install --force, and manual binary
   installs download and verify the latest GitHub Release archive.
   After an update, a host serving the state directory is asked to move onto
-  the new binary in place (on Unix: agents in their own Shim keep running);
+  the new binary in place (on Unix). Only agents in their own Shim
+  (HEKMA_SHIM=1) keep running; every agent the host holds directly is stopped.
   --no-restart skips that.
 
 Example:
@@ -509,8 +510,9 @@ enum Commands {
         #[arg(long)]
         no_handoff: bool,
         /// Hand the running host for this state directory over to a fresh
-        /// copy of this binary, in place: agents in their own Shim keep
-        /// running and the metering proxy refuses no connection (Unix)
+        /// copy of this binary, in place (Unix). The metering proxy refuses
+        /// no connection and agents in their own Shim keep running; every
+        /// agent the host holds directly is stopped
         #[arg(long)]
         upgrade: bool,
         /// Internal: take over from the host that launched this one (an

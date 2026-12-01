@@ -681,6 +681,71 @@ impl std::io::Write for Capture {
     }
 }
 
+/// Detached starts are always kept, never cleaned up, and named by the
+/// started notice (the host reads `HostRecovery::detached`); reconnecting to
+/// them alone records no `recovery` event, but an event recorded for other
+/// work carries their count apart from `runs_adopted`.
+#[test]
+fn detached_reconnections_make_no_event_alone_and_are_counted_apart_when_there_is_one() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    use hekma_engine::{HandoffPosture, PreviousHost, RecoveryPosture};
+    // Alone: no event.
+    let state = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    manifest(dir.path(), "away", &["--linger-ms", "600000"]);
+    {
+        let first = open_as_host(state.path(), HandoffPosture::Off);
+        let facade = first.blocking();
+        facade
+            .register_with_adapter("away", &AdapterRef::Manifest(dir.path().to_path_buf()))
+            .unwrap();
+        facade.start_detached("away").unwrap();
+        // Dropped without a shutdown: a crash.
+    }
+    let second = open_as_host(state.path(), HandoffPosture::Unset);
+    let recovery = second.host_recovery().unwrap();
+    assert_eq!(recovery.previous, PreviousHost::Gone { handoff: false });
+    assert!(recovery.adopted.is_empty(), "never an orphan to clean up");
+    assert_eq!(recovery.detached, vec!["away".to_string()]);
+    assert!(
+        second.blocking().commit_recovery(0).unwrap().is_none(),
+        "reconnecting to a detached start is not work done"
+    );
+    second.blocking().stop("away", None).unwrap();
+    drop(second);
+
+    // With other work: the event carries the count, apart from runs_adopted.
+    let state = TempDir::new().unwrap();
+    manifest(dir.path(), "away", &["--linger-ms", "600000"]);
+    {
+        let first = open_as_host(state.path(), HandoffPosture::On);
+        let facade = first.blocking();
+        facade
+            .register_with_adapter("away", &AdapterRef::Manifest(dir.path().to_path_buf()))
+            .unwrap();
+        facade.start_detached("away").unwrap();
+    }
+    // The other work: a Shim-held agent the next host adopts.
+    let other = TempDir::new().unwrap();
+    manifest(other.path(), "kept", &["--linger-ms", "600000"]);
+    {
+        let first = open_as_host(state.path(), HandoffPosture::On);
+        let facade = first.blocking();
+        facade
+            .register_with_adapter("kept", &AdapterRef::Manifest(other.path().to_path_buf()))
+            .unwrap();
+        facade.start("kept").unwrap();
+    }
+    let third = open_as_host(state.path(), HandoffPosture::Unset);
+    let summary = third.blocking().commit_recovery(0).unwrap().unwrap();
+    assert_eq!(summary.posture, RecoveryPosture::On);
+    assert_eq!((summary.runs_adopted, summary.runs_detached), (1, 1));
+    third.blocking().stop("away", None).unwrap();
+    third.blocking().stop("kept", None).unwrap();
+}
+
 fn kill9(pid: u32) {
     let _ = std::process::Command::new("kill")
         .args(["-9", &pid.to_string()])

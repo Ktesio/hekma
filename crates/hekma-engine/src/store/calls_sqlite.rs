@@ -255,8 +255,25 @@ impl super::SqliteStore {
         if !carried.is_empty()
             && insert_open_rows(self.conn(), "calls.open_calls", &carried).is_ok()
         {
-            if let Ok(old) = Connection::open(current) {
-                let _ = delete_open_rows(&old, "open_calls", &carried);
+            // The other connection waits for the old file's lock like every
+            // store connection does; a delete that still fails would leave
+            // the copy in the old file for a later start to close again, so
+            // it is said, never silent.
+            let deleted = Connection::open(current)
+                .and_then(|old| {
+                    old.busy_timeout(OPEN_ROWS_BUSY)?;
+                    Ok(old)
+                })
+                .map_err(backend)
+                .and_then(|old| delete_open_rows(&old, "open_calls", &carried));
+            if let Err(err) = deleted {
+                eprintln!(
+                    "[hekma] the per-call record file {} still lists {} open call(s) that moved \
+                     to {} ({err}); a later start may close them again as `crash`",
+                    current.display(),
+                    carried.len(),
+                    next.display()
+                );
             }
         }
         Ok(())
@@ -286,6 +303,7 @@ impl super::SqliteStore {
                 continue;
             }
             let conn = Connection::open(&segment).map_err(backend)?;
+            conn.busy_timeout(OPEN_ROWS_BUSY).map_err(backend)?;
             let has_table: bool = conn
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'open_calls')",
@@ -326,6 +344,18 @@ impl super::SqliteStore {
             .execute(
                 "UPDATE calls.open_calls SET held_at = ?2 WHERE call_id = ?1 AND held_at IS NULL",
                 [call_id, at],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    /// The call was released from its hold: it is no longer parked, so a
+    /// crash now closes it as the in-flight call it is, not as a held one.
+    pub(crate) fn clear_open_call_held(&self, call_id: &str) -> Result<(), StoreError> {
+        self.conn()
+            .execute(
+                "UPDATE calls.open_calls SET held_at = NULL WHERE call_id = ?1",
+                [call_id],
             )
             .map_err(backend)?;
         Ok(())
@@ -554,6 +584,9 @@ pub(crate) struct CallsHead {
     pub(crate) retry_at: Option<std::time::Instant>,
 }
 
+/// How long a connection to another segment waits for its lock.
+const OPEN_ROWS_BUSY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// One `open_calls` row, as rotation and absorption move it.
 #[derive(Clone, Debug)]
 struct OpenRow {
@@ -565,6 +598,9 @@ struct OpenRow {
     started_at: String,
     owner_pid: Option<i64>,
     owner_start_time: Option<i64>,
+    /// When the call parked at a hold, while it is still parked; a roll or
+    /// an absorption carries it so the call still closes as a held one.
+    held_at: Option<String>,
 }
 
 impl OpenRow {
@@ -587,10 +623,28 @@ fn read_open_rows(
     table: &str,
     owner_pid: Option<i64>,
 ) -> Result<Vec<OpenRow>, StoreError> {
+    // A segment written before the `held_at` column existed has none: its
+    // rows were never parked at a hold. Only a missing column falls back.
+    let (schema, bare) = match table.split_once('.') {
+        Some((schema, bare)) => (schema, bare),
+        None => ("main", table),
+    };
+    let has_held_at: bool = conn
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('{bare}', '{schema}') \
+                 WHERE name = 'held_at')"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    let held = if has_held_at { "held_at" } else { "NULL" };
     let mut stmt = conn
         .prepare(&format!(
             "SELECT call_id, run_id, token_id, control_depth, binding, started_at, owner_pid, \
-             owner_start_time FROM {table} WHERE ?1 IS NULL OR owner_pid = ?1 ORDER BY call_id"
+             owner_start_time, {held} FROM {table} WHERE ?1 IS NULL OR owner_pid = ?1 \
+             ORDER BY call_id"
         ))
         .map_err(backend)?;
     let rows = stmt
@@ -604,6 +658,7 @@ fn read_open_rows(
                 started_at: row.get(5)?,
                 owner_pid: row.get(6)?,
                 owner_start_time: row.get(7)?,
+                held_at: row.get(8)?,
             })
         })
         .map_err(backend)?;
@@ -615,8 +670,8 @@ fn insert_open_rows(conn: &Connection, table: &str, rows: &[OpenRow]) -> Result<
         conn.execute(
             &format!(
                 "INSERT OR IGNORE INTO {table} (call_id, run_id, token_id, control_depth, \
-                 binding, started_at, owner_pid, owner_start_time) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                 binding, started_at, owner_pid, owner_start_time, held_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
             ),
             rusqlite::params![
                 row.call_id,
@@ -626,7 +681,8 @@ fn insert_open_rows(conn: &Connection, table: &str, rows: &[OpenRow]) -> Result<
                 row.binding,
                 row.started_at,
                 row.owner_pid,
-                row.owner_start_time
+                row.owner_start_time,
+                row.held_at
             ],
         )
         .map_err(backend)?;
@@ -917,6 +973,46 @@ mod tests {
     }
 
     #[test]
+    fn a_call_released_from_its_hold_closes_as_the_in_flight_call_it_is() {
+        let (_tmp, store) = store();
+        let dead = ProcessFingerprint::new(1, 1);
+        store
+            .insert_open_call(&start("call_released", Some(dead)))
+            .unwrap();
+        store.mark_open_call_held("call_released", "t1").unwrap();
+        store.clear_open_call_held("call_released").unwrap();
+        // A later mark (a second hold) parks it again.
+        let held_at = |id: &str| -> Option<String> {
+            store
+                .conn()
+                .query_row(
+                    "SELECT held_at FROM calls.open_calls WHERE call_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(held_at("call_released"), None);
+        let probe = |_: &ProcessFingerprint| Some(false);
+        assert_eq!(store.close_orphaned_calls(&probe).unwrap(), (1, 0));
+        let (outcome, disposition, _, _) = store.call_record_for_test("call_released").unwrap();
+        assert_eq!(
+            (outcome.as_str(), disposition.as_str()),
+            ("crash", "pass"),
+            "released before the kill: the crash ended an in-flight call, not a hold"
+        );
+        let hold_end: Option<String> = store
+            .conn()
+            .query_row(
+                "SELECT hold_end FROM calls.calls WHERE call_id = 'call_released'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hold_end, None);
+    }
+
+    #[test]
     fn the_segment_is_reused_and_a_newer_segment_is_refused() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("calls");
@@ -1069,6 +1165,17 @@ mod rotation_tests {
         ids
     }
 
+    fn held_at_of(path: &Path, call_id: &str) -> Option<String> {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT held_at FROM open_calls WHERE call_id = ?1",
+                [call_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     #[test]
     fn the_head_rolls_on_the_date_and_carries_only_this_processes_open_calls() {
         let dir = tempfile::tempdir().unwrap();
@@ -1093,6 +1200,60 @@ mod rotation_tests {
         memory.attach_calls(None).unwrap();
         assert_eq!(memory.rotate_calls_to("2099-01-01"), None);
         assert_eq!(memory.calls_head_path(), None);
+    }
+
+    #[test]
+    fn a_call_parked_across_midnight_is_still_a_held_call_after_the_roll() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        std::fs::create_dir_all(&calls).unwrap();
+        let store = SqliteStore::open(&dir.path().join("state.db")).unwrap();
+        store
+            .attach_calls(Some(&calls.join("2026-11-13.db")))
+            .unwrap();
+        let mut parked = start("call_PARKED", std::process::id());
+        parked.owner = Some(ProcessFingerprint::new(std::process::id(), 42));
+        store.insert_open_call(&parked).unwrap();
+        store
+            .mark_open_call_held("call_PARKED", "2026-11-13T23:59:59Z")
+            .unwrap();
+        store
+            .insert_open_call(&start("call_FLYING", std::process::id()))
+            .unwrap();
+        store.rotate_calls_to("2026-11-14").expect("rolled");
+        // The owner dies after the roll: both rows close from the new head.
+        let dead = |_: &ProcessFingerprint| Some(false);
+        assert_eq!(store.close_orphaned_calls(&dead).unwrap(), (2, 0));
+        let (_, parked, _, _) = store.call_record_for_test("call_PARKED").unwrap();
+        let (_, flying, _, _) = store.call_record_for_test("call_FLYING").unwrap();
+        assert_eq!(parked, "hold", "the hold survived the roll");
+        assert_eq!(flying, "pass");
+    }
+
+    #[test]
+    fn a_segment_from_before_the_hold_mark_is_absorbed_with_no_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        std::fs::create_dir_all(&calls).unwrap();
+        let older = calls.join("2026-11-12.db");
+        {
+            let conn = Connection::open(&older).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE open_calls (call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, \
+                 token_id TEXT, control_depth TEXT NOT NULL, binding TEXT, \
+                 started_at TEXT NOT NULL, owner_pid INTEGER, owner_start_time INTEGER);\
+                 INSERT INTO open_calls VALUES ('call_OLD', 'run_R', NULL, 'announced', NULL, \
+                 't', 111, 42);",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&dir.path().join("state.db")).unwrap();
+        let head = calls.join("2026-11-14.db");
+        store.attach_calls(Some(&head)).unwrap();
+        let dead = |_: &ProcessFingerprint| Some(false);
+        assert_eq!(store.absorb_open_calls(&calls, &dead).unwrap(), 1);
+        assert_eq!(open_ids(&head), vec!["call_OLD".to_string()]);
+        assert_eq!(held_at_of(&head, "call_OLD"), None);
     }
 
     #[test]
@@ -1124,6 +1285,8 @@ mod rotation_tests {
             let seed = SqliteStore::open(&dir.path().join("seed.db")).unwrap();
             seed.attach_calls(Some(&older)).unwrap();
             seed.insert_open_call(&start("call_DEAD", 111)).unwrap();
+            seed.mark_open_call_held("call_DEAD", "2026-11-12T23:00:00Z")
+                .unwrap();
             seed.insert_open_call(&start("call_LIVE", 222)).unwrap();
         }
         std::fs::write(calls.join("notes.txt"), "not a segment").unwrap();
@@ -1134,6 +1297,11 @@ mod rotation_tests {
         assert_eq!(store.absorb_open_calls(&calls, &alive).unwrap(), 1);
         assert_eq!(open_ids(&head), vec!["call_DEAD".to_string()]);
         assert_eq!(open_ids(&older), vec!["call_LIVE".to_string()]);
+        assert_eq!(
+            held_at_of(&head, "call_DEAD").as_deref(),
+            Some("2026-11-12T23:00:00Z"),
+            "the hold mark came over with the row"
+        );
         assert_eq!(store.absorb_open_calls(&calls, &alive).unwrap(), 0);
         // With no head there is nothing to absorb into.
         let memory = SqliteStore::open(&dir.path().join("memory.db")).unwrap();

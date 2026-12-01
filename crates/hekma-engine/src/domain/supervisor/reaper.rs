@@ -2018,7 +2018,9 @@ impl Supervisor {
                     adopted += 1;
                     // Story 24-3: a detached start was asked to outlive any
                     // host, so it is never an orphan to clean up.
-                    if !record.detach {
+                    if record.detach {
+                        self.adopted_detached.push(name.clone());
+                    } else {
                         self.adopted_names.push(name.clone());
                     }
                     // Story 24-3: a row left `starting` by a host that died

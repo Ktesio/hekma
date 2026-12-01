@@ -379,6 +379,10 @@ pub struct HostRecovery {
     pub previous: PreviousHost,
     /// The agents this engine's open took over (still running), sorted.
     pub adopted: Vec<String>,
+    /// The detached starts this engine's open took over (still running),
+    /// sorted. They were asked to outlive any host, so they are kept and
+    /// never cleaned up, whatever Handoff Mode the previous owner ran.
+    pub detached: Vec<String>,
     /// The agents whose recorded Shim was gone at adoption, sorted.
     pub shims_lost: Vec<String>,
     /// Proxied calls left open that this open closed as `crash`.
@@ -786,6 +790,12 @@ impl Engine {
                 .map(|name| name.as_str().to_string())
                 .collect();
             adopted.sort();
+            let mut detached: Vec<String> = supervisor
+                .take_adopted_detached()
+                .into_iter()
+                .map(|name| name.as_str().to_string())
+                .collect();
+            detached.sort();
             let mut shims_lost: Vec<String> = supervisor
                 .take_shims_lost()
                 .into_iter()
@@ -797,6 +807,7 @@ impl Engine {
                 let found = HostRecovery {
                     previous,
                     adopted,
+                    detached,
                     shims_lost,
                     calls_closed_crash,
                     calls_closed_recovered,
@@ -2289,7 +2300,9 @@ impl Engine {
     /// recorded posture, while the previous owner is still alive (an
     /// in-place upgrade hands over; nothing was recovered), and when the
     /// open found nothing to reconcile (no agent left, no Shim lost, no
-    /// call left open). The host calls it once per start.
+    /// call left open); reconnecting to detached starts alone is not work
+    /// done (the started notice names them), though an event recorded for
+    /// other work carries their count. The host calls it once per start.
     pub async fn commit_recovery(
         &self,
         runs_cleaned: usize,
@@ -2321,6 +2334,7 @@ impl Engine {
             change: RecoveryChange::Recovered,
             posture,
             runs_adopted: recovery.adopted.len().saturating_sub(runs_cleaned) as u64,
+            runs_detached: recovery.detached.len() as u64,
             runs_cleaned: runs_cleaned as u64,
             calls_closed_crash: recovery.calls_closed_crash,
             calls_closed_recovered: recovery.calls_closed_recovered,

@@ -37,8 +37,14 @@ pub struct RecoveryEvent {
     pub change: RecoveryChange,
     /// The previous owner's Handoff Mode.
     pub posture: RecoveryPosture,
-    /// Agents the previous owner left running that this host kept.
+    /// Agents the previous owner left running that this host kept (not
+    /// counting detached starts).
     pub runs_adopted: u64,
+    /// Detached starts this host reconnected to. They were asked to outlive
+    /// any host, so they are kept, never cleaned up, and never make an event
+    /// by themselves; this is their count when one is recorded.
+    #[serde(default)]
+    pub runs_detached: u64,
     /// Agents the previous owner left running that this host stopped
     /// (Handoff Mode off); their Runs end with cause `engine-crash`.
     pub runs_cleaned: u64,
@@ -63,6 +69,7 @@ mod tests {
             change: RecoveryChange::Recovered,
             posture: RecoveryPosture::Unknown,
             runs_adopted: 2,
+            runs_detached: 1,
             runs_cleaned: 0,
             calls_closed_crash: 1,
             calls_closed_recovered: 3,
@@ -74,7 +81,7 @@ mod tests {
             json,
             serde_json::json!({
                 "kind": "recovery", "schema_version": 1, "change": "recovered",
-                "posture": "unknown", "runs_adopted": 2, "runs_cleaned": 0,
+                "posture": "unknown", "runs_adopted": 2, "runs_detached": 1, "runs_cleaned": 0,
                 "calls_closed_crash": 1, "calls_closed_recovered": 3,
                 "shims_lost": 1, "at": "2026-11-14T00:00:00Z"
             })

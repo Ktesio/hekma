@@ -768,6 +768,7 @@ fn a_recovery_event_adds_no_series() {
         change: hekma_engine::RecoveryChange::Recovered,
         posture: hekma_engine::RecoveryPosture::On,
         runs_adopted: 1,
+        runs_detached: 0,
         runs_cleaned: 0,
         calls_closed_crash: 0,
         calls_closed_recovered: 0,

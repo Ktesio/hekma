@@ -906,6 +906,8 @@ pub struct Supervisor {
     bypass_feed: Option<std::sync::Arc<crate::domain::bypass::BypassFeed>>,
     /// Story 24-3: the instances the latest adoption pass took over.
     adopted_names: Vec<InstanceName>,
+    /// Story 24-3: the detached starts the latest adoption pass took over.
+    adopted_detached: Vec<InstanceName>,
     /// Story 24-3: the instances whose recorded Shim was gone when the
     /// latest adoption pass looked for it.
     shims_lost: Vec<InstanceName>,
@@ -1181,6 +1183,12 @@ impl Supervisor {
         std::mem::take(&mut self.adopted_names)
     }
 
+    /// The detached starts the latest adoption pass took over, once. They
+    /// were asked to outlive any host, so they are kept, never cleaned up.
+    pub(crate) fn take_adopted_detached(&mut self) -> Vec<InstanceName> {
+        std::mem::take(&mut self.adopted_detached)
+    }
+
     /// Story 24-3: the instances whose Shim the latest adoption pass found
     /// gone, once.
     pub(crate) fn take_shims_lost(&mut self) -> Vec<InstanceName> {
@@ -1314,6 +1322,7 @@ impl Supervisor {
             },
             bypass_feed: None,
             adopted_names: Vec::new(),
+            adopted_detached: Vec::new(),
             shims_lost: Vec::new(),
             crash_cleanup: false,
             diagnostics: None,
@@ -1375,6 +1384,7 @@ impl Supervisor {
             },
             bypass_feed: None,
             adopted_names: Vec::new(),
+            adopted_detached: Vec::new(),
             shims_lost: Vec::new(),
             crash_cleanup: false,
             diagnostics: None,
@@ -1435,6 +1445,7 @@ impl Supervisor {
             },
             bypass_feed: None,
             adopted_names: Vec::new(),
+            adopted_detached: Vec::new(),
             shims_lost: Vec::new(),
             crash_cleanup: false,
             diagnostics: None,

@@ -1078,7 +1078,8 @@ where
         "handoff_check_detail": handoff_check.detail(),
         // Story 24-3: what this start reconciled (the `recovery` event it
         // committed), or null.
-        "recovery": recovered,
+        // In the event's own shape (with its `kind`), as on `/v0/events`.
+        "recovery": recovery_json(recovered),
     });
 
     // (5.5) The Control API mounts here: AFTER the engine opens and the
@@ -1531,6 +1532,13 @@ fn hand_over(
         .map_err(|err| err.to_string())
 }
 
+/// `GET /v0/host`'s `recovery`: the event in the shape it has on
+/// `/v0/events` (with its `kind`), or null.
+fn recovery_json(event: Option<hekma_engine::RecoveryEvent>) -> serde_json::Value {
+    serde_json::to_value(event.map(hekma_engine::EngineEvent::Recovery))
+        .unwrap_or(serde_json::Value::Null)
+}
+
 /// Story 24-3: what a commit of the `recovery` summary leaves for
 /// `GET /v0/host`, and the note when it could not be recorded.
 fn recovery_committed(
@@ -1550,6 +1558,29 @@ fn recovery_committed(
 
 /// Story 24-3: the started notice's line about the previous owner's agents.
 fn recovery_note(
+    recovery: &hekma_engine::HostRecovery,
+    cleaned: &[String],
+    failed: &[String],
+) -> Option<String> {
+    use hekma_engine::PreviousHost;
+    let base = recovery_note_for_adopted(recovery, cleaned, failed);
+    // Detached starts were asked to outlive any host: kept, never cleaned
+    // up, and said so (a start that adopted only these is not silent).
+    if recovery.detached.is_empty() || matches!(recovery.previous, PreviousHost::Live) {
+        return base;
+    }
+    let detached = format!(
+        "reconnected to {} detached agent(s) left running by the previous host: {}",
+        recovery.detached.len(),
+        recovery.detached.join(", ")
+    );
+    Some(match base {
+        Some(base) => format!("{base}; {detached}"),
+        None => detached,
+    })
+}
+
+fn recovery_note_for_adopted(
     recovery: &hekma_engine::HostRecovery,
     cleaned: &[String],
     failed: &[String],
@@ -1662,6 +1693,40 @@ async fn autostart_idle_exit(
         if matches!(activity.idle_for(), Some(idle) if idle >= window) {
             return "idle: no live agent and no request";
         }
+    }
+}
+
+/// Handoff Mode as the Operator chose it: `--handoff` / `--no-handoff`,
+/// else `HEKMA_HANDOFF` (`on`/`1` or `off`/`0`), else not chosen (`None`:
+/// off by default). Shared by `hekma serve` and `hekma-host`.
+pub fn handoff_mode(flag: Option<bool>, env: Option<&str>) -> Result<Option<bool>, String> {
+    if let Some(on) = flag {
+        return Ok(Some(on));
+    }
+    match env.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some("on" | "1") => Ok(Some(true)),
+        Some("off" | "0") => Ok(Some(false)),
+        Some(other) => Err(format!(
+            "HEKMA_HANDOFF={other} is not a Handoff Mode: use on or off (or the --handoff / \
+             --no-handoff flags)"
+        )),
+    }
+}
+
+/// The Shim preview switch: exactly `HEKMA_SHIM=1` launches supervised agents
+/// through a Shim, and this executable is the Shim program (it must answer
+/// `shim --listen ...`: `hekma` and `hekma-host` both do). Anything else,
+/// including `true` or `on`, leaves the preview off. Shared by `hekma serve`
+/// and `hekma-host`.
+pub fn shim_exe_from_env() -> Option<PathBuf> {
+    shim_exe_from(std::env::var("HEKMA_SHIM").ok().as_deref())
+}
+
+fn shim_exe_from(value: Option<&str>) -> Option<PathBuf> {
+    match value {
+        Some("1") => std::env::current_exe().ok(),
+        _ => None,
     }
 }
 
@@ -1902,6 +1967,57 @@ mod identity_headers_note_tests {
     }
 
     #[test]
+    fn handoff_mode_follows_the_flag_then_the_environment_then_off() {
+        assert_eq!(super::handoff_mode(Some(true), Some("off")), Ok(Some(true)));
+        assert_eq!(
+            super::handoff_mode(Some(false), Some("on")),
+            Ok(Some(false))
+        );
+        assert_eq!(super::handoff_mode(None, Some("on")), Ok(Some(true)));
+        assert_eq!(super::handoff_mode(None, Some("1")), Ok(Some(true)));
+        assert_eq!(super::handoff_mode(None, Some("off")), Ok(Some(false)));
+        assert_eq!(super::handoff_mode(None, Some("")), Ok(None));
+        assert_eq!(super::handoff_mode(None, None), Ok(None));
+        let err = super::handoff_mode(None, Some("maybe")).unwrap_err();
+        assert!(err.contains("HEKMA_HANDOFF=maybe"), "{err}");
+    }
+
+    #[test]
+    fn the_hosts_recovery_has_the_events_shape_with_its_kind() {
+        assert!(super::recovery_json(None).is_null());
+        let json = super::recovery_json(Some(hekma_engine::RecoveryEvent {
+            schema_version: hekma_engine::RECOVERY_SCHEMA_VERSION,
+            change: hekma_engine::RecoveryChange::Recovered,
+            posture: hekma_engine::RecoveryPosture::On,
+            runs_adopted: 1,
+            runs_detached: 0,
+            runs_cleaned: 0,
+            calls_closed_crash: 0,
+            calls_closed_recovered: 0,
+            shims_lost: 0,
+            at: "2026-12-01T00:00:00Z".into(),
+        }));
+        assert_eq!(json["kind"], "recovery");
+        assert_eq!(json["posture"], "on");
+        assert_eq!(json["runs_adopted"], 1);
+    }
+
+    #[test]
+    fn the_shim_switch_is_exactly_one() {
+        assert!(super::shim_exe_from(Some("1")).is_some());
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("on"),
+            Some(" 1"),
+        ] {
+            assert!(super::shim_exe_from(off).is_none(), "{off:?}");
+        }
+    }
+
+    #[test]
     fn a_recovery_summary_that_cannot_be_recorded_is_noted_and_left_null() {
         let (event, note) = super::recovery_committed(Err(hekma_engine::EngineError::NotFound {
             name: "ghost".into(),
@@ -1917,6 +2033,7 @@ mod identity_headers_note_tests {
         let recovery = |previous, adopted: &[&str]| HostRecovery {
             previous,
             adopted: adopted.iter().map(|name| name.to_string()).collect(),
+            detached: Vec::new(),
             shims_lost: Vec::new(),
             calls_closed_crash: 0,
             calls_closed_recovered: 0,
@@ -1937,6 +2054,25 @@ mod identity_headers_note_tests {
             .unwrap()
             .contains("adopted, not stopped"));
         assert!(super::recovery_note(&recovery(PreviousHost::Live, &["a"]), &[], &[]).is_none());
+        let mut detached = recovery(PreviousHost::Gone { handoff: false }, &[]);
+        detached.detached = vec!["d".to_string()];
+        let note = super::recovery_note(&detached, &[], &[]).unwrap();
+        assert!(
+            note.contains(
+                "reconnected to 1 detached agent(s) left running by the previous host: d"
+            ),
+            "{note}"
+        );
+        let mut mixed = recovery(PreviousHost::Gone { handoff: true }, &["a"]);
+        mixed.detached = vec!["d".to_string()];
+        let note = super::recovery_note(&mixed, &[], &[]).unwrap();
+        assert!(
+            note.contains("reconnected to its 1") && note.contains("; reconnected to 1 detached"),
+            "{note}"
+        );
+        let mut live = recovery(PreviousHost::Live, &[]);
+        live.detached = vec!["d".to_string()];
+        assert!(super::recovery_note(&live, &[], &[]).is_none());
         assert!(super::recovery_note(
             &recovery(PreviousHost::Gone { handoff: false }, &[]),
             &[],
