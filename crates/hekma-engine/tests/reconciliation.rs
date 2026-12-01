@@ -185,7 +185,7 @@ fn compact(dir: &tempfile::TempDir, run: &str) {
 }
 
 #[test]
-fn a_compacted_run_refuses_a_new_submission_but_its_old_ones_stay_readable() {
+fn a_compacted_run_refuses_a_new_reference_replays_a_stored_one_and_lists_its_submissions() {
     let dir = seeded();
     {
         let engine = Engine::open(Some(dir.path().to_path_buf())).unwrap();
@@ -201,19 +201,28 @@ fn a_compacted_run_refuses_a_new_submission_but_its_old_ones_stay_readable() {
     let engine = Engine::open(Some(dir.path().to_path_buf())).unwrap();
     let facade = engine.blocking();
 
-    // A new submission, and a retry of a stored one, are both refused with
-    // the compaction code, not "no such Run".
-    for reference in ["inv-3", "inv-1"] {
-        let refused = facade
-            .reconcile_run("run_C", request(reference, 1_000), RunActor::Operator)
-            .unwrap_err();
-        assert!(
-            matches!(refused, RunError::RunCompacted { .. }),
-            "{refused}"
-        );
-        assert_eq!(refused.code(), "run-compacted");
-        assert!(refused.to_string().contains("compacted"), "{refused}");
-    }
+    // A NEW reference is refused with the compaction code, not "no such Run".
+    let refused = facade
+        .reconcile_run("run_C", request("inv-3", 1_000), RunActor::Operator)
+        .unwrap_err();
+    assert!(
+        matches!(refused, RunError::RunCompacted { .. }),
+        "{refused}"
+    );
+    assert_eq!(refused.code(), "run-compacted");
+    assert!(refused.to_string().contains("compacted"), "{refused}");
+    assert!(refused.to_string().contains("/reconciliation"), "{refused}");
+    // A retry of a stored submission replays, as everywhere else (the host
+    // may have timed out after storing it); the same reference with other
+    // figures is the usual conflict.
+    let replay = facade
+        .reconcile_run("run_C", request("inv-1", 1_000), RunActor::Operator)
+        .unwrap();
+    assert!(replay.replayed);
+    let conflict = facade
+        .reconcile_run("run_C", request("inv-1", 1_234), RunActor::Operator)
+        .unwrap_err();
+    assert_eq!(conflict.code(), "reconciliation-conflict");
     // The submissions it already holds are still read, newest first, and
     // the refused ones stored nothing.
     let all = facade.run_reconciliations("run_C").unwrap();

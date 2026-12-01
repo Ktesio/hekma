@@ -376,8 +376,9 @@ pub fn reconcile(args: ReconcileArgs) -> Result<(), Box<dyn std::error::Error>> 
 
 /// The reference `hekma run reconcile` builds without `--ref`: the four
 /// figures, plus a short digest of the source and note whenever either is
-/// not the default (`host`, no note). The default form is the one earlier
-/// releases built, so a retry of an older default submission still replays.
+/// not the default (`host`, no note). Reconciliation is unreleased, so no
+/// shipped release built the unsuffixed form; keeping it for the default
+/// case only spares `state.db` files written by pre-release builds.
 fn automatic_reference(args: &ReconcileArgs, cost_micros: Option<i64>) -> String {
     use sha2::{Digest, Sha256};
     let figure = |value: Option<String>| value.unwrap_or_else(|| "x".into());
@@ -997,6 +998,7 @@ mod tests {
                 "{code}"
             );
         }
+        assert!(map_run_code("run-compacted", "x".into()).is::<RunInvalidState>());
         assert!(map_run_code("store", "x".into()).is::<AgentStore>());
         let missing = routed_run(Ok(super::super::agent::Routed {
             value: Some(json!({"schema_version": 1})),

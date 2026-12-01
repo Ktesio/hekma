@@ -303,6 +303,8 @@ Run refusals carry a stable `error.code` beside the `kind`:
 | `action-unavailable` | 400 | The Breach Action cannot execute at the child's depth; the message names the depth and the Metering Source |
 | `invalid-request` | 400 | A malformed label or field |
 | `run-ended` | 409 | The Run has ended, so it cannot change |
+| `run-compacted` | 409 | A reconciliation with a new reference on a compacted Run; a retry of a stored submission still replays, and `GET` still lists them |
+| `reconciliation-conflict` | 409 | A reconciliation reuses a reference the Run holds with different figures |
 | `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (a Run with no process acts on its calls otherwise); the message names the depth, or, for a child with no wire path, the parent that holds it |
 | `scope-unavailable` | 400 | A cumulative ceiling on a child Run (the cumulative scope is the agent's lifetime usage) |
 | `raise-forbidden` | 403 | A Caller loosening a limit (a Caller may only tighten) |
@@ -578,7 +580,7 @@ first, for a compacted Run too. Operator bearer only (a Run Key is `403`).
 - **Refusals:**
   - `409` code `reconciliation-conflict`: the same reference with different figures;
   - `404` code `run-not-found`: no Run has the id;
-  - `409` code `run-compacted`: the Run was compacted, so it can no longer be reconciled (its earlier submissions stay listed by `GET`);
+  - `409` code `run-compacted`: the Run was compacted, so a new reference is refused (a retry of a stored submission still replays, and `GET` still lists them);
   - `400` code `invalid-request`: a bad source, reference or note;
   - `422`: a wrong shape.
 - **The Run document.** `GET /v0/runs/{id}` carries `reconciled: {current, submissions, drift}` beside `usage` (labelled `estimated`), where `drift` is reconciled − estimated per dimension. `cached_tokens` appears only when both figures know them; `cost_micros` appears whenever the newest submission carries a cost.

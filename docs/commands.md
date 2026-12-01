@@ -558,7 +558,7 @@ changes nothing. The submission is recorded as submitted by the Operator.
 Exit codes:
 
 - `4`: the same reference with different figures, or the Run was compacted
-  (a compacted Run can no longer be reconciled; its earlier submissions stay
+  (a compacted Run takes no new reference; its earlier submissions stay
   readable over the Control API);
 - `3`: no Run has the id;
 - `2`: a bad flag, source or dollar figure.
@@ -584,8 +584,8 @@ hekma run retention --calls 90 --json
 | `--json` | Print `{"schema_version": 1, "settings": {"run_retention_days", "calls_retention_days", "updated_at"}, "compaction": {"last_pass_at", "runs_compacted", "segments_dropped"}}` |
 
 The Run window is also `hekma ps`'s window: an ended Run is listed while it
-is inside it. A compacted Run keeps its run id, usage totals, labels, end
-cause, depth and timestamps (see [Runs](runs.md#retention)); a Run with an
+is inside it. A compacted Run keeps its run id, usage totals, labels, its
+reconciliation submissions, end cause, depth and timestamps (see [Runs](runs.md#retention)); a Run with an
 open descendant waits for the last one to end. The Service Host compacts
 when it starts and then once a day. Exit `2` for a window outside 1 to 3650
 days.

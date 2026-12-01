@@ -637,19 +637,7 @@ impl Registry {
         let id = run_id.clone();
         self.run_job(move |store| {
             let mut changes = crate::domain::runs::ops::RunChanges::default();
-            let Some(record) = store.run_record(&id)? else {
-                // Retention deleted the Run's detail but kept its summary:
-                // say so, rather than answering "no such Run".
-                return Err(if store.compacted_run(id.as_str())?.is_some() {
-                    crate::domain::RunError::RunCompacted {
-                        run_id: id.as_str().to_string(),
-                    }
-                } else {
-                    crate::domain::RunError::NotFound {
-                        run_id: id.as_str().to_string(),
-                    }
-                });
-            };
+            let record = store.run_record(&id)?;
             if let Some(stored) = store.reconciliation(&id, &request.reference)? {
                 if stored.figures == request {
                     return Ok((
@@ -665,6 +653,19 @@ impl Registry {
                     reference: request.reference.clone(),
                 });
             }
+            let Some(record) = record else {
+                // A NEW reference on a Run retention deleted the detail of
+                // (summary kept): say so, rather than "no such Run".
+                return Err(if store.compacted_run(id.as_str())?.is_some() {
+                    crate::domain::RunError::RunCompacted {
+                        run_id: id.as_str().to_string(),
+                    }
+                } else {
+                    crate::domain::RunError::NotFound {
+                        run_id: id.as_str().to_string(),
+                    }
+                });
+            };
             let row = Reconciliation {
                 run_id: id.clone(),
                 figures: request,

@@ -63,7 +63,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Stored beside the estimate, never over it.** The newest submission is the Run's `reconciled` figure. `hekma run show` and the Run document (`reconciled: {current, submissions, drift}`) label each figure and report the drift.
 > - **Retries are safe:** the same reference and figures change nothing, and the same reference with other figures is `409 reconciliation-conflict` (exit `4`). Without `--ref` the CLI builds the reference from the figures, `--source` and `--note`, so a changed note or source is a new submission, not a conflict.
 > - **Who is recorded:** every submission through the CLI or the Control API is `submitted_by: "operator"` (the API has no separate Host credential); `"host"` appears only for an embedder that submits as the Host.
-> - **Compacted Runs:** a Run retention has compacted is refused with `409 run-compacted` (exit `4`); the submissions it already holds stay listed by `GET /v0/runs/{id}/reconciliation`.
+> - **Compacted Runs:** a new reference on a Run retention has compacted is refused with `409 run-compacted` (exit `4`); a retry of a stored submission still replays, and the submissions it holds stay listed by `GET /v0/runs/{id}/reconciliation`.
 > - **Drift:** `drift.cost_micros` appears whenever the newest submission carries a cost.
 > - **Unchanged:** budgets keep acting on estimated figures.
 > - **Events:** one `reconciled` Run event per accepted submission.

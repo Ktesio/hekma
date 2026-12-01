@@ -1071,7 +1071,7 @@ pub enum RunError {
     #[error(
         "Run `{run_id}` was compacted after its retention window, so it can no longer be \
          reconciled — its totals are kept (`hekma run show {run_id}`) and its earlier \
-         submissions stay readable"
+         submissions are listed by `GET /v0/runs/{run_id}/reconciliation`"
     )]
     RunCompacted {
         /// The Run.
