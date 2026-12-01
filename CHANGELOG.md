@@ -4,6 +4,16 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — CLI output and per-call record fixes (hekma-engine 0.12.0).**
+>
+> - **`hekma calls list` keeps what you copy.** The table no longer cuts a call id, a run id or a start time: a narrow terminal takes the width from OUTCOME, MODEL and TOKENS first (and wraps a row rather than clip an id). STARTED reads to the whole second, in UTC; `show` and `--json` carry the microseconds. A page the scan budget stopped and that found nothing no longer says "no calls match".
+> - **`from` and `to` take any RFC 3339 offset** on `hekma calls list` and `GET /v0/calls` (`2026-11-30T09:00:00+01:00` is `08:00:00Z`); they were refused unless they ended in `Z`. A malformed `--token-id` / `token_id` (not 12 lowercase hex characters) is refused as `invalid-filter` (exit 2) instead of listing nothing; the message never repeats it.
+> - **`hekma ps` shows `held (3 calls, oldest 12s)` whole** in STATUS (it printed `held …`).
+> - **`hekma run show` prints `—` for the dollars of a Run no Rate prices,** not `$0.00 (estimated)`.
+> - **`hekma proxy set --json` prints the same document as `show --json`** (the proxy's `url` and `port` included), and under a host started with an identity-header flag its first line says the change applies from the next start without the flag.
+> - **Messages that were wrong now say what is true:** `agent config set NAME provider.api_key <raw key>` names a raw key and points to `secret:NAME` (it named the mask `secret:****`, which was never typed); a refused custodied start no longer ends in two full stops; `hekma binding create --help`, `binding route add` and its result, the binding's custodied-key note, `hekma run open --help` (`--breach-action`) and the lifecycle verbs' help no longer say custody, reroute or wire hold are not available yet; `pause` on an observed Run says why it cannot act ("an observed Run", not "a observed").
+> - The call record's `disposition`, `outcome` and `status_class` JSON spellings are now pinned by tests, in the engine and on `GET /v0/calls`.
+
 > **Unreleased — after a crash, the next host does what the dead one asked (hekma-engine 0.12.0).**
 > Announced ahead of the release that ships it:
 >
