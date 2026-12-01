@@ -237,6 +237,9 @@ fn every_gallery_manifest_conforms_under_a_path_shadowed_fake_exec() {
     // surfaces — docs/meta.json, docs/source.config.ts, and the index
     // table — and every index link must target an existing page. A page
     // that vanishes from any surface fails the build by name.
+    // CI: these docs paths are Rust inputs (RUST_READS_GLOBS in
+    // scripts/ci_changes.py), so a docs-only push touching them still runs
+    // this test; add any new docs path this file reads there too.
     let adapters_dir = repo_root().join("docs/adapters");
     let meta =
         std::fs::read_to_string(repo_root().join("docs/meta.json")).expect("read docs/meta.json");
