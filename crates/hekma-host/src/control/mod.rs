@@ -242,6 +242,20 @@ fn router(state: ApiState) -> Router {
         // Story 23-3: inbound OTLP/HTTP+JSON under an announce credential.
         .route("/v1/metrics", post(crate::otlp::intake::metrics_intake))
         .route("/v0/runs/{id}/heartbeat", post(routes::run_heartbeat))
+        // Story 19-5: a Run's confirmed usage (Operator bearer only).
+        .route(
+            "/v0/runs/{id}/reconciliation",
+            get(routes::run_reconciliations).post(routes::run_reconcile),
+        )
+        // Story 23-4: the hold family, single-Run and set forms.
+        .route("/v0/runs/{id}/hold", post(routes::run_hold))
+        .route("/v0/runs/{id}/release", post(routes::run_release))
+        .route("/v0/runs/{id}/reject", post(routes::run_reject))
+        .route("/v0/runs/{id}/reroute", post(routes::run_reroute))
+        .route("/v0/runs/hold", post(routes::runs_hold))
+        .route("/v0/runs/release", post(routes::runs_release))
+        .route("/v0/runs/reject", post(routes::runs_reject))
+        .route("/v0/runs/reroute", post(routes::runs_reroute))
         .route("/v0/runs/{id}/revoke-keys", post(routes::run_revoke_keys))
         .route("/v0/runs/{id}/keys", get(routes::run_keys))
         // Story 21-6: the Run-grain lifecycle verbs, Run-level limits, and
@@ -310,7 +324,15 @@ fn router(state: ApiState) -> Router {
         )
         // Story 23-1: where the shared Metering Proxy listens (or why it is
         // not running).
-        .route("/v0/proxy", get(routes::proxy_show))
+        .route(
+            "/v0/proxy",
+            get(routes::proxy_show).patch(routes::proxy_update),
+        )
+        // Story 24-4: the retention windows and the compaction state.
+        .route(
+            "/v0/retention",
+            get(routes::retention_show).put(routes::retention_update),
+        )
         // Live events (SSE).
         .route("/v0/events", get(sse::live_events))
         // The ephemeral-host export surface (story 17-4): the global outbox

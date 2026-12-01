@@ -410,6 +410,8 @@ mod tests {
     /// bytes: the docs show the kit's shape, not a parallel dialect.
     #[test]
     fn the_docs_example_declares_the_reference_section_set() {
+        // CI: docs/manifest.md is a Rust input (RUST_READS_GLOBS in
+        // scripts/ci_changes.py), so editing the example runs this test.
         let docs_path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manifest.md");
         let docs = std::fs::read_to_string(&docs_path)

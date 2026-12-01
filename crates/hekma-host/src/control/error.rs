@@ -481,6 +481,8 @@ impl From<RunError> for ApiError {
                 ApiErrorKind::Conflict
             }
             RunError::CredentialUnavailable { .. } => ApiErrorKind::Unavailable,
+            // Story 19-5: a reference reused with different figures.
+            RunError::ReconciliationConflict { .. } => ApiErrorKind::Conflict,
             // The request itself cannot be honored.
             RunError::NestingTooDeep { .. }
             | RunError::ActionUnavailable { .. }
@@ -547,6 +549,20 @@ impl From<hekma_engine::BindingError> for ApiError {
         let mut error = Self::new(kind, message);
         error.code = Some(err.code());
         error
+    }
+}
+
+impl From<hekma_engine::RetentionError> for ApiError {
+    fn from(err: hekma_engine::RetentionError) -> Self {
+        let message = err.to_string();
+        match err {
+            hekma_engine::RetentionError::Invalid { .. } => {
+                let mut error = Self::new(ApiErrorKind::InvalidBody, message);
+                error.code = Some("invalid-retention");
+                error
+            }
+            hekma_engine::RetentionError::Store(_) => Self::new(ApiErrorKind::Internal, message),
+        }
     }
 }
 

@@ -87,6 +87,7 @@ fn openai() -> BindingEntry {
         upstream: Arc::from(BINDING_UPSTREAM),
         labels: labels(),
         custodied_key: None,
+        identity_headers: None,
     }
 }
 
@@ -121,6 +122,7 @@ fn world() -> World {
             upstream: Arc::from(BINDING_UPSTREAM),
             labels: Vec::new(),
             custodied_key: None,
+            identity_headers: None,
         },
     ]);
     let mut identities = HashMap::new();
@@ -143,11 +145,11 @@ fn world() -> World {
     );
     World {
         snapshot: RunSnapshot {
-            runs,
-            keys,
+            runs: runs.into_iter().collect(),
+            keys: keys.into_iter().collect(),
             revoked: Arc::new(revoked),
             bindings: Arc::new(bindings),
-            identities,
+            identities: identities.into_iter().collect(),
             ..RunSnapshot::default()
         },
         child_key,
@@ -668,6 +670,7 @@ fn only_an_eligible_run_key_draws_custody_and_a_binding_key_needs_one_too() {
         upstream: Arc::from("https://api.anthropic.com"),
         labels: labels(),
         custodied_key: Some("secret:VAULT".into()),
+        identity_headers: None,
     };
     let mut entries = vec![openai(), vault.clone()];
     entries.push(BindingEntry {
@@ -676,6 +679,7 @@ fn only_an_eligible_run_key_draws_custody_and_a_binding_key_needs_one_too() {
         upstream: Arc::from(BINDING_UPSTREAM),
         labels: Vec::new(),
         custodied_key: None,
+        identity_headers: None,
     });
     w.snapshot.bindings = Arc::new(BindingTable::new(entries));
     let mut binding_run = run_entry("run_V", None, None);
@@ -844,6 +848,7 @@ fn the_legacy_root_route_catches_what_no_binding_or_run_route_claims() {
             upstream: Arc::from(CATCH_ALL_UPSTREAM),
             labels: Vec::new(),
             custodied_key: None,
+            identity_headers: None,
         },
         openai(),
     ]));
@@ -945,6 +950,7 @@ mod seams {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
                 custodied_key: None,
+                identity_headers: None,
             })
             .unwrap();
         (state, engine, port, served)
@@ -1240,5 +1246,335 @@ mod scent {
         let (status, answer) = raw(port, "POST", "/gw/v1/chat", "");
         assert_eq!(status, 200, "{answer}");
         assert_eq!(served.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[test]
+fn the_identity_header_switch_resolves_binding_then_flag_then_the_stored_root() {
+    // Story 21-8: root on/off x binding unset/on/off/none x flag
+    // absent/off/on — the binding's override wins, then the run's flag,
+    // then the stored root.
+    let entry = |name: &str, prefix: &str, over: Option<bool>| BindingEntry {
+        name: name.into(),
+        prefix: prefix.into(),
+        upstream: Arc::from(BINDING_UPSTREAM),
+        labels: labels(),
+        custodied_key: None,
+        identity_headers: over,
+    };
+    for root in [true, false] {
+        let table = BindingTable::new(vec![
+            entry("inherits", "/a", None),
+            entry("on", "/b", Some(true)),
+            entry("off", "/c", Some(false)),
+        ])
+        .with_identity_headers(root);
+        for flag in [None, Some(false), Some(true)] {
+            let base = flag.unwrap_or(root);
+            for (binding, expected) in [
+                (None, base),
+                (Some("inherits"), base),
+                (Some("ghost"), base),
+                (Some("on"), true),
+                (Some("off"), false),
+            ] {
+                assert_eq!(
+                    table.identity_headers_for(flag, binding),
+                    expected,
+                    "root {root} flag {flag:?} binding {binding:?}"
+                );
+            }
+        }
+    }
+    // An empty table (the default) is on.
+    assert!(BindingTable::default().identity_headers_for(None, None));
+    // The names are the wire contract's, unchanged.
+    assert_eq!(
+        crate::metering::proxy::wire::RUN_ID_HEADER,
+        "x-hekma-run-id"
+    );
+    assert_eq!(
+        crate::metering::proxy::wire::LABELS_HEADER,
+        "x-hekma-labels"
+    );
+}
+
+#[test]
+fn beyond_loopback_every_remote_call_authenticates_and_a_proxy_access_credential_keeps_to_its_binding(
+) {
+    // Story 22-5: the posture table — bind × peer × credential × prefix.
+    let mut w = world();
+    let (pxy, pxy_hash) = token(TokenClass::ProxyAccess);
+    let (revoked_pxy, revoked_pxy_hash) = token(TokenClass::ProxyAccess);
+    let (unknown_pxy, _) = token(TokenClass::ProxyAccess);
+    let (supervised_key, supervised_hash) = token(TokenClass::RunKey);
+    w.snapshot.keys.insert(
+        supervised_hash,
+        Arc::new(KeyEntry {
+            process_owner: true,
+            ..(*key_entry("run_O", TokenClass::RunKey)).clone()
+        }),
+    );
+    let mut vault = openai();
+    vault.custodied_key = Some("secret:VAULT".into());
+    w.snapshot.bindings = Arc::new(
+        BindingTable::new(vec![
+            vault,
+            BindingEntry {
+                name: "plain".into(),
+                prefix: "/plain".into(),
+                upstream: Arc::from(BINDING_UPSTREAM),
+                labels: Vec::new(),
+                custodied_key: None,
+                identity_headers: None,
+            },
+        ])
+        .with_proxy_access(
+            vec![(pxy_hash, "openai".into(), "tid-pxy".into())],
+            vec![revoked_pxy_hash],
+        ),
+    );
+    let bearer = |value: &str| format!("Bearer {value}");
+    let posture = |path, beyond_loopback, peer_loopback| CallFacts {
+        beyond_loopback,
+        peer_loopback,
+        ..facts(path)
+    };
+
+    // A remote peer with no credential: refused before the route.
+    let remote = posture("/openai/v1", true, false);
+    assert_eq!(
+        refused(&identify(&w.snapshot, &remote)),
+        Some(Refusal::AuthenticationRequired)
+    );
+    let remote_unrouted = posture("/nowhere", true, false);
+    assert_eq!(
+        refused(&identify(&w.snapshot, &remote_unrouted)),
+        Some(Refusal::AuthenticationRequired)
+    );
+    // A loopback peer on the same listener keeps today's rules.
+    let (target, attribution, _) = call(identify(&w.snapshot, &posture("/openai/v1", true, true)));
+    assert_eq!(attribution, run("run_B"));
+    assert!(target.proxy_access.is_none() && target.custody.is_none());
+    // A loopback bind never asks (the default facts are loopback-bound).
+    assert!(refused(&identify(&w.snapshot, &facts("/openai/v1"))).is_none());
+
+    // The proxy-access credential: its binding, its token id, the binding's
+    // custodied key — and never a scented call.
+    for slot in ["authorization", "x-api-key"] {
+        let auth = bearer(&pxy);
+        let mut f = posture("/openai/v1", true, false);
+        if slot == "authorization" {
+            f.authorization = Some(&auth);
+        } else {
+            f.api_key = Some(&pxy);
+        }
+        let (target, attribution, _) = call(identify(&w.snapshot, &f));
+        assert_eq!(attribution, run("run_B"), "{slot}");
+        assert_eq!(target.proxy_access.as_deref(), Some("tid-pxy"));
+        assert!(
+            target.token_id.is_none(),
+            "a proxy-access call is unscented"
+        );
+        assert_eq!(
+            target.custody.as_ref().map(|c| &*c.key_ref),
+            Some("secret:VAULT")
+        );
+    }
+    // Out of scope: another binding, a Run route.
+    let auth = bearer(&pxy);
+    for path in ["/plain/v1", "/_hekma/runs/run_P/v1"] {
+        let f = CallFacts {
+            authorization: Some(&auth),
+            ..posture(path, true, false)
+        };
+        assert_eq!(
+            refused(&identify(&w.snapshot, &f)),
+            Some(Refusal::CredentialOutOfScope),
+            "{path}"
+        );
+    }
+    // Revoked and unknown.
+    for (presented, expected) in [
+        (&revoked_pxy, Refusal::CredentialRevoked),
+        (&unknown_pxy, Refusal::UnknownCredential),
+    ] {
+        let auth = bearer(presented);
+        let f = CallFacts {
+            authorization: Some(&auth),
+            ..posture("/openai/v1", true, false)
+        };
+        assert_eq!(refused(&identify(&w.snapshot, &f)), Some(expected));
+    }
+    // On a loopback bind, or in x-hekma-run-key, a proxy-access credential
+    // is not one: unknown (even when revoked).
+    for presented in [&pxy, &revoked_pxy] {
+        let auth = bearer(presented);
+        let loopback = CallFacts {
+            authorization: Some(&auth),
+            ..facts("/openai/v1")
+        };
+        assert_eq!(
+            refused(&identify(&w.snapshot, &loopback)),
+            Some(Refusal::UnknownCredential)
+        );
+        let in_run_key = CallFacts {
+            run_key: Some(presented),
+            ..posture("/openai/v1", true, false)
+        };
+        assert_eq!(
+            refused(&identify(&w.snapshot, &in_run_key)),
+            Some(Refusal::UnknownCredential)
+        );
+    }
+
+    // A Run Key: a non-supervised Run's from anywhere; a supervised Run's
+    // from loopback peers only.
+    let f = CallFacts {
+        run_key: Some(&w.child_key),
+        ..posture("/openai/v1", true, false)
+    };
+    let (target, attribution, _) = call(identify(&w.snapshot, &f));
+    assert_eq!(attribution, run("run_C"));
+    assert!(target.token_id.is_some());
+    let remote_supervised = CallFacts {
+        run_key: Some(&supervised_key),
+        ..posture("/openai/v1", true, false)
+    };
+    assert_eq!(
+        refused(&identify(&w.snapshot, &remote_supervised)),
+        Some(Refusal::UnknownCredential)
+    );
+    let local_supervised = CallFacts {
+        run_key: Some(&supervised_key),
+        ..posture("/openai/v1", true, true)
+    };
+    assert_eq!(
+        call(identify(&w.snapshot, &local_supervised)).1,
+        run("run_O")
+    );
+    // A Run Key and a proxy-access credential together: the key identifies
+    // (scented); the credential must still be in scope.
+    let auth = bearer(&pxy);
+    let both = CallFacts {
+        run_key: Some(&w.child_key),
+        authorization: Some(&auth),
+        ..posture("/openai/v1", true, false)
+    };
+    let (target, attribution, _) = call(identify(&w.snapshot, &both));
+    assert_eq!(attribution, run("run_C"));
+    assert!(target.token_id.is_some() && target.proxy_access.is_some());
+    let both_elsewhere = CallFacts {
+        run_key: Some(&w.child_key),
+        authorization: Some(&auth),
+        ..posture("/plain/v1", true, false)
+    };
+    assert_eq!(
+        refused(&identify(&w.snapshot, &both_elsewhere)),
+        Some(Refusal::CredentialOutOfScope)
+    );
+    assert!(w.snapshot.bindings.has_proxy_access());
+    assert!(!BindingTable::default().has_proxy_access());
+}
+
+#[test]
+fn a_peer_is_loopback_only_on_127_8_and_the_ipv6_loopback() {
+    use std::net::IpAddr;
+    for (ip, loopback) in [
+        ("127.0.0.1", true),
+        ("127.9.9.9", true),
+        ("::1", true),
+        ("::ffff:127.0.0.1", true),
+        ("0.0.0.0", false),
+        ("::", false),
+        ("10.0.0.5", false),
+        ("::ffff:10.0.0.5", false),
+    ] {
+        let ip: IpAddr = ip.parse().unwrap();
+        assert_eq!(super::peer_is_loopback(ip), loopback, "{ip}");
+    }
+}
+
+/// Story 24-4: one retention pass over a real writer — what it compacts,
+/// which calls files it deletes, the one line it says, and that a store
+/// failure mid-pass stops it with a note instead of looping.
+mod retention_pass {
+    use std::sync::{Arc, Mutex};
+
+    use crate::store::{SqliteStore, StoreWriter};
+
+    fn seeded(sql: &str) -> (tempfile::TempDir, StoreWriter) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        drop(SqliteStore::open(&db).unwrap());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 process_owner, end_cause, created_at, updated_at, ended_at) VALUES \
+                 ('run_OLD', 'announced', 0, 'ended', '', 0, 'closed', '2020-01-01T00:00:00Z', \
+                 '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        let store = SqliteStore::open(&db).unwrap();
+        store.attach_calls(None).unwrap();
+        (dir, StoreWriter::spawn(store).unwrap())
+    }
+
+    fn pass(writer: &StoreWriter, calls: Option<&std::path::Path>) -> Vec<String> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let diagnostics: Arc<dyn Fn(String) + Send + Sync> =
+            Arc::new(move |line| sink.lock().unwrap().push(line));
+        let handle = writer.handle().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::super::retention_pass(&handle, calls, &diagnostics));
+        let lines = lines.lock().unwrap().clone();
+        lines
+    }
+
+    #[test]
+    fn a_pass_compacts_deletes_old_calls_files_and_records_both() {
+        let (dir, writer) = seeded("");
+        let calls = dir.path().join("calls");
+        std::fs::create_dir_all(&calls).unwrap();
+        drop(rusqlite::Connection::open(calls.join("2020-01-01.db")).unwrap());
+        let lines = pass(&writer, Some(&calls));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("1 ended Run(s)") && lines[0].contains("1 per-call record file(s)"),
+            "{lines:?}"
+        );
+        assert!(!calls.join("2020-01-01.db").exists());
+        let (compacted, dropped) = writer
+            .call(|ctx| {
+                let state = ctx.store().compaction_state()?;
+                Ok((state.runs_compacted, state.segments_dropped))
+            })
+            .unwrap();
+        assert_eq!((compacted, dropped), (1, 1));
+        // Nothing left: the next pass says nothing.
+        assert!(pass(&writer, Some(&calls)).is_empty());
+    }
+
+    #[test]
+    fn a_store_failure_stops_the_pass_with_a_note() {
+        let (_dir, writer) = seeded("DROP TABLE compacted_runs;");
+        let lines = pass(&writer, None);
+        assert!(
+            lines.iter().any(|line| line.contains("stopped early")),
+            "{lines:?}"
+        );
+        // Without the retention table the pass cannot read its windows and
+        // does nothing.
+        let (_dir, writer) = seeded("DROP TABLE retention;");
+        assert!(pass(&writer, None).is_empty());
     }
 }

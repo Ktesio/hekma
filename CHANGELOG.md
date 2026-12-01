@@ -4,6 +4,75 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — reconciliation: confirmed usage beside the estimate (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **`hekma run reconcile <run-id> --input N --output N [--cached N] [--dollars D] [--source provider|host] [--ref ID]`** and **`POST`/`GET /v0/runs/{id}/reconciliation`** (Operator only) submit a Run's confirmed totals, from the provider's invoice or your gateway.
+> - **Stored beside the estimate, never over it.** The newest submission is the Run's `reconciled` figure. `hekma run show` and the Run document (`reconciled: {current, submissions, drift}`) label each figure and report the drift.
+> - **Retries are safe:** the same reference and figures change nothing, and the same reference with other figures is `409 reconciliation-conflict` (exit `4`).
+> - **Unchanged:** budgets keep acting on estimated figures.
+> - **Events:** one `reconciled` Run event per accepted submission.
+> - **Engine surface:**
+>   - additive: `Engine::reconcile_run`, `Engine::run_reconciliations`, the `Reconcile*` types, and `RunView.reconciled`;
+>   - breaking within the unreleased 0.12.0: `RunEventKind` gains `Reconciled` and `RunError` gains `ReconciliationConflict`.
+>
+>   `state.db` migrates one way to schema 26.
+
+> **Unreleased — retention and compaction (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **Ended Runs are compacted.** Past the Run retention window (seven days by default) an ended Run with no open descendant is reduced to its run id, usage totals, labels, end cause, Control Depth and timestamps; its other detail is deleted. Its usage still counts on every ancestor, and its usage records, events and outbox rows stay. `hekma run show` answers a compacted Run's summary (`--json`: `compacted_run`). The Service Host compacts when it starts and then daily, in bounded batches, with one diagnostic line per pass.
+> - **Per-call records rotate daily** (`calls/<UTC date>.db`, a call in flight moving with the head so its record lands in one file) and a file past the calls window (seven days) is deleted whole, never one holding a call in flight. Opening a store now closes the calls a dead host left open in older files too.
+> - **`hekma run retention [--runs N] [--calls N]`** and **`GET`/`PUT /v0/retention`** (Operator only; `400 invalid-retention` outside 1 to 3650 days). The Run window is also `hekma ps`'s ended-Run window, which used to be a fixed seven days.
+> - **Writes no longer slow down as Runs accumulate.** A Service Host used to re-read every open Run after each of its own commits, about 1 s per write at 100,000 Runs. It now reloads only when another process commits. Compaction no longer walks every open Run for each candidate. A new benchmark (`perf-budgets --run-scale <N>`) checks the first `hekma ps` page and the cost of a write at 100,000 Runs on every change, and a 1,000,000-Run rung is recorded in `docs/testing.md`.
+> - **Lock timing for diagnosis.** `Engine::set_lock_timing` and `Engine::lock_hold_stats` record how long each call site holds the engine's two locks. This is additive, and off by default.
+> - **Publishing Run changes no longer copies every open Run.** The data path's Run snapshot keeps its maps as a shared base plus small shared change layers, folded periodically, so a commit that changes a few Runs costs the same at a hundred open Runs or a million. Nothing about what readers see changes.
+> - **Engine surface (additive):** `Engine::retention`, `Engine::set_retention`, `Engine::compacted_run`, and `RetentionSettings`, `RetentionChange`, `RetentionView`, `CompactionState`, `CompactedRun`, `RetentionError` with the `RETENTION_*` bounds. `state.db` migrates one way to schema 25 (24: retention; 25: two indexes).
+
+> **Unreleased — `otlp-metrics v2`: telemetry grouped by depth, Policy and labels (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **v2 is the default exposition.** `hekma.run_id` leaves every data point; series group by `hekma.control_depth`, `hekma.policy` (on breaches: the Policy that supplied the breached limit, `default`, or `explicit`), `hekma.instance` (the 256 most recently observed) and the label keys you allow-list with `--otlp-label-keys` (none by default; each key capped at `--otlp-label-cardinality` distinct values, default 200, past which values fold into `__hekma_overflow__`). Per-Run detail rides exemplars: the 8 most recent distinct Runs, `hekma.run_id` only.
+> - **Runs Hekma did not start export too** (wire and observed Runs).
+> - **New families:** `hekma.run.anomalies`, `hekma.calls.unscented`, `hekma.telemetry.received`, `hekma.otlp.folded`.
+> - **`https://` collectors** are supported, with `--otlp-ca-file` for a root of your own.
+> - **Deprecation:** `otlp-metrics v1` stays selectable with `--otlp-exposition v1` for at least one minor release and is removed only in a major release. Dashboards grouping by `hekma.run_id` move to depth, allow-listed labels and exemplars; see the migration notes in `docs/telemetry.md`.
+> - **Engine surface (additive):** `UsageUpdateEvent` gains `control_depth`, `policies` and `labels`; `BudgetBreachEvent` gains `control_depth`, `policy` and `labels` (absent on older events); new `Engine::export_counters`, `Engine::note_telemetry_points` and `ExportCounters`.
+
+> **Unreleased — the metering proxy beyond loopback (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **A wider bind:** `--metering-listen` takes an `IP:PORT` beside a bare port (an IP literal; a host name is refused). Beyond loopback it requires TLS through the new `--proxy-tls-cert` and `--proxy-tls-key` (exit `2` without them, before anything opens); `--proxy-public-host` names the address clients use. It stays one listener: a connection from this machine keeps every loopback rule and may speak plain HTTP, so supervised agents are unaffected.
+> - **Every call from another machine authenticates** before its body is read: the binding's proxy-access credential (`hk_pxy_`) in the API-key slot, scoped to its binding's prefix, swapped for the binding's custodied key and never forwarded; or a Run Key of a Run Hekma did not start. A supervised agent's Run Key from another machine is unknown. Proxy-access calls are unscented under Scent-Check.
+> - **Two new `proxy-wire v1` rows:** `401 hekma_authentication_required` and `403 hekma_credential_out_of_scope`.
+> - **Behaviour change:** the TLS certificate and key files, for the proxy and for the Control API's `--tls-cert`/`--tls-key` alike, must be readable only by their owner (mode `0600` on Unix); a looser file now refuses the start.
+> - **Started notice:** the proxy's address beyond loopback, a note while no proxy-access credential is active, and on every bind a line on whether other users could take its port. `GET /v0/proxy` gains `bind`, `tls` and `public_url`; `control.json` gains `metering_proxy_public_url`; `hekma binding show` prints the address for other machines.
+> - **Engine surface (breaking within the unreleased 0.12.0):** `MeteringProxyOptions` gains `bind`, `tls` (`ProxyTls`) and `public_host`; `ProxyInfo` gains `bind`, `tls` and `public_url`; `ProxyStartError::NonLoopback` becomes `NonLoopbackWithoutTls`; new `check_owner_only_file`, `restrict_to_owner`, `interactive_users_hint` and `Engine::proxy_access_active`. No schema change.
+
+> **Unreleased — the identity-header switch and Hekma in front of a gateway (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **A stored switch:** `hekma proxy set identity-headers on|off` (and `PATCH /v0/proxy`, Operator bearer only) turns the outbound `x-hekma-run-id` and `x-hekma-labels` headers on or off for every forwarded call. It is stored in the state directory, so an auto-started host reads it, and it applies to the very next call with no restart. One `proxy_setting` event per change. `hekma proxy show` reads it without starting anything; `GET /v0/proxy` gains `identity_headers`, `stored_identity_headers` and `forced_by_flag`.
+> - **Per binding:** `hekma binding set <name> --identity-headers on|off|inherit` (the binding's `identity_headers` field) wins over the stored setting; `inherit` follows it again.
+> - **Per run:** `hekma serve --identity-headers` joins `--no-identity-headers`; either overrides the stored setting until that host stops, is never stored, and the started notice says when it disagrees. Passing both is a usage error.
+> - **Unchanged:** the header names, what they carry (the Run's id and labels, never content or a credential), the default (on) and the strip rule for a client's own `x-hekma-*` headers.
+> - **New page:** `docs/gateways.md`, Hekma in front of LiteLLM, Portkey or a similar gateway, with two example recipes.
+> - **Engine surface (breaking within the unreleased 0.12.0):** `MeteringProxyOptions.identity_headers` is now `Option<bool>` (`None` follows the stored setting); `EngineEvent` gains `ProxySetting`; `BindingSpec`, `Binding`, `BindingPatch` and `BindingEvent` gain `identity_headers`; new `Engine::proxy_settings` and `Engine::set_proxy_identity_headers`.
+> - `state.db` migrates one way to schema 23.
+
+> **Unreleased — hold, release, reroute and reject at the metering proxy (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **Four new verbs:** `hekma hold`, `hekma release`, `hekma reroute --via <binding>/<route>|--off` and `hekma reject`, on one Run or a Selector (`--dry-run`, `--yes`, `--json`), and `POST /v0/runs/{id}/hold|release|reject|reroute` with set forms on the Control API (Operator or Host bearer only). Each sets or clears only its own reason; a reason applies to the Run and every Run beneath it.
+> - **What a call gets:** reject first (a breach latched under `block` or `stop` answers `402 hekma_budget_block` as before; an Operator's reject answers the new `402 hekma_run_reject`; safe methods pass), then hold (parked in arrival order, re-checked against the current state when released — a revoked key, an ended Run, `enforce` or a reject refuses it), then reroute (forwarded to the route's upstream; a route's own custodied key is used, and a held key never leaves its pinned origin), else pass.
+> - **New `proxy-wire v1` rows:** `402 hekma_run_reject` (non-retryable), `503 hekma_hold_full` (retryable; each Run holds at most 32 calls, `MeteringProxyOptions.max_held_per_run`), `503 hekma_hold_interrupted` (retryable, a graceful stop).
+> - **Breach Actions at wire depth:** a latched `pause` now holds a wire Run's calls and a latched `stop` refuses them, until the ceiling is raised or reset; the `depth-fallback` Anomaly remains only with no wire path. A child Run with a wire path accepts its own `pause`, `stop` and `block`.
+> - **Lifecycle verbs on wire Runs:** `pause`, `resume`, `stop` and `drain` on a Run that owns no process hold, release, or reject and end its calls, with a note.
+> - **Visible:** a held Run shows `held` and, on `hekma ps`, its parked count and the oldest wait; Run documents and listing rows carry `dispositions`, `held_calls`, `oldest_held_at` / `oldest_held_age_secs` and `last_hold_end`; per-call records carry the disposition and `hold_end`. A new Run event, `disposition-changed`.
+> - **Governance vectors stay 1.4.0;** the two wire-depth `pause`/`stop` cases now execute (`policy-wire-pause-holds-at-wire-depth`, `policy-wire-stop-rejects-at-announced-depth`; 79 cases, new checksum). The verb × depth fixture marks 12 more cells delivered.
+> - **One-way upgrade.** The first open migrates `state.db` to schema 22 (`run_dispositions`, and the held-call columns on `runs`).
+> - **Engine surface within the unreleased `hekma-engine` 0.12.0** (no version bump): `Engine::set_disposition` and its `Blocking` twin, `DispositionVerb`, `DispositionOutcome`, `disposition_for`, `RunEventKind::DispositionChanged`, `MeteringProxyOptions.max_held_per_run`, and the new `RunView`/`RunSummary` fields.
+
 > **Unreleased — inbound OTLP: `observed` Runs from their own telemetry (hekma-engine 0.12.0).**
 > Announced ahead of the release that ships it:
 >

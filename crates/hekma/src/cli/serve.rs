@@ -35,11 +35,20 @@ use crate::error::{ServeOptionsInvalid, ServeStartupFailed, ServeStateDirBusy};
 pub struct ServeFlags {
     /// `--stop-window <secs>`.
     pub stop_window: Option<u64>,
-    /// `--metering-listen <port>`.
-    pub metering_listen: u16,
+    /// `--metering-listen <port|ip:port>` (story 22-5: the address too).
+    pub metering_listen: (Option<std::net::IpAddr>, u16),
+    /// `--proxy-tls-cert <pem>` (story 22-5).
+    pub proxy_tls_cert: Option<String>,
+    /// `--proxy-tls-key <pem>` (story 22-5).
+    pub proxy_tls_key: Option<String>,
+    /// `--proxy-public-host <name>` (story 22-5).
+    pub proxy_public_host: Option<String>,
     /// `--no-identity-headers` (story 23-1): send neither
     /// `x-hekma-run-id` nor `x-hekma-labels` to the model provider.
     pub no_identity_headers: bool,
+    /// `--identity-headers` (story 21-8): send them for this run only,
+    /// over a stored `off`.
+    pub identity_headers: bool,
     /// `--proxy-allowed-hosts <name,...>` (story 22-2).
     pub proxy_allowed_hosts: Vec<String>,
     /// `--proxy-allowed-origins <origin,...>` (story 22-2).
@@ -58,6 +67,12 @@ pub struct ServeFlags {
     pub otlp_headers: Option<String>,
     /// `--otlp-flush-interval <secs>`.
     pub otlp_flush_interval: Option<u64>,
+    /// Story 24-5: `--otlp-exposition`, `--otlp-label-keys`,
+    /// `--otlp-label-cardinality`, `--otlp-ca-file`.
+    pub otlp_exposition: Option<String>,
+    pub otlp_label_keys: Option<String>,
+    pub otlp_label_cardinality: Option<u64>,
+    pub otlp_ca_file: Option<String>,
     /// `--tls-cert <pem>` (story 21-4).
     pub tls_cert: Option<String>,
     /// `--tls-key <pem>` (story 21-4).
@@ -93,12 +108,30 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         flags.otlp_headers.as_deref(),
         flags.otlp_flush_interval,
     )
+    .and_then(|options| {
+        options.with_exposition_flags(
+            flags.otlp_exposition.as_deref(),
+            flags.otlp_label_keys.as_deref(),
+            flags.otlp_label_cardinality,
+            flags.otlp_ca_file.map(PathBuf::from),
+        )
+    })
     .map_err(|message| ServeOptionsInvalid { message })?;
     let options = hekma_host::ServeOptions {
         state_base: flags.state_dir.map(PathBuf::from),
         stop_window: flags.stop_window,
-        metering_listen_port: flags.metering_listen,
-        identity_headers: !flags.no_identity_headers,
+        metering_listen_port: flags.metering_listen.1,
+        metering_listen_addr: flags.metering_listen.0,
+        proxy_tls_cert: flags.proxy_tls_cert.map(PathBuf::from),
+        proxy_tls_key: flags.proxy_tls_key.map(PathBuf::from),
+        proxy_public_host: flags.proxy_public_host,
+        // Story 21-8: a flag overrides the stored setting for this run
+        // only; none follows it.
+        identity_headers: match (flags.identity_headers, flags.no_identity_headers) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        },
         proxy_allowed_hosts: proxy_allowed_hosts(flags.proxy_allowed_hosts)
             .map_err(|message| ServeOptionsInvalid { message })?,
         proxy_allowed_origins: proxy_allowed_origins(flags.proxy_allowed_origins)

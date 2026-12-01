@@ -24,7 +24,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Response, Uri};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::identify::{identify, Attribution, CallFacts, Identified, Refusal, Target, Via};
+use super::identify::{bearer, identify, Attribution, CallFacts, Identified, Refusal, Target, Via};
 use super::records::{new_call_id, RecordPump};
 use super::wire::{self, WireError};
 use crate::domain::calls::{
@@ -33,7 +33,7 @@ use crate::domain::calls::{
 use crate::domain::credential::IssuedCredentials;
 use crate::domain::pipeline::ProxiedUsage;
 use crate::domain::runs::announce::{AnnounceClaim, Claimed};
-use crate::domain::runs::snapshot::{Disposition, SnapshotPublisher};
+use crate::domain::runs::snapshot::{Disposition, Effective, SnapshotPublisher};
 use crate::domain::runs::wire::{ensure_wire_run, Ensured, WireIdentity};
 use crate::domain::RunId;
 use crate::metering::parse::{parse_openai_sse_usage, parse_openai_usage};
@@ -56,11 +56,17 @@ pub(crate) struct RefusalCounters {
     pub bad_target: AtomicU64,
     pub bad_host: AtomicU64,
     pub path_not_allowed: AtomicU64,
+    /// Story 22-5: calls beyond loopback with no credential, and
+    /// proxy-access credentials presented on another binding's prefix.
+    pub authentication_required: AtomicU64,
+    pub credential_out_of_scope: AtomicU64,
     /// Story 22-3: unscented calls served under `shadow` and refused under
     /// `enforce`.
     pub unscented_served: AtomicU64,
     pub unscented_refused: AtomicU64,
     pub busy: AtomicU64,
+    /// Story 23-4: calls refused because their Run's hold queue was full.
+    pub hold_full: AtomicU64,
     pub ignored_hints: AtomicU64,
     pub capped_hints: AtomicU64,
     /// Story 23-2: header announces that created their Run (and minted),
@@ -98,7 +104,9 @@ pub(crate) struct ProxyShared {
     pub snapshot: Arc<SnapshotPublisher>,
     pub pump: Arc<RecordPump>,
     pub client: ForwardClient,
-    pub identity_headers: bool,
+    /// Story 21-8: this run's serve-flag override of the stored
+    /// identity-header setting (`None` follows the stored setting).
+    pub identity_headers_flag: Option<bool>,
     pub inflight: Arc<Semaphore>,
     /// The admission slots' total.
     pub max_calls: usize,
@@ -125,6 +133,11 @@ pub(crate) struct ProxyShared {
     /// Story 22-2: the `Origin` values the guard accepts
     /// (`--proxy-allowed-origins`); an `Origin` NOT on the list is refused.
     pub allowed_origins: Arc<[String]>,
+    /// Story 22-5: the listener binds beyond loopback (TLS on, every call
+    /// from a non-loopback peer authenticates, `hk_pxy_` honoured).
+    pub beyond_loopback: bool,
+    /// Story 23-4: the per-Run hold queues.
+    pub holds: Arc<super::hold::HoldQueues>,
     /// cfg(test) seam: slow each Run creation down inside the writer, so a
     /// creation queued behind it is not taken within the ack bound.
     #[cfg(test)]
@@ -140,6 +153,8 @@ impl ProxyShared {
             Refusal::CredentialRevoked => &self.counters.credential_revoked,
             Refusal::RunOutOfScope => &self.counters.out_of_scope,
             Refusal::NoRoute => &self.counters.no_route,
+            Refusal::AuthenticationRequired => &self.counters.authentication_required,
+            Refusal::CredentialOutOfScope => &self.counters.credential_out_of_scope,
         };
         counter.fetch_add(1, Ordering::Relaxed);
         self.note_refusals();
@@ -156,7 +171,8 @@ impl ProxyShared {
             "metering proxy refusals so far: {} credential in URL, {} unknown credential, {} \
              revoked credential, {} Run Key in the API-key slot, {} out of scope, {} no route, \
              {} bad target, {} bad host, {} path outside the held key's list, {} busy, {} \
-             unscented served (shadow), {} unscented refused (enforce)",
+             unscented served (shadow), {} unscented refused (enforce), {} without a credential \
+             beyond loopback, {} proxy-access credential out of scope",
             c.credential_in_url.load(Ordering::Relaxed),
             c.unknown_credential.load(Ordering::Relaxed),
             c.credential_revoked.load(Ordering::Relaxed),
@@ -169,6 +185,8 @@ impl ProxyShared {
             c.busy.load(Ordering::Relaxed),
             c.unscented_served.load(Ordering::Relaxed),
             c.unscented_refused.load(Ordering::Relaxed),
+            c.authentication_required.load(Ordering::Relaxed),
+            c.credential_out_of_scope.load(Ordering::Relaxed),
         ));
     }
 
@@ -231,6 +249,8 @@ fn refusal_error(refusal: Refusal) -> WireError {
         Refusal::CredentialRevoked => WireError::CredentialRevoked,
         Refusal::RunOutOfScope => WireError::RunOutOfScope,
         Refusal::NoRoute => WireError::NoRoute,
+        Refusal::AuthenticationRequired => WireError::AuthenticationRequired,
+        Refusal::CredentialOutOfScope => WireError::CredentialOutOfScope,
     }
 }
 
@@ -274,6 +294,27 @@ fn host_is_loopback_literal(host: &str) -> bool {
 /// cross-site requests; SDKs send none). The refusal precedes
 /// identification and any dial, and no `Access-Control-*` header is ever
 /// added — a page's read of a response body fails in the browser regardless.
+/// The Host/Origin guard for a non-loopback peer on a listener bound
+/// beyond loopback (story 22-5): each list applies when configured; an
+/// empty list restricts nothing.
+fn remote_host_origin_ok(
+    headers: &HeaderMap,
+    allowed_hosts: &[String],
+    allowed_origins: &[String],
+) -> bool {
+    let listed = |value: &str, list: &[String]| {
+        list.iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(value.trim()))
+    };
+    let host_ok = allowed_hosts.is_empty()
+        || header(headers, hyper::header::HOST.as_str()).is_some_and(|host| {
+            listed(host, allowed_hosts) || listed(host_name_part(host), allowed_hosts)
+        });
+    let origin_ok = allowed_origins.is_empty()
+        || header(headers, "origin").is_none_or(|origin| listed(origin, allowed_origins));
+    host_ok && origin_ok
+}
+
 fn host_origin_ok(
     headers: &HeaderMap,
     allowed_hosts: &[String],
@@ -413,6 +454,9 @@ struct Pending {
     /// Story 22-3: served unscented under `shadow` (the close raises the
     /// Run's `unscented` Anomaly).
     unscented: bool,
+    /// Story 23-4: how the call's hold ended, once it was parked (a
+    /// dropped connection while parked records `disconnect`).
+    hold_end: Option<&'static str>,
 }
 
 impl Pending {
@@ -432,7 +476,7 @@ impl Pending {
             control_depth: self.depth.to_string(),
             binding: self.binding.clone(),
             disposition,
-            hold_end: None,
+            hold_end: self.hold_end.map(str::to_string),
             outcome,
             status,
             status_class,
@@ -486,8 +530,14 @@ impl Drop for CloseGuard {
             } else {
                 CallOutcome::ClientDisconnect
             };
+            // Story 23-4: a call dropped while parked was a held call.
+            let disposition = if pending.hold_end == Some("disconnect") {
+                CallDisposition::Hold
+            } else {
+                CallDisposition::Pass
+            };
             self.close(
-                CallDisposition::Pass,
+                disposition,
                 outcome,
                 None,
                 StatusClass::TransportError,
@@ -496,6 +546,30 @@ impl Drop for CloseGuard {
             );
         }
     }
+}
+
+/// The reject-class refusal for a disposition, if any (story 23-4): a
+/// breach latched under `block` or `stop` answers 19-2's 402 byte for byte;
+/// an Operator's reject answers `402 hekma_run_reject`.
+fn reject_of(over: &Disposition) -> Option<(CallDisposition, u16, Response<Full<Bytes>>)> {
+    let refusing = over.refusing_breaches();
+    if refusing != 0 {
+        let reasons = Disposition::reasons(refusing);
+        if let Some(refusal) = crate::domain::fence_refusal(&reasons) {
+            return Some((
+                CallDisposition::Block,
+                refusal.status,
+                wire::block_response(&refusal),
+            ));
+        }
+    }
+    over.verb_reject.then(|| {
+        (
+            CallDisposition::Reject,
+            402,
+            WireError::RunReject.response(),
+        )
+    })
 }
 
 /// Ensure a wire Run through the writer, sharing one pending creation per
@@ -721,16 +795,29 @@ async fn resolve_wire(shared: &ProxyShared, attribution: Attribution) -> Result<
 pub(crate) async fn serve(
     shared: Arc<ProxyShared>,
     req: Request<Incoming>,
+    peer_loopback: bool,
 ) -> Response<Full<Bytes>> {
     // Story 22-2: the Host/Origin guard runs FIRST — before the target
     // check, before identification, before any dial — so a rebinding-shaped
     // request never reaches the key. `OPTIONS` preflights meet the same
-    // guard (never a permissive answer, never a CORS header).
-    if !host_origin_ok(
-        req.headers(),
-        &shared.allowed_hosts,
-        &shared.allowed_origins,
-    ) {
+    // guard (never a permissive answer, never a CORS header). Story 22-5:
+    // from a non-loopback peer on a listener bound beyond loopback, the
+    // lists apply when configured and an empty list restricts nothing (TLS
+    // and the per-call credential carry that boundary).
+    let remote = shared.beyond_loopback && !peer_loopback;
+    if !(if remote {
+        remote_host_origin_ok(
+            req.headers(),
+            &shared.allowed_hosts,
+            &shared.allowed_origins,
+        )
+    } else {
+        host_origin_ok(
+            req.headers(),
+            &shared.allowed_hosts,
+            &shared.allowed_origins,
+        )
+    }) {
         shared.counters.bad_host.fetch_add(1, Ordering::Relaxed);
         drain_request_body(req.into_body()).await;
         shared.note_refusals();
@@ -745,7 +832,7 @@ pub(crate) async fn serve(
         shared.counters.busy.fetch_add(1, Ordering::Relaxed);
         return WireError::ProxyBusy.response();
     };
-    let response = serve_admitted(&shared, req).await;
+    let response = serve_admitted(&shared, req, peer_loopback).await;
     drop(slot);
     response
 }
@@ -753,6 +840,7 @@ pub(crate) async fn serve(
 async fn serve_admitted(
     shared: &Arc<ProxyShared>,
     req: Request<Incoming>,
+    peer_loopback: bool,
 ) -> Response<Full<Bytes>> {
     let started = Instant::now();
     let snapshot = shared.snapshot.current();
@@ -776,10 +864,23 @@ async fn serve_admitted(
                 hint: header(headers, wire::RUN_HINT_HEADER),
                 hint_labels: header(headers, wire::LABELS_HEADER),
                 announce: header(headers, wire::ANNOUNCE_HEADER),
+                beyond_loopback: shared.beyond_loopback,
+                peer_loopback,
             },
         )
     };
     let (target, attribution, hint_ignored) = match identified {
+        // Story 22-5: an unauthenticated call from the network is answered
+        // without reading its body, and its connection closes — a large
+        // body is never buffered for a caller with no credential.
+        Identified::Refused(Refusal::AuthenticationRequired) => {
+            shared.count(Refusal::AuthenticationRequired);
+            let mut response = WireError::AuthenticationRequired.response();
+            response
+                .headers_mut()
+                .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+            return response;
+        }
         Identified::Refused(refusal) => {
             shared.count(refusal);
             drain_request_body(req.into_body()).await;
@@ -832,7 +933,7 @@ async fn serve_resolved(
     started: Instant,
     path: &str,
     query: Option<String>,
-    target: Target,
+    mut target: Target,
     run_id: RunId,
     announcing: bool,
 ) -> Response<Full<Bytes>> {
@@ -874,7 +975,12 @@ async fn serve_resolved(
         permit: Some(permit),
         call_id: new_call_id(),
         run_id: run_id.clone(),
-        token_id: target.token_id.clone(),
+        // Story 22-5: a proxy-access credential's token id is recorded in
+        // the same field (it never makes the call scented).
+        token_id: target
+            .token_id
+            .clone()
+            .or_else(|| target.proxy_access.clone()),
         depth,
         binding: binding.clone(),
         started_at: crate::time::now_rfc3339_micros(),
@@ -882,13 +988,16 @@ async fn serve_resolved(
         upstream_started: None,
         stopping: Arc::clone(&shared.stopping),
         unscented: false,
+        hold_end: None,
     }));
 
-    // The disposition over the whole ancestor chain.
+    // The disposition over the whole ancestor chain (story 23-4: AD-25's
+    // precedence — a reject-class reason refuses first; safe methods pass
+    // a reject as they pass the fence).
     let over: Disposition = snapshot.disposition_over(&run_id);
-    if over.breach_block != 0 && !wire::is_block_exempt(req.method()) {
-        let reasons = Disposition::reasons(over.breach_block);
-        if let Some(refusal) = crate::domain::fence_refusal(&reasons) {
+    let exempt = wire::is_block_exempt(req.method());
+    if !exempt {
+        if let Some((disposition, status, response)) = reject_of(&over) {
             let awaits_continue = req
                 .headers()
                 .get(hyper::header::EXPECT)
@@ -897,14 +1006,14 @@ async fn serve_resolved(
                 drain_request_body(req.into_body()).await;
             }
             guard.close(
-                CallDisposition::Block,
+                disposition,
                 CallOutcome::Refused,
-                Some(refusal.status),
+                Some(status),
                 StatusClass::Refused,
                 None,
                 None,
             );
-            return wire::block_response(&refusal);
+            return response;
         }
     }
 
@@ -975,10 +1084,116 @@ async fn serve_resolved(
         });
     }
 
+    // Story 23-4 — the hold. A held call takes a ticket in its Run's queue
+    // (the per-Run cap answers the retryable hold-full refusal past it)
+    // and waits, re-reading the snapshot, until its Run is no longer held
+    // and its ticket is at the front (arrival order). It is then
+    // re-validated against the CURRENT snapshot (R1.7): a revoked key, an
+    // ended Run, an `enforce` mode it fails or a reject reason refuses it,
+    // never a forward. The body is read only after the hold, so a held
+    // call costs a connection, not buffered bytes.
+    let mut disposition_now = CallDisposition::Pass;
+    if !exempt && matches!(over.effective(), Effective::Hold) {
+        let started_at = guard.get().started_at.clone();
+        let Some(ticket) = shared.holds.enter(&run_id, &started_at) else {
+            drain_request_body(req.into_body()).await;
+            guard.close(
+                CallDisposition::Hold,
+                CallOutcome::Refused,
+                Some(503),
+                StatusClass::Refused,
+                None,
+                None,
+            );
+            shared.counters.hold_full.fetch_add(1, Ordering::Relaxed);
+            shared.note_refusals();
+            return WireError::HoldFull.response();
+        };
+        guard.get().hold_end = Some("disconnect");
+        loop {
+            if shared.stopping.load(Ordering::Acquire) {
+                drop(ticket);
+                guard.get().hold_end = Some("shutdown");
+                drain_request_body(req.into_body()).await;
+                guard.close(
+                    CallDisposition::Hold,
+                    CallOutcome::Shutdown,
+                    Some(503),
+                    StatusClass::Refused,
+                    None,
+                    None,
+                );
+                return WireError::HoldInterrupted.response();
+            }
+            let now = shared.snapshot.current().disposition_over(&run_id);
+            if !matches!(now.effective(), Effective::Hold) && ticket.is_front() {
+                break;
+            }
+            shared.holds.wait().await;
+        }
+        drop(ticket);
+        let snap = shared.snapshot.current();
+        let revoked = target
+            .token_id
+            .as_ref()
+            .is_some_and(|token_id| !snap.keys.values().any(|entry| entry.token_id == *token_id));
+        let unscented = target.token_id.is_none()
+            && !announcing
+            && snap.scent_over(&run_id) == crate::domain::runs::policy::ScentCheckMode::Enforce;
+        let refusal = if revoked || snap.run(&run_id).is_none() {
+            Some((
+                CallDisposition::Hold,
+                401,
+                WireError::CredentialRevoked.response(),
+            ))
+        } else if unscented {
+            Some((
+                CallDisposition::Enforce,
+                401,
+                WireError::UnscentedCall.response(),
+            ))
+        } else {
+            reject_of(&snap.disposition_over(&run_id))
+        };
+        if let Some((disposition, status, response)) = refusal {
+            guard.get().hold_end = Some("rejected");
+            drain_request_body(req.into_body()).await;
+            guard.close(
+                disposition,
+                CallOutcome::Refused,
+                Some(status),
+                StatusClass::Refused,
+                None,
+                None,
+            );
+            return response;
+        }
+        guard.get().hold_end = Some("released");
+    }
+    // Story 23-4 — the reroute: the call goes to the route's upstream, with
+    // the call's own rest and query; a route's own custodied key replaces
+    // the Run's (validated at set time: a key never leaves its origin).
+    if let Effective::Reroute(route) = shared
+        .snapshot
+        .current()
+        .disposition_over(&run_id)
+        .effective()
+    {
+        target.upstream = Arc::clone(&route.upstream);
+        if let (Some(key), Some(custody)) = (&route.custodied_key, target.custody.as_mut()) {
+            custody.key_ref = Arc::from(key.as_str());
+            custody.origin = Arc::clone(&route.upstream);
+        }
+        disposition_now = CallDisposition::Reroute;
+        if guard.get().hold_end.is_some() {
+            guard.get().hold_end = Some("rerouted");
+        }
+    }
+
     let Some(uri) = outbound_uri(&target.upstream, &target.rest, query.as_deref()) else {
         drain_request_body(req.into_body()).await;
         guard.close(
-            CallDisposition::Pass,
+            disposition_now.clone(),
             CallOutcome::Refused,
             None,
             StatusClass::Refused,
@@ -1017,7 +1232,7 @@ async fn serve_resolved(
         let Some(entry) = entry else {
             drain_request_body(req.into_body()).await;
             guard.close(
-                CallDisposition::Pass,
+                disposition_now.clone(),
                 CallOutcome::Refused,
                 None,
                 StatusClass::Refused,
@@ -1033,7 +1248,7 @@ async fn serve_resolved(
         if !origin_pinned {
             drain_request_body(req.into_body()).await;
             guard.close(
-                CallDisposition::Pass,
+                disposition_now.clone(),
                 CallOutcome::Refused,
                 None,
                 StatusClass::Refused,
@@ -1047,7 +1262,7 @@ async fn serve_resolved(
         if !crate::domain::custody::path_allowed(&paths, uri.path()) {
             drain_request_body(req.into_body()).await;
             guard.close(
-                CallDisposition::Pass,
+                disposition_now.clone(),
                 CallOutcome::Refused,
                 None,
                 StatusClass::Refused,
@@ -1072,7 +1287,7 @@ async fn serve_resolved(
         .and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|len| len > MAX_RELAY_BODY_BYTES as u64) {
         guard.close(
-            CallDisposition::Pass,
+            disposition_now.clone(),
             CallOutcome::Refused,
             Some(413),
             StatusClass::Refused,
@@ -1088,7 +1303,7 @@ async fn serve_resolved(
         Ok(Budgeted { bytes, permit, .. }) => (bytes, permit),
         Err(CollectError::Busy) => {
             guard.close(
-                CallDisposition::Pass,
+                disposition_now.clone(),
                 CallOutcome::Refused,
                 Some(503),
                 StatusClass::Refused,
@@ -1100,7 +1315,7 @@ async fn serve_resolved(
         }
         Err(CollectError::TooLarge) => {
             guard.close(
-                CallDisposition::Pass,
+                disposition_now.clone(),
                 CallOutcome::Refused,
                 None,
                 StatusClass::Refused,
@@ -1111,7 +1326,7 @@ async fn serve_resolved(
         }
         Err(CollectError::Body) => {
             guard.close(
-                CallDisposition::Pass,
+                disposition_now.clone(),
                 CallOutcome::ClientDisconnect,
                 None,
                 StatusClass::TransportError,
@@ -1144,6 +1359,19 @@ async fn serve_resolved(
         HeaderName::from_static("x-goog-api-key"),
         HeaderName::from_static("api-key"),
     ] {
+        // Story 22-5: an `hk_` token (a proxy-access credential, which
+        // authenticated the call and is never a provider key) never reaches
+        // the upstream, with or without a custodied key.
+        if parts.headers.get(&name).is_some_and(|value| {
+            value.to_str().is_ok_and(|raw| {
+                let raw = raw.trim();
+                let raw = bearer(raw).unwrap_or(raw);
+                raw.len() >= 3 && raw.as_bytes()[..3].eq_ignore_ascii_case(b"hk_")
+            })
+        }) {
+            parts.headers.remove(&name);
+            continue;
+        }
         if let Some(value) = parts.headers.get_mut(&name) {
             value.set_sensitive(true);
         }
@@ -1178,7 +1406,7 @@ async fn serve_resolved(
             }
             None => {
                 guard.close(
-                    CallDisposition::Pass,
+                    disposition_now.clone(),
                     CallOutcome::Refused,
                     None,
                     StatusClass::Refused,
@@ -1190,7 +1418,16 @@ async fn serve_resolved(
             }
         }
     }
-    if shared.identity_headers {
+    // Story 21-8: the switch resolves per call from the snapshot current
+    // at the forward (a released or rerouted call reads the setting of its
+    // forward): the binding's override, else this run's flag, else the
+    // stored root.
+    if shared
+        .snapshot
+        .current()
+        .bindings
+        .identity_headers_for(shared.identity_headers_flag, binding.as_deref())
+    {
         if let Ok(value) = HeaderValue::from_str(run_id.as_str()) {
             parts
                 .headers
@@ -1208,7 +1445,7 @@ async fn serve_resolved(
     }
     let Ok(outbound) = builder.body(Full::new(req_bytes)) else {
         guard.close(
-            CallDisposition::Pass,
+            disposition_now.clone(),
             CallOutcome::UpstreamError,
             None,
             StatusClass::TransportError,
@@ -1223,7 +1460,7 @@ async fn serve_resolved(
         Ok(response) => response,
         Err(_) => {
             guard.close(
-                CallDisposition::Pass,
+                disposition_now.clone(),
                 CallOutcome::UpstreamError,
                 None,
                 StatusClass::TransportError,
@@ -1252,7 +1489,7 @@ async fn serve_resolved(
         }
         Err(_) => {
             guard.close(
-                CallDisposition::Pass,
+                disposition_now.clone(),
                 CallOutcome::UpstreamError,
                 Some(status),
                 StatusClass::TransportError,
@@ -1280,7 +1517,7 @@ async fn serve_resolved(
         .as_deref()
         .and_then(record_model);
     guard.close(
-        CallDisposition::Pass,
+        disposition_now.clone(),
         CallOutcome::Completed,
         Some(status),
         StatusClass::of_status(status),
@@ -1418,6 +1655,81 @@ impl super::identify::Target {
 #[cfg(test)]
 mod custody_tests {
     use super::*;
+
+    #[test]
+    fn beyond_loopback_a_configured_list_applies_and_an_empty_one_restricts_nothing() {
+        // Story 22-5: the guard for a remote peer on a wide bind.
+        let headers = |host: &str, origin: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_str(host).unwrap());
+            if let Some(origin) = origin {
+                headers.insert("origin", HeaderValue::from_str(origin).unwrap());
+            }
+            headers
+        };
+        let none: Vec<String> = Vec::new();
+        let hosts = vec!["proxy.example".to_string()];
+        let origins = vec!["https://app.example".to_string()];
+        assert!(remote_host_origin_ok(
+            &headers("anything:8400", Some("https://x")),
+            &none,
+            &none
+        ));
+        assert!(remote_host_origin_ok(
+            &headers("proxy.example:8400", None),
+            &hosts,
+            &none
+        ));
+        assert!(remote_host_origin_ok(
+            &headers("proxy.example", None),
+            &hosts,
+            &none
+        ));
+        assert!(!remote_host_origin_ok(
+            &headers("other.example", None),
+            &hosts,
+            &none
+        ));
+        assert!(remote_host_origin_ok(
+            &headers("x", Some("https://app.example")),
+            &none,
+            &origins
+        ));
+        assert!(!remote_host_origin_ok(
+            &headers("x", Some("https://evil.example")),
+            &none,
+            &origins
+        ));
+        assert!(remote_host_origin_ok(&headers("x", None), &none, &origins));
+        // The TLS wrapper's identity comparison, and a Debug that prints
+        // nothing of the configuration.
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    certified.signing_key.serialize_der().into(),
+                ),
+            )
+            .unwrap();
+        let one = super::super::ProxyTls(Arc::new(config));
+        assert_eq!(one, one.clone());
+        assert_eq!(format!("{one:?}"), "ProxyTls(..)");
+        // An unreadable file is named, never read. Not on Windows: there the
+        // owner-only check is a documented no-op (a profile's default access
+        // control applies), so it answers Ok for any path. Data-driven, not
+        // a cfg, per the boundary gate.
+        if hekma_adapter_api::OsId::current() != hekma_adapter_api::OsId::Windows {
+            let missing = std::path::Path::new("/nonexistent/hekma/key.pem");
+            assert!(crate::check_owner_only_file(missing)
+                .unwrap_err()
+                .contains("key.pem"));
+        }
+    }
 
     const KEY: &str = "sk-live-0123456789abcdef";
 

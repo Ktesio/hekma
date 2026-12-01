@@ -420,7 +420,8 @@ class ReleaseDocsTests(unittest.TestCase):
     def test_ci_runs_on_feature_branch_pushes_and_a_nightly_schedule(self) -> None:
         # Story 11-5 (AI-37/AI-54): the full CI — the 3-OS matrix + coverage
         # included — runs on EVERY branch push (not only main, not only PRs)
-        # plus a nightly schedule and manual dispatch. The old
+        # plus a nightly schedule and manual dispatch — and NOT on
+        # `pull_request` (the push run is the PR's CI). The old
         # `branches: [main]` push filter is what let a feature branch reach a
         # PR with locally-verified-only commits (Epic 2's merge-pressure
         # lesson); the `**` glob keeps main's push runs AND covers every
@@ -432,7 +433,13 @@ class ReleaseDocsTests(unittest.TestCase):
 
         self.assertIn('branches:\n      - "**"', ci)
         self.assertNotIn("branches: [main]", ci)
-        self.assertIn("pull_request:", ci)
+        # No `pull_request` trigger (2026-11-30): it started a second full run
+        # on the PR merge ref for every PR push, which the per-ref concurrency
+        # group could not dedupe. The push run reports the required checks on
+        # the PR head commit. Checked per LINE at the trigger indent so the
+        # explanatory comment cannot false-fail (or false-pass) the pin.
+        self.assertNotIn("  pull_request:", [line.rstrip() for line in ci.splitlines()])
+        self.assertNotIn("  pull_request_target:", [line.rstrip() for line in ci.splitlines()])
         self.assertIn('cron: "17 7 * * *"', ci)
         self.assertIn("workflow_dispatch:", ci)
         # The dedupe story stays true: a per-ref concurrency group collapses
@@ -1269,6 +1276,30 @@ class ReleaseDocsTests(unittest.TestCase):
             perf_job[calls_step : perf_job.index("- name: Upload the measured report", calls_step)],
         )
         self.assertIn("perf-budgets-calls-report.json", perf_job)
+        # Story 24-4: the Run-scale ladder's 100k rung, after the calls run,
+        # pinned the same way.
+        scale_step = perf_job.index("- name: Run the Run-scale ladder at 100k")
+        self.assertGreater(scale_step, calls_step, "the ladder follows the calls run")
+        scale_text = perf_job[perf_job.index("run: |", scale_step) :]
+        next_scale_step = _re.search(r"\n      - name:", scale_text[1:])
+        scale_block = (
+            scale_text[: 1 + next_scale_step.start()] if next_scale_step else scale_text
+        )
+        scale_last_line = next(
+            line for line in reversed(scale_block.splitlines()) if line.strip()
+        )
+        self.assertEqual(
+            scale_last_line.strip(),
+            "target/release/examples/perf-budgets --run-scale 100000",
+        )
+        self.assertIn("set -euo pipefail", scale_block)
+        self.assertNotIn("|| true", scale_block)
+        self.assertNotIn("--baseline", scale_block)
+        self.assertIn(
+            "PERF_BUDGETS_REPORT_PATH: perf-budgets-scale-report.json",
+            perf_job[scale_step : perf_job.index("- name: Upload the measured report", scale_step)],
+        )
+        self.assertIn("perf-budgets-scale-report.json", perf_job)
         ps_upload = perf_job.index("- name: Upload the measured report", ps_step)
         self.assertIn(
             "PERF_BUDGETS_REPORT_PATH: perf-budgets-ps-report.json",
@@ -1587,6 +1618,27 @@ class ReleaseDocsTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn('channel = "1.96.1"', toolchain_toml)
+
+
+    def test_the_gateways_page_states_the_line_two_example_recipes_and_no_support_claim(
+        self,
+    ) -> None:
+        # Hekma in front of a gateway: the not-a-model-gateway sentence
+        # with what stays with gateways, exactly two recipes, every
+        # gateway-side fact marked to verify, and never a validated or
+        # supported claim for the recipes.
+        page = (release_docs.ROOT / "docs" / "gateways.md").read_text(encoding="utf-8")
+        self.assertIn("**Hekma is not a model gateway.**", page)
+        for stays in ("routing", "caching", "fallback chains", "key vault"):
+            self.assertIn(stays, page)
+        self.assertEqual(2, page.count("\n## Recipe "))
+        self.assertGreaterEqual(page.count("to verify against the gateway's docs"), 3)
+        lowered = page.lower()
+        for claim in ("supported integration", "is supported", "are supported", "officially"):
+            self.assertNotIn(claim, lowered)
+        self.assertIn("**examples**", page)
+        attach = (release_docs.ROOT / "docs" / "attach.md").read_text(encoding="utf-8")
+        self.assertIn("(gateways.md)", attach)
 
 
 class CiChangesTests(unittest.TestCase):

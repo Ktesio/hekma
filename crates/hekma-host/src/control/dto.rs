@@ -1024,6 +1024,44 @@ pub(crate) struct SetActRequest {
     pub timeout_ms: Option<u64>,
 }
 
+/// `POST /v0/runs/{id}/reroute` (story 23-4): the route, or `null` to
+/// return the Run to its own upstream.
+#[derive(Deserialize)]
+pub(crate) struct RerouteRequest {
+    /// `<binding>/<route>`, or `null`.
+    pub route: Option<String>,
+}
+
+/// The hold-family set forms (story 23-4): the set token, and for reroute
+/// the route (or `null`).
+#[derive(Deserialize)]
+pub(crate) struct SetDispositionRequest {
+    /// The token `POST /v0/runs/select` answered.
+    pub set_token: String,
+    /// `reroute` only.
+    #[serde(default)]
+    pub route: Option<String>,
+}
+
+/// A hold-family verb's answer on one Run (story 23-4).
+#[derive(Serialize)]
+pub(crate) struct DispositionDocument {
+    /// [`CONTROL_API_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// The Run.
+    pub run_id: String,
+    /// Whether the verb changed anything.
+    pub changed: bool,
+    /// The verb reasons standing afterwards.
+    pub reasons: Vec<String>,
+    /// What the verb does and does not do.
+    pub note: &'static str,
+}
+
+/// The note every hold-family answer carries.
+pub(crate) const DISPOSITION_NOTE: &str = "This acts on the Run's model calls at the metering \
+     proxy. The process keeps running, and calls already sent complete and are billed.";
+
 /// `PATCH /v0/runs/labels` — bind and unbind labels on a selected set.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1287,6 +1325,98 @@ pub(crate) struct ProxyDocument {
     /// Why it is not running, present when it is not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Story 22-5: the bound address (`127.0.0.1` unless widened), when
+    /// running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    /// Story 22-5: whether the proxy serves TLS (bound beyond loopback).
+    pub tls: bool,
+    /// Story 22-5: the address clients on other machines use, when bound
+    /// beyond loopback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    /// Story 21-8: whether forwarded calls carry `x-hekma-run-id` and
+    /// `x-hekma-labels` on this host run (a binding's override aside).
+    pub identity_headers: bool,
+    /// Story 21-8: the stored setting every host start reads.
+    pub stored_identity_headers: bool,
+    /// Story 21-8: `true` when this run's serve flag overrides the stored
+    /// setting.
+    pub forced_by_flag: bool,
+}
+
+/// The `PATCH /v0/proxy` body (story 21-8): the stored outbound
+/// identity-header setting. Unknown fields are refused, so a typo never
+/// reads as a no-op.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProxySettingsRequest {
+    /// `true` adds the identity headers to forwarded calls; `false` sends
+    /// neither.
+    pub identity_headers: bool,
+}
+
+/// The `POST /v0/runs/{id}/reconciliation` body (story 19-5). Unknown
+/// fields are refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReconcileBody {
+    pub reference: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+    #[serde(default)]
+    pub cost_micros: Option<i64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// The `POST /v0/runs/{id}/reconciliation` answer.
+#[derive(Serialize)]
+pub(crate) struct ReconcileDocument {
+    pub schema_version: u32,
+    pub reconciliation: hekma_engine::Reconciliation,
+    pub replayed: bool,
+}
+
+/// The `GET /v0/runs/{id}/reconciliation` answer, newest first.
+#[derive(Serialize)]
+pub(crate) struct ReconciliationsDocument {
+    pub schema_version: u32,
+    pub reconciliations: Vec<hekma_engine::Reconciliation>,
+}
+
+/// `GET`/`PUT /v0/retention` (story 24-4): the two windows and what the
+/// compaction passes have done.
+#[derive(Serialize)]
+pub(crate) struct RetentionDocument {
+    pub schema_version: u32,
+    pub settings: hekma_engine::RetentionSettings,
+    pub compaction: hekma_engine::CompactionState,
+}
+
+impl RetentionDocument {
+    pub(crate) fn of(view: hekma_engine::RetentionView) -> Self {
+        RetentionDocument {
+            schema_version: CONTROL_API_SCHEMA_VERSION,
+            settings: view.settings,
+            compaction: view.compaction,
+        }
+    }
+}
+
+/// The `PUT /v0/retention` body (story 24-4): either window, in days.
+/// Unknown fields are refused, so a typo never reads as a no-op.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetentionRequest {
+    #[serde(default)]
+    pub run_retention_days: Option<u32>,
+    #[serde(default)]
+    pub calls_retention_days: Option<u32>,
 }
 
 /// The `POST /v0/bindings/{name}/credentials` body: the class to issue

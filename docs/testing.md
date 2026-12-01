@@ -38,10 +38,12 @@ CI is deliberately explicit the other way: its "latest stable" jobs run `cargo +
 
 The per-commit CI policy is **written down, not emergent**. The full job set — `fmt`, `clippy`, the 3-OS `test` matrix, `build`, `perf-budgets`, `docs`, `boundary`, `semver`, `msrv`, `audit` (the supply-chain job that scans `Cargo.lock` with `cargo audit` and fails on a RustSec finding without a documented waiver), and `coverage` — runs on:
 
-- **Every pull request** (`opened` / `synchronize` / `reopened`).
-- **Every branch push** — the `push` trigger carries no branch filter beyond matching all branches (`branches: ["**"]`), so pushing commits to a feature branch with no PR yet runs the FULL cross-OS + coverage CI, not a reduced subset — the 3-OS matrix and coverage must not wait for the PR. Repeated pushes to the same branch collapse into one run via the workflow's per-ref concurrency group (`cancel-in-progress`).
+- **Every branch push** — the `push` trigger carries no branch filter beyond matching all branches (`branches: ["**"]`), so pushing commits to a feature branch with no PR yet runs the FULL cross-OS + coverage CI, not a reduced subset — the 3-OS matrix and coverage must not wait for the PR. Repeated pushes to the same branch collapse into one run via the workflow's per-ref concurrency group (`cancel-in-progress`). This push run is also a pull request's CI: its checks attach to the branch's head commit, which is the commit the PR shows and the ruleset's required checks (`fmt`, `clippy`, `test`, `build`, `docs`, `coverage`) read.
+- **No `pull_request` trigger** (since 2026-11-30). It used to start a second full run on the PR's merge ref for every push; the two runs had different refs, so the concurrency group could not dedupe them. The cost of dropping it: a pull request from a fork gets no CI here until a maintainer pushes its branch to this repository.
 - **A nightly schedule** (cron `17 7 * * *` on the default branch) — an always-fresh cross-OS + coverage record even when nothing pushed.
 - **Manual dispatch** (`workflow_dispatch`) for an on-demand full run of any ref.
+
+**The records/docs-only fast path.** A push that changes only planning records (`.ktesio/**` and the planning-artifact folder), `docs/**` or Markdown files finishes in about a minute. A small `changes` job (`scripts/ci_changes.py`) decides whether the push touches any Rust input; every Rust job (`clippy`, `test`, `build`, `perf-budgets`, `agents-in-ci`, `boundary`, `semver`, `audit`, `msrv`, `governance-vectors`, `coverage`) `needs:` it and, when it says no, skips its **steps** while the job itself still runs and reports success, so every required check is reported (a skipped job would leave one unreported). The skip is surfaced: a notice on the run page and in the `changes` job summary names the reason. It fails safe: the steps run unless the answer is exactly `rust=false`, the Rust jobs run even if the `changes` job fails, and a renamed file counts under both its old and new path. `fmt` and `docs` never wait on it and always run. The `test` matrix runs a skipped leg on ubuntu, so a docs push spends no macOS or Windows runner. The docs files a Rust test reads (`docs/adapters/**`, `docs/adapters.md`, `docs/manifest.md`, `docs/meta.json`, `docs/source.config.ts`) count as Rust inputs; `scripts/test_automation.py` fails if a crate starts reading a docs path the list misses. A push is diffed against its `before` commit only when that commit's CI run passed; otherwise against the branch's merge-base with `main`, so a docs push on top of a Rust commit whose run was cancelled still runs the Rust jobs. Nightly and manual runs always take the full path.
 
 A separate, independent workflow — the **docs probe** (`.github/workflows/docs-probe.yml`, daily cron `3 6 * * *` plus manual dispatch, with no `needs:` coupling to the CI job graph) — watches the DEPLOYED docs site: it fetches every page registered in `docs/meta.json` (mirroring the URL mapping in `docs/lib/source.ts`) at its canonical `/docs/<page>/` mount URL and asserts HTTP 200 plus a content marker on the newest page, failing with `::error::` lines naming each dead page. It also pins the site's two other public contracts: the landing page at `/` must answer 200 with its own title marker, and every legacy flat URL (`/<page>`, still baked into published release bodies and the deprecated crates' READMEs) must keep answering 301 to the exact mount URL. It exists because the Cloudflare Pages deploy once silently died for ~two weeks (August 2026) — four pages 404'd while every repo CI check stayed green; the probe is the watcher CI could never be. Its own history proves the second failure mode just as real: when the site was restructured to the `/docs/` mount (September 2026), the probe stayed flat-URL-shaped and red-failed every scheduled run for three weeks while the site was healthy — the watcher itself had rotted, unnoticed because nothing watched the watcher. The structure (mount URL mapping, landing marker, legacy redirect contract) is pinned by `scripts/test_automation.py`.
 
@@ -252,7 +254,48 @@ The state database has one writer thread per engine process, and its own bench l
 HEKMA_WRITER_BENCH_INSTANCES=1000 HEKMA_WRITER_BENCH_EVENTS=1000000 cargo test --release -p hekma-engine --lib writer_bench_large_seed -- --ignored --nocapture
 ```
 
-The numbers that need Runs and the shared Metering Proxy (the first page of a Run listing at 1M Runs, the proxy's added latency) are measured once those exist.
+### The Run-scale ladder
+
+`perf-budgets --run-scale <N>` (N at least 10,000) measures how the Run model holds as Runs accumulate. It runs on its own, like `--calls-seed`, refused beside the other flags, and seeds rows straight through the store with no processes, so it is Windows-safe. The seed uses the `--ps-seed` mix:
+
+- 2% active with the `breach` Anomaly;
+- 2% `held`;
+- 2% ended with an Anomaly inside the window;
+- 20% ended clean inside the window;
+- 10% ended before the window;
+- the rest active and healthy.
+
+The rung first seeds and measures the **10,000-Run reference**, then seeds to N and measures again. Each measurement:
+
+1. opens a fresh write engine, whose open-time snapshot holds every open seeded Run;
+2. waits for that engine's open-time retention pass, which compacts the seed's old ended Runs;
+3. times 200 acked Run writes (a label change on an open seeded Run, which commits and publishes the snapshot);
+4. times the first `hekma ps` exceptions page plus its counts through read-only engines (`PERF_BUDGETS_RUN_SCALE_ITERATIONS`; default 40, or 10 at 1M).
+
+| Gate | Budget |
+|---|---|
+| `run_scale_ps_first_page_p99_lt_1s` | the first page plus counts, p99 < 1 s at N |
+| `run_scale_acked_write_p99_le_50ms` | the acked write, p99 ≤ 50 ms at N (the writer's acked-write bound; the tail is the background jobs a write can queue behind, such as the Lease sweeper) |
+| `run_scale_publish_p50_le_10ms` | the acked write with its publish, p50 ≤ 10 ms at N |
+| `run_scale_publish_p50_at_seed_le_3x_the_10k_figure` | the p50 at N ≤ max(3 × the reference's, the reference's + 2 ms): the publish does not grow with the Run count |
+
+CI runs the 100k rung on every change (the perf job's sixth step, `perf-budgets-scale-report.json`). The 1M rung is run by hand, and its result is recorded here:
+
+```bash
+cargo run --release -p hekma-engine --example perf-budgets -- --run-scale 1000000
+```
+
+| Date | Platform | Seed | Healthy open | First page p99 | Write p50 / p99 | Reference p50 | Verdict |
+|---|---|---|---|---|---|---|---|
+| 2026-11-14 | macOS arm64 (Apple M5), release | 100,000 | 64,000 | 9.06 ms | 0.47 / 6.0 ms | 0.21 ms | pass |
+| 2026-11-14 | macOS arm64 (Apple M5), release | 1,000,000 | 640,000 | 90.9 ms | 0.54 / 34.5 ms | 0.42 ms | pass |
+
+The ladder found two costs that grew with the Run count, both now fixed and pinned by tests:
+
+- **Every write reloaded the whole snapshot.** The tick's foreign-commit check also fired on the engine's own commits, costing about 1 s per write at 100,000 Runs.
+- **Compaction walked every open Run per candidate,** and a Run delete's cascade scanned a table with no index, costing about 1 s per batch at 100,000 Runs.
+
+The design target beyond the ladder, 10 million Runs per Hub, is recorded and gated nowhere: there is no Hub yet. The Metering Proxy's added latency at each rung's open-Run count is not measured yet.
 
 ### Baseline trend tracking — the ratchet
 

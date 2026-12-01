@@ -154,6 +154,26 @@ Examples:
   hekma label set --selector team=core,env=prod tier=gold --dry-run
   hekma label remove --selector team=core tier --yes";
 
+const RECONCILE_AFTER_HELP: &str = "\
+Details:
+  The figures are the Run's confirmed totals for the Run and its descendants,
+  as a provider's invoice or your own gateway states them. They are stored
+  beside Hekma's estimated figures and never replace them; `hekma run show`
+  prints both, each labelled, with the drift between them. The newest
+  submission is the current one. Resubmitting the same --ref with the same
+  figures changes nothing; with different figures it is refused (exit 4).
+  Budgets keep acting on the estimated figures.";
+
+const RETENTION_AFTER_HELP: &str = "\
+Details:
+  With no option, prints both windows and what compaction has done; it reads
+  the state directory and starts nothing. An ended Run is kept in full for the
+  Run window (7 days unless set), then reduced to its usage totals, labels and
+  end cause; a Run with an open descendant waits for it. Per-call records are
+  kept for the calls window (7 days unless set), then their file is deleted
+  whole. A change goes through the local Service Host, which compacts once a
+  day and when it starts.";
+
 const SET_VERB_AFTER_HELP: &str = "\
 Details:
   The target is an agent, a run id, or --selector key=value[,key=value...],
@@ -290,11 +310,95 @@ enum Commands {
         #[command(subcommand)]
         command: BindingCommands,
     },
+    /// Show or change the metering proxy's settings
+    #[command(about = "Show or change the metering proxy's settings")]
+    Proxy {
+        #[command(subcommand)]
+        command: ProxyCommands,
+    },
     /// Read the metering proxy's per-call records
     #[command(about = "Read the metering proxy's per-call records")]
     Calls {
         #[command(subcommand)]
         command: CallsCommands,
+    },
+    /// Hold a Run's model calls at the metering proxy
+    #[command(about = "Hold a Run's model calls at the metering proxy")]
+    Hold {
+        /// A run id (or use --selector)
+        target: Option<String>,
+        /// Every open Run carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// Show what would change; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Act on several Runs without asking
+        #[arg(long)]
+        yes: bool,
+        /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Release a held Run's model calls
+    #[command(about = "Release a held Run's model calls")]
+    Release {
+        /// A run id (or use --selector)
+        target: Option<String>,
+        /// Every open Run carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// Show what would change; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Act on several Runs without asking
+        #[arg(long)]
+        yes: bool,
+        /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a Run's model calls to another binding route
+    #[command(about = "Send a Run's model calls to another binding route")]
+    Reroute {
+        /// A run id (or use --selector)
+        target: Option<String>,
+        /// Every open Run carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// The route to send the calls to (`<binding>/<route>`)
+        #[arg(long, value_name = "BINDING/ROUTE")]
+        via: Option<String>,
+        /// Send the calls back to the Run's own upstream
+        #[arg(long)]
+        off: bool,
+        /// Show what would change; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Act on several Runs without asking
+        #[arg(long)]
+        yes: bool,
+        /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refuse a Run's model calls at the metering proxy
+    #[command(about = "Refuse a Run's model calls at the metering proxy")]
+    Reject {
+        /// A run id (or use --selector)
+        target: Option<String>,
+        /// Every open Run carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// Show what would change; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Act on several Runs without asking
+        #[arg(long)]
+        yes: bool,
+        /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
     },
     /// List the Runs that need you, newest first
     #[command(
@@ -332,17 +436,41 @@ enum Commands {
             value_parser = clap::value_parser!(u64).range(1..=86_400)
         )]
         stop_window: Option<u64>,
-        /// The shared metering proxy's loopback port (default 0 = the port
-        /// recorded for this state directory, else an OS pick that is then
-        /// recorded — one stable address across restarts). A port already in
-        /// use is surfaced and engine-observed agents cannot start until it
-        /// is free (never a silent hop).
-        #[arg(long, value_name = "PORT", default_value_t = 0)]
-        metering_listen: u16,
+        /// The shared metering proxy's port (default 0 = the port recorded
+        /// for this state directory, else an OS pick that is then recorded —
+        /// one stable address across restarts), or an IP:PORT address. A
+        /// bare port binds 127.0.0.1; an address beyond loopback (such as
+        /// 0.0.0.0:8400) needs --proxy-tls-cert and --proxy-tls-key, and every
+        /// call from another machine must carry a credential. A port already
+        /// in use is surfaced, never a silent hop.
+        #[arg(
+            long,
+            value_name = "PORT|IP:PORT",
+            default_value = "0",
+            value_parser = hekma_host::parse_metering_listen
+        )]
+        metering_listen: (Option<std::net::IpAddr>, u16),
+        /// The metering proxy's PEM certificate chain, for a --metering-listen
+        /// address beyond loopback (readable only by its owner)
+        #[arg(long, value_name = "PEM", requires = "proxy_tls_key")]
+        proxy_tls_cert: Option<String>,
+        /// The PEM private key for --proxy-tls-cert (readable only by its
+        /// owner)
+        #[arg(long, value_name = "PEM", requires = "proxy_tls_cert")]
+        proxy_tls_key: Option<String>,
+        /// The host name clients on other machines use for the metering
+        /// proxy, shown in its URLs (display only)
+        #[arg(long, value_name = "NAME")]
+        proxy_public_host: Option<String>,
         /// Send neither x-hekma-run-id nor x-hekma-labels to the model
-        /// provider (identity headers are on by default)
-        #[arg(long)]
+        /// provider for this run only, whatever `hekma proxy set
+        /// identity-headers` stored (identity headers are on by default)
+        #[arg(long, conflicts_with = "identity_headers")]
         no_identity_headers: bool,
+        /// Send x-hekma-run-id and x-hekma-labels to the model provider for
+        /// this run only, whatever `hekma proxy set identity-headers` stored
+        #[arg(long)]
+        identity_headers: bool,
         /// Host header values the metering proxy accepts besides 127.0.0.1,
         /// ::1 and localhost (comma-separated; any other Host is refused)
         #[arg(long, value_name = "NAME,...", value_delimiter = ',')]
@@ -402,6 +530,24 @@ enum Commands {
             requires = "otlp_endpoint"
         )]
         otlp_flush_interval: Option<u64>,
+        /// The OTLP exposition: v2 (the default) or v1 (deprecated; the
+        /// Run-keyed series). Requires --otlp-endpoint
+        #[arg(long, value_name = "v1|v2", requires = "otlp_endpoint")]
+        otlp_exposition: Option<String>,
+        /// Label keys exported as hekma.label.<key> attributes in v2
+        /// (comma-separated, at most 8; none by default). Requires
+        /// --otlp-endpoint
+        #[arg(long, value_name = "KEY,...", requires = "otlp_endpoint")]
+        otlp_label_keys: Option<String>,
+        /// Each label key's distinct-value cap, 2..=10000 (default 200);
+        /// further values fold into one overflow value. Requires
+        /// --otlp-endpoint
+        #[arg(long, value_name = "N", requires = "otlp_endpoint")]
+        otlp_label_cardinality: Option<u64>,
+        /// A PEM root certificate to trust for an https:// collector, beside
+        /// the built-in public roots. Requires --otlp-endpoint
+        #[arg(long, value_name = "PEM", requires = "otlp_endpoint")]
+        otlp_ca_file: Option<String>,
         /// Serve --listen over HTTPS with this PEM certificate chain (with
         /// --tls-key). Required for a non-loopback --listen.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "listen"])]
@@ -415,7 +561,15 @@ enum Commands {
         #[arg(
             long,
             hide = true,
-            conflicts_with_all = ["listen", "bearer_secret", "tls_cert", "tls_key"]
+            conflicts_with_all = [
+                "listen",
+                "bearer_secret",
+                "tls_cert",
+                "tls_key",
+                "proxy_tls_cert",
+                "proxy_tls_key",
+                "proxy_public_host"
+            ]
         )]
         autostart: bool,
         /// Internal: the auto-started host's idle window in seconds (default
@@ -485,6 +639,50 @@ enum RunCommands {
         /// The run id
         run_id: String,
         /// Print the Run as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Submit a Run's confirmed usage (from the provider or the Host)
+    #[command(after_help = RECONCILE_AFTER_HELP)]
+    Reconcile {
+        /// The run id
+        run_id: String,
+        /// Confirmed input tokens (the Run and its descendants)
+        #[arg(long, value_name = "TOKENS")]
+        input: u64,
+        /// Confirmed output tokens (the Run and its descendants)
+        #[arg(long, value_name = "TOKENS")]
+        output: u64,
+        /// Confirmed cached input tokens
+        #[arg(long, value_name = "TOKENS")]
+        cached: Option<u64>,
+        /// Confirmed cost in dollars ("3.00")
+        #[arg(long, value_name = "DOLLARS")]
+        dollars: Option<String>,
+        /// Who confirmed the figures: provider or host
+        #[arg(long, value_name = "SOURCE", default_value = "host")]
+        source: String,
+        /// A reference that makes a retry safe (an invoice id); defaults to
+        /// one built from the figures
+        #[arg(long = "ref", value_name = "ID")]
+        reference: Option<String>,
+        /// A note kept with the submission
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Print the stored submission as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or change how long ended Runs and per-call records are kept
+    #[command(after_help = RETENTION_AFTER_HELP)]
+    Retention {
+        /// Keep ended Runs in full for this many days, then compact them (1-3650)
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
+        runs: Option<u32>,
+        /// Keep per-call records for this many days, then delete their file (1-3650)
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
+        calls: Option<u32>,
+        /// Print the settings as JSON
         #[arg(long)]
         json: bool,
     },
@@ -689,6 +887,10 @@ enum BindingCommands {
         /// Remove the custodied-key reference
         #[arg(long)]
         clear_custodied_key: bool,
+        /// Whether this binding's calls carry the identity headers: on, off,
+        /// or inherit (follow the proxy setting)
+        #[arg(long, value_name = "on|off|inherit", value_parser = ["on", "off", "inherit"])]
+        identity_headers: Option<String>,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -707,6 +909,30 @@ enum BindingCommands {
     Credential {
         #[command(subcommand)]
         command: BindingCredentialCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProxyCommands {
+    /// Show the proxy's address and whether forwarded calls carry the
+    /// identity headers (reads only; starts nothing)
+    Show {
+        /// Print the settings as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a setting; it applies to the next forwarded call
+    Set {
+        /// The setting: identity-headers (x-hekma-run-id and x-hekma-labels
+        /// on forwarded calls)
+        #[arg(value_parser = ["identity-headers"])]
+        setting: String,
+        /// on or off
+        #[arg(value_parser = ["on", "off"])]
+        value: String,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1210,7 +1436,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Serve {
             stop_window,
             metering_listen,
+            proxy_tls_cert,
+            proxy_tls_key,
+            proxy_public_host,
             no_identity_headers,
+            identity_headers,
             proxy_allowed_hosts,
             proxy_allowed_origins,
             state_dir,
@@ -1220,6 +1450,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             otlp_endpoint,
             otlp_headers,
             otlp_flush_interval,
+            otlp_exposition,
+            otlp_label_keys,
+            otlp_label_cardinality,
+            otlp_ca_file,
             tls_cert,
             tls_key,
             autostart,
@@ -1227,7 +1461,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }) => cli::serve::run(cli::serve::ServeFlags {
             stop_window,
             metering_listen,
+            proxy_tls_cert,
+            proxy_tls_key,
+            proxy_public_host,
             no_identity_headers,
+            identity_headers,
             proxy_allowed_hosts,
             proxy_allowed_origins,
             state_dir,
@@ -1240,6 +1478,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             otlp_endpoint,
             otlp_headers,
             otlp_flush_interval,
+            otlp_exposition,
+            otlp_label_keys,
+            otlp_label_cardinality,
+            otlp_ca_file,
             tls_cert,
             tls_key,
             autostart,
@@ -1345,6 +1587,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 timeout_ms: None,
             }),
             RunCommands::Show { run_id, json } => cli::run::show(&run_id, json),
+            RunCommands::Reconcile {
+                run_id,
+                input,
+                output,
+                cached,
+                dollars,
+                source,
+                reference,
+                note,
+                json,
+            } => cli::run::reconcile(cli::run::ReconcileArgs {
+                run_id,
+                input,
+                output,
+                cached,
+                dollars,
+                source,
+                reference,
+                note,
+                json,
+            }),
+            RunCommands::Retention { runs, calls, json } => cli::run::retention(runs, calls, json),
             RunCommands::Keys { run_id, json } => cli::run::keys(&run_id, json),
             RunCommands::RevokeKeys {
                 run_id,
@@ -1386,6 +1650,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }),
             CallsCommands::Show { call_id, json } => cli::calls::show(&call_id, json),
         },
+        Some(Commands::Proxy { command }) => match command {
+            ProxyCommands::Show { json } => cli::proxy::show(json),
+            ProxyCommands::Set { value, json, .. } => cli::proxy::set(value == "on", json),
+        },
         Some(Commands::Binding { command }) => match command {
             BindingCommands::List { after, limit, json } => {
                 cli::binding::list(after, limit.unwrap_or(100), json)
@@ -1414,6 +1682,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 clear_labels,
                 custodied_key,
                 clear_custodied_key,
+                identity_headers,
                 json,
             } => cli::binding::set(cli::binding::SetArgs {
                 name,
@@ -1423,6 +1692,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 clear_labels,
                 custodied_key,
                 clear_custodied_key,
+                identity_headers,
                 json,
             }),
             BindingCommands::Delete { name } => cli::binding::delete(&name),
@@ -1497,6 +1767,83 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 json,
             } => cli::policy::delete(&name, dry_run, json),
         },
+        Some(Commands::Hold {
+            target,
+            selector,
+
+            dry_run,
+            yes,
+            json,
+        }) => cli::hold::run(
+            cli::hold::HoldVerb::Hold,
+            cli::hold::HoldArgs {
+                target,
+                selector,
+
+                dry_run,
+                yes,
+                json,
+                ..Default::default()
+            },
+        ),
+        Some(Commands::Release {
+            target,
+            selector,
+
+            dry_run,
+            yes,
+            json,
+        }) => cli::hold::run(
+            cli::hold::HoldVerb::Release,
+            cli::hold::HoldArgs {
+                target,
+                selector,
+
+                dry_run,
+                yes,
+                json,
+                ..Default::default()
+            },
+        ),
+        Some(Commands::Reroute {
+            target,
+            selector,
+            via,
+            off,
+            dry_run,
+            yes,
+            json,
+        }) => cli::hold::run(
+            cli::hold::HoldVerb::Reroute,
+            cli::hold::HoldArgs {
+                target,
+                selector,
+                via,
+                off,
+                dry_run,
+                yes,
+                json,
+            },
+        ),
+        Some(Commands::Reject {
+            target,
+            selector,
+
+            dry_run,
+            yes,
+            json,
+        }) => cli::hold::run(
+            cli::hold::HoldVerb::Reject,
+            cli::hold::HoldArgs {
+                target,
+                selector,
+
+                dry_run,
+                yes,
+                json,
+                ..Default::default()
+            },
+        ),
         Some(Commands::Budget { command }) => match command {
             BudgetCommands::Show {
                 target,

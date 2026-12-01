@@ -185,7 +185,8 @@ masked, exactly as the CLI displays it).
 | `POST` | `/v0/bindings/{name}/credentials` | Issue the binding's `{"class": "announce"\|"proxy-access"}` credential, revoking the previous one of that class. The token is in this answer only | 200 + `{"class", "token_id", "token", "note"}` |
 | `POST` | `/v0/bindings/{name}/credentials/revoke` | Revoke the binding's active credential of `{"class"}` | 204 |
 | `GET` | `/v0/bindings/{name}/credentials` | The binding's credentials: token ids, classes and states, never a value | 200 |
-| `GET` | `/v0/proxy` | Where the metering proxy listens (`running`, `url`, `port`), or why it is not running (`error`) | 200 |
+| `GET` | `/v0/proxy` | Where the metering proxy listens (`running`, `url`, `port`, `bind`, `tls`, and `public_url` when it binds beyond loopback), or why it is not running (`error`); and whether forwarded calls carry the identity headers (`identity_headers`, `stored_identity_headers`, `forced_by_flag`) | 200 |
+| `PATCH` | `/v0/proxy` | Turn the outbound identity headers on or off: `{"identity_headers": false}`. Stored, and applied to the very next forwarded call; one `proxy_setting` event. Answers the `GET` document | 200 |
 | `GET` | `/v0/calls?run=&token_id=&outcome=&disposition=&status_class=&model=&depth=&binding=&from=&to=&view=all\|problems&limit=&cursor=` | The metering proxy's per-call records, newest first (see [Per-call records](#per-call-records)) | 200 |
 | `GET` | `/v0/calls/{call_id}` | One per-call record | 200 + `{"schema_version", "call"}` |
 
@@ -217,7 +218,15 @@ A refusal carries an `error.code`:
 | `binding-limit` | 409 | 256 bindings, or 16 routes on one binding, already exist |
 | `binding-legacy-route` | 409 | A `/` binding while an upgraded agent holds the legacy root route |
 
-The binding credentials are issued and listed now. The announce credential is accepted on the [announce, heartbeat and close](#announce-and-heartbeat) routes; nothing accepts a proxy-access credential yet. The answer's `note` says which.
+The binding credentials are issued and listed now. The announce credential is accepted on the [announce, heartbeat and close](#announce-and-heartbeat) routes; a proxy-access credential authenticates calls from other machines to a [metering proxy bound beyond loopback](metering-proxy.md#beyond-loopback), on its binding's prefix only. The answer's `note` says which.
+
+**The identity-header switch.** `PATCH /v0/proxy` with `{"identity_headers": true|false}` stores the setting in the state directory and publishes it before it answers, so the very next forwarded call follows it; an auto-started host reads it at start. A body that is not JSON is `400`; a value that is not a boolean, a missing value, or any other field is `422`. The answer, like `GET /v0/proxy`, carries:
+
+- `identity_headers`: what this host run uses (a binding's own setting aside);
+- `stored_identity_headers`: the stored setting;
+- `forced_by_flag`: `true` when this run was started with `--identity-headers` or `--no-identity-headers`, which override the stored setting until the host stops.
+
+Each change is one `proxy_setting` event (`setting: "identity-headers"`, `value: "on"|"off"`), committed with its outbox row and published on `GET /v0/events`. A binding's own setting is its `identity_headers` field (`true`, `false`, or `null` to follow the proxy setting) on `POST` and `PATCH /v0/bindings`, and a change carries the new value in the `binding` event's `identity_headers` (`on`, `off` or `inherit`). See [Hekma in front of a gateway](gateways.md#turning-the-identity-headers-off).
 
 ## Per-call records
 
@@ -540,15 +549,81 @@ write. A change commits one `labels-changed` Run
 event; repeating it changes nothing and emits nothing.
 `GET /v0/runs/{id}/labels` answers `{"schema_version": 1, "run_id", "labels"}`.
 
+### Reconciliation
+
+`POST /v0/runs/{id}/reconciliation` submits a Run's confirmed usage, the
+totals for the Run and its descendants; `GET` lists every submission, newest
+first. Operator bearer only (a Run Key is `403`).
+
+```json
+{"reference": "inv-2026-11", "source": "provider", "input_tokens": 120000,
+ "output_tokens": 18000, "cached_tokens": 40000, "cost_micros": 2410000,
+ "note": "November invoice"}
+```
+
+- **The body.** `source` is `provider` or `host` (default `host`). `cached_tokens`, `cost_micros` and `note` are optional, and unknown fields are refused.
+- **The answer.** `{"schema_version": 1, "reconciliation": {…, "submitted_by", "submitted_at", "estimate": "reconciled"}, "replayed": false}`. A retry with the same reference and figures answers `replayed: true` and stores nothing.
+- **Refusals:**
+  - `409` code `reconciliation-conflict`: the same reference with different figures;
+  - `404` code `run-not-found`: no Run has the id;
+  - `400` code `invalid-request`: a bad source, reference or note;
+  - `422`: a wrong shape.
+- **The Run document.** `GET /v0/runs/{id}` carries `reconciled: {current, submissions, drift}` beside `usage` (labelled `estimated`), where `drift` is reconciled − estimated per dimension. `cached_tokens` and `cost_micros` appear only when both figures know them.
+- **Events and budgets.** Each accepted submission is one `reconciled` Run event. Budgets act on estimated figures only.
+
+### Retention
+
+`GET /v0/retention` reads the two retention windows and what compaction has
+done; `PUT /v0/retention` changes either window. Operator bearer only.
+
+```json
+{
+  "schema_version": 1,
+  "settings": {"run_retention_days": 7, "calls_retention_days": 7, "updated_at": "2026-11-14T09:00:00Z"},
+  "compaction": {"last_pass_at": "2026-11-14T09:00:01Z", "runs_compacted": 12, "segments_dropped": 1}
+}
+```
+
+The `PUT` body names `run_retention_days`, `calls_retention_days` or both
+(unknown fields are refused). A window outside 1 to 3650 days, or a body
+that names neither, is `400` with code `invalid-retention`; a wrong type is
+`422`. `updated_at` is absent until a window is first set, and
+`last_pass_at` until the first pass. The Run window is the listing's
+ended-Run window and the compaction cutoff (see [Runs](runs.md#retention)).
+
 ### Lifecycle verbs on a Run
 
 `POST /v0/runs/{id}/stop`, `/pause`, `/resume` and `/drain` act on the Run
 that owns an agent's supervised process exactly as the instance routes do —
 same ladder, same bounds, same refusals — and answer with the run id and the
-instance's read-back. A child Run's lifecycle verbs act on its model calls,
-which Hekma cannot hold or reject yet, so they are a `409 verb-unavailable`
-naming the Run's depth (a held child's `resume` names the parent that holds
-it). An ended Run is a `409 run-ended`.
+instance's read-back. On a Run that owns no process and has a wire path,
+they act on its model calls at the metering proxy: `pause` holds them,
+`resume` releases them, `stop` and `drain` reject them and close the Run;
+the answer carries no instance. Any other depth is a `409 verb-unavailable`
+naming it. An ended Run is a `409 run-ended`.
+
+### Hold, release, reroute and reject
+
+Operator or Host bearer only (a Run Key or announce credential is `403
+forbidden`):
+
+```text
+POST /v0/runs/{id}/hold        hold the Run's calls at the metering proxy
+POST /v0/runs/{id}/release     release them
+POST /v0/runs/{id}/reject      refuse them (until the Run ends)
+POST /v0/runs/{id}/reroute     {"route": "<binding>/<route>"}, or {"route": null}
+POST /v0/runs/hold|release|reject|reroute   {"set_token": …, "route"?: …}
+```
+
+Each answers `{"schema_version":1,"run_id":…,"changed":…,"reasons":[…],
+"note":…}`: whether the verb changed anything, and the reasons standing
+afterwards (`hold`, `reject`, `reroute <binding>/<route>`). Each verb sets
+or clears only its own reason. An unknown route, or a route that would take
+a held provider key off its origin, is `400 invalid-request`; an `observed`
+Run, or one whose calls skip the metering proxy, is `409 verb-unavailable`;
+an ended Run is `409 run-ended`. The set forms answer one result per Run,
+like every set act. See [the metering proxy](metering-proxy.md#hold-release-reroute-and-reject)
+for what each reason does to a call.
 
 ### Limits on a Run
 

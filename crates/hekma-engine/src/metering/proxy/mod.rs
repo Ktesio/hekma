@@ -18,6 +18,7 @@
 #[path = "custody/tests.rs"]
 mod custody_tests;
 pub(crate) mod forward;
+pub(crate) mod hold;
 pub(crate) mod identify;
 pub(crate) mod records;
 #[cfg(test)]
@@ -43,13 +44,34 @@ use crate::store::writer::WriterHandle;
 pub struct MeteringProxyOptions {
     /// Run the proxy (default `true`). A read-only engine never runs one.
     pub enabled: bool,
-    /// The loopback port (`0` = an OS pick).
+    /// The port (`0` = an OS pick).
     pub port: u16,
+    /// Story 22-5: the address to bind; `None` is `127.0.0.1`. An address
+    /// beyond loopback requires [`MeteringProxyOptions::tls`], and every
+    /// call from a non-loopback peer must then carry a credential.
+    pub bind: Option<std::net::IpAddr>,
+    /// Story 22-5: the TLS server configuration a bind beyond loopback
+    /// serves (a loopback peer may still speak plain HTTP, so a supervised
+    /// agent's `http://127.0.0.1` base URL keeps working).
+    pub tls: Option<ProxyTls>,
+    /// Story 22-5: the host name clients on other machines use, shown in
+    /// [`ProxyInfo::public_url`] (display only; without it the bind address
+    /// is shown).
+    pub public_host: Option<String>,
+    /// Story 22-5's TEST SEAM: treat every peer as a remote one (as if it
+    /// connected from another machine), so the beyond-loopback rules can be
+    /// proven over `127.0.0.1` on any host. Never an operator surface.
+    #[doc(hidden)]
+    pub peers_as_remote: bool,
     /// Record the bound port for the state directory and reuse it (the
     /// host sets this; embedders default to an unrecorded ephemeral port).
     pub sticky: bool,
-    /// Add `x-hekma-run-id` and `x-hekma-labels` to outbound calls.
-    pub identity_headers: bool,
+    /// Story 21-8: this run's override of the stored outbound
+    /// identity-header setting (`x-hekma-run-id` and `x-hekma-labels`).
+    /// `None` (the default) follows the stored setting, which an Operator
+    /// changes live; `Some(on)` forces it for this run only and is never
+    /// stored. A binding's own override still wins.
+    pub identity_headers: Option<bool>,
     /// The most calls in flight at once.
     pub max_concurrent_calls: usize,
     /// The most request and response bytes buffered at once.
@@ -66,6 +88,9 @@ pub struct MeteringProxyOptions {
     /// Story 23-2: the Lease and window knobs (the sweeper runs beside the
     /// proxy, in the engine that owns the data path).
     pub leases: crate::domain::runs::lease::LeaseOptions,
+    /// Story 23-4: the most calls one held Run may have parked; past it a
+    /// call gets the retryable hold-full refusal.
+    pub max_held_per_run: usize,
     /// cfg(test) seam: one extra trusted root (DER) for the custody tests'
     /// TLS fake upstream.
     #[cfg(test)]
@@ -87,26 +112,75 @@ impl Default for MeteringProxyOptions {
         Self {
             enabled: true,
             port: 0,
+            bind: None,
+            tls: None,
+            public_host: None,
+            peers_as_remote: false,
             sticky: false,
-            identity_headers: true,
+            identity_headers: None,
             max_concurrent_calls: 512,
             max_buffered_bytes: 512 * 1024 * 1024,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
             leases: crate::domain::runs::lease::LeaseOptions::default(),
+            max_held_per_run: hold::DEFAULT_MAX_HELD_PER_RUN,
             #[cfg(test)]
             test_root_der: None,
         }
     }
 }
 
+/// The TLS server configuration of a proxy bound beyond loopback (story
+/// 22-5). Compared by identity: two options are equal when they share the
+/// one configuration.
+#[derive(Clone)]
+pub struct ProxyTls(pub Arc<rustls::ServerConfig>);
+
+impl std::fmt::Debug for ProxyTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProxyTls(..)")
+    }
+}
+
+impl PartialEq for ProxyTls {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ProxyTls {}
+
 /// Where the proxy listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyInfo {
-    /// `http://127.0.0.1:<port>`.
+    /// `http://127.0.0.1:<port>`: the local address (a supervised agent's
+    /// base URL, and every loopback client's).
     pub url: String,
     /// The bound port.
     pub port: u16,
+    /// Story 22-5: the bound address (`127.0.0.1` unless widened).
+    pub bind: std::net::IpAddr,
+    /// Story 22-5: whether the listener serves TLS (a bind beyond
+    /// loopback); a client beyond loopback uses `https://`.
+    pub tls: bool,
+    /// Story 22-5: the address clients on other machines use, when bound
+    /// beyond loopback: `https://`, the public host when given, else the
+    /// bind address.
+    pub public_url: Option<String>,
+}
+
+impl ProxyInfo {
+    /// Whether the listener is bound beyond loopback (story 22-5).
+    pub fn beyond_loopback(&self) -> bool {
+        !self.bind.is_loopback()
+    }
+}
+
+/// Whether a peer address is loopback (story 22-5): `127.0.0.0/8` and
+/// `::1`, an IPv4-mapped loopback included. `0.0.0.0`, `::` and every
+/// routable address are not.
+pub(crate) fn peer_is_loopback(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
 }
 
 /// Why the proxy did not start.
@@ -115,9 +189,12 @@ pub enum ProxyStartError {
     /// The port could not be bound (in use, or not permitted).
     #[error("the metering proxy could not listen on 127.0.0.1:{port}: {reason}")]
     Bind { port: u16, reason: String },
-    /// The bound address is not loopback (never widened).
-    #[error("the metering proxy resolved a non-loopback address; it binds 127.0.0.1 only")]
-    NonLoopback,
+    /// Story 22-5: an address beyond loopback without TLS.
+    #[error(
+        "the metering proxy cannot bind {bind} beyond loopback without transport encryption: \
+         pass --proxy-tls-cert and --proxy-tls-key (PEM files), or bind 127.0.0.1"
+    )]
+    NonLoopbackWithoutTls { bind: std::net::IpAddr },
 }
 
 /// The header-read timeout (slowloris).
@@ -143,6 +220,9 @@ pub(crate) struct ProxyDeps {
     /// Story 22-2: the custody cache — the swap's value source (in-memory
     /// only, refreshed off the hot path).
     pub custody: Arc<crate::domain::custody::CustodyCache>,
+    /// Story 24-4: the calls directory, whose files past the calls
+    /// retention window the daily pass deletes whole (`None`: no files).
+    pub calls_dir: Option<std::path::PathBuf>,
 }
 
 impl MeteringProxy {
@@ -153,21 +233,24 @@ impl MeteringProxy {
         deps: ProxyDeps,
     ) -> Result<Self, ProxyStartError> {
         let port = options.port;
-        let std_listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|err| {
-            ProxyStartError::Bind {
+        let bind = options
+            .bind
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let beyond_loopback = !bind.is_loopback();
+        if beyond_loopback && options.tls.is_none() {
+            return Err(ProxyStartError::NonLoopbackWithoutTls { bind });
+        }
+        let std_listener =
+            std::net::TcpListener::bind((bind, port)).map_err(|err| ProxyStartError::Bind {
                 port,
                 reason: err.to_string(),
-            }
-        })?;
+            })?;
         let addr: SocketAddr = std_listener
             .local_addr()
             .map_err(|err| ProxyStartError::Bind {
                 port,
                 reason: err.to_string(),
             })?;
-        if !addr.ip().is_loopback() {
-            return Err(ProxyStartError::NonLoopback);
-        }
         std_listener
             .set_nonblocking(true)
             .map_err(|err| ProxyStartError::Bind {
@@ -199,7 +282,7 @@ impl MeteringProxy {
             snapshot: deps.snapshot,
             pump,
             client: crate::metering::relay::proxy_client(tls_config(options)),
-            identity_headers: options.identity_headers,
+            identity_headers_flag: options.identity_headers,
             inflight: Arc::new(Semaphore::new(options.max_concurrent_calls.max(1))),
             max_calls: options.max_concurrent_calls.max(1),
             buffered_kib: Arc::new(Semaphore::new(kib as usize)),
@@ -213,23 +296,47 @@ impl MeteringProxy {
             custody: deps.custody,
             allowed_hosts: options.allowed_hosts.clone().into(),
             allowed_origins: options.allowed_origins.clone().into(),
+            holds: Arc::new(hold::HoldQueues::new(options.max_held_per_run)),
+            beyond_loopback,
             #[cfg(test)]
             ensure_delay: std::sync::Mutex::new(None),
         });
         let (stop, stop_rx) = tokio::sync::watch::channel(None);
-        let task = handle.spawn(accept_loop(listener, Arc::clone(&shared), stop_rx));
+        let acceptor = options
+            .tls
+            .as_ref()
+            .map(|tls| tokio_rustls::TlsAcceptor::from(Arc::clone(&tls.0)));
+        let task = handle.spawn(accept_loop(
+            listener,
+            Arc::clone(&shared),
+            stop_rx,
+            acceptor,
+            options.peers_as_remote,
+        ));
         let sweeper = spawn_sweeper(
             handle,
+            deps.calls_dir,
             deps.writer,
             Arc::clone(&shared.pump.runs),
             Arc::clone(&shared.pump.inbox),
             options.leases,
             Arc::clone(&shared.pump.diagnostics),
+            Arc::clone(&shared.holds),
         );
         Ok(Self {
             info: ProxyInfo {
                 url: format!("http://127.0.0.1:{}", addr.port()),
                 port: addr.port(),
+                bind,
+                tls: options.tls.is_some(),
+                public_url: beyond_loopback.then(|| {
+                    let host = match (options.public_host.as_deref(), bind) {
+                        (Some(host), _) => host.to_string(),
+                        (None, std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+                        (None, ip) => ip.to_string(),
+                    };
+                    format!("https://{host}:{}", addr.port())
+                }),
             },
             shared,
             stop: Some(stop),
@@ -241,6 +348,20 @@ impl MeteringProxy {
     /// Where it listens.
     pub(crate) fn info(&self) -> &ProxyInfo {
         &self.info
+    }
+
+    /// Story 24-5: the unscented calls served (`shadow`) and refused
+    /// (`enforce`) since start — the exporter samples them at each flush.
+    pub(crate) fn unscented_counts(&self) -> (u64, u64) {
+        let counters = &self.shared.counters;
+        (
+            counters
+                .unscented_served
+                .load(std::sync::atomic::Ordering::Relaxed),
+            counters
+                .unscented_refused
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// The shared call state (the seam tests drive its test hooks).
@@ -286,21 +407,55 @@ impl Drop for MeteringProxy {
 /// or idle Runs `silent` and ends Runs silent past the window, publishing
 /// before return; the Run events reach the bus through the evaluation
 /// inbox (drained on the reaper tick).
+#[allow(clippy::too_many_arguments)]
 fn spawn_sweeper(
     handle: &tokio::runtime::Handle,
+    calls_dir: Option<std::path::PathBuf>,
     writer: WriterHandle,
     runs: Arc<SnapshotPublisher>,
     inbox: Arc<EvaluationInbox>,
     leases: crate::domain::runs::lease::LeaseOptions,
     diagnostics: Arc<dyn Fn(String) + Send + Sync>,
+    holds: Arc<hold::HoldQueues>,
 ) -> tokio::task::JoinHandle<()> {
     handle.spawn(async move {
-        let mut tick =
-            tokio::time::interval(Duration::from_secs(leases.sweep_interval_secs.max(1)));
+        // Story 23-4: the task also reports each held Run's parked count
+        // and oldest start, coalesced to once a second; at start nothing is
+        // parked (parked calls are connections, not rows).
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let sweep_every = Duration::from_secs(leases.sweep_interval_secs.max(1));
+        let mut last_sweep: Option<std::time::Instant> = None;
         let mut last_note: Option<std::time::Instant> = None;
+        // Story 24-4: the retention pass runs at start and then daily.
+        let mut last_retention: Option<std::time::Instant> = None;
+        let retention_every =
+            Duration::from_secs(crate::domain::runs::retention::COMPACTION_INTERVAL_SECS);
+        let _ = writer
+            .call_async(|ctx| ctx.store().reset_held_stats())
+            .await;
         loop {
             tick.tick().await;
+            if last_retention.is_none_or(|at| at.elapsed() >= retention_every) {
+                last_retention = Some(std::time::Instant::now());
+                retention_pass(&writer, calls_dir.as_deref(), &diagnostics).await;
+            }
+            let reports = holds.take_reports();
+            if !reports.is_empty() {
+                let _ = writer
+                    .call_async(move |ctx| {
+                        for (run_id, count, oldest) in &reports {
+                            ctx.store()
+                                .set_held_stats(run_id, *count as u64, oldest.as_deref())?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
+            if last_sweep.is_some_and(|at| at.elapsed() < sweep_every) {
+                continue;
+            }
+            last_sweep = Some(std::time::Instant::now());
             let runs = Arc::clone(&runs);
             let inbox = Arc::clone(&inbox);
             let swept = writer
@@ -329,10 +484,155 @@ fn spawn_sweeper(
     })
 }
 
+/// One retention pass (story 24-4): compact the ended Runs past the Run
+/// window in bounded writer jobs, delete whole the calls files past the
+/// calls window, record what was done, and say so in one line when
+/// anything was. A store error stops the pass early; the next one resumes.
+async fn retention_pass(
+    writer: &WriterHandle,
+    calls_dir: Option<&std::path::Path>,
+    diagnostics: &Arc<dyn Fn(String) + Send + Sync>,
+) {
+    use crate::domain::runs::retention;
+    use crate::store::retention_sqlite::CompactionKey;
+    let Ok(settings) = writer
+        .call_async(|ctx| ctx.store().retention_settings())
+        .await
+    else {
+        return;
+    };
+    let now = crate::time::now_unix_secs();
+    let at = crate::time::format_rfc3339(now);
+    let cutoff = retention::cutoff_for(now, settings.run_retention_days);
+    let mut key = CompactionKey::default();
+    let mut runs = 0u64;
+    let mut stopped: Option<crate::ports::StoreError> = None;
+    let mut busy = 0;
+    loop {
+        let (cutoff, from, at) = (cutoff.clone(), key.clone(), at.clone());
+        let step = writer
+            .call_async(move |ctx| {
+                ctx.store()
+                    .compact_ended_runs(&cutoff, &from, retention::COMPACTION_BATCH, &at)
+            })
+            .await;
+        match step {
+            Ok(step) => {
+                runs += step.compacted;
+                match step.next {
+                    Some(next) => key = next,
+                    None => break,
+                }
+            }
+            // A busy writer applied nothing: wait a moment and retry, a few
+            // times at most.
+            Err(crate::ports::StoreError::Busy { .. }) if busy < 5 => {
+                busy += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(err) => {
+                stopped = Some(err);
+                break;
+            }
+        }
+    }
+    let mut files = 0;
+    if let Some(dir) = calls_dir {
+        let head = writer
+            .call_async(|ctx| Ok(ctx.store().calls_head_path()))
+            .await
+            .ok()
+            .flatten();
+        let cutoff = retention::cutoff_for(now, settings.calls_retention_days);
+        let cutoff_date = cutoff.get(..10).unwrap_or("").to_string();
+        let dir = dir.to_path_buf();
+        files = tokio::task::spawn_blocking(move || {
+            crate::store::calls_sqlite::drop_expired_segments(&dir, head.as_deref(), &cutoff_date)
+        })
+        .await
+        .unwrap_or(0);
+    }
+    let noted = at.clone();
+    let _ = writer
+        .call_async(move |ctx| ctx.store().note_compaction(runs, files, &noted))
+        .await;
+    if runs > 0 || files > 0 {
+        diagnostics(format!(
+            "retention: {runs} ended Run(s) past the {}-day window were compacted and {files} \
+             per-call record file(s) past the {}-day window were deleted",
+            settings.run_retention_days, settings.calls_retention_days
+        ));
+    }
+    if let Some(err) = stopped {
+        diagnostics(format!(
+            "the retention pass stopped early ({err}); the next pass carries on"
+        ));
+    }
+}
+
+/// How long a client beyond loopback may take to complete its TLS
+/// handshake (story 22-5; the Control API listener's bound).
+const HANDSHAKE_BOUND: Duration = Duration::from_secs(10);
+
+/// The first byte of a TLS record carrying a handshake (a ClientHello).
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+/// Serve one connection's HTTP/1.1 calls.
+async fn serve_connection<I>(io: I, shared: Arc<forward::ProxyShared>, peer_loopback: bool)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |req| {
+        let shared = Arc::clone(&shared);
+        async move {
+            Ok::<_, std::convert::Infallible>(forward::serve(shared, req, peer_loopback).await)
+        }
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .keep_alive(true)
+        .serve_connection(TokioIo::new(io), service)
+        .await;
+}
+
+/// One accepted connection (story 22-5): without TLS, served as is. With
+/// TLS, a loopback peer that opens with plain HTTP is served as today (a
+/// supervised agent's `http://127.0.0.1` base URL); every other connection
+/// must complete a TLS handshake within the bound, and a failed or
+/// overrunning one closes that connection — a non-loopback peer is never
+/// served in plaintext.
+async fn accept_connection(
+    stream: tokio::net::TcpStream,
+    peer_loopback: bool,
+    shared: Arc<forward::ProxyShared>,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+) {
+    let Some(acceptor) = acceptor else {
+        return serve_connection(stream, shared, peer_loopback).await;
+    };
+    if peer_loopback {
+        let mut first = [0u8; 1];
+        let peeked = tokio::time::timeout(HANDSHAKE_BOUND, stream.peek(&mut first)).await;
+        match peeked {
+            Ok(Ok(1)) if first[0] != TLS_HANDSHAKE_RECORD => {
+                return serve_connection(stream, shared, peer_loopback).await;
+            }
+            Ok(Ok(1)) => {}
+            _ => return,
+        }
+    }
+    if let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_BOUND, acceptor.accept(stream)).await {
+        serve_connection(tls, shared, peer_loopback).await;
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     shared: Arc<forward::ProxyShared>,
     mut stop: tokio::sync::watch::Receiver<Option<Duration>>,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    peers_as_remote: bool,
 ) {
     let mut connections = tokio::task::JoinSet::new();
     let grace = loop {
@@ -342,30 +642,28 @@ async fn accept_loop(
                 break grace.unwrap_or(Duration::ZERO);
             }
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else { continue };
+                let Ok((stream, peer)) = accepted else { continue };
                 let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
-                let conn_shared = Arc::clone(&shared);
-                connections.spawn(async move {
-                    let service = service_fn(move |req| {
-                        let shared = Arc::clone(&conn_shared);
-                        async move {
-                            Ok::<_, std::convert::Infallible>(forward::serve(shared, req).await)
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_READ_TIMEOUT)
-                        .keep_alive(true)
-                        .serve_connection(io, service)
-                        .await;
-                });
+                // Story 22-5: each connection's peer scope, stamped once.
+                let peer_loopback = peer_is_loopback(peer.ip()) && !peers_as_remote;
+                connections.spawn(accept_connection(
+                    stream,
+                    peer_loopback,
+                    Arc::clone(&shared),
+                    acceptor.clone(),
+                ));
                 // Reap finished connections so the set stays small.
                 while connections.try_join_next().is_some() {}
             }
         }
     };
     drop(listener);
+    // Story 23-4: stopping from now on — a parked call answers the
+    // retryable `hekma_hold_interrupted` within its re-check tick instead
+    // of waiting out the grace to be aborted unanswered.
+    shared
+        .stopping
+        .store(true, std::sync::atomic::Ordering::Release);
     // In-flight calls finish within the grace; the rest are aborted (their
     // drop guards record `shutdown`).
     let deadline = tokio::time::Instant::now() + grace;

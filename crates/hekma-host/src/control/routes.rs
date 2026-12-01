@@ -832,6 +832,59 @@ pub(crate) async fn run_show(
     }))
 }
 
+/// `POST /v0/runs/{id}/reconciliation` (story 19-5, Operator bearer only)
+/// — submit the Run's confirmed usage. Answers the stored submission and
+/// whether it was a replay of one already stored.
+pub(crate) async fn run_reconcile(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+    ApiJson(request): ApiJson<dto::ReconcileBody>,
+) -> ApiResult<Json<dto::ReconcileDocument>> {
+    let source = match request.source.as_deref() {
+        None => hekma_engine::ReconcileSource::Host,
+        Some(raw) => hekma_engine::ReconcileSource::from_wire(raw).ok_or_else(|| {
+            ApiError::from(hekma_engine::RunError::Invalid {
+                field: "source".to_string(),
+                reason: format!("`{raw}` is not a source (provider or host)"),
+            })
+        })?,
+    };
+    let outcome = state
+        .engine
+        .reconcile_run(
+            &run_id,
+            hekma_engine::ReconcileRequest {
+                reference: request.reference,
+                source,
+                input_tokens: request.input_tokens,
+                output_tokens: request.output_tokens,
+                cached_tokens: request.cached_tokens,
+                cost_micros: request.cost_micros.map(hekma_engine::Micros),
+                note: request.note,
+            },
+            hekma_engine::RunActor::Operator,
+        )
+        .await?;
+    Ok(Json(dto::ReconcileDocument {
+        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+        reconciliation: outcome.reconciliation,
+        replayed: outcome.replayed,
+    }))
+}
+
+/// `GET /v0/runs/{id}/reconciliation` (story 19-5, Operator bearer only)
+/// — every submission for the Run, newest first.
+pub(crate) async fn run_reconciliations(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<dto::ReconciliationsDocument>> {
+    let reconciliations = state.engine.run_reconciliations(&run_id).await?;
+    Ok(Json(dto::ReconciliationsDocument {
+        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+        reconciliations,
+    }))
+}
+
 /// The `?run=&token_id=&outcome=&disposition=&status_class=&model=&depth=&
 /// binding=&from=&to=&view=&limit=&cursor=` query of the calls listing (the
 /// per-call read surface). RAW strings parsed in [`calls_list`] so every
@@ -1025,6 +1078,177 @@ pub(crate) async fn run_heartbeat(
             ))),
         Err(err) => Err(ApiError::for_authority(&authority, err)),
     }
+}
+
+/// One hold-family verb on one Run (story 23-4).
+async fn disposition_one(
+    state: &ApiState,
+    run_id: &str,
+    verb: hekma_engine::DispositionVerb,
+) -> ApiResult<dto::DispositionDocument> {
+    let outcome = state
+        .engine
+        .set_disposition(run_id, verb, "operator")
+        .await?;
+    Ok(dto::DispositionDocument {
+        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+        run_id: run_id.to_string(),
+        changed: outcome.changed,
+        reasons: outcome.reasons,
+        note: dto::DISPOSITION_NOTE,
+    })
+}
+
+/// `POST /v0/runs/{id}/hold` (story 23-4, Operator only) — hold the Run's
+/// model calls at the metering proxy.
+pub(crate) async fn run_hold(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<dto::DispositionDocument>> {
+    Ok(Json(
+        disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Hold).await?,
+    ))
+}
+
+/// `POST /v0/runs/{id}/release` (story 23-4) — release the hold.
+pub(crate) async fn run_release(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<dto::DispositionDocument>> {
+    Ok(Json(
+        disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Release).await?,
+    ))
+}
+
+/// `POST /v0/runs/{id}/reject` (story 23-4) — refuse the Run's calls.
+pub(crate) async fn run_reject(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<dto::DispositionDocument>> {
+    Ok(Json(
+        disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Reject).await?,
+    ))
+}
+
+/// `POST /v0/runs/{id}/reroute` (story 23-4) — `{"route": "<binding>/<route>"}`
+/// sends the Run's calls to the route; `{"route": null}` sends them back.
+pub(crate) async fn run_reroute(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+    ApiJson(request): ApiJson<dto::RerouteRequest>,
+) -> ApiResult<Json<dto::DispositionDocument>> {
+    Ok(Json(
+        disposition_one(
+            &state,
+            &run_id,
+            hekma_engine::DispositionVerb::Reroute(request.route),
+        )
+        .await?,
+    ))
+}
+
+/// The hold-family set forms (story 23-4): one result per Run.
+async fn set_disposition(
+    state: ApiState,
+    credential: super::auth::Credential,
+    name: &'static str,
+    verb: impl Fn(Option<String>) -> hekma_engine::DispositionVerb,
+    request: dto::SetDispositionRequest,
+) -> ApiResult<Json<dto::ActResultsDocument>> {
+    if name != "reroute" && request.route.is_some() {
+        return Err(ApiError::invalid_body(format!(
+            "route applies to reroute only, not {name}"
+        )));
+    }
+    let run_ids = consume_set(&state, credential, &request.set_token)?;
+    let mut results = Vec::with_capacity(run_ids.len());
+    for run_id in run_ids {
+        results.push(
+            match state
+                .engine
+                .set_disposition(&run_id, verb(request.route.clone()), "operator")
+                .await
+            {
+                Ok(outcome) => dto::ActResult {
+                    run_id,
+                    outcome: if outcome.changed { name } else { "unchanged" }.to_string(),
+                    ..dto::ActResult::default()
+                },
+                Err(error) => refused(run_id, error.into()),
+            },
+        );
+    }
+    Ok(Json(dto::ActResultsDocument {
+        schema_version: dto::ACT_RESULTS_SCHEMA_VERSION,
+        dry_run: false,
+        verb: name,
+        matched: results.len(),
+        results,
+    }))
+}
+
+/// `POST /v0/runs/hold` — hold every Run of a selected set.
+pub(crate) async fn runs_hold(
+    State(state): State<ApiState>,
+    axum::Extension(credential): axum::Extension<super::auth::Credential>,
+    ApiJson(request): ApiJson<dto::SetDispositionRequest>,
+) -> ApiResult<Json<dto::ActResultsDocument>> {
+    set_disposition(
+        state,
+        credential,
+        "hold",
+        |_| hekma_engine::DispositionVerb::Hold,
+        request,
+    )
+    .await
+}
+
+/// `POST /v0/runs/release` — release every Run of a selected set.
+pub(crate) async fn runs_release(
+    State(state): State<ApiState>,
+    axum::Extension(credential): axum::Extension<super::auth::Credential>,
+    ApiJson(request): ApiJson<dto::SetDispositionRequest>,
+) -> ApiResult<Json<dto::ActResultsDocument>> {
+    set_disposition(
+        state,
+        credential,
+        "release",
+        |_| hekma_engine::DispositionVerb::Release,
+        request,
+    )
+    .await
+}
+
+/// `POST /v0/runs/reject` — reject every Run of a selected set.
+pub(crate) async fn runs_reject(
+    State(state): State<ApiState>,
+    axum::Extension(credential): axum::Extension<super::auth::Credential>,
+    ApiJson(request): ApiJson<dto::SetDispositionRequest>,
+) -> ApiResult<Json<dto::ActResultsDocument>> {
+    set_disposition(
+        state,
+        credential,
+        "reject",
+        |_| hekma_engine::DispositionVerb::Reject,
+        request,
+    )
+    .await
+}
+
+/// `POST /v0/runs/reroute` — reroute every Run of a selected set.
+pub(crate) async fn runs_reroute(
+    State(state): State<ApiState>,
+    axum::Extension(credential): axum::Extension<super::auth::Credential>,
+    ApiJson(request): ApiJson<dto::SetDispositionRequest>,
+) -> ApiResult<Json<dto::ActResultsDocument>> {
+    set_disposition(
+        state,
+        credential,
+        "reroute",
+        hekma_engine::DispositionVerb::Reroute,
+        request,
+    )
+    .await
 }
 
 /// `POST /v0/runs/refresh` (story 22-1) — trade the presented refresh
@@ -1365,6 +1589,26 @@ async fn act_one(
     bound: Option<Duration>,
 ) -> ApiResult<dto::RunActDocument> {
     use hekma_engine::RunLifecycleVerb as Verb;
+    // Story 23-4: on a wire Run the verb acts on its model calls at the
+    // metering proxy — pause holds them, resume releases them, stop and
+    // drain reject them and end the Run.
+    let record = state.engine.plan_run_verb(run_id, verb).await?;
+    if let Some(disposition) = hekma_engine::disposition_for(verb, &record) {
+        state
+            .engine
+            .set_disposition(run_id, disposition, "operator")
+            .await?;
+        if matches!(verb, Verb::Stop | Verb::Drain) {
+            state.engine.close_run(run_id).await?;
+        }
+        return Ok(dto::RunActDocument {
+            schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+            run_id: run_id.to_string(),
+            instance: None,
+            completed: None,
+            waited_ms: None,
+        });
+    }
     let (instance, drain) = match verb {
         Verb::Stop => (state.engine.stop_run(run_id, window).await?, None),
         Verb::Pause => (state.engine.pause_run(run_id).await?, None),
@@ -2013,7 +2257,8 @@ pub(crate) async fn binding_route_delete(
 /// of that class, rotating any previous one in the same job. The token is
 /// in this answer ONCE (its hash and token id are all that is stored). The
 /// note says what accepts it: an announce credential announces beneath its
-/// binding (story 23-2); nothing accepts a proxy-access one yet.
+/// binding (story 23-2); a proxy-access one authenticates calls to the
+/// metering proxy beyond loopback (story 22-5).
 pub(crate) async fn binding_credential_issue(
     State(state): State<ApiState>,
     Path(name): Path<String>,
@@ -2044,9 +2289,11 @@ pub(crate) fn credential_note(
             "This credential is shown once and is not stored. It announces Runs beneath binding \
              `{binding}` on POST /v0/runs/announce, and heartbeats or closes the Runs it creates."
         ),
-        hekma_engine::BindingCredentialClass::ProxyAccess => "This credential is shown once and \
-             is not stored. Nothing accepts it yet; the release that does will say so."
-            .to_string(),
+        hekma_engine::BindingCredentialClass::ProxyAccess => format!(
+            "This credential is shown once and is not stored. Clients on other machines send it \
+             as their API key to the metering proxy bound beyond loopback, on binding \
+             `{binding}`'s prefix only."
+        ),
     }
 }
 
@@ -2099,15 +2346,71 @@ pub(crate) async fn binding_credentials(
 pub(crate) async fn proxy_show(
     State(state): State<ApiState>,
 ) -> ApiResult<Json<dto::ProxyDocument>> {
+    let settings = state.engine.proxy_settings().await?;
+    Ok(Json(proxy_document(&state, settings)))
+}
+
+/// `PATCH /v0/proxy` (story 21-8, Operator bearer only) — turn the
+/// outbound identity headers on or off: stored, published before this
+/// answers, so the very next forwarded call follows it. Answers the
+/// effective settings.
+pub(crate) async fn proxy_update(
+    State(state): State<ApiState>,
+    ApiJson(request): ApiJson<dto::ProxySettingsRequest>,
+) -> ApiResult<Json<dto::ProxyDocument>> {
+    let settings = state
+        .engine
+        .set_proxy_identity_headers(request.identity_headers)
+        .await?;
+    Ok(Json(proxy_document(&state, settings)))
+}
+
+/// `GET /v0/retention` (story 24-4, Operator bearer only) — the two
+/// retention windows and what compaction has done.
+pub(crate) async fn retention_show(
+    State(state): State<ApiState>,
+) -> ApiResult<Json<dto::RetentionDocument>> {
+    let view = state
+        .engine
+        .retention()
+        .await
+        .map_err(hekma_engine::RetentionError::Store)?;
+    Ok(Json(dto::RetentionDocument::of(view)))
+}
+
+/// `PUT /v0/retention` (story 24-4, Operator bearer only) — change one or
+/// both windows (1 to 3650 days; otherwise `400 invalid-retention`). The
+/// Run window moves the listing's ended-Run cutoff and the compaction pass
+/// together.
+pub(crate) async fn retention_update(
+    State(state): State<ApiState>,
+    ApiJson(request): ApiJson<dto::RetentionRequest>,
+) -> ApiResult<Json<dto::RetentionDocument>> {
+    let view = state
+        .engine
+        .set_retention(hekma_engine::RetentionChange {
+            run_retention_days: request.run_retention_days,
+            calls_retention_days: request.calls_retention_days,
+        })
+        .await?;
+    Ok(Json(dto::RetentionDocument::of(view)))
+}
+
+fn proxy_document(state: &ApiState, settings: hekma_engine::ProxySettings) -> dto::ProxyDocument {
     let info = state.engine.metering_proxy();
-    let error = state.engine.metering_proxy_error();
-    Ok(Json(dto::ProxyDocument {
+    dto::ProxyDocument {
         schema_version: dto::CONTROL_API_SCHEMA_VERSION,
         running: info.is_some(),
         url: info.as_ref().map(|info| info.url.clone()),
         port: info.as_ref().map(|info| info.port),
-        error,
-    }))
+        bind: info.as_ref().map(|info| info.bind.to_string()),
+        tls: info.as_ref().is_some_and(|info| info.tls),
+        public_url: info.as_ref().and_then(|info| info.public_url.clone()),
+        error: state.engine.metering_proxy_error(),
+        identity_headers: settings.identity_headers,
+        stored_identity_headers: settings.stored_identity_headers,
+        forced_by_flag: settings.forced_by_flag,
+    }
 }
 
 #[cfg(test)]

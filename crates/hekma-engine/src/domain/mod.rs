@@ -50,6 +50,7 @@ mod resync;
 pub(crate) mod runs;
 mod secret;
 mod supervisor;
+pub(crate) mod timed_mutex;
 mod transition;
 mod usage;
 pub(crate) use usage::mint_ulid;
@@ -113,6 +114,7 @@ pub use registry::{Registry, RemoveDisposition};
 pub use registry_policy::{PolicyChange, PolicyOutcome};
 pub use resync::{ResyncBatch, ResyncCursor};
 pub use runs::announce::{Announced, LeaseActor};
+pub use runs::dispositions::{DispositionOutcome, DispositionVerb};
 pub use runs::telemetry::{TelemetryOutcome, TelemetryPoint, TelemetryReport, TelemetryTokenType};
 pub use runs::{
     decode_cursor, encode_cursor, ended_run_cutoff, CustodyView, LatchedBreach, ListRunsQuery,
@@ -121,11 +123,11 @@ pub use runs::{
     RUN_LISTING_SCHEMA_VERSION,
 };
 pub use runs::{
-    validate_label_key, validate_label_value, verb_cell, Anomaly, CellBehavior, ChildRunRequest,
-    ControlDepth, Label, LabelChange, LabelOrigin, LabelOutcome, LabelSource, RunError, RunEvent,
-    RunEventKind, RunLimits, RunParent, RunRecord, RunStatus, RunUsage, RunVerb, RunView, Selector,
-    SelectorScope, VerbCell, HOST_IDENTITY_BINDING, MAX_RUN_NESTING, MAX_SELECTED_RUNS,
-    RUN_EVENT_SCHEMA_VERSION, RUN_VERBS,
+    disposition_for, validate_label_key, validate_label_value, verb_cell, Anomaly, CellBehavior,
+    ChildRunRequest, ControlDepth, Label, LabelChange, LabelOrigin, LabelOutcome, LabelSource,
+    RunError, RunEvent, RunEventKind, RunLimits, RunParent, RunRecord, RunStatus, RunUsage,
+    RunVerb, RunView, Selector, SelectorScope, VerbCell, HOST_IDENTITY_BINDING, MAX_RUN_NESTING,
+    MAX_SELECTED_RUNS, RUN_EVENT_SCHEMA_VERSION, RUN_VERBS,
 };
 pub use runs::{
     BreachDefaultUpgradedEvent, LimitKind, LimitSource, LimitSources, PolicyEvent, PolicyEventKind,
@@ -140,8 +142,9 @@ pub use runs::{OpenedRun, RunActor, MAX_CALLER_OPEN_CHILDREN, MAX_ROOT_OPEN_DESC
 // Story 23-1: Operator endpoint bindings.
 pub use runs::bindings::{
     Binding, BindingChange, BindingCredential, BindingCredentialClass, BindingError, BindingEvent,
-    BindingOutcome, BindingPatch, BindingRoute, BindingSpec, IssuedBindingCredential, RouteSpec,
-    BINDING_EVENT_SCHEMA_VERSION, MAX_BINDINGS, MAX_BINDING_ROUTES,
+    BindingOutcome, BindingPatch, BindingRoute, BindingSpec, IssuedBindingCredential,
+    ProxySettingEvent, ProxySettings, RouteSpec, BINDING_EVENT_SCHEMA_VERSION, MAX_BINDINGS,
+    MAX_BINDING_ROUTES, PROXY_SETTING_EVENT_SCHEMA_VERSION,
 };
 // The resync core is engine-internal glue the facade calls (the story-10-3
 // helper); only the cursor/batch TYPES are public surface.
