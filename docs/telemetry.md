@@ -68,7 +68,7 @@ A histogram's `sum` and a sum's `asDouble` are doubles, and tokens are whole: th
 |---|---|
 | `200` | The batch was read. When points were skipped, the body is OTLP's `partialSuccess` with `rejectedDataPoints` and a fixed message naming why: no valid identity, an unread metric shape (a delta series, a histogram of a type a sum also carries, an unreadable value), a batch bound, or a Run metered by the proxy. |
 | `400` | The body is not an OTLP JSON metrics request. |
-| `401` | No credential, a value Hekma never issued, or a binding's proxy-access credential, revoked or not (`unauthorized`: no Control API route accepts that class); a revoked announce credential, a Run Key whose Run ended, or a refresh credential already traded in (`credential-revoked`); or a supervised Run's key presented beyond loopback (`unauthorized`). |
+| `401` | No credential, a value Hekma never issued, or a binding's proxy-access credential, revoked or not (`unauthorized`: no Control API route accepts that class); a revoked announce credential, Run Key or refresh credential, a Run Key whose Run ended, or a refresh credential already traded in (`credential-revoked`); or a supervised Run's key presented beyond loopback (`unauthorized`). |
 | `403` | A credential Hekma recognises and has not revoked, of a class that is not an announce credential: the operator bearer, an active Run Key (on loopback), an active refresh credential. |
 | `409 too-many-children` | The binding already has 1,000 open announced Runs. |
 | `413` | The body is over 4 MiB. Nothing is read. |
@@ -286,8 +286,9 @@ code path can export an unlabeled dollar.
 All sums and histograms are **cumulative from process start**, except that a
 series which the bounded windows evict (the run window in v1, the instance
 window in v2) and a later observation recreates restarts from zero under a
-**new `startTimeUnixNano`**: each token histogram, breach counter and cost sum
-carries the moment its series began accumulating, so a collector sees a
+**new `startTimeUnixNano`**: in v2 each token histogram, breach counter and
+cost sum (in v1 the token histogram; v1 breach and cost series are never
+evicted) carries the moment its series began accumulating, so a collector sees a
 reset, never a series going backwards under one start time. When the host
 restarts, cumulative series restart from zero: counters undercount across a
 crash window (delivery is at-most-once there — the event bus's documented

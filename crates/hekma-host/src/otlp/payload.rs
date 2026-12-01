@@ -194,8 +194,9 @@ pub struct MetricState {
 }
 
 impl MetricState {
-    /// Fresh state: `start_time_unix_nano` stamps every data point's
-    /// `startTimeUnixNano` (process start — the cumulative window's open),
+    /// Fresh state: `start_time_unix_nano` is the process start, the floor
+    /// of every series' `startTimeUnixNano` (a series begun later carries
+    /// its own start),
     /// `service_instance_id` rides the resource (the state-dir lock identity).
     pub fn new(start_time_unix_nano: u64, service_instance_id: String) -> Self {
         MetricState {
