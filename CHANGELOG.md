@@ -61,12 +61,15 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 >
 > - **`hekma run reconcile <run-id> --input N --output N [--cached N] [--dollars D] [--source provider|host] [--ref ID]`** and **`POST`/`GET /v0/runs/{id}/reconciliation`** (Operator only) submit a Run's confirmed totals, from the provider's invoice or your gateway.
 > - **Stored beside the estimate, never over it.** The newest submission is the Run's `reconciled` figure. `hekma run show` and the Run document (`reconciled: {current, submissions, drift}`) label each figure and report the drift.
-> - **Retries are safe:** the same reference and figures change nothing, and the same reference with other figures is `409 reconciliation-conflict` (exit `4`).
+> - **Retries are safe:** the same reference and figures change nothing, and the same reference with other figures is `409 reconciliation-conflict` (exit `4`). Without `--ref` the CLI builds the reference from the figures, `--source` and `--note`, so a changed note or source is a new submission, not a conflict.
+> - **Who is recorded:** every submission through the CLI or the Control API is `submitted_by: "operator"` (the API has no separate Host credential); `"host"` appears only for an embedder that submits as the Host.
+> - **Compacted Runs:** a Run retention has compacted is refused with `409 run-compacted` (exit `4`); the submissions it already holds stay listed by `GET /v0/runs/{id}/reconciliation`.
+> - **Drift:** `drift.cost_micros` appears whenever the newest submission carries a cost.
 > - **Unchanged:** budgets keep acting on estimated figures.
 > - **Events:** one `reconciled` Run event per accepted submission.
 > - **Engine surface:**
 >   - additive: `Engine::reconcile_run`, `Engine::run_reconciliations`, the `Reconcile*` types, and `RunView.reconciled`;
->   - breaking within the unreleased 0.12.0: `RunEventKind` gains `Reconciled` and `RunError` gains `ReconciliationConflict`.
+>   - breaking within the unreleased 0.12.0: `RunEventKind` gains `Reconciled` and `RunError` gains `ReconciliationConflict` and `RunCompacted`.
 >
 >   `state.db` migrates one way to schema 26.
 

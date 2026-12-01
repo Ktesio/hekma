@@ -565,7 +565,7 @@ event; repeating it changes nothing and emits nothing.
 
 `POST /v0/runs/{id}/reconciliation` submits a Run's confirmed usage, the
 totals for the Run and its descendants; `GET` lists every submission, newest
-first. Operator bearer only (a Run Key is `403`).
+first, for a compacted Run too. Operator bearer only (a Run Key is `403`).
 
 ```json
 {"reference": "inv-2026-11", "source": "provider", "input_tokens": 120000,
@@ -574,13 +574,14 @@ first. Operator bearer only (a Run Key is `403`).
 ```
 
 - **The body.** `source` is `provider` or `host` (default `host`). `cached_tokens`, `cost_micros` and `note` are optional, and unknown fields are refused.
-- **The answer.** `{"schema_version": 1, "reconciliation": {…, "submitted_by", "submitted_at", "estimate": "reconciled"}, "replayed": false}`. A retry with the same reference and figures answers `replayed: true` and stores nothing.
+- **The answer.** `{"schema_version": 1, "reconciliation": {…, "submitted_by", "submitted_at", "estimate": "reconciled"}, "replayed": false}`. A retry with the same reference and figures answers `replayed: true` and stores nothing. `submitted_by` is `operator` for every submission through the API: there is one Operator credential and no separate Host credential, so a Host's submission is recorded as the Operator's.
 - **Refusals:**
   - `409` code `reconciliation-conflict`: the same reference with different figures;
   - `404` code `run-not-found`: no Run has the id;
+  - `409` code `run-compacted`: the Run was compacted, so it can no longer be reconciled (its earlier submissions stay listed by `GET`);
   - `400` code `invalid-request`: a bad source, reference or note;
   - `422`: a wrong shape.
-- **The Run document.** `GET /v0/runs/{id}` carries `reconciled: {current, submissions, drift}` beside `usage` (labelled `estimated`), where `drift` is reconciled − estimated per dimension. `cached_tokens` and `cost_micros` appear only when both figures know them.
+- **The Run document.** `GET /v0/runs/{id}` carries `reconciled: {current, submissions, drift}` beside `usage` (labelled `estimated`), where `drift` is reconciled − estimated per dimension. `cached_tokens` appears only when both figures know them; `cost_micros` appears whenever the newest submission carries a cost.
 - **Events and budgets.** Each accepted submission is one `reconciled` Run event. Budgets act on estimated figures only.
 
 ### Retention

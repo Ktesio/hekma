@@ -1065,6 +1065,18 @@ pub enum RunError {
         /// The reused reference.
         reference: String,
     },
+    /// A submission named a Run that retention compacted: the Run's detail
+    /// is gone, so a new confirmed figure can no longer be set beside it.
+    /// Its totals and its earlier submissions are kept and stay readable.
+    #[error(
+        "Run `{run_id}` was compacted after its retention window, so it can no longer be \
+         reconciled — its totals are kept (`hekma run show {run_id}`) and its earlier \
+         submissions stay readable"
+    )]
+    RunCompacted {
+        /// The Run.
+        run_id: String,
+    },
     /// The store refused or failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -1112,6 +1124,7 @@ impl RunError {
                 "too-many-children"
             }
             RunError::ReconciliationConflict { .. } => "reconciliation-conflict",
+            RunError::RunCompacted { .. } => "run-compacted",
             RunError::Store(_) => "store",
         }
     }

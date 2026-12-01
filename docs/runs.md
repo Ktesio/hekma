@@ -112,9 +112,10 @@ A limit set on a Run outranks the agent's `budget.*` configuration and every Pol
 
 - **What a submission states.** The Run's confirmed totals for the Run and its descendants, the same scope as Hekma's figure for that Run.
 - **Nothing is overwritten.** Submissions are stored beside the estimated figures and never replace them. The newest submission is the Run's `reconciled` figure.
-- **Where it shows.** `hekma run show` and the Run document carry both figures, each labelled, with the drift between them (reconciled − estimated) per dimension. There is no dollar drift unless you submitted a confirmed cost: Hekma never derives a reconciled dollar figure from its own Rate.
-- **Retries.** A retry with the same reference and figures changes nothing, and the same reference with different figures is refused. Without `--ref`, the CLI builds the reference from the figures.
-- **Who may submit.** Only the Operator or a Host. A Run's own Caller cannot attest its own usage.
+- **Where it shows.** `hekma run show` and the Run document carry both figures, each labelled, with the drift between them (reconciled − estimated) per dimension. There is no dollar drift unless you submitted a confirmed cost: Hekma never derives a reconciled dollar figure from its own Rate. The cost drift appears whenever the newest submission carries a cost, even for a Run Hekma estimated no cost for.
+- **Retries.** A retry with the same reference and figures changes nothing, and the same reference with different figures is refused. Without `--ref`, the CLI builds the reference from everything a retry is compared on (the figures, `--source` and `--note`), so an identical re-run is a replay and a changed note or source is a new submission.
+- **Who may submit.** Only the Operator or a Host. A Run's own Caller cannot attest its own usage. The Control API has one Operator credential and no separate Host credential, so every submission through it or the CLI is recorded `submitted_by: "operator"`; `submitted_by: "host"` appears only when an embedding application submits as the Host.
+- **Compacted Runs.** A Run [compacted](#retention) after its retention window can no longer be reconciled: the submission is refused with code `run-compacted`. Submissions it already holds are kept, and `GET /v0/runs/{id}/reconciliation` still lists them.
 - **Budgets keep acting on the estimated figures.**
 - **Events.** Each accepted submission is one `reconciled` Run event.
 

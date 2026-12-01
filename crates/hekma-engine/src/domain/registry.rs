@@ -637,12 +637,19 @@ impl Registry {
         let id = run_id.clone();
         self.run_job(move |store| {
             let mut changes = crate::domain::runs::ops::RunChanges::default();
-            let record =
-                store
-                    .run_record(&id)?
-                    .ok_or_else(|| crate::domain::RunError::NotFound {
+            let Some(record) = store.run_record(&id)? else {
+                // Retention deleted the Run's detail but kept its summary:
+                // say so, rather than answering "no such Run".
+                return Err(if store.compacted_run(id.as_str())?.is_some() {
+                    crate::domain::RunError::RunCompacted {
                         run_id: id.as_str().to_string(),
-                    })?;
+                    }
+                } else {
+                    crate::domain::RunError::NotFound {
+                        run_id: id.as_str().to_string(),
+                    }
+                });
+            };
             if let Some(stored) = store.reconciliation(&id, &request.reference)? {
                 if stored.figures == request {
                     return Ok((
@@ -683,14 +690,17 @@ impl Registry {
     }
 
     /// Every submission for a Run, newest first (story 19-5). An unknown
-    /// Run is `NotFound`.
+    /// Run is `NotFound`; a compacted Run's submissions are kept, so they
+    /// are still listed.
     pub(crate) fn run_reconciliations(
         &self,
         run_id: &crate::domain::RunId,
     ) -> Result<Vec<crate::domain::runs::reconcile::Reconciliation>, crate::domain::RunError> {
         use crate::ports::RunRecords as _;
         let found = self.store.snapshot(|store| {
-            if store.run_record(run_id)?.is_none() {
+            if store.run_record(run_id)?.is_none()
+                && store.compacted_run(run_id.as_str())?.is_none()
+            {
                 return Ok(None);
             }
             store.reconciliations(run_id).map(Some)

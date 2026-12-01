@@ -547,16 +547,19 @@ hekma run reconcile run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --input 120000 --output 18000
 | `--cached <tokens>` | The confirmed cached input, when known |
 | `--dollars <dollars>` | The confirmed cost, when known; no cost means no dollar drift |
 | `--source provider\|host` | Who confirmed the figures (default `host`) |
-| `--ref <id>` | A reference that makes a retry safe, such as an invoice id; without it the reference is built from the figures |
+| `--ref <id>` | A reference that makes a retry safe, such as an invoice id. Without it the reference is built from everything a retry is compared on (the figures, `--source` and `--note`), so an identical re-run is a replay and a change to any one of them is a new submission |
 | `--note <text>` | A note kept with the submission (at most 512 characters) |
 | `--json` | Print `{"schema_version": 1, "reconciliation": {…}, "replayed": false}` |
 
 The newest submission is the Run's reconciled figure; `hekma run show` prints
 it as RECONCILED, labelled `(reconciled)`, with the drift against the
 `(estimated)` USAGE. Resubmitting the same reference with the same figures
-changes nothing. Exit codes:
+changes nothing. The submission is recorded as submitted by the Operator.
+Exit codes:
 
-- `4`: the same reference with different figures;
+- `4`: the same reference with different figures, or the Run was compacted
+  (a compacted Run can no longer be reconciled; its earlier submissions stay
+  readable over the Control API);
 - `3`: no Run has the id;
 - `2`: a bad flag, source or dollar figure.
 

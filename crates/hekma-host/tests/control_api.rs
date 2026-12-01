@@ -6314,6 +6314,54 @@ fn the_calls_routes_refuse_every_credential_class_but_the_operator_bearer() {
 }
 
 #[test]
+fn a_compacted_run_refuses_a_reconciliation_but_lists_the_ones_it_kept() {
+    // A Run that retention compacted: POST answers 409 `run-compacted`
+    // (naming compaction, not `run-not-found`); GET still lists what it kept.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO compacted_runs (run_id, input_tokens, output_tokens, cached_tokens, \
+             cost_micros, labels, end_cause, control_depth, created_at, ended_at, compacted_at) \
+             VALUES ('run_OLD', 900, 250, 0, 4000, '[]', 'closed', 'announced', 't', 't', 't');
+             INSERT INTO run_reconciliations (run_id, reference, source, input_tokens, \
+             output_tokens, submitted_by, submitted_at) \
+             VALUES ('run_OLD', 'inv-1', 'provider', 1000, 200, 'operator', 't');",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let url = format!("http://{}/v0/runs/run_OLD/reconciliation", server.addr);
+    let body = serde_json::json!({
+        "reference": "inv-2", "source": "provider", "input_tokens": 1000,
+        "output_tokens": 200,
+    });
+    let mut response = call(&client, "POST", &url, Some(body));
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let refused = json_body(&mut response);
+    assert_eq!(refused["error"]["code"], "run-compacted", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("compacted"),
+        "{refused}"
+    );
+    let mut response = get_ok(&client, &server.addr, "/v0/runs/run_OLD/reconciliation");
+    let listed = json_body(&mut response);
+    assert_eq!(
+        listed["reconciliations"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
+    assert_eq!(listed["reconciliations"][0]["reference"], "inv-1");
+    server.stop().unwrap();
+}
+
+#[test]
 fn the_reconciliation_route_stores_beside_the_estimate_replays_and_refuses() {
     // Story 19-5: POST /v0/runs/{id}/reconciliation stores a Run's confirmed
     // usage (200, `replayed: false`), a retry is a replay, a reused
@@ -6369,12 +6417,17 @@ fn the_reconciliation_route_stores_beside_the_estimate_replays_and_refuses() {
     second["reference"] = serde_json::json!("inv-2");
     second.as_object_mut().unwrap().remove("source");
     let mut response = call(&client, "POST", &url, Some(second));
+    let defaulted = json_body(&mut response);
     assert_eq!(
-        json_body(&mut response)["reconciliation"]["source"],
-        "host",
+        defaulted["reconciliation"]["source"], "host",
         "the source defaults to host"
     );
-
+    // One Operator credential and no Host credential: even a `host`-sourced
+    // submission is recorded as submitted by the Operator.
+    assert_eq!(
+        defaulted["reconciliation"]["submitted_by"], "operator",
+        "{defaulted}"
+    );
     let mut response = get_ok(&client, &server.addr, "/v0/runs/run_ROOT/reconciliation");
     let listed = json_body(&mut response);
     let references: Vec<&str> = listed["reconciliations"]

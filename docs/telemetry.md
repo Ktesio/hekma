@@ -251,10 +251,13 @@ The durable ledger remains the lossless record for both windows.
 
 Every exported dollar figure carries its `hekma.estimate_state` attribute —
 `estimated` (derived from self-reported tokens at a configured rate) or
-`reconciled` (provider-confirmed actuals, once reconciliation ingestion
-lands). The rule is structural: a reconciled figure is a **new time series**,
-never a replacement of the estimated one — dashboards can watch both, and no
-code path can export an unlabeled dollar.
+`reconciled` (provider-confirmed actuals). The exporter emits `estimated`
+series only today: a submitted [reconciliation](runs.md#reconciliation) is
+stored and shown by `hekma run show` and the Control API, but is not exported
+as a `reconciled` series yet. The rule is structural: when a reconciled figure
+is exported it will be a **new time series**, never a replacement of the
+estimated one — dashboards can watch both, and no code path can export an
+unlabeled dollar.
 
 ### Restart-reset semantics
 
