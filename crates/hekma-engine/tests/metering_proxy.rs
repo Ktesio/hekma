@@ -2403,7 +2403,9 @@ fn the_engine_announce_facade_resolves_creates_renews_and_closes() {
 /// Story 23-2: an announce that cannot claim (here a Caller label on a key
 /// the binding sets) stays on the binding's Run, served, and issues
 /// nothing; under `enforce` an announcing call is served while a plain one
-/// is refused.
+/// is refused. The OTLP counter files each where the docs say: the refused
+/// one under `refused`, the announcing one — served, though no Hekma
+/// credential identified it — under `served`.
 #[test]
 fn a_refused_claim_stays_on_the_binding_and_enforce_serves_an_announce() {
     let state = TempDir::new().unwrap();
@@ -2453,12 +2455,29 @@ fn a_refused_claim_stays_on_the_binding_and_enforce_serves_an_announce() {
         assert!(Instant::now() < deadline, "enforce never applied");
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Before the announcing call: under `off` nothing counted, and the
+    // refused plain call(s) are `refused`.
+    let before = engine.export_counters();
+    assert_eq!(before.unscented_served, 0, "off counts nothing");
+    assert!(before.unscented_refused >= 1, "{before:?}");
     let announced = post(port, "/openai/chat", &[("x-hekma-announce", "strict-job")]);
     assert_eq!(announced.status, 200, "{}", announced.body);
     let key = announced.header("x-hekma-run-key").unwrap().to_string();
+    let after = engine.export_counters();
+    assert_eq!(
+        (after.unscented_served, after.unscented_refused),
+        (1, before.unscented_refused),
+        "the announcing call is served and counted `served`, not `refused`"
+    );
     assert_eq!(
         post(port, "/openai/chat", &[("x-hekma-run-key", &key)]).status,
         200
+    );
+    let scented = engine.export_counters();
+    assert_eq!(
+        (scented.unscented_served, scented.unscented_refused),
+        (1, before.unscented_refused),
+        "a call that presents the minted Run Key is scented, so counted in neither"
     );
 }
 
