@@ -5316,6 +5316,12 @@ mod tests {
         use std::sync::atomic::Ordering;
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        // The start-up retention pass writes on a task of its own: stop it.
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .abort();
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         // Let anything already in flight land before counting.
@@ -5477,6 +5483,13 @@ mod tests {
         // The call runs on a thread with a bounded wait, and the locks are
         // released on every path before the scope joins — a refusal that
         // went on to mint would fail on the wait, not hang.
+        // The start-up retention pass writes on a task of its own: stop it
+        // before the barrier job.
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .abort();
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         registry.writer().call(|_| Ok(())).unwrap();
@@ -5523,6 +5536,13 @@ mod tests {
         // The call runs on a thread with a bounded wait, and the locks are
         // released on every path before the scope joins — a refusal that
         // went on to mint would fail on the wait, not hang.
+        // The start-up retention pass writes on a task of its own: stop it
+        // before the barrier job.
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .abort();
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         registry.writer().call(|_| Ok(())).unwrap();
@@ -5579,9 +5599,15 @@ mod tests {
             rates: Default::default(),
         };
         let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
-        // A barrier job first, so anything the open already queued lands
-        // before the count (with the proxy off, nothing else produces jobs
-        // on a fresh state directory).
+        // The start-up retention pass writes (its own jobs) on a task of
+        // its own; stop it, then a barrier job, so anything the open
+        // already queued lands before the count (with the proxy off,
+        // nothing else produces jobs on a fresh state directory).
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .abort();
         engine
             .inner
             .registry
