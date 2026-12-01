@@ -5,7 +5,7 @@ description: "Bring agents Hekma does not launch under control with little or no
 
 # Attach and wire control
 
-> **Partly on main.** The shared metering proxy, endpoint bindings, wire Runs, announce, Leases and inbound OTLP are on main and ship in the next release. Wire hold, reroute and reject, and the CrewAI and LangGraph helpers, are still planned, and their names, commands and defaults may change before they ship. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **Partly on main.** The shared metering proxy, endpoint bindings, wire Runs, announce, Leases and inbound OTLP are on main and ship in the next release. Wire hold, reroute and reject are on main too, and so is serving the proxy beyond loopback. The CrewAI and LangGraph helpers are still planned, and names, commands and defaults may change before they ship. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/attach/](https://hekma.ktesio.dev/docs/attach/), where it is kept current.
 
@@ -28,7 +28,7 @@ Every Run will have a **Control Depth**, a ladder in which each rung includes th
 | `announced` | `wire`, and it declared itself and keeps a Lease | As `wire`, known before its first call |
 | `supervised` | Hekma owns its process | Everything, including process pause and stop |
 
-- **One shared Metering Proxy per host.** On main: one listener per state directory on a sticky port, loopback only. See [The metering proxy](metering-proxy.md).
+- **One shared Metering Proxy per host.** On main: one listener per state directory on a sticky port. It binds loopback by default; `hekma serve --metering-listen <ip:port>` with `--proxy-tls-cert` and `--proxy-tls-key` serves other machines over TLS, each call carrying a credential. See [The metering proxy](metering-proxy.md).
 - **Endpoint bindings.** On main, through `hekma binding`: a path prefix, the upstream origin it forwards to, labels bound to it and optional reroute routes.
 - **Wire Runs from traffic.** On main: the first call through a binding creates a `wire` Run, carrying the binding's labels with no code change.
 - **Self-announce.** On main: a flow declares itself through the `x-hekma-announce` header on a call, or one call to `POST /v0/runs/announce`, and gets a [Run Key](run-keys.md) once. See [Announce and Leases](announce.md). Helpers for CrewAI and LangGraph are still planned, and will be documented as supported only once they are validated against real flows.
@@ -47,24 +47,25 @@ Wire control acts on calls, not on processes. Each verb takes a **Selector**, a 
 | reroute | Calls go to another route configured on the binding. |
 | reject | Calls get the typed, non-retryable response a `block` **Breach Action** returns. |
 
-Where an agent has a wire path, a hold can stand in for a native pause. `hekma ps` will show it as qualified, because a hold freezes calls, not the process.
+Where an agent has a wire path, a hold can stand in for a native pause. `hekma ps` shows the held Run's calls, because a hold freezes calls, not the process.
 
 Nothing here stops a production run on its own. The default Breach Action will become `warn`, a Run's duration never changes how it is treated, and only a [Policy](policies.md) or a verb you run acts on a Run.
 
 The proxy will survive restarts: an in-place upgrade hands its listening socket to the new process, and a hold belongs to its Run, so a retried call is held again.
 
-A sketch of the planned commands; the final names and flags may differ:
+The commands, as they work on main:
 
 ```text
 # Bind a path to an upstream and label everything that calls it.
-hekma binding add --path /support --upstream https://api.openai.com --label team=support
+hekma binding create support --prefix /support --upstream https://api.openai.com/v1 --label team=support
 
-# In the flow's environment: the only change the flow needs.
+# In the flow's environment: the only change the flow needs. `hekma binding show support`
+# prints the client base URL.
 export OPENAI_BASE_URL=http://127.0.0.1:<proxy-port>/support
 
 # Later: hold every support Run's calls, then let them through.
-hekma hold --selector team=support
-hekma release --selector team=support
+hekma hold --selector team=support --yes
+hekma release --selector team=support --yes
 ```
 
 Base-URL-only traffic is served under the Policy's **Scent-Check Mode** `off` or `shadow`; under `enforce` the client must present a Run Key or announce.

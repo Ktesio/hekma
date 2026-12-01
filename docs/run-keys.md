@@ -30,7 +30,7 @@ With [key custody](#key-custody-preview--not-yet-supported) (a preview), a Run K
 ```text
 hk_run_<52 characters>   a Run Key
 hk_ref_<52 characters>   a refresh credential
-hk_ann_<52 characters>   an announce credential (format only; nothing issues one yet)
+hk_ann_<52 characters>   an announce credential (a binding's, issued by `hekma binding credential issue`)
 ```
 
 Each is 32 bytes from the operating system's random source, written in Crockford base32. If the random source fails, nothing is issued and nothing changes: a start is refused before the agent is spawned, an open or refresh before anything is written. There is no fallback.
