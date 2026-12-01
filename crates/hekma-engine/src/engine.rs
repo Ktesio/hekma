@@ -5456,8 +5456,8 @@ mod tests {
         // The call runs on a thread with a bounded wait, and the locks are
         // released on every path before the scope joins — a refusal that
         // went on to mint would fail on the wait, not hang.
-        let registry = engine.inner.registry.lock().unwrap();
-        let supervisor = engine.inner.supervisor.lock().unwrap();
+        let registry = engine.inner.registry.critical();
+        let supervisor = engine.inner.supervisor.after(&registry);
         registry.writer().call(|_| Ok(())).unwrap();
         let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
         let before = jobs(&registry);
@@ -5502,8 +5502,8 @@ mod tests {
         // The call runs on a thread with a bounded wait, and the locks are
         // released on every path before the scope joins — a refusal that
         // went on to mint would fail on the wait, not hang.
-        let registry = engine.inner.registry.lock().unwrap();
-        let supervisor = engine.inner.supervisor.lock().unwrap();
+        let registry = engine.inner.registry.critical();
+        let supervisor = engine.inner.supervisor.after(&registry);
         registry.writer().call(|_| Ok(())).unwrap();
         let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
         let before = jobs(&registry);
@@ -5564,12 +5564,11 @@ mod tests {
         engine
             .inner
             .registry
-            .lock()
-            .unwrap()
+            .critical()
             .writer()
             .call(|_| Ok(()))
             .unwrap();
-        let before = jobs(&engine.inner.registry.lock().unwrap());
+        let before = jobs(&engine.inner.registry.critical());
         for dry_run in [true, false] {
             assert!(
                 matches!(
@@ -5580,7 +5579,7 @@ mod tests {
             );
         }
         assert_eq!(
-            jobs(&engine.inner.registry.lock().unwrap()),
+            jobs(&engine.inner.registry.critical()),
             before,
             "no writer job ran for a change naming no Policy"
         );
@@ -5597,8 +5596,14 @@ mod tests {
             .as_ref()
             .expect("a writable engine runs the reaper")
             .abort();
-        drop(engine.inner.registry.lock().unwrap());
-        let supervisor = engine.inner.supervisor.lock().unwrap();
+        drop(engine.inner.registry.critical());
+        // Only the supervisor stays held: taken in order after the
+        // registry, which is released straight away so `change_policy`
+        // can still take it.
+        let supervisor = {
+            let registry = engine.inner.registry.critical();
+            engine.inner.supervisor.after(&registry)
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let engine = &engine;
