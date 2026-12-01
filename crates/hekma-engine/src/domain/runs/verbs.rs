@@ -323,19 +323,30 @@ pub fn disposition_for(
     })
 }
 
-/// The nearest ancestor of `record` that is itself `held`: by its own hold
-/// reason, or because its process is paused. `None` when nothing above the
-/// Run holds it, so a `held` Run is then holding only itself (a hold it was
-/// opened under that has since been released) and releases for real.
+/// The nearest ancestor of `record` that really holds it: one with its OWN
+/// `hold` disposition, or a process-owning Run that is `held` (its process is
+/// paused). An ancestor that is `held` only by the cascade (`parent-paused`
+/// from something higher) or because it was opened under a hold is skipped:
+/// naming it would send the Operator to an ancestor that cannot be released
+/// either, and the walk goes on to the one that holds it. `None` when nothing
+/// above the Run holds it, so a `held` Run is then holding only itself (a
+/// hold it was opened under has since been released) and releases for real.
 pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
     store: &S,
     record: &super::RunRecord,
 ) -> Result<Option<super::RunRecord>, crate::ports::StoreError> {
-    Ok(store
-        .run_chain(&record.run_id)?
-        .into_iter()
-        .skip(1)
-        .find(|ancestor| ancestor.status == super::RunStatus::Held))
+    for ancestor in store.run_chain(&record.run_id)?.into_iter().skip(1) {
+        let paused_owner = ancestor.process_owner && ancestor.status == super::RunStatus::Held;
+        if paused_owner
+            || store
+                .run_disposition_reasons(&ancestor.run_id)?
+                .iter()
+                .any(|reason| reason == "hold")
+        {
+            return Ok(Some(ancestor));
+        }
+    }
+    Ok(None)
 }
 
 /// The refusal of `verb` (`resume` or `release`) on a child Run that is
@@ -357,24 +368,25 @@ pub(crate) fn held_by_parent(
                 "ancestor"
             };
             let named = format!("{relation} Run `{}`", ancestor.run_id);
-            match ancestor
-                .instance
-                .as_deref()
-                .filter(|_| ancestor.process_owner)
-            {
-                Some(instance) => (
-                    named,
-                    "paused",
-                    format!("resume the agent that hosts it (`hekma agent resume {instance}`)"),
-                ),
-                None => (
+            if ancestor.process_owner {
+                // Its process is paused: resume the agent.
+                let remedy = match ancestor.instance.as_deref() {
+                    Some(instance) => {
+                        format!("resume the agent that hosts it (`hekma agent resume {instance}`)")
+                    }
+                    None => "resume the agent that hosts it".to_string(),
+                };
+                (named, "paused", remedy)
+            } else {
+                // Its own hold: release it.
+                (
                     named,
                     "held",
                     format!(
                         "release it (`hekma run release {}`)",
                         ancestor.run_id.as_str()
                     ),
-                ),
+                )
             }
         }
         None => (

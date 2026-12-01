@@ -6552,7 +6552,7 @@ fn resuming_or_releasing_a_wire_child_held_by_its_paused_parent_is_refused_namin
         conn.execute_batch(
             "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
              process_owner, created_at, updated_at) \
-             VALUES ('run_ROOT', 'announced', 0, 'held', '', 0, 't', 't'); \
+             VALUES ('run_ROOT', 'supervised', 0, 'held', '', 1, 't', 't'); \
              INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
              parent_run_id, process_owner, created_at, updated_at) \
              VALUES ('run_KID', 'announced', 1, 'held', '', 'run_ROOT', 0, 't', 't');",

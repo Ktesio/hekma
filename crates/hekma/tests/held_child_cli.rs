@@ -36,7 +36,7 @@ fn a_wire_child_held_by_its_paused_parent_is_refused_on_resume_naming_the_parent
         conn.execute_batch(
             "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
              process_owner, created_at, updated_at) \
-             VALUES ('run_01JZ6Q9G3S8V2X7K4M1N5P0R2T', 'announced', 0, 'held', '', 0, 't', 't'); \
+             VALUES ('run_01JZ6Q9G3S8V2X7K4M1N5P0R2T', 'supervised', 0, 'held', '', 1, 't', 't'); \
              INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
              parent_run_id, process_owner, created_at, updated_at) \
              VALUES ('run_01JZ6Q9G3S8V2X7K4M1N5P0R2V', 'announced', 1, 'held', '', 'run_01JZ6Q9G3S8V2X7K4M1N5P0R2T', 0, 't', 't');",
