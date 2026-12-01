@@ -6,8 +6,11 @@
 //! * [`forward`] — the call state machine;
 //! * [`records`] — call ids, the permit pool and the record pump.
 //!
-//! The listener binds `127.0.0.1` only (a resolved non-loopback address is
-//! a start error; there is no flag to widen it). Connections are hyper
+//! The listener binds `127.0.0.1` unless widened: a loopback address binds
+//! that address alone, and the proxy's local URL names it; beyond loopback
+//! only a wildcard address (`0.0.0.0`, `[::]`) is accepted, over TLS, so
+//! the loopback address a supervised agent is given always reaches the one
+//! listener (see [`ProxyStartError::LoopbackUnanswered`]). Connections are hyper
 //! HTTP/1 with a 30 s header-read timeout and a keep-alive idle timeout;
 //! calls are capped at [`MeteringProxyOptions::max_concurrent_calls`] and
 //! the buffered bytes at [`MeteringProxyOptions::max_buffered_bytes`].
@@ -55,8 +58,9 @@ pub struct MeteringProxyOptions {
     /// agent's `http://127.0.0.1` base URL keeps working).
     pub tls: Option<ProxyTls>,
     /// Story 22-5: the host name clients on other machines use, shown in
-    /// [`ProxyInfo::public_url`] (display only; without it the bind address
-    /// is shown).
+    /// [`ProxyInfo::public_url`] (display only). Without it, a bind beyond
+    /// loopback has no public URL: the wildcard bind is not an address a
+    /// client can dial, so none is invented.
     pub public_host: Option<String>,
     /// Story 22-5's TEST SEAM: treat every peer as a remote one (as if it
     /// connected from another machine), so the beyond-loopback rules can be
@@ -224,8 +228,9 @@ impl Eq for ProxyTls {}
 /// Where the proxy listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyInfo {
-    /// `http://127.0.0.1:<port>`: the local address (a supervised agent's
-    /// base URL, and every loopback client's).
+    /// The local address (a supervised agent's base URL, and every loopback
+    /// client's): `http://127.0.0.1:<port>`, or the loopback address the
+    /// proxy is bound to (`http://[::1]:<port>` for an IPv6 loopback bind).
     pub url: String,
     /// The bound port.
     pub port: u16,
@@ -234,9 +239,10 @@ pub struct ProxyInfo {
     /// Story 22-5: whether the listener serves TLS (a bind beyond
     /// loopback); a client beyond loopback uses `https://`.
     pub tls: bool,
-    /// Story 22-5: the address clients on other machines use, when bound
-    /// beyond loopback: `https://`, the public host when given, else the
-    /// bind address.
+    /// Story 22-5: the address clients on other machines use: `https://`
+    /// and the public host, when bound beyond loopback and a public host was
+    /// given. `None` otherwise (an unspecified bind address is not one a
+    /// client can dial).
     pub public_url: Option<String>,
 }
 
@@ -257,15 +263,186 @@ pub(crate) fn peer_is_loopback(ip: std::net::IpAddr) -> bool {
 /// Why the proxy did not start.
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyStartError {
-    /// The port could not be bound (in use, or not permitted).
-    #[error("the metering proxy could not listen on 127.0.0.1:{port}: {reason}")]
-    Bind { port: u16, reason: String },
+    /// The address could not be bound (in use, not on this machine, or not
+    /// permitted); `kind` is the OS error's kind, so a caller can tell them
+    /// apart.
+    #[error("the metering proxy could not listen on {addr}: {reason}")]
+    Bind {
+        addr: SocketAddr,
+        kind: std::io::ErrorKind,
+        reason: String,
+    },
     /// Story 22-5: an address beyond loopback without TLS.
     #[error(
-        "the metering proxy cannot bind {bind} beyond loopback without transport encryption: \
-         pass --proxy-tls-cert and --proxy-tls-key (PEM files), or bind 127.0.0.1"
+        "the metering proxy cannot bind {} beyond loopback without transport encryption: \
+         pass --proxy-tls-cert and --proxy-tls-key (PEM files), or bind 127.0.0.1",
+        ip_for_display(*.bind)
     )]
     NonLoopbackWithoutTls { bind: std::net::IpAddr },
+    /// A specific address beyond loopback (known before anything binds). A
+    /// supervised agent's base URL names `127.0.0.1`, and the proxy is one
+    /// listener, so only a wildcard address is accepted; the bind is refused
+    /// rather than left to refuse the agent.
+    #[error(
+        "the metering proxy cannot bind {}: beyond loopback it must be a wildcard address \
+         (0.0.0.0, or [::] where it also takes IPv4), because supervised agents reach the \
+         one listener on 127.0.0.1; bind 0.0.0.0 and restrict the interface with a firewall, \
+         or bind a loopback address",
+        ip_for_display(*.bind)
+    )]
+    BindMissesLoopback { bind: std::net::IpAddr },
+    /// A wildcard IPv4 bind whose start check got no answer: nothing accepted
+    /// the check's own connection to `127.0.0.1:<port>`, so supervised agents
+    /// would not reach the proxy. (`[::]` has its own variant,
+    /// [`Self::Ipv6OnlyWildcard`].)
+    #[error(
+        "the metering proxy cannot bind {} on port {port}: 127.0.0.1:{port} did not answer the \
+         start check, so supervised agents could not reach the proxy there; check that this \
+         machine's loopback interface is up, or pass another port with --metering-listen",
+        ip_for_display(*.bind)
+    )]
+    LoopbackUnanswered { bind: std::net::IpAddr, port: u16 },
+    /// `[::]` on a system whose IPv6 sockets take only IPv6 (Windows by
+    /// default; Linux with `bindv6only`): `127.0.0.1` does not reach it.
+    #[error(
+        "the metering proxy cannot bind [::]: it takes only IPv6 here, so 127.0.0.1, where \
+         supervised agents reach the proxy, does not reach it; bind 0.0.0.0 instead"
+    )]
+    Ipv6OnlyWildcard,
+    /// A wildcard bind whose `127.0.0.1:<port>` reaches another process: the
+    /// more specific address wins, so the agents' calls (and the keys they
+    /// carry) would go there, not to the proxy.
+    #[error(
+        "the metering proxy cannot bind {} on port {port}: 127.0.0.1:{port} is held by another \
+         process, so supervised agents' calls would reach it instead of the proxy; free the \
+         port or pass another with --metering-listen",
+        ip_for_display(*.bind)
+    )]
+    LoopbackHeldElsewhere { bind: std::net::IpAddr, port: u16 },
+}
+
+/// An IP for a message: an IPv6 literal is bracketed (`[2001:db8::7]`).
+fn ip_for_display(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        ip => ip.to_string(),
+    }
+}
+
+/// The open-time note for a proxy that did not start: the error (it names the
+/// address it tried) and what that means for agents. Only the bind errors
+/// need a remedy added here; every other error already ends with its own, so
+/// the note adds none to it.
+pub(crate) fn start_failure_note(err: &ProxyStartError) -> String {
+    let consequence = match err {
+        ProxyStartError::Bind {
+            kind: std::io::ErrorKind::AddrNotAvailable,
+            ..
+        } => "Agents that meter through it cannot start until you bind an address this machine \
+              has (--metering-listen)."
+            .to_string(),
+        ProxyStartError::Bind { .. } => "Agents that meter through it cannot start until the \
+              address is free or you pass another port with --metering-listen."
+            .to_string(),
+        _ => "Agents that meter through it cannot start until that is fixed.".to_string(),
+    };
+    let described = err.to_string();
+    let mut chars = described.chars();
+    let sentence: String = chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    format!("{sentence}. {consequence}")
+}
+
+/// The address a local client (a supervised agent) uses: the bound address
+/// when it is loopback, else `127.0.0.1` (a wildcard bind answers there).
+fn local_addr(bind: std::net::IpAddr, port: u16) -> SocketAddr {
+    let host = if bind.is_loopback() {
+        bind
+    } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    };
+    SocketAddr::new(host, port)
+}
+
+/// A host for a URL's authority: an IPv6 literal is bracketed.
+fn url_host(host: &str) -> String {
+    match host.parse::<std::net::Ipv6Addr>() {
+        Ok(ip) => format!("[{ip}]"),
+        Err(_) => host.to_string(),
+    }
+}
+
+/// What a start-time connection to `127.0.0.1:<port>` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopbackProbe {
+    /// The proxy's own listener accepted it.
+    Ours,
+    /// Nothing answered.
+    Unreachable,
+    /// Something answered that is not the proxy's listener.
+    Foreign,
+}
+
+/// Whether a wildcard bind really serves `127.0.0.1:<port>`: connect there,
+/// then accept on the proxy's own listener and require the accepted peer to
+/// be the probe's own socket. A connection that merely succeeds proves nothing
+/// (another process may hold `127.0.0.1:<port>`: the more specific address wins
+/// on some systems). The probe's connection is taken here and dropped, so it
+/// never reaches the accept loop and is never a proxied call.
+fn probe_loopback(listener: &std::net::TcpListener, port: u16) -> LoopbackProbe {
+    let target = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let Ok(stream) = std::net::TcpStream::connect_timeout(&target, Duration::from_millis(500))
+    else {
+        return LoopbackProbe::Unreachable;
+    };
+    let Ok(mine) = stream.local_addr() else {
+        return LoopbackProbe::Foreign;
+    };
+    if listener.set_nonblocking(true).is_err() {
+        return LoopbackProbe::Foreign;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        match listener.accept() {
+            Ok((_, peer)) => {
+                if peer.ip().to_canonical() == mine.ip().to_canonical()
+                    && peer.port() == mine.port()
+                {
+                    return LoopbackProbe::Ours;
+                }
+                // Someone else's connection: not ours, keep looking.
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return LoopbackProbe::Foreign,
+        }
+    }
+    LoopbackProbe::Foreign
+}
+
+/// Whether a bind keeps `127.0.0.1` reachable: a loopback bind always does; a
+/// wildcard bind does where `probe` (run only then) finds its own listener
+/// there; any other address does not.
+fn covers_loopback(
+    bind: std::net::IpAddr,
+    port: u16,
+    probe: impl FnOnce() -> LoopbackProbe,
+) -> Result<(), ProxyStartError> {
+    if bind.is_loopback() {
+        return Ok(());
+    }
+    if !bind.is_unspecified() {
+        return Err(ProxyStartError::BindMissesLoopback { bind });
+    }
+    match probe() {
+        LoopbackProbe::Ours => Ok(()),
+        LoopbackProbe::Unreachable if bind.is_ipv6() => Err(ProxyStartError::Ipv6OnlyWildcard),
+        LoopbackProbe::Unreachable => Err(ProxyStartError::LoopbackUnanswered { bind, port }),
+        LoopbackProbe::Foreign => Err(ProxyStartError::LoopbackHeldElsewhere { bind, port }),
+    }
 }
 
 /// The header-read timeout (slowloris).
@@ -314,35 +491,40 @@ impl MeteringProxy {
         if beyond_loopback && options.tls.is_none() {
             return Err(ProxyStartError::NonLoopbackWithoutTls { bind });
         }
-        // Story 24-2: a handed-over socket is served as is.
-        let std_listener = match options.inherited_listener.take() {
-            Some(listener) => listener,
-            None => {
-                std::net::TcpListener::bind((bind, port)).map_err(|err| ProxyStartError::Bind {
-                    port,
-                    reason: err.to_string(),
-                })?
-            }
+        // Only a specific address is refused up front; whether `[::]` takes
+        // IPv4 is probed once the socket is bound (below).
+        if beyond_loopback && !bind.is_unspecified() {
+            return Err(ProxyStartError::BindMissesLoopback { bind });
+        }
+        let wanted = SocketAddr::new(bind, port);
+        let bind_error = |err: std::io::Error| ProxyStartError::Bind {
+            addr: wanted,
+            kind: err.kind(),
+            reason: err.to_string(),
         };
-        let addr: SocketAddr = std_listener
-            .local_addr()
-            .map_err(|err| ProxyStartError::Bind {
-                port,
-                reason: err.to_string(),
+        // Story 24-2: a handed-over socket is served as is.
+        let inherited = options.inherited_listener.take();
+        let handed_over = inherited.is_some();
+        let std_listener = match inherited {
+            Some(listener) => listener,
+            None => std::net::TcpListener::bind(wanted).map_err(bind_error)?,
+        };
+        let addr: SocketAddr = std_listener.local_addr().map_err(bind_error)?;
+        if !handed_over {
+            // A wildcard bind serves 127.0.0.1 only if this listener is what
+            // answers there: ask the socket itself, before the accept loop
+            // exists (see `probe_loopback`). A handed-over socket was probed
+            // when its first owner started.
+            covers_loopback(bind, addr.port(), || {
+                probe_loopback(&std_listener, addr.port())
             })?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|err| ProxyStartError::Bind {
-                port,
-                reason: err.to_string(),
-            })?;
+        }
+        std_listener.set_nonblocking(true).map_err(bind_error)?;
         let listener = {
             let _guard = handle.enter();
-            TcpListener::from_std(std_listener).map_err(|err| ProxyStartError::Bind {
-                port,
-                reason: err.to_string(),
-            })?
+            TcpListener::from_std(std_listener).map_err(bind_error)?
         };
+        let local = local_addr(bind, addr.port());
         let pump = Arc::new(records::RecordPump {
             permits: Arc::new(Semaphore::new(records::RECORD_PERMITS)),
             writer: std::sync::Mutex::new(Some(deps.writer.clone())),
@@ -366,7 +548,7 @@ impl MeteringProxy {
             max_calls: options.max_concurrent_calls.max(1),
             buffered_kib: Arc::new(Semaphore::new(kib as usize)),
             counters: forward::RefusalCounters::default(),
-            authority: format!("127.0.0.1:{}", addr.port()),
+            authority: local.to_string(),
             owner: crate::ports::ProcessBackend::self_fingerprint(&crate::backends::current()),
             stopping: Arc::new(AtomicBool::new(false)),
             pending: std::sync::Mutex::default(),
@@ -404,18 +586,17 @@ impl MeteringProxy {
         );
         Ok(Self {
             info: ProxyInfo {
-                url: format!("http://127.0.0.1:{}", addr.port()),
+                url: format!("http://{local}"),
                 port: addr.port(),
                 bind,
                 tls: options.tls.is_some(),
-                public_url: beyond_loopback.then(|| {
-                    let host = match (options.public_host.as_deref(), bind) {
-                        (Some(host), _) => host.to_string(),
-                        (None, std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
-                        (None, ip) => ip.to_string(),
-                    };
-                    format!("https://{host}:{}", addr.port())
-                }),
+                // A wildcard bind is not an address a client can dial, so
+                // without the operator's public host there is none to show.
+                public_url: options
+                    .public_host
+                    .as_deref()
+                    .filter(|_| beyond_loopback)
+                    .map(|host| format!("https://{}:{}", url_host(host), addr.port())),
             },
             shared,
             stop: Some(stop),
@@ -795,4 +976,236 @@ async fn accept_loop(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     kept
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::{
+        covers_loopback, local_addr, probe_loopback, start_failure_note, url_host, LoopbackProbe,
+        ProxyStartError,
+    };
+    use std::net::IpAddr;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn the_local_url_names_the_loopback_bind_and_otherwise_127_0_0_1() {
+        for (bind, local) in [
+            ("127.0.0.1", "127.0.0.1:4693"),
+            ("127.0.0.2", "127.0.0.2:4693"),
+            ("::1", "[::1]:4693"),
+            ("0.0.0.0", "127.0.0.1:4693"),
+            ("::", "127.0.0.1:4693"),
+        ] {
+            assert_eq!(local_addr(ip(bind), 4693).to_string(), local, "{bind}");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_host_is_bracketed_in_a_url_and_a_name_is_not() {
+        assert_eq!(url_host("::1"), "[::1]");
+        assert_eq!(url_host("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(url_host("proxy.example"), "proxy.example");
+        assert_eq!(url_host("192.0.2.1"), "192.0.2.1");
+        // An already bracketed literal is not an `Ipv6Addr`: left as given.
+        assert_eq!(url_host("[2001:db8::1]"), "[2001:db8::1]");
+    }
+
+    #[test]
+    fn only_a_bind_whose_own_listener_answers_on_ipv4_loopback_is_accepted_beyond_loopback() {
+        let never = || -> LoopbackProbe { panic!("no probe is needed") };
+        assert!(covers_loopback(ip("127.0.0.1"), 1, never).is_ok());
+        assert!(covers_loopback(ip("::1"), 1, never).is_ok());
+        // A wildcard is accepted only when the probe finds the proxy's own
+        // listener on 127.0.0.1, whichever family.
+        for wildcard in ["0.0.0.0", "::"] {
+            assert!(covers_loopback(ip(wildcard), 9, || LoopbackProbe::Ours).is_ok());
+            let held = covers_loopback(ip(wildcard), 9, || LoopbackProbe::Foreign).unwrap_err();
+            assert!(matches!(
+                held,
+                ProxyStartError::LoopbackHeldElsewhere { port: 9, .. }
+            ));
+            assert!(
+                held.to_string()
+                    .contains("127.0.0.1:9 is held by another process"),
+                "{held}"
+            );
+        }
+        // Nothing answering: `[::]` is IPv6-only here, with its own words.
+        let v6 = covers_loopback(ip("::"), 9, || LoopbackProbe::Unreachable).unwrap_err();
+        assert!(matches!(v6, ProxyStartError::Ipv6OnlyWildcard));
+        let text = v6.to_string();
+        assert!(
+            text.contains("[::] takes only") || text.contains("cannot bind [::]: it takes only"),
+            "{text}"
+        );
+        assert!(text.contains("bind 0.0.0.0 instead"), "{text}");
+        assert!(!text.contains("must be a wildcard"), "{text}");
+        let v4 = covers_loopback(ip("0.0.0.0"), 9, || LoopbackProbe::Unreachable).unwrap_err();
+        assert!(matches!(
+            v4,
+            ProxyStartError::LoopbackUnanswered { port: 9, .. }
+        ));
+        let text = v4.to_string();
+        assert!(
+            text.contains("127.0.0.1:9 did not answer the start check"),
+            "{text}"
+        );
+        assert!(!text.contains("must be a wildcard"), "{text}");
+        // A specific address never is, whatever a probe would say.
+        for specific in ["192.0.2.7", "10.0.0.5", "2001:db8::7", "::ffff:127.0.0.1"] {
+            let refused = covers_loopback(ip(specific), 9, || LoopbackProbe::Ours).unwrap_err();
+            let text = refused.to_string();
+            let shown = match specific.contains(':') {
+                true => format!("[{specific}]"),
+                false => specific.to_string(),
+            };
+            assert!(
+                text.contains(&format!("cannot bind {shown}:"))
+                    && text.contains("wildcard")
+                    && text.contains("0.0.0.0"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_accepts_only_its_own_connection_on_the_listener_it_asks() {
+        // Our own listener on an IPv4 wildcard: the probe connects through
+        // 127.0.0.1 and finds itself.
+        let ours = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = ours.local_addr().unwrap().port();
+        assert_eq!(probe_loopback(&ours, port), LoopbackProbe::Ours);
+        // The probe took its own connection off the listener: nothing is left
+        // queued for the accept loop, so the check is never a proxied call.
+        // (The probe leaves the listener non-blocking.)
+        assert_eq!(
+            ours.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // A different listener than the one answering on 127.0.0.1:<port>:
+        // the connection lands elsewhere, so ours accepts nothing.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        assert_eq!(probe_loopback(&other, held_port), LoopbackProbe::Foreign);
+        // Nothing listening there at all.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert_eq!(probe_loopback(&other, closed), LoopbackProbe::Unreachable);
+    }
+
+    #[test]
+    fn an_ipv6_address_is_bracketed_in_every_message() {
+        let text = ProxyStartError::NonLoopbackWithoutTls {
+            bind: ip("2001:db8::7"),
+        }
+        .to_string();
+        assert!(
+            text.contains("cannot bind [2001:db8::7] beyond loopback"),
+            "{text}"
+        );
+        let text = ProxyStartError::LoopbackHeldElsewhere {
+            bind: ip("::"),
+            port: 4,
+        }
+        .to_string();
+        assert!(text.contains("cannot bind [::] on port 4"), "{text}");
+        assert!(ProxyStartError::NonLoopbackWithoutTls {
+            bind: ip("0.0.0.0")
+        }
+        .to_string()
+        .contains("cannot bind 0.0.0.0 beyond"));
+    }
+
+    #[test]
+    fn the_open_note_says_what_to_do_about_what_failed() {
+        let bind = |kind, reason: &str| ProxyStartError::Bind {
+            addr: "[::1]:4693".parse().unwrap(),
+            kind,
+            reason: reason.to_string(),
+        };
+        let in_use = start_failure_note(&bind(
+            std::io::ErrorKind::AddrInUse,
+            "Address already in use",
+        ));
+        assert!(
+            in_use.starts_with("The metering proxy could not listen on [::1]:4693: Address"),
+            "{in_use}"
+        );
+        assert!(
+            !in_use.contains("not running: the metering proxy"),
+            "{in_use}"
+        );
+        assert_eq!(
+            in_use,
+            "The metering proxy could not listen on [::1]:4693: Address already in use. \
+             Agents that meter through it cannot start until the address is free or you pass \
+             another port with --metering-listen."
+        );
+        // An address this machine does not have is not "in use".
+        let missing = start_failure_note(&bind(
+            std::io::ErrorKind::AddrNotAvailable,
+            "Cannot assign requested address",
+        ));
+        assert_eq!(
+            missing,
+            "The metering proxy could not listen on [::1]:4693: Cannot assign requested \
+             address. Agents that meter through it cannot start until you bind an address this \
+             machine has (--metering-listen)."
+        );
+        // Every other error already ends with its own remedy; the note adds
+        // only what it means for agents, never a second (or wrong) remedy.
+        let held = start_failure_note(&ProxyStartError::LoopbackHeldElsewhere {
+            bind: ip("0.0.0.0"),
+            port: 9,
+        });
+        assert_eq!(
+            held,
+            "The metering proxy cannot bind 0.0.0.0 on port 9: 127.0.0.1:9 is held by another \
+             process, so supervised agents' calls would reach it instead of the proxy; free the \
+             port or pass another with --metering-listen. Agents that meter through it cannot \
+             start until that is fixed."
+        );
+        let unanswered = start_failure_note(&ProxyStartError::LoopbackUnanswered {
+            bind: ip("0.0.0.0"),
+            port: 9,
+        });
+        assert_eq!(
+            unanswered,
+            "The metering proxy cannot bind 0.0.0.0 on port 9: 127.0.0.1:9 did not answer the \
+             start check, so supervised agents could not reach the proxy there; check that this \
+             machine's loopback interface is up, or pass another port with --metering-listen. \
+             Agents that meter through it cannot start until that is fixed."
+        );
+        let v6 = start_failure_note(&ProxyStartError::Ipv6OnlyWildcard);
+        assert_eq!(
+            v6,
+            "The metering proxy cannot bind [::]: it takes only IPv6 here, so 127.0.0.1, where \
+             supervised agents reach the proxy, does not reach it; bind 0.0.0.0 instead. Agents \
+             that meter through it cannot start until that is fixed."
+        );
+        assert!(!v6.contains("TLS"), "{v6}");
+        let tls = start_failure_note(&ProxyStartError::NonLoopbackWithoutTls {
+            bind: ip("0.0.0.0"),
+        });
+        assert_eq!(
+            tls,
+            "The metering proxy cannot bind 0.0.0.0 beyond loopback without transport \
+             encryption: pass --proxy-tls-cert and --proxy-tls-key (PEM files), or bind \
+             127.0.0.1. Agents that meter through it cannot start until that is fixed."
+        );
+        let specific = start_failure_note(&ProxyStartError::BindMissesLoopback {
+            bind: ip("192.0.2.7"),
+        });
+        assert!(!specific.contains("TLS"), "{specific}");
+        assert!(
+            specific.ends_with("Agents that meter through it cannot start until that is fixed."),
+            "{specific}"
+        );
+    }
 }

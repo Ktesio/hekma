@@ -48,8 +48,7 @@ pub const CALLS_LISTING_SCHEMA_VERSION: u32 = 1;
 /// Forward-compatible: a value a newer build writes renders as its raw
 /// string ([`CallDisposition::Other`]), is never an error on read, and is
 /// refused as a FILTER value (a filter names a closed list this build
-/// knows). `hold`, `reroute` and `reject` are in the shape now — the
-/// fence stories that produce them fill them in later.
+/// knows).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CallDisposition {
@@ -60,11 +59,14 @@ pub enum CallDisposition {
     /// Refused because the call carried no credential Hekma issued while
     /// its Run resolved the `enforce` Scent-Check Mode (story 22-3).
     Enforce,
-    /// Held for release (produced by a later story; never written yet).
+    /// Parked at the proxy and never forwarded (the client left or the host
+    /// shut down while it waited, or the hold queue was full). A held call
+    /// that is released and forwarded is recorded `pass`, or `reroute`, with
+    /// its `hold_end`.
     Hold,
-    /// Rerouted to another endpoint (produced by a later story).
+    /// Rerouted to another endpoint.
     Reroute,
-    /// Rejected (produced by a later story).
+    /// Rejected by a reject reason on the Run.
     Reject,
     /// A value this build does not know (read from a newer build's store).
     #[serde(untagged)]
@@ -383,12 +385,23 @@ impl CallsQuery {
             model: self.model.clone(),
             depth: self.depth.clone(),
             binding: self.binding.clone(),
-            from: self.from.clone(),
-            to: self.to.clone(),
+            from: echoed_instant(self.from.as_deref()),
+            to: echoed_instant(self.to.as_deref()),
             view: self.view,
             limit: self.clamped_limit(),
         }
     }
+}
+
+/// A `from`/`to` filter as the document echoes it: the UTC instant in the
+/// shape the records' `started_at` has (`2026-11-30T08:00:00.000000Z`), so a
+/// consumer compares like with like whatever offset the filter was sent in.
+/// A value that does not parse is echoed as given (the listing refuses it).
+fn echoed_instant(raw: Option<&str>) -> Option<String> {
+    raw.map(|text| match crate::time::parse_rfc3339(text) {
+        Some((secs, micros)) => crate::time::format_rfc3339_micros(secs, micros),
+        None => text.to_string(),
+    })
 }
 
 /// The calls read's typed refusals (the listing and the by-id probe share
@@ -423,9 +436,10 @@ pub enum CallError {
         /// Why the window cannot be used.
         detail: String,
     },
-    /// A closed-list filter value this build does not know (`outcome`,
-    /// `disposition`, `status_class`, `depth`).
-    #[error("{param} must be one of the values this build knows: {detail}")]
+    /// A filter value this build refuses: one outside a closed list
+    /// (`outcome`, `disposition`, `status_class`, `depth`) or a `token_id`
+    /// that is not a token id's shape.
+    #[error("invalid {param}: {detail}")]
     InvalidFilter {
         /// The parameter's name (`outcome`, `disposition`, …).
         param: &'static str,
@@ -666,7 +680,9 @@ pub struct CallRecord {
     pub binding: Option<String>,
     /// What the proxy did with the call.
     pub disposition: CallDisposition,
-    /// When a hold would end — always `None` until the hold fence ships.
+    /// How a hold ended (`released`, `rerouted`, `rejected`, `disconnect`,
+    /// `shutdown`); `None` when the call was never held, and for a refusal
+    /// that found the hold queue full.
     pub hold_end: Option<String>,
     /// How the call ended.
     pub outcome: CallOutcome,
@@ -807,6 +823,136 @@ mod tests {
         assert_eq!(back, record);
     }
 
+    /// A record with the given enum values, every other field fixed.
+    fn sample_record(
+        disposition: CallDisposition,
+        outcome: CallOutcome,
+        status_class: StatusClass,
+    ) -> CallRecord {
+        CallRecord {
+            call_id: "call_01JZ6Q9G3S8V2X7K4M1N5P0R2T".to_string(),
+            run_id: RunId::from_wire("run_01JZ6Q9G3S8V2X7K4M1N5P0R2V"),
+            token_id: None,
+            control_depth: "wire".to_string(),
+            binding: None,
+            disposition,
+            hold_end: None,
+            outcome,
+            status: None,
+            status_class,
+            model: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            started_at: "2026-11-30T09:00:00.000001Z".to_string(),
+            ended_at: "2026-11-30T09:00:01.000001Z".to_string(),
+            latency_us: 1,
+            upstream_us: None,
+        }
+    }
+
+    #[test]
+    fn a_call_record_serializes_its_enums_as_the_documented_strings() {
+        // The JSON a Host reads (`hekma calls list --json`, `show --json`,
+        // `GET /v0/calls`) spells the three enums exactly like the filters,
+        // `hekma calls show` and the stored values — never serde's variant
+        // names (`Pass`, `UpstreamError`, `Success`).
+        for (disposition, outcome, class) in [
+            (
+                CallDisposition::Pass,
+                CallOutcome::Completed,
+                StatusClass::Success,
+            ),
+            (
+                CallDisposition::Pass,
+                CallOutcome::UpstreamError,
+                StatusClass::TransportError,
+            ),
+            (
+                CallDisposition::Block,
+                CallOutcome::Refused,
+                StatusClass::Refused,
+            ),
+            (
+                CallDisposition::Enforce,
+                CallOutcome::ClientDisconnect,
+                StatusClass::Redirect,
+            ),
+            (
+                CallDisposition::Hold,
+                CallOutcome::Shutdown,
+                StatusClass::ClientError,
+            ),
+            (
+                CallDisposition::Reroute,
+                CallOutcome::Crash,
+                StatusClass::ServerError,
+            ),
+            (
+                CallDisposition::Reject,
+                CallOutcome::Recovered,
+                StatusClass::Success,
+            ),
+        ] {
+            let (d, o, c) = (
+                disposition.as_str().to_string(),
+                outcome.as_str().to_string(),
+                class.as_str().to_string(),
+            );
+            let json = serde_json::to_value(sample_record(disposition, outcome, class)).unwrap();
+            assert_eq!(json["disposition"], d);
+            assert_eq!(json["outcome"], o);
+            assert_eq!(json["status_class"], c);
+        }
+        // The exact spellings a reader keys on, written out once.
+        let json = serde_json::to_value(sample_record(
+            CallDisposition::Pass,
+            CallOutcome::UpstreamError,
+            StatusClass::TransportError,
+        ))
+        .unwrap();
+        assert_eq!(json["disposition"], "pass");
+        assert_eq!(json["outcome"], "upstream-error");
+        assert_eq!(json["status_class"], "transport-error");
+        let json = serde_json::to_value(sample_record(
+            CallDisposition::Pass,
+            CallOutcome::Completed,
+            StatusClass::Success,
+        ))
+        .unwrap();
+        assert_eq!(json["status_class"], "2xx");
+        let json = serde_json::to_value(sample_record(
+            CallDisposition::Pass,
+            CallOutcome::Completed,
+            StatusClass::ServerError,
+        ))
+        .unwrap();
+        assert_eq!(json["status_class"], "5xx");
+        // A value a newer build wrote serializes as its raw string, and the
+        // documented spellings read back as the typed variants.
+        let json = serde_json::to_value(sample_record(
+            CallDisposition::from_raw("quarantine"),
+            CallOutcome::from_raw("superceded"),
+            StatusClass::from_raw("1xx"),
+        ))
+        .unwrap();
+        assert_eq!(json["disposition"], "quarantine");
+        assert_eq!(json["outcome"], "superceded");
+        assert_eq!(json["status_class"], "1xx");
+        let back: CallRecord = serde_json::from_value(
+            serde_json::to_value(sample_record(
+                CallDisposition::Pass,
+                CallOutcome::UpstreamError,
+                StatusClass::TransportError,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.disposition, CallDisposition::Pass);
+        assert_eq!(back.outcome, CallOutcome::UpstreamError);
+        assert_eq!(back.status_class, StatusClass::TransportError);
+    }
+
     #[test]
     fn call_ids_are_recognised_by_shape_and_run_ids_by_either_shape() {
         let call = format!("call_{}", crate::domain::mint_ulid());
@@ -909,6 +1055,15 @@ mod tests {
         assert_eq!(value["filters"]["limit"], 2);
         assert!(value["filters"].get("outcome").is_none());
         assert!(value["next_cursor"].is_null());
+        // A `from`/`to` offset is echoed as the UTC instant it names.
+        let mut windowed = CallsQuery::all();
+        windowed.from = Some("2026-11-30T09:00:00+01:00".to_string());
+        windowed.to = Some("2026-11-30T09:00:00.5z".to_string());
+        let echoed = windowed.echoed_filters();
+        assert_eq!(echoed.from.as_deref(), Some("2026-11-30T08:00:00.000000Z"));
+        assert_eq!(echoed.to.as_deref(), Some("2026-11-30T09:00:00.500000Z"));
+        windowed.from = Some("garbage".to_string());
+        assert_eq!(windowed.echoed_filters().from.as_deref(), Some("garbage"));
         assert!(!value["scan_limited"].as_bool().unwrap());
     }
 

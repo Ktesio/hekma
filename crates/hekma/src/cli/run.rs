@@ -960,18 +960,7 @@ fn render_text(view: &RunView, verb: &str) -> String {
     );
     row("LABELS", crate::cli::label::render_labels(&view.labels));
     row("LIMITS", render_limits(&view.limits));
-    row(
-        "USAGE",
-        format!(
-            "{} tokens ({} in / {} out), {}",
-            view.usage
-                .input_tokens
-                .saturating_add(view.usage.output_tokens),
-            view.usage.input_tokens,
-            view.usage.output_tokens,
-            hekma_engine::render_dollars(view.usage.cost_micros, view.usage.estimate),
-        ),
-    );
+    row("USAGE", usage_cell(view));
     row("CHILDREN", format!("{} open", view.open_children));
     if let Some(cause) = &record.end_cause {
         row("ENDED", cause.clone());
@@ -981,6 +970,31 @@ fn render_text(view: &RunView, verb: &str) -> String {
         out.push_str(&render_reconciled(reconciled));
     }
     out
+}
+
+/// The USAGE row: the subtree tokens, then the derived dollars. A Run that
+/// resolved no Rate and has no cost shows the honest `—` for the dollars,
+/// never a fabricated `$0.00 (estimated)`; a zero beside a resolved Rate is
+/// a true one and keeps its label.
+fn usage_cell(view: &RunView) -> String {
+    let priced = view.usage.cost_micros.0 > 0
+        || view
+            .policy
+            .as_ref()
+            .is_some_and(|resolution| resolution.rate.is_some());
+    let dollars = if priced {
+        hekma_engine::render_dollars(view.usage.cost_micros, view.usage.estimate)
+    } else {
+        "—".to_string()
+    };
+    format!(
+        "{} tokens ({} in / {} out), {dollars}",
+        view.usage
+            .input_tokens
+            .saturating_add(view.usage.output_tokens),
+        view.usage.input_tokens,
+        view.usage.output_tokens,
+    )
 }
 
 fn render_limits(limits: &RunLimits) -> String {
@@ -1265,6 +1279,73 @@ mod tests {
             !text.contains("LEASE") && !text.contains("LAST SEEN"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn run_show_prints_an_honest_dash_for_the_cost_of_a_run_with_no_rate() {
+        // No Rate resolved and nothing priced: the dollars are absent, not a
+        // `$0.00 (estimated)` that reads as a measured zero.
+        let mut view = sample_view();
+        let text = render_text(&view, "");
+        assert!(
+            text.contains("USAGE        0 tokens (0 in / 0 out), —"),
+            "{text}"
+        );
+        assert!(!text.contains("$0.00"), "{text}");
+        // Tokens with no price still show their count and the dash.
+        view.usage.input_tokens = 120;
+        view.usage.output_tokens = 30;
+        let text = render_text(&view, "");
+        assert!(
+            text.contains("USAGE        150 tokens (120 in / 30 out), —"),
+            "{text}"
+        );
+        // A priced Run keeps its labelled figure.
+        view.usage.cost_micros = hekma_engine::Micros(300_000);
+        let text = render_text(&view, "");
+        assert!(
+            text.contains("150 tokens (120 in / 30 out), $0.30 (estimated)"),
+            "{text}"
+        );
+        // A zero beside a resolved Rate is a true zero and stays labelled.
+        let mut view = sample_view();
+        view.policy = Some(hekma_engine::PolicyResolution {
+            tokens: hekma_engine::TokenBudget::none(),
+            dollars: hekma_engine::CostCap::none(),
+            action: BreachAction::Warn,
+            effective_action: BreachAction::Warn,
+            scent_check: hekma_engine::ScentCheckMode::Off,
+            rate: Some(hekma_engine::Rate {
+                input_micros_per_1m: 2_000_000,
+                output_micros_per_1m: 8_000_000,
+                cached_micros_per_1m: None,
+            }),
+            sources: hekma_engine::LimitSources {
+                tokens_per_run: hekma_engine::LimitSource::Unset,
+                tokens_cumulative: hekma_engine::LimitSource::Unset,
+                dollars_per_run: hekma_engine::LimitSource::Unset,
+                dollars_cumulative: hekma_engine::LimitSource::Unset,
+                breach_action: hekma_engine::LimitSource::Default,
+                scent_check: hekma_engine::LimitSource::Default,
+                rate: hekma_engine::LimitSource::Default,
+            },
+            fallback: None,
+            unpriced: None,
+            fail_closed: None,
+        });
+        let text = render_text(&view, "");
+        assert!(
+            text.contains("USAGE        0 tokens (0 in / 0 out), $0.00 (estimated)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn run_show_always_prints_its_labels_row_with_a_dash_for_a_run_with_none() {
+        let view = sample_view();
+        assert!(view.labels.is_empty());
+        let text = render_text(&view, "");
+        assert!(text.contains("LABELS       —"), "{text}");
     }
 
     #[test]

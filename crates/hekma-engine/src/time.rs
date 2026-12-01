@@ -68,15 +68,20 @@ pub fn format_rfc3339_micros(unix_secs: u64, micros: u32) -> String {
     format!("{stem}.{micros:06}Z")
 }
 
-/// Parse an RFC 3339 UTC instant into `(unix seconds, microseconds)`.
+/// The last instant the parser holds, 9999-12-31T23:59:59Z: the formatted
+/// shape has a four-digit year.
+const MAX_PARSED_UNIX_SECS: u64 = 253_402_300_799;
+
+/// Parse an RFC 3339 time into the UTC instant `(unix seconds, microseconds)`.
 ///
 /// Accepts `YYYY-MM-DDTHH:MM:SS` with an optional fractional part of up to
 /// nine digits (anything past six is truncated — the stored shape keeps
-/// microseconds) and the `Z`, `z`, `+00:00` or `-00:00` zone. Every other
-/// offset is refused: the engine stores UTC only, and silently rewriting a
-/// non-UTC zone would shift a window the caller meant literally. `T` may be
-/// a space (the RFC's alternative separator). Returns `None` on any other
-/// shape — callers turn that into their typed refusal.
+/// microseconds) and the `Z`, `z` or numeric `±HH:MM` zone. The result is
+/// always the UTC instant: `2026-11-30T09:00:00+01:00` is
+/// `2026-11-30T08:00:00Z`, so the engine stores and compares UTC only. An
+/// instant before the Unix epoch is refused. `T` may be a space (the RFC's
+/// alternative separator). Returns `None` on any other shape — callers turn
+/// that into their typed refusal.
 pub fn parse_rfc3339(raw: &str) -> Option<(u64, u32)> {
     let bytes = raw.as_bytes();
     if bytes.len() < 20 {
@@ -125,16 +130,55 @@ pub fn parse_rfc3339(raw: &str) -> Option<(u64, u32)> {
         micros = (value * 10u64.pow((6 - places) as u32)) as u32;
         rest = tail;
     }
-    match rest {
-        "Z" | "z" | "+00:00" | "-00:00" => {}
-        _ => return None,
-    } // Reject February 30th and friends: the calendar round trip must agree.
+    // The zone: `Z`/`z`, or a numeric `±HH:MM` offset, which is subtracted so
+    // the instant is the UTC one.
+    let offset_secs: i64 = match rest {
+        "Z" | "z" => 0,
+        _ => parse_offset(rest)?,
+    };
+    // Reject February 30th and friends: the calendar round trip must agree.
     let days = days_from_civil(year, month, day)?;
     if civil_from_days(days) != (year, month, day) {
         return None;
     }
-    let secs = days * 86_400 + hh * 3_600 + mm * 60 + ss;
+    let local_secs = i64::try_from(days * 86_400 + hh * 3_600 + mm * 60 + ss).ok()?;
+    // An instant before the epoch (a local time just past it with a positive
+    // offset) is not one the engine can hold.
+    let secs = u64::try_from(local_secs.checked_sub(offset_secs)?).ok()?;
+    // Nor one past 9999-12-31T23:59:59Z (a negative offset, or a leap second
+    // on the last day, can reach it): it would format with a five-digit year
+    // and break the text comparison the stored shape relies on.
+    if secs > MAX_PARSED_UNIX_SECS {
+        return None;
+    }
     Some((secs, micros))
+}
+
+/// A numeric RFC 3339 zone offset (`+HH:MM` / `-HH:MM`, hours `00`..`23`,
+/// minutes `00`..`59`) as signed seconds east of UTC; `None` on any other
+/// shape.
+fn parse_offset(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 6 || bytes[3] != b':' {
+        return None;
+    }
+    let sign: i64 = match bytes[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits = |range: std::ops::Range<usize>| {
+        let part = text.get(range)?;
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse::<i64>().ok())
+            .flatten()
+    };
+    let (hours, minutes) = (digits(1..3)?, digits(4..6)?);
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + minutes * 60))
 }
 
 /// Convert a civil date (year, month, day) into days since the epoch —
@@ -244,6 +288,21 @@ mod tests {
             parse_rfc3339("2026-07-03t00:00:00z"),
             Some((1_783_036_800, 0))
         );
+        // A numeric offset normalises to the UTC instant.
+        assert_eq!(
+            parse_rfc3339("2026-07-03T01:00:00+01:00"),
+            Some((1_783_036_800, 0))
+        );
+        assert_eq!(
+            parse_rfc3339("2026-07-02T19:30:00-04:30"),
+            Some((1_783_036_800, 0))
+        );
+        assert_eq!(
+            parse_rfc3339("2026-07-03T14:00:00.25+14:00"),
+            Some((1_783_036_800, 250_000))
+        );
+        // The epoch itself, reached through an offset.
+        assert_eq!(parse_rfc3339("1970-01-01T01:00:00+01:00"), Some((0, 0)));
         // Leap-day shapes parse on the years that hold them.
         assert_eq!(
             parse_rfc3339("2024-02-29T12:34:56Z"),
@@ -252,15 +311,42 @@ mod tests {
     }
 
     #[test]
+    fn the_last_formattable_instant_parses_and_round_trips() {
+        assert_eq!(
+            parse_rfc3339("9999-12-31T23:59:59Z"),
+            Some((MAX_PARSED_UNIX_SECS, 0))
+        );
+        assert_eq!(
+            parse_rfc3339("10000-01-01T00:00:00+01:00"),
+            None,
+            "a five-digit year is not RFC 3339"
+        );
+        // An offset that moves the instant earlier keeps it inside the range.
+        assert_eq!(
+            parse_rfc3339("9999-12-31T23:59:59+01:00"),
+            Some((MAX_PARSED_UNIX_SECS - 3_600, 0))
+        );
+        let text = format_rfc3339_micros(MAX_PARSED_UNIX_SECS, 999_999);
+        assert_eq!(text, "9999-12-31T23:59:59.999999Z");
+        assert_eq!(parse_rfc3339(&text), Some((MAX_PARSED_UNIX_SECS, 999_999)));
+    }
+
+    #[test]
     fn the_parser_refuses_shapes_it_cannot_hold() {
         for bad in [
             "",
             "not-a-time",
-            "2026-11-12",                // no time
-            "2026-11-12T00:00Z",         // no seconds
-            "2026-11-12T00:00:00",       // no zone
-            "2026-11-12T00:00:00+01:00", // a non-UTC zone is never rewritten
-            "2026-13-01T00:00:00Z",      // month out of range
+            "2026-11-12",                 // no time
+            "2026-11-12T00:00Z",          // no seconds
+            "2026-11-12T00:00:00",        // no zone
+            "2026-11-12T00:00:00+24:00",  // an offset hour out of range
+            "2026-11-12T00:00:00+01:60",  // an offset minute out of range
+            "2026-11-12T00:00:00+0100",   // an offset without its colon
+            "2026-11-12T00:00:00+1:00",   // a short offset
+            "2026-11-12T00:00:00+0x:00",  // a non-digit inside the offset
+            "2026-11-12T00:00:00 +01:00", // a space before the zone
+            "1970-01-01T00:59:59+01:00",  // before the epoch once normalised
+            "2026-13-01T00:00:00Z",       // month out of range
             "2026-00-01T00:00:00Z",
             "2026-11-00T00:00:00Z",
             "2026-11-32T00:00:00Z",
@@ -270,6 +356,9 @@ mod tests {
             "2026-11-12T00:00:00.Z",     // a bare dot
             "2026-11-12T00:00:00.12x4Z", // a non-digit inside the fraction
             "0000-01-01T00:00:00Z",      // before the formattable range
+            "9999-12-31T23:59:59-00:01", // past the last instant once normalised
+            "9999-12-31T23:59:59-23:59",
+            "9999-12-31T23:59:60Z", // a leap second that lands in year 10000
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad:?}");
         }

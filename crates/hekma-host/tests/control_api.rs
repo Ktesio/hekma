@@ -5987,6 +5987,17 @@ fn the_calls_routes_read_records_page_and_refuse_every_malformed_value() {
     assert_eq!(items[2]["token_id"], "abcdef012345");
     assert_eq!(first["token_id"], serde_json::Value::Null);
     assert_eq!(first["hold_end"], serde_json::Value::Null);
+    // The enums are the documented strings (what the filters and the
+    // stored values use), never serde's variant names.
+    assert_eq!(first["disposition"], "pass");
+    assert_eq!(first["outcome"], "completed");
+    assert_eq!(first["status_class"], "2xx");
+    assert_eq!(items[1]["disposition"], "pass");
+    assert_eq!(items[1]["outcome"], "upstream-error");
+    assert_eq!(items[1]["status_class"], "transport-error");
+    assert_eq!(items[2]["disposition"], "block");
+    assert_eq!(items[2]["outcome"], "refused");
+    assert_eq!(items[2]["status_class"], "refused");
     assert!(document["next_cursor"].is_null());
     assert_eq!(document["skipped_segments"], 0);
 
@@ -6040,7 +6051,7 @@ fn the_calls_routes_read_records_page_and_refuse_every_malformed_value() {
     );
     let windowed = json_body(&mut response);
     assert_eq!(windowed["items"].as_array().unwrap().len(), 2);
-    assert_eq!(windowed["filters"]["from"], "2026-01-02T00:00:01Z");
+    assert_eq!(windowed["filters"]["from"], "2026-01-02T00:00:01.000000Z");
 
     // The by-id record.
     let newest = items[0]["call_id"].as_str().unwrap().to_string();
@@ -6050,6 +6061,8 @@ fn the_calls_routes_read_records_page_and_refuse_every_malformed_value() {
     assert_eq!(record["schema_version"], 1);
     assert_eq!(record["call"]["call_id"], newest.as_str());
     assert_eq!(record["call"]["run_id"], "run_01JZ6Q9G3S8V2X7K4M1N5P0R2V");
+    assert_eq!(record["call"]["outcome"], "completed");
+    assert_eq!(record["call"]["status_class"], "2xx");
 
     // Every typed refusal, each in the versioned envelope with its code.
     let refusal = |path: &str, status: StatusCode, code: &str| {
@@ -6105,6 +6118,52 @@ fn the_calls_routes_read_records_page_and_refuse_every_malformed_value() {
         StatusCode::BAD_REQUEST,
         "invalid-time",
     );
+    // An instant past 9999-12-31T23:59:59Z once normalised (a negative
+    // offset, or a leap second on the last day) is refused, not formatted
+    // with a five-digit year.
+    refusal(
+        "/v0/calls?to=9999-12-31T23:59:59-01:00",
+        StatusCode::BAD_REQUEST,
+        "invalid-time",
+    );
+    refusal(
+        "/v0/calls?to=9999-12-31T23:59:60Z",
+        StatusCode::BAD_REQUEST,
+        "invalid-time",
+    );
+    // A sign-less zone is still not a zone.
+    refusal(
+        "/v0/calls?from=2000-01-01T01:00:00%2001:00x",
+        StatusCode::BAD_REQUEST,
+        "invalid-time",
+    );
+    // A numeric zone, in every spelling a client may send. The unencoded
+    // `+01:00` arrives as a space (a query string decodes `+` so); the
+    // route puts the sign back. The echoed window is the UTC instant.
+    for (query, from, to) in [
+        (
+            "from=2000-01-01T01:00:00+01:00&to=2999-12-31T00:00:00-05:00",
+            "2000-01-01T00:00:00.000000Z",
+            "2999-12-31T05:00:00.000000Z",
+        ),
+        (
+            "from=2000-01-01T01:00:00%2B01:00&to=2999-12-31T00:00:00%2D05:00",
+            "2000-01-01T00:00:00.000000Z",
+            "2999-12-31T05:00:00.000000Z",
+        ),
+        (
+            "from=2000-01-01T01:00:00.25+01:00&to=2999-12-31T00:00:00-05:00",
+            "2000-01-01T00:00:00.250000Z",
+            "2999-12-31T05:00:00.000000Z",
+        ),
+    ] {
+        let mut response = get_ok(&client, &server.addr, &format!("/v0/calls?{query}"));
+        assert_eq!(response.status(), StatusCode::OK, "{query}");
+        let windowed = json_body(&mut response);
+        assert_eq!(windowed["filters"]["from"], from, "{query}");
+        assert_eq!(windowed["filters"]["to"], to, "{query}");
+        assert_eq!(windowed["items"].as_array().unwrap().len(), 4, "{query}");
+    }
     refusal(
         "/v0/calls?view=everything",
         StatusCode::BAD_REQUEST,
@@ -7627,6 +7686,51 @@ fn a_proxy_beyond_loopback_needs_its_tls_pair_and_every_refusal_comes_before_any
             },
             "--proxy-public-host requires",
         ),
+        // A specific interface address does not answer on 127.0.0.1, where
+        // a supervised agent's base URL points: only a wildcard is accepted.
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some("192.0.2.7".parse().unwrap()),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                ..Default::default()
+            },
+            "takes only a wildcard address (0.0.0.0 or [::])",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some("2001:db8::7".parse().unwrap()),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                ..Default::default()
+            },
+            "--metering-listen [2001:db8::7]: beyond loopback",
+        ),
+        // A public host is a bare name or IP: a port is refused (exit 2).
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                proxy_public_host: Some("proxy.example:8400".into()),
+                ..Default::default()
+            },
+            "has a port",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                proxy_public_host: Some("https://proxy.example".into()),
+                ..Default::default()
+            },
+            "has a scheme",
+        ),
         (
             hekma_host::ServeOptions {
                 state_base: Some(base.clone()),
@@ -7769,6 +7873,72 @@ fn a_proxy_bound_beyond_loopback_says_where_and_what_it_needs() {
             .unwrap()
             .contains("metering proxy bound beyond loopback"),
         "{issued}"
+    );
+    server.stop().unwrap();
+}
+
+#[test]
+fn a_wildcard_proxy_without_a_public_host_says_it_has_no_address_to_show() {
+    let state = tempfile::tempdir().unwrap();
+    let pems = tempfile::tempdir().unwrap();
+    let (cert, key, _) = self_signed(pems.path());
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    write_secrets_file(state.path());
+    let mut server = spawn_serve(hekma_host::ServeOptions {
+        state_base: Some(state.path().to_path_buf()),
+        control_listen: Some("127.0.0.1:0".parse().unwrap()),
+        bearer_secret: Some(BEARER_NAME.to_string()),
+        stop_window: Some(1),
+        diagnostics: Some(diagnostic_sink_of(&sink_handle)),
+        metering_listen_addr: Some("0.0.0.0".parse().unwrap()),
+        proxy_tls_cert: Some(cert),
+        proxy_tls_key: Some(key),
+        ..Default::default()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = sink_handle.text();
+        if let Some(addr) = text
+            .lines()
+            .find_map(|line| line.split("control api listening on ").nth(1))
+            .map(|rest| rest.split(" (").next().unwrap().to_string())
+        {
+            server.addr = addr;
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = sink_handle.text();
+    // The notice is honest about the missing address and names the remedy;
+    // it never prints an address nobody can dial.
+    assert!(
+        text.contains("the metering proxy is listening on every address of this machine")
+            && text.contains("No --proxy-public-host was given")
+            && text.contains("pass --proxy-public-host <name>"),
+        "{text}"
+    );
+    assert!(!text.contains("https://0.0.0.0"), "{text}");
+    assert!(
+        text.contains("no proxy-access credential is active yet"),
+        "{text}"
+    );
+    let client = client();
+    let mut response = get_ok(&client, &server.addr, "/v0/proxy");
+    let proxy = json_body(&mut response);
+    let port = proxy["port"].as_u64().unwrap();
+    assert_eq!(proxy["tls"], true, "{proxy}");
+    assert_eq!(proxy["bind"], "0.0.0.0");
+    assert_eq!(proxy["url"], format!("http://127.0.0.1:{port}"));
+    assert!(
+        proxy.get("public_url").is_none(),
+        "no public_url without a public host: {proxy}"
+    );
+    let discovery = hekma_host::read_discovery(state.path()).unwrap();
+    assert_eq!(discovery.metering_proxy_public_url, None);
+    assert_eq!(
+        discovery.metering_proxy_url.as_deref(),
+        Some(format!("http://127.0.0.1:{port}").as_str())
     );
     server.stop().unwrap();
 }
