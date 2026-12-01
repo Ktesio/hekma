@@ -1006,3 +1006,13 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (merge of 21-8's reload fix)
   summary: Two indexes cover `run_identities(run_id)`: 21-8's schema v23 adds `run_identities_by_run` and 24-4's retention schema adds `idx_run_identities_run`. Both are correct; one is redundant write cost. 21-8's own-commit reload skip was dropped in favour of 24-4's equivalent `writer_data_version` check.
   evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`SCHEMA_V23`), `crates/hekma-engine/src/store/retention_sqlite.rs`. Trigger: the next schema step after 24-4 lands (drop one index).
+
+## From the docs-port findings, retention and compaction (item 20) — review, 2026-12-02
+
+- source_spec: docs-port findings item 20 (two-pass review of the engine retention task)
+  summary: The retention task keeps the diagnostic sink the engine had at open (`supervisor.diagnostic_fn()` captured when the task is spawned), so an embedder that later swaps the sink with `Engine::with_diagnostics` still gets retention notes on the old one (stderr for a plain `Engine::open`). `with_diagnostics` promises "every later diagnostic". The metering proxy had the same gap; the task now carries it into proxy-off engines.
+  evidence: `crates/hekma-engine/src/engine.rs` (the retention spawn), `crates/hekma-engine/src/store/retention_task.rs`. Trigger: the next diagnostics change; route background tasks through a shared, swappable sink.
+
+- source_spec: docs-port findings item 20 (same review; pre-existing)
+  summary: The reaper's background task drops its JoinHandle, so a panic ends it for the engine's life with only the default panic-hook line on stderr, not a diagnostic. The retention task now reports its panics; the reaper does not.
+  evidence: `crates/hekma-engine/src/domain/supervisor/reaper.rs`. Trigger: the next reaper change; report a panic through the diagnostic sink as `retention_task.rs` does.
