@@ -2,7 +2,7 @@
 title: 'Governance conformance vectors — the portable, versioned decision artifact (FOUNDATION)'
 type: 'feature'
 created: '2026-10-23'
-status: 'review'
+status: 'done'
 review_loop_iteration: 1
 baseline_commit: '9275d843b2394fda60e0556dbf8378067862f36f'
 context:
