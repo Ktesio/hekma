@@ -3138,12 +3138,16 @@ fn the_delete_dry_run_counts_the_fallbacks_under_the_set_without_the_policy() {
     // LEAVES: a child only THAT Policy held on a depth-downgraded `pause`
     // stops falling back (0), a sibling Policy that still pauses it keeps
     // the count (1), and the real delete agrees with the dry run.
+    // The child is announced with NO wire path (a self-reported agent's
+    // child): since 23-4 an announced Run WITH a wire path holds its calls
+    // under `pause` and never falls back, so only the pathless child still
+    // exercises the depth fallback here.
     let seeded = seed(1_000);
     let child = RunId::mint();
     let child_record = RunRecord {
         run_id: child,
         control_depth: ControlDepth::Announced,
-        wire_path: true,
+        wire_path: false,
         status: crate::domain::runs::RunStatus::Active,
         anomalies: Vec::new(),
         parent_run_id: Some(seeded.run.clone()),
