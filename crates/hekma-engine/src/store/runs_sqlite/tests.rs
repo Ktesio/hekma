@@ -1378,6 +1378,10 @@ fn a_v15_state_dir_migrates_to_v16_and_the_listing_reads_it() {
             .unwrap();
         store
             .conn()
+            .execute_batch(crate::store::host_sqlite::UNDO_V29_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
             .execute_batch(crate::store::reconcile_sqlite::UNDO_V26_FOR_TEST)
             .unwrap();
         store
@@ -1596,6 +1600,10 @@ fn a_v16_state_dir_migrates_to_v17_and_a_live_run_keeps_running_without_a_key() 
         store
             .conn()
             .execute_batch(crate::store::runs_sqlite::UNDO_V28_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
+            .execute_batch(crate::store::host_sqlite::UNDO_V29_FOR_TEST)
             .unwrap();
         store
             .conn()
@@ -1829,6 +1837,10 @@ fn a_v19_state_dir_migrates_to_v20_seeding_activity_and_changing_no_run() {
         store
             .conn()
             .execute_batch(crate::store::runs_sqlite::UNDO_V28_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
+            .execute_batch(crate::store::host_sqlite::UNDO_V29_FOR_TEST)
             .unwrap();
         store
             .conn()
