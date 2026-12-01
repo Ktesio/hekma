@@ -640,7 +640,10 @@ impl Engine {
             shim_exe,
             host_posture,
         } = options;
-        let registry = Registry::open(base)?;
+        let mut registry = Registry::open(base)?;
+        // The read surfaces time a `silent` Run's end with the window the
+        // sweeper itself falls back to.
+        registry.leases = metering_proxy.leases;
         let rt = Self::build_runtime()?;
         // Story 3-4: thread the engine runtime handle into the supervisor so an
         // `engine-observed` start can spawn its loopback forward listener's
@@ -3070,9 +3073,16 @@ impl Engine {
                     .iter()
                     .any(|reason| reason == "hold")
             {
-                // Held with no hold of its own: its parent is paused, and
-                // there is nothing here to release.
-                return Err(crate::domain::runs::verbs::held_by_parent(&record));
+                // Held with no hold of its own: refused only while an
+                // ancestor really is held (nothing here to release). A
+                // child held by a hold that is gone releases for real.
+                if let Some(ancestor) = registry.held_ancestor(&record)? {
+                    return Err(crate::domain::runs::verbs::held_by_parent(
+                        &record,
+                        Some(&ancestor),
+                        "resume",
+                    ));
+                }
             }
             Ok(record)
         })
@@ -3387,7 +3397,7 @@ impl Engine {
     }
 
     /// Heartbeat a Run (story 23-2, `POST /v0/runs/{id}/heartbeat`): extend
-    /// its Lease (granting one when it held none) and return a `silent` Run
+    /// the Lease it holds (a wire Run that held none is granted one; an opened child is granted none and records activity only) and return a `silent` Run
     /// to `active`. A Caller only within its own subtree; an announcer only
     /// on Runs its credential created; an ended Run is refused.
     pub async fn heartbeat(

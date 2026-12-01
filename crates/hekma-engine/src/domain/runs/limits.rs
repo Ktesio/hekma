@@ -1155,7 +1155,9 @@ pub(crate) fn limits_view(
     };
     let caller_limits = store.run_caller_limits(run_id)?;
     let resolution = resolve_with(store, &record, &limits, &caller_limits, &inputs)?;
-    let view = ops::view(store, run_id)?;
+    // Only the usage is read below, so the Lease options (which time a
+    // `silent` Run's end) are the defaults.
+    let view = ops::view(store, run_id, &super::lease::LeaseOptions::default())?;
     let (cumulative_usage, cumulative_tokens, cumulative_cost) =
         match record.instance.as_deref().map(InstanceName::new) {
             Some(Ok(name)) => {

@@ -649,7 +649,7 @@ fn window_text(secs: u64) -> String {
 fn render_sweep_text(settings: &hekma_engine::LeaseSettings) -> String {
     let scope = match settings.sweep_scope {
         hekma_engine::SweepScope::Wire => {
-            "wire (wire Runs only; Runs opened with `hekma run open` are never swept)"
+            "wire (wire Runs only; Runs opened with `hekma run open` are not swept)"
         }
         hekma_engine::SweepScope::WireAndChildren => {
             "wire-and-children (wire Runs, and opened Runs that hold no Lease)"

@@ -593,13 +593,16 @@ impl From<hekma_engine::RetentionError> for ApiError {
 impl From<hekma_engine::LeaseSettingsError> for ApiError {
     fn from(err: hekma_engine::LeaseSettingsError) -> Self {
         let message = err.to_string();
-        let kind = match err {
-            hekma_engine::LeaseSettingsError::Invalid { .. } => ApiErrorKind::InvalidBody,
-            hekma_engine::LeaseSettingsError::Store(_) => ApiErrorKind::Internal,
-        };
-        let mut error = Self::new(kind, message);
-        error.code = Some(err.code());
-        error
+        match err {
+            hekma_engine::LeaseSettingsError::Invalid { .. } => {
+                let mut error = Self::new(ApiErrorKind::InvalidBody, message);
+                error.code = Some("invalid-sweep");
+                error
+            }
+            hekma_engine::LeaseSettingsError::Store(_) => {
+                Self::new(ApiErrorKind::Internal, message)
+            }
+        }
     }
 }
 

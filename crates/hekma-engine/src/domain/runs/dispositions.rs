@@ -136,6 +136,8 @@ pub(crate) fn apply(
     gate(&record, verb)?;
     let before = store.run_dispositions(run_id)?;
     let has = |reason: &str| before.iter().any(|row| row.reason == reason);
+    // A release of a Run held by nothing now: only its status moves.
+    let mut stale = false;
     let (changed, cause) = match verb {
         DispositionVerb::Hold => {
             store.put_disposition(run_id, "hold", None, set_by, at)?;
@@ -143,15 +145,28 @@ pub(crate) fn apply(
         }
         DispositionVerb::Release => {
             let released = store.delete_disposition(run_id, "hold")?;
-            // A Run held with no `hold` reason of its own is held because
-            // its parent is paused (`parent-paused`): there is nothing here
-            // to release, and answering success would leave it `held`
-            // under a note that says its calls were released. Refused as a
-            // child with no wire path is, naming the parent.
-            if !released && !record.process_owner && record.status == RunStatus::Held {
-                return Err(super::verbs::held_by_parent(&record));
+            if released {
+                (true, "release".to_string())
+            } else if !record.process_owner && record.status == RunStatus::Held {
+                // `held` with no `hold` reason of its own: either an
+                // ancestor really is held (then there is nothing here to
+                // release, and answering success would leave the Run `held`
+                // under a note that says its calls were released: refused as
+                // a child with no wire path is, naming that ancestor), or
+                // nothing above holds it any more (a hold it was opened
+                // under was released after) and it leaves `held` now.
+                if let Some(ancestor) = super::verbs::held_ancestor(store, &record)? {
+                    return Err(super::verbs::held_by_parent(
+                        &record,
+                        Some(&ancestor),
+                        verb.as_str(),
+                    ));
+                }
+                stale = true;
+                (true, "release".to_string())
+            } else {
+                (false, "release".to_string())
             }
-            (released, "release".to_string())
         }
         DispositionVerb::Reject => {
             store.put_disposition(run_id, "reject", None, set_by, at)?;
@@ -208,12 +223,15 @@ pub(crate) fn apply(
         }
         current.updated_at = at.to_string();
         store.save_run(&current)?;
-        ops::note_disposition(
-            store,
-            &mut changes,
-            &current,
-            format!("{cause} by {set_by}"),
-        )?;
+        // No reason changed on a stale release: the status event is the one.
+        if !stale {
+            ops::note_disposition(
+                store,
+                &mut changes,
+                &current,
+                format!("{cause} by {set_by}"),
+            )?;
+        }
     }
     let reasons = store
         .run_dispositions(run_id)?

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::lease::LeaseOptions;
 use super::ops::{self, RunFate, SupervisedRun};
 use super::snapshot::SnapshotPublisher;
 use super::*;
@@ -468,17 +469,78 @@ fn labels_sync_once_and_breach_marks_once() {
 }
 
 #[test]
+fn the_read_surfaces_time_a_silent_runs_end_with_the_engines_own_window() {
+    // `silent_ends_at` must agree with the sweeper: the stored Operator
+    // window when there is one, else the engine's own `LeaseOptions` window
+    // (an embedder's), never the library default.
+    use super::lease::{StoredLeaseSettings, SweepScope};
+    let (_tmp, store) = store();
+    let at = "2026-11-13T12:00:00Z";
+    let record = RunRecord {
+        run_id: RunId::from_wire("run_QUIET"),
+        control_depth: ControlDepth::Wire,
+        wire_path: true,
+        status: RunStatus::Silent,
+        anomalies: vec![Anomaly::GoingSilent],
+        parent_run_id: None,
+        instance: None,
+        process_owner: false,
+        end_cause: None,
+        created_at: at.to_string(),
+        updated_at: at.to_string(),
+        ended_at: None,
+    };
+    store
+        .insert_run(&crate::ports::NewRun {
+            record: record.clone(),
+            labels: Vec::new(),
+            limits: RunLimits::default(),
+            identity: None,
+        })
+        .unwrap();
+    let embedder = LeaseOptions {
+        silent_window_secs: 120,
+        ..LeaseOptions::default()
+    };
+    let shown = |options: &LeaseOptions| {
+        let view = ops::view(&store, &record.run_id, options).unwrap();
+        let row = listing::assemble(&store, vec![record.clone()], None, options).unwrap();
+        assert_eq!(
+            view.silent_ends_at, row[0].silent_ends_at,
+            "the view and the listing agree"
+        );
+        view.silent_ends_at
+    };
+    // No stored setting: the engine's own window, not the 60-minute default.
+    assert_eq!(shown(&embedder).as_deref(), Some("2026-11-13T12:02:00Z"));
+    assert_eq!(
+        shown(&LeaseOptions::default()).as_deref(),
+        Some("2026-11-13T13:00:00Z")
+    );
+    // A stored setting wins over the engine's options, as for the sweeper.
+    store
+        .put_lease_settings(&StoredLeaseSettings {
+            wire_inactivity_secs: 900,
+            silent_window_secs: 300,
+            sweep_scope: SweepScope::Wire,
+            updated_at: at.to_string(),
+        })
+        .unwrap();
+    assert_eq!(shown(&embedder).as_deref(), Some("2026-11-13T12:05:00Z"));
+}
+
+#[test]
 fn view_reads_subtree_usage_labels_limits_and_children() {
     let (_tmp, store) = store();
     let owner = RunId::mint();
     ops::ensure_supervised(&store, &supervised(&owner, true, true), AT).unwrap();
     child(&store, RunParent::Run(owner.clone())).unwrap();
-    let view = ops::view(&store, &owner).unwrap();
+    let view = ops::view(&store, &owner, &LeaseOptions::default()).unwrap();
     assert_eq!(view.open_children, 1);
     assert_eq!(view.labels, vec![Label::bound("team", "payments")]);
     assert_eq!(view.usage.input_tokens, 0);
     assert!(matches!(
-        ops::view(&store, &RunId::from_wire("nope")),
+        ops::view(&store, &RunId::from_wire("nope"), &LeaseOptions::default()),
         Err(RunError::NotFound { .. })
     ));
     let json = serde_json::to_value(&view).unwrap();
@@ -1276,7 +1338,7 @@ fn the_listing_assembles_each_row_from_its_stored_facts() {
             "2026-11-02T00:00:00Z",
         )
         .unwrap();
-    let items = listing::assemble(&store, rows, None).unwrap();
+    let items = listing::assemble(&store, rows, None, &LeaseOptions::default()).unwrap();
     assert_eq!(
         items.len(),
         1,
@@ -1317,7 +1379,7 @@ fn the_listing_assembles_each_row_from_its_stored_facts() {
     let (rows, _) = store
         .list_runs(ListingView::All, None, None, 50, "2026-11-02T00:00:00Z")
         .unwrap();
-    let items = listing::assemble(&store, rows, None).unwrap();
+    let items = listing::assemble(&store, rows, None, &LeaseOptions::default()).unwrap();
     let child_row = items
         .iter()
         .find(|row| row.record.run_id == child_id)
@@ -1369,7 +1431,7 @@ fn a_bypass_with_custody_on_is_the_anomaly_and_each_host_is_reported_once() {
     ops::ensure_supervised(&store, &supervised(&id, true, true), AT).unwrap();
     custody(&store, &id, true);
     // A new Run reads `unreported`, with no hosts.
-    let view = ops::view(&store, &id).unwrap();
+    let view = ops::view(&store, &id, &LeaseOptions::default()).unwrap();
     let bypass = view.bypass.expect("a process-owning Run has a slice");
     assert_eq!(bypass.detection, "unreported");
     assert!(bypass.hosts.is_empty() && bypass.informational.is_none());
@@ -1422,7 +1484,10 @@ fn a_bypass_with_custody_on_is_the_anomaly_and_each_host_is_reported_once() {
     );
     let kinds: Vec<RunEventKind> = changes.events.iter().map(|e| e.change).collect();
     assert_eq!(kinds, vec![RunEventKind::BypassDetected]);
-    let view = ops::view(&store, &id).unwrap().bypass.unwrap();
+    let view = ops::view(&store, &id, &LeaseOptions::default())
+        .unwrap()
+        .bypass
+        .unwrap();
     assert_eq!(view.hosts, vec!["api.a.com", "api.b.com"]);
     assert_eq!(view.informational, None, "the Anomaly is not informational");
 
@@ -1433,7 +1498,10 @@ fn a_bypass_with_custody_on_is_the_anomaly_and_each_host_is_reported_once() {
         changes.events[0].cause.as_deref(),
         Some("unavailable: no /proc")
     );
-    let view = ops::view(&store, &id).unwrap().bypass.unwrap();
+    let view = ops::view(&store, &id, &LeaseOptions::default())
+        .unwrap()
+        .bypass
+        .unwrap();
     assert_eq!(view.detection, "unavailable");
     assert_eq!(view.reason.as_deref(), Some("no /proc"));
     assert_eq!(view.hosts.len(), 2, "hosts stay with the Run");
@@ -1457,7 +1525,10 @@ fn a_bypass_without_custody_or_without_a_wire_path_is_informational() {
         Some("api.a.com (informational: custody-off)")
     );
     assert!(status(&store, &off).1.is_empty(), "no Anomaly");
-    let view = ops::view(&store, &off).unwrap().bypass.unwrap();
+    let view = ops::view(&store, &off, &LeaseOptions::default())
+        .unwrap()
+        .bypass
+        .unwrap();
     assert_eq!(view.informational.as_deref(), Some("custody-off"));
 
     // No wire path (and no custody row: a Run before custody).
@@ -1476,7 +1547,10 @@ fn a_bypass_without_custody_or_without_a_wire_path_is_informational() {
         .any(|e| e.change == RunEventKind::BypassDetected
             && e.cause.as_deref() == Some("127.0.0.1 (informational: no-wire)")));
     assert!(status(&store, &nowire).1.is_empty());
-    let view = ops::view(&store, &nowire).unwrap().bypass.unwrap();
+    let view = ops::view(&store, &nowire, &LeaseOptions::default())
+        .unwrap()
+        .bypass
+        .unwrap();
     assert_eq!(view.informational.as_deref(), Some("no-wire"));
 }
 

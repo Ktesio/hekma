@@ -242,13 +242,14 @@ pub(crate) fn effective(
 }
 
 /// The silent window a read surface shows: the stored setting, else the
-/// library default (a read has no engine options; an embedder's own
-/// `LeaseOptions` window reaches the sweeper, not these read-side times
-/// until an Operator stores a setting).
-pub(crate) fn silent_window_in_force<S: RunRecords + ?Sized>(store: &S) -> Result<u64, StoreError> {
+/// engine's own `options` window (the one the sweeper falls back to).
+pub(crate) fn silent_window_in_force<S: RunRecords + ?Sized>(
+    store: &S,
+    options: &LeaseOptions,
+) -> Result<u64, StoreError> {
     Ok(store
         .lease_settings()?
-        .map_or(SILENT_WINDOW_SECS, |row| row.silent_window_secs))
+        .map_or(options.silent_window_secs, |row| row.silent_window_secs))
 }
 
 /// When a `silent` Run will end (RFC 3339): the later of its silent
@@ -292,11 +293,12 @@ fn minus(at_unix: u64, secs: u64) -> String {
     crate::time::format_rfc3339(at_unix.saturating_sub(secs))
 }
 
-/// Activity on a Run (story 23-2): an identified proxied call or a
-/// heartbeat. Records `last_activity_at`, extends the Lease when the Run
-/// holds one (or when `grant` asks for one — a heartbeat, an announce), and
-/// returns a `silent` Run to `active` (one `StatusChanged`). An ended Run
-/// is left alone.
+/// Activity on a Run (story 23-2): an identified proxied call, a heartbeat
+/// or an announce. Records `last_activity_at`, extends the Lease when the Run
+/// holds one (or when `grant` asks for one — an announce, or a heartbeat on
+/// a wire Run; an opened child's heartbeat is activity only), and returns a
+/// `silent` Run to `active` (one `StatusChanged`). An ended Run is left
+/// alone.
 pub(crate) fn note_activity<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,

@@ -686,6 +686,7 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
     store: &S,
     records: Vec<RunRecord>,
     legacy: Option<RunId>,
+    leases: &super::lease::LeaseOptions,
 ) -> Result<Vec<RunSummary>, crate::ports::StoreError> {
     let usage_of = |rollup: crate::ports::Rollup| RunUsage {
         input_tokens: rollup.totals.input_tokens,
@@ -757,7 +758,7 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
             super::lease::silent_ends_at(
                 &record,
                 last_activity.as_deref(),
-                super::lease::silent_window_in_force(store)?,
+                super::lease::silent_window_in_force(store, leases)?,
             )
         } else {
             None

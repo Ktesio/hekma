@@ -451,15 +451,17 @@ label-bound`; a full binding (1000 open announced or split Runs) or subtree
 is `409 too-many-children`. A revoked announce credential is `401
 credential-revoked`.
 
-A heartbeat renews the Run's Lease, granting one to a Run that held none, and
-brings a `silent` Run back to `active`. It answers `204`; a Run outside the
-Run Key's subtree, or one the announce credential did not create, is `403
-run-out-of-scope`, and an ended Run is `409 run-ended`, naming the announce
-path, unless the request carries the ended Run's own Run Key: ending a Run
-revokes its keys first, so that heartbeat is `401 credential-revoked`. The
-operator bearer is refused on announce and heartbeat (`403 forbidden`). The announce credential closes only the Runs it created (`403
-run-out-of-scope` otherwise); the Run ends with cause `closed` and its keys
-are revoked.
+A heartbeat renews the Lease the Run holds, granting one to a wire Run that
+held none (a child opened with `POST /v0/runs` is granted none: its heartbeat
+is recorded as activity only), and brings a `silent` Run back to `active`. It
+answers `204`; a Run outside the Run Key's subtree, or one the announce
+credential did not create, is `403 run-out-of-scope`, and an ended Run is `409
+run-ended`, naming the announce path, unless the request carries the ended
+Run's own Run Key: ending a Run revokes its keys first, so that heartbeat is
+`401 credential-revoked`. The operator bearer is refused on announce and
+heartbeat (`403 forbidden`). The announce credential closes only the Runs it
+created (`403 run-out-of-scope` otherwise); the Run ends with cause `closed`
+and its keys are revoked.
 
 ### Inbound telemetry
 
@@ -640,10 +642,12 @@ instance's read-back. On a Run that owns no process and has a wire path,
 they act on its model calls at the metering proxy: `pause` holds them,
 `resume` releases them, `stop` and `drain` reject them and close the Run;
 the answer carries no instance. Any other depth is a `409 verb-unavailable`
-naming it. A child of either kind that is `held` only because its parent is
-paused (`parent-paused`) has no hold of its own: `resume` (and `release`) on
-it is a `409 verb-unavailable` naming the parent, never a success. An ended
-Run is a `409 run-ended`.
+naming it. A child of either kind that is `held` only because an ancestor is
+held or paused (`parent-paused`) has no hold of its own: `resume` (and
+`release`) on it is a `409 verb-unavailable` naming that ancestor and the verb
+asked, never a success. A wire child still `held` after nothing above holds
+it any more (the hold it was opened under was released) is released for real.
+An ended Run is a `409 run-ended`.
 
 ### Hold, release, reroute and reject
 

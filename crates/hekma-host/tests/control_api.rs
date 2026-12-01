@@ -6577,6 +6577,11 @@ fn resuming_or_releasing_a_wire_child_held_by_its_paused_parent_is_refused_namin
             message.contains("parent Run `run_ROOT`") && message.contains("parent-paused"),
             "{message}"
         );
+        // The refusal names the verb that was asked.
+        assert!(
+            message.starts_with(&format!("`{verb}` on Run `run_KID`")),
+            "{verb}: {message}"
+        );
     }
     let mut response = get_ok(&client, &server.addr, "/v0/runs/run_KID");
     assert_eq!(json_body(&mut response)["run"]["status"], "held");
@@ -6602,6 +6607,53 @@ fn resuming_or_releasing_a_wire_child_held_by_its_paused_parent_is_refused_namin
     assert_eq!(response.status(), StatusCode::OK);
     let mut response = get_ok(&client, &server.addr, "/v0/runs/run_KID");
     assert_eq!(json_body(&mut response)["run"]["status"], "active");
+    server.stop().unwrap();
+}
+
+#[test]
+fn resuming_or_releasing_a_held_wire_child_whose_parent_is_no_longer_held_releases_it() {
+    // The Operator held a wire Run, a child was opened under it (so it
+    // started `held`), then the parent was released: nothing above the child
+    // holds it any more, so `resume` and `release` move it to `active` for
+    // real instead of sending the Operator to resume an active parent.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('run_ROOT', 'announced', 1, 'active', '', 0, 't', 't'); \
+             INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             parent_run_id, process_owner, created_at, updated_at) \
+             VALUES ('run_KID1', 'announced', 1, 'held', '', 'run_ROOT', 0, 't', 't'), \
+             ('run_KID2', 'announced', 1, 'held', '', 'run_ROOT', 0, 't', 't');",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    for (kid, verb) in [("run_KID1", "resume"), ("run_KID2", "release")] {
+        let mut response = call(
+            &client,
+            "POST",
+            &format!("http://{}/v0/runs/{kid}/{verb}", server.addr),
+            Some(serde_json::json!({})),
+        );
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{verb}: {}",
+            json_body(&mut response)
+        );
+        let mut response = get_ok(&client, &server.addr, &format!("/v0/runs/{kid}"));
+        assert_eq!(
+            json_body(&mut response)["run"]["status"],
+            "active",
+            "{verb}"
+        );
+    }
     server.stop().unwrap();
 }
 

@@ -601,7 +601,7 @@ hekma run sweep --scope wire-and-children --idle-secs 1800 --json
 
 | Flag | Meaning |
 |---|---|
-| `--scope <scope>` | `wire` (default): the inactivity pass reads wire Runs only; `wire-and-children` also reads child Runs opened with `hekma run open` that hold no Lease. A process-owning Run is never swept |
+| `--scope <scope>` | `wire` (default): the inactivity pass reads wire Runs only; `wire-and-children` also reads child Runs opened with `hekma run open` that hold no Lease, idle from when they were opened or last called or heartbeat. A process-owning Run is never swept |
 | `--idle-secs <seconds>` | Mark a Run `silent` after this many seconds without traffic (default 900, 15 minutes) |
 | `--silent-secs <seconds>` | End a Run that stayed `silent` this long, cause `silent-window` (default 3600, 60 minutes) |
 | `--json` | Print `{"schema_version": 1, "wire_inactivity_secs", "silent_window_secs", "sweep_scope", "sweep_interval_secs", "updated_at"}` (`updated_at` is absent until a setting is first changed) |

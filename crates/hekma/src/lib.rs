@@ -196,15 +196,16 @@ Details:
   which matches every open Run carrying all those labels. On the Run that
   owns an agent's process the verb is the agent's own; on a child Run with a
   wire path it acts on its model calls, and a child with no wire path is
-  refused, naming its depth. A child held only because its parent is paused
-  cannot be resumed: the refusal names the parent. When a Selector matches more than one Run, the set is
-  listed and you are asked to confirm (--yes skips the question; without a
-  terminal the command is refused unless --yes is given); --dry-run shows
-  each Run's outcome and changes nothing. Each Run reports its own result;
-  the exit code is the first failure's (3 not found, 4 refused by the Run's
-  state or depth, 2 an invalid request). A Selector may match at most 1000
-  Runs. start and send take no Selector: a Selector matches open Runs, so
-  there is nothing to start, and send carries text to one agent.
+  refused, naming its depth. A child held only because an ancestor is held
+  or paused cannot be resumed: the refusal names that ancestor. When a
+  Selector matches more than one Run, the set is listed and you are asked to
+  confirm (--yes skips the question; without a terminal the command is
+  refused unless --yes is given); --dry-run shows each Run's outcome and
+  changes nothing. Each Run reports its own result; the exit code is the
+  first failure's (3 not found, 4 refused by the Run's state or depth, 2 an
+  invalid request). A Selector may match at most 1000 Runs.
+  start and send take no Selector: a Selector matches open Runs, so there is
+  nothing to start, and send carries text to one agent.
 
 Examples:
   hekma agent stop my-agent

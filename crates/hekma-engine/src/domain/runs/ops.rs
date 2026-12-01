@@ -1387,6 +1387,7 @@ pub(crate) fn close<S: RunRecords + ?Sized>(
 pub(crate) fn view<S: RunRecords + RunStore + ?Sized>(
     store: &S,
     run_id: &RunId,
+    leases: &super::lease::LeaseOptions,
 ) -> Result<RunView, RunError> {
     let record = store
         .run_record(run_id)?
@@ -1424,7 +1425,7 @@ pub(crate) fn view<S: RunRecords + RunStore + ?Sized>(
     let silent_ends_at = super::lease::silent_ends_at(
         &record,
         last_activity_at.as_deref(),
-        super::lease::silent_window_in_force(store)?,
+        super::lease::silent_window_in_force(store, leases)?,
     );
     Ok(RunView {
         lease_expires_at,

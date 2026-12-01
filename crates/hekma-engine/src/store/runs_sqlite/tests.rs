@@ -2063,6 +2063,63 @@ fn the_v20_seed_no_longer_silences_opened_children_under_the_default_scope() {
 }
 
 #[test]
+fn a_run_opened_and_never_called_starts_with_its_creation_as_its_last_activity() {
+    // `last_activity_at` used to be NULL until a call or heartbeat, and a
+    // NULL never compares as idle: a child opened and never called was
+    // missed by the `wire-and-children` inactivity pass for good. Every
+    // open Run is now stamped at creation; an ended one has no activity.
+    use crate::domain::runs::lease::{sweep, LeaseOptions, SweepScope};
+    let (_tmp, store) = store();
+    let created = "2026-11-12T10:00:00Z";
+    for (name, depth, status) in [
+        (
+            "never_called_child",
+            ControlDepth::Announced,
+            RunStatus::Active,
+        ),
+        ("never_called_wire", ControlDepth::Wire, RunStatus::Active),
+        ("ended_child", ControlDepth::Announced, RunStatus::Ended),
+    ] {
+        let mut run = record(name, None, "a", false);
+        run.control_depth = depth;
+        run.status = status;
+        run.ended_at = (status == RunStatus::Ended).then(|| created.to_string());
+        run.created_at = created.to_string();
+        run.updated_at = created.to_string();
+        insert(&store, run, Vec::new(), RunLimits::default());
+    }
+    let id = |name: &str| RunId::from_wire(name);
+    assert_eq!(
+        store.run_lease(&id("never_called_child")).unwrap(),
+        (None, Some(created.to_string()))
+    );
+    assert_eq!(
+        store.run_lease(&id("ended_child")).unwrap(),
+        (None, None),
+        "an ended Run has no activity"
+    );
+    let now = crate::time::parse_rfc3339("2026-11-13T12:00:00Z")
+        .unwrap()
+        .0;
+    let status = |name: &str| store.run_record(&id(name)).unwrap().unwrap().status;
+    // The default scope reads the wire Run only; the child is left alone.
+    sweep(&store, &LeaseOptions::default(), SweepScope::Wire, now).unwrap();
+    assert_eq!(status("never_called_wire"), RunStatus::Silent);
+    assert_eq!(status("never_called_child"), RunStatus::Active);
+    // The wider scope now reads the never-called child (its creation is
+    // more than the idle window ago) and never the ended one.
+    sweep(
+        &store,
+        &LeaseOptions::default(),
+        SweepScope::WireAndChildren,
+        now,
+    )
+    .unwrap();
+    assert_eq!(status("never_called_child"), RunStatus::Silent);
+    assert_eq!(status("ended_child"), RunStatus::Ended);
+}
+
+#[test]
 fn a_v19_state_dir_migrates_to_v20_seeding_activity_and_changing_no_run() {
     // Story 23-2: rebuild the v19 shape (v20 adds two columns and two
     // indexes) with an open and an ended Run; reopen — the open Run's
