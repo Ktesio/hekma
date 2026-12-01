@@ -314,3 +314,41 @@ fn a_bypass_counts_by_host_with_the_run_as_exemplar_and_informational_ones_do_no
         .collect();
     assert_eq!(runs, vec!["run_B", "run_A"]);
 }
+
+/// The OTLP enum is UNSPECIFIED = 0, DELTA = 1, CUMULATIVE = 2; every v2
+/// sum and histogram is a running total since the host started, so each
+/// says `2` on the wire (a collector that honours the field reads `1` as
+/// deltas). Gauges carry no temporality.
+#[test]
+fn every_v2_sum_and_histogram_says_cumulative_two_on_the_wire() {
+    let mut state = MetricStateV2::new(1, "svc".into(), Vec::new(), 200);
+    state.observe_at(
+        &usage("run_S", Some("bot"), ControlDepth::Supervised, &[]),
+        2,
+    );
+    state.observe_at(&detected("run_S", "api.x.com"), 3);
+    state.sample(ExportCounters {
+        unscented_served: 1,
+        unscented_refused: 1,
+        telemetry_accepted: 1,
+        telemetry_skipped: 1,
+    });
+    let wire = serde_json::to_string(&state.snapshot(5)).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    let (mut sums, mut histograms) = (0, 0);
+    for family in body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        .as_array()
+        .unwrap()
+    {
+        let name = &family["name"];
+        if let Some(sum) = family.get("sum") {
+            sums += 1;
+            assert_eq!(sum["aggregationTemporality"], 2, "{name}");
+        }
+        if let Some(histogram) = family.get("histogram") {
+            histograms += 1;
+            assert_eq!(histogram["aggregationTemporality"], 2, "{name}");
+        }
+    }
+    assert!(sums >= 4 && histograms == 1, "{wire}");
+}

@@ -392,7 +392,7 @@ impl MetricStateV2 {
                 gauge: None,
                 histogram: Some(Histogram {
                     data_points,
-                    aggregation_temporality: None,
+                    aggregation_temporality: Some(AGGREGATION_TEMPORALITY_CUMULATIVE),
                 }),
             });
         }

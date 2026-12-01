@@ -222,6 +222,57 @@ fn the_histogram_buckets_use_the_documented_fixed_bounds() {
     );
 }
 
+/// The OTLP `AggregationTemporality` enum, written out so the test does not
+/// import the constant it checks: UNSPECIFIED = 0, DELTA = 1, CUMULATIVE = 2.
+/// Every series the exporter writes is a running total since the host
+/// started, so every sum and every histogram must say `2` on the wire. A
+/// collector that honours the field reads `1` as deltas.
+#[test]
+fn every_v1_sum_and_histogram_says_cumulative_two_on_the_wire() {
+    let mut state = state();
+    state.observe(&usage("agent", 1_500, 200, Some(100)));
+    state.observe(&token_breach("agent", BreachAction::Pause));
+    state.observe(&dollar_breach(
+        "agent",
+        5_000_000,
+        EstimateLabel::Estimated,
+        BreachScope::Cumulative,
+        BreachAction::Warn,
+    ));
+    state.observe(&transition(
+        "agent",
+        LifecycleState::Starting,
+        LifecycleState::Running,
+    ));
+    // The wire JSON, serialized and parsed back: what a collector reads.
+    let wire = serde_json::to_string(&state.snapshot(2_000)).unwrap();
+    let body: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(AGGREGATION_TEMPORALITY_CUMULATIVE, 2);
+    let (mut sums, mut histograms) = (0, 0);
+    for family in body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        .as_array()
+        .unwrap()
+    {
+        let name = &family["name"];
+        if let Some(sum) = family.get("sum") {
+            sums += 1;
+            assert_eq!(sum["aggregationTemporality"], 2, "{name}");
+        }
+        if let Some(histogram) = family.get("histogram") {
+            histograms += 1;
+            assert_eq!(histogram["aggregationTemporality"], 2, "{name}");
+        }
+        if let Some(gauge) = family.get("gauge") {
+            assert!(gauge.get("aggregationTemporality").is_none(), "{name}");
+        }
+    }
+    assert_eq!(
+        (sums, histograms),
+        (3, 1),
+        "breaches, cost and dropped; token usage: {wire}"
+    );
+}
+
 #[test]
 fn budget_breaches_sum_carry_dimension_scope_action_and_cumulative_temporality() {
     let mut state = state();

@@ -11,8 +11,8 @@
 //!   `asInt`, histogram `count`, `bucketCounts`);
 //! * doubles as JSON numbers (`asDouble`, histogram `sum`/`min`/`max`/
 //!   `explicitBounds`);
-//! * `aggregationTemporality` numeric, `1` = CUMULATIVE — carried on SUMS,
-//!   omitted on HISTOGRAMS (the proto's default temporality applies there);
+//! * `aggregationTemporality` numeric, `2` = CUMULATIVE (the proto's enum:
+//!   `1` is DELTA) — carried on SUMS and on HISTOGRAMS;
 //! * the POST body is one `ExportMetricsServiceRequest`.
 //!
 //! Derivation rules (the versioned exposition — additive-only-until-frozen):
@@ -57,9 +57,11 @@ pub const EXPOSITION_VERSION: &str = "v1";
 /// The instrumentation scope the payload stamps (the exporting component).
 pub const SCOPE_NAME: &str = "hekma-host.otlp-metrics";
 
-/// Numeric CUMULATIVE aggregation temporality (the proto's enum value) —
-/// carried on every SUM this module emits.
-pub const AGGREGATION_TEMPORALITY_CUMULATIVE: i32 = 1;
+/// Numeric CUMULATIVE aggregation temporality — the proto's
+/// `AggregationTemporality` enum is UNSPECIFIED = 0, DELTA = 1,
+/// CUMULATIVE = 2. Carried on every SUM and HISTOGRAM the exporter emits,
+/// all of which are running totals since the host started.
+pub const AGGREGATION_TEMPORALITY_CUMULATIVE: i32 = 2;
 
 /// The token histogram's FIXED explicit bounds (tokens per observation) —
 /// coarse, stable, documented in `docs/telemetry.md`; enough to see runaway
@@ -452,9 +454,10 @@ impl MetricState {
                 gauge: None,
                 histogram: Some(Histogram {
                     data_points,
-                    // The proto's DEFAULT temporality applies to histograms —
-                    // the field is omitted, never guessed at.
-                    aggregation_temporality: None,
+                    // Running totals since the host started, said so: a
+                    // histogram with no temporality is UNSPECIFIED, which a
+                    // collector may refuse or treat as anything.
+                    aggregation_temporality: Some(AGGREGATION_TEMPORALITY_CUMULATIVE),
                 }),
             });
         }
@@ -691,13 +694,13 @@ pub struct Metric {
     /// The UCUM-ish unit (`{token}`, `{breach}`, `USD`, `{state}`, `{event}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    /// The SUM family (cumulative temporality, numeric `1`).
+    /// The SUM family (cumulative temporality, numeric `2`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sum: Option<Sum>,
     /// The GAUGE family.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gauge: Option<Gauge>,
-    /// The HISTOGRAM family (temporality omitted — the proto default).
+    /// The HISTOGRAM family (cumulative temporality, numeric `2`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub histogram: Option<Histogram>,
 }
@@ -708,7 +711,7 @@ pub struct Metric {
 pub struct Sum {
     /// The cumulative data points.
     pub data_points: Vec<NumberDataPoint>,
-    /// Numeric `1` = CUMULATIVE (never the string form).
+    /// Numeric `2` = CUMULATIVE (never the string form; `1` is DELTA).
     pub aggregation_temporality: i32,
     /// Whether the sum can only increase (all v1 sums: true).
     pub is_monotonic: bool,
@@ -722,13 +725,13 @@ pub struct Gauge {
     pub data_points: Vec<NumberDataPoint>,
 }
 
-/// `histogram` — fixed documented bounds; temporality omitted (the default).
+/// `histogram` — fixed documented bounds, cumulative temporality.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Histogram {
     /// The cumulative histogram data points.
     pub data_points: Vec<HistogramDataPoint>,
-    /// `None` = the field is OMITTED (the proto's default temporality).
+    /// The numeric temporality; `None` omits the field (UNSPECIFIED).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_temporality: Option<i32>,
 }

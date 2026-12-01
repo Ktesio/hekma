@@ -192,8 +192,10 @@ Wire rules (the standard opentelemetry-proto JSON mapping):
   `count` and `bucketCounts`);
 - doubles as JSON numbers (`asDouble`, histogram `sum`/`min`/`max`/
   `explicitBounds`);
-- `aggregationTemporality` numeric (`1` = CUMULATIVE) on sums; histograms
-  omit the field (the proto's default temporality applies);
+- `aggregationTemporality` numeric on every sum and every histogram, in v1
+  and v2: `2` = CUMULATIVE (in OTLP `1` is DELTA, and `0`, unspecified, is
+  never written). Every series is a running total since the host started.
+  Gauges carry no temporality;
 - the POST body is one `ExportMetricsServiceRequest` with
   `Content-Type: application/json`.
 
