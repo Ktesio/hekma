@@ -9,10 +9,10 @@
 //! `run_id` DESC (newest first — ULID ids encode creation time, and the
 //! primary key is the index), with an opaque versioned cursor.
 //!
-//! [`ENDED_RUN_RETENTION_DAYS`] is the READ-side bound on ended Runs: how
-//! long a listing still shows them. Deleting their detail rows (compaction)
-//! and the knob for the window belong to the scale story; a knob with no
-//! enforcement behind it would hide rows without removing them.
+//! The ended-Run window is the stored Run retention window (default
+//! [`ENDED_RUN_RETENTION_DAYS`]): a listing shows an ended Run while it is
+//! inside the window, and the compaction pass reduces it once it is past
+//! (see [`super::retention`]).
 //!
 //! Headroom is computed against each Run's STORED resolution
 //! ([`PolicyResolution`], never instance configuration alone), so a Policy
@@ -36,8 +36,8 @@ use super::policy::RunPolicy;
 #[cfg(test)]
 use crate::domain::cost::Micros;
 
-/// How long a listing still shows an ended Run (read-side; PRD FR-49's
-/// assumed default until compaction lands with its knob).
+/// The default ended-Run window, in days (the stored Run retention window
+/// overrides it).
 pub const ENDED_RUN_RETENTION_DAYS: u64 = 7;
 
 /// The page size `hekma ps` and `GET /v0/runs` serve when none is given.
@@ -227,6 +227,37 @@ pub struct RunSummary {
     /// Absent on Runs that own no process (a binding's Run, a child).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody: Option<CustodyView>,
+    /// Story 22-4: the Run's bypass detection, when it owns a supervised
+    /// process: the state (`unreported`, `active`, `unavailable`), the
+    /// listed hosts its tree reached directly, and why those are
+    /// informational when they are not the `bypass` Anomaly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<BypassView>,
+    /// Story 23-4: the Run's wire disposition reasons (`hold`, `reject`,
+    /// `reroute <binding>/<route>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispositions: Vec<String>,
+    /// Story 23-4: how many of its calls the metering proxy holds now.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held_calls: u64,
+    /// Story 23-4: how long its oldest held call has waited, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_held_age_secs: Option<u64>,
+    /// Story 23-4: how its most recent held call ended without a release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hold_end: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The age in whole seconds of an RFC 3339 instant (fractional seconds
+/// ignored), or `None` when it does not parse.
+pub(crate) fn age_secs(at: &str, now_unix: u64) -> Option<u64> {
+    let whole = at.get(..19)?;
+    let (secs, _) = crate::time::parse_rfc3339(&format!("{whole}Z"))?;
+    Some(now_unix.saturating_sub(secs))
 }
 
 /// A listing row's custody slice (story 22-2): `on` or `off`, and the
@@ -253,6 +284,60 @@ impl CustodyView {
                 state: "off".to_string(),
                 reason: "pre-custody".to_string(),
             },
+        }
+    }
+}
+
+/// A Run's bypass detection slice (story 22-4): host names and a state —
+/// never an address. Silence means checked only beside `active`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BypassView {
+    /// `unreported` (no report yet: the first check is pending, or the
+    /// agent does not run through a Shim), `active` (checked on every
+    /// interval) or `unavailable` (the tree could not be read; see
+    /// `reason`).
+    pub detection: String,
+    /// Why detection is `unavailable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The listed provider hosts the Run's process tree reached directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// Why `hosts` are expected rather than the `bypass` Anomaly:
+    /// `no-wire` (the agent holds its own provider key) or `custody-off`.
+    /// Absent when there are no hosts or they are the Anomaly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub informational: Option<String>,
+}
+
+impl BypassView {
+    /// Derive the view from the stored slice and the Run's wire path and
+    /// custody (the same verdict the report was recorded under).
+    pub(crate) fn of(
+        stored: Option<crate::ports::RunBypassRow>,
+        record: &RunRecord,
+        custody: Option<&crate::ports::RunCustodyRow>,
+    ) -> Self {
+        use crate::domain::bypass::{bypass_verdict, BypassVerdict};
+        let stored = stored.unwrap_or_else(|| crate::ports::RunBypassRow {
+            detection: "unreported".to_string(),
+            ..Default::default()
+        });
+        let custody_on = custody.is_some_and(|row| row.state == "on");
+        let informational = if stored.hosts.is_empty() {
+            None
+        } else {
+            match bypass_verdict(record.wire_path, Some(custody_on)) {
+                BypassVerdict::Anomaly => None,
+                BypassVerdict::NoWire => Some("no-wire".to_string()),
+                BypassVerdict::CustodyOff => Some("custody-off".to_string()),
+            }
+        };
+        Self {
+            detection: stored.detection,
+            reason: stored.reason,
+            hosts: stored.hosts,
+            informational,
         }
     }
 }
@@ -561,6 +646,11 @@ pub(crate) fn summarize(
         identity,
         before_shared_proxy,
         custody,
+        bypass: None,
+        dispositions: Vec::new(),
+        held_calls: 0,
+        oldest_held_age_secs: None,
+        last_hold_end: None,
     }
 }
 
@@ -639,12 +729,23 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
         let before_shared_proxy = legacy.as_ref().is_some_and(|legacy| legacy == &run_id);
         // Story 22-2: custody surfaces on process-owning rows only (a
         // binding's Run or a child holds no process environment to fence).
-        let custody = if process_owner {
-            Some(CustodyView::of(store.run_custody(&run_id)?))
+        let custody_row = if process_owner {
+            store.run_custody(&run_id)?
         } else {
             None
         };
-        items.push(summarize(
+        // Story 22-4: the bypass slice, on process-owning rows only.
+        let bypass = if process_owner {
+            Some(BypassView::of(
+                store.run_bypass(&run_id)?,
+                &record,
+                custody_row.as_ref(),
+            ))
+        } else {
+            None
+        };
+        let custody = process_owner.then(|| CustodyView::of(custody_row));
+        let mut summary = summarize(
             record,
             labels,
             usage,
@@ -655,7 +756,17 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
             identity,
             before_shared_proxy,
             custody,
-        ));
+        );
+        summary.bypass = bypass;
+        // Story 23-4: the held figures the proxy reported, and the reasons.
+        let (held, oldest, last_end) = store.run_held(&run_id)?;
+        summary.dispositions = store.run_disposition_reasons(&run_id)?;
+        summary.held_calls = held;
+        summary.oldest_held_age_secs = oldest
+            .as_deref()
+            .and_then(|at| age_secs(at, crate::time::now_unix_secs()));
+        summary.last_hold_end = last_end;
+        items.push(summary);
     }
     Ok(items)
 }
@@ -1061,6 +1172,162 @@ mod tests {
                 ..Default::default()
             });
         assert!(headroom(&bare, &subtree, Some(&cumulative)).is_none());
+    }
+
+    #[test]
+    fn headroom_prices_the_cumulative_dollar_cap_on_a_process_owning_row() {
+        // Cites int-re46cp#ac1.
+        use crate::domain::cost::Rate;
+        let resolution = crate::domain::runs::policy::resolve(&{
+            let mut input = crate::domain::runs::policy::ResolutionInput {
+                depth: crate::domain::ControlDepth::Supervised,
+                wire_path: true,
+                bound_labels: vec![("team".to_string(), "core".to_string())],
+                ..Default::default()
+            };
+            input.policies = vec![
+                crate::domain::runs::PolicyRecord::default_policy(),
+                crate::domain::runs::PolicyRecord {
+                    name: "tight".to_string(),
+                    selector: Some("team=core".parse().unwrap()),
+                    limits: crate::domain::runs::PolicyLimits {
+                        dollars_per_run_micros: Some(500_000),
+                        dollars_cumulative_micros: Some(900_000),
+                        rate: Some(Rate::new(1_000_000, 2_000_000)),
+                        ..Default::default()
+                    },
+                    rates: Default::default(),
+                },
+            ];
+            input
+        });
+        let subtree = RunUsage {
+            input_tokens: 300,
+            output_tokens: 200,
+            cached_tokens: None,
+            cost_micros: Micros(100_000),
+            estimate: EstimateLabel::Estimated,
+        };
+        let cumulative = RunUsage {
+            input_tokens: 2_000,
+            output_tokens: 1_000,
+            cached_tokens: None,
+            cost_micros: Micros(600_000),
+            estimate: EstimateLabel::Estimated,
+        };
+        let budget = headroom(&resolution, &subtree, Some(&cumulative)).expect("configured");
+        // The sibling test's policy sets no cumulative dollar cap, so its
+        // cumulative dollar fields stay absent; this one sets the cap and
+        // the process-owning row prices it against the instance cumulative.
+        assert_eq!(budget.view.cumulative_cost_cap, Some(Micros(900_000)));
+        assert_eq!(
+            budget.view.cumulative_dollars_remaining,
+            Some(Micros(300_000))
+        );
+
+        // A cumulative scope already spent through saturates at zero
+        // remaining, never negative.
+        let spent = RunUsage {
+            input_tokens: 9_000,
+            output_tokens: 0,
+            cached_tokens: None,
+            cost_micros: Micros(950_000),
+            estimate: EstimateLabel::Estimated,
+        };
+        let breached = headroom(&resolution, &subtree, Some(&spent)).expect("configured");
+        assert_eq!(breached.view.cumulative_cost_cap, Some(Micros(900_000)));
+        assert_eq!(breached.view.cumulative_dollars_remaining, Some(Micros(0)));
+
+        // The block is the process-owning row's alone. A child row (no
+        // instance cumulative usage) leaves both cumulative dollar fields
+        // absent — never zero — with the cap set, while its own per-run
+        // dollars stay priced.
+        let child = headroom(&resolution, &subtree, None).expect("configured");
+        assert_eq!(child.view.cumulative_cost_cap, None);
+        assert_eq!(child.view.cumulative_dollars_remaining, None);
+        assert_eq!(child.view.per_run_cost_cap, Some(Micros(500_000)));
+        assert_eq!(child.view.per_run_dollars_remaining, Some(Micros(400_000)));
+    }
+
+    #[test]
+    fn a_bench_row_with_a_resolution_replays_it_as_the_stored_run_policy() {
+        // Cites int-re46cp#ac2.
+        use crate::ports::PolicyRecords;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::store::SqliteStore::open(&tmp.path().join("state.db")).unwrap();
+        store.execute_batch_for_test(
+            "INSERT INTO agent_instances (name, kind, state, agent_home, created_at, updated_at) \
+             VALUES ('a', 'mock', 'running', '/h', 't', 't')",
+        );
+        let resolution = crate::domain::runs::policy::resolve(&{
+            let mut input = crate::domain::runs::policy::ResolutionInput {
+                depth: crate::domain::ControlDepth::Supervised,
+                wire_path: true,
+                bound_labels: vec![("team".to_string(), "core".to_string())],
+                ..Default::default()
+            };
+            input.policies = vec![
+                crate::domain::runs::PolicyRecord::default_policy(),
+                crate::domain::runs::PolicyRecord {
+                    name: "tight".to_string(),
+                    selector: Some("team=core".parse().unwrap()),
+                    limits: crate::domain::runs::PolicyLimits {
+                        dollars_per_run_micros: Some(500_000),
+                        dollars_cumulative_micros: Some(900_000),
+                        rate: Some(crate::domain::cost::Rate::new(1_000_000, 2_000_000)),
+                        ..Default::default()
+                    },
+                    rates: Default::default(),
+                },
+            ];
+            input
+        });
+        seed_perf_rows(
+            &store,
+            "a",
+            &[
+                PerfRunRow {
+                    run_id: "run_bench".to_string(),
+                    status: "active".to_string(),
+                    anomalies: String::new(),
+                    ended_at: None,
+                    labels: vec![("team".to_string(), "core".to_string())],
+                    resolution: Some(resolution),
+                    subtree_tokens: 0,
+                },
+                PerfRunRow {
+                    run_id: "run_bare".to_string(),
+                    status: "active".to_string(),
+                    anomalies: String::new(),
+                    ended_at: None,
+                    labels: vec![],
+                    resolution: None,
+                    subtree_tokens: 0,
+                },
+            ],
+        )
+        .unwrap();
+        // The seeded resolution was replayed into the store as the Run's
+        // own policy row — the listing view's read-back source.
+        let replayed = store
+            .run_policy(&RunId::from_wire("run_bench".to_string()))
+            .unwrap()
+            .expect("the seeded resolution was replayed as the run policy");
+        assert_eq!(
+            replayed.resolution.dollars.cumulative,
+            Some(Micros(900_000))
+        );
+        assert!(replayed
+            .resolution
+            .sources
+            .budget_policy_names()
+            .contains(&"tight".to_string()));
+        // A row without a resolution writes no policy row: absent, never
+        // a default.
+        assert!(store
+            .run_policy(&RunId::from_wire("run_bare".to_string()))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

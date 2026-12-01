@@ -88,6 +88,12 @@ pub(crate) struct ApiState {
     /// Story 22-1: the rate-limited count of unresolved presentations,
     /// shared by every listener.
     pub(crate) auth_diagnostics: auth::AuthDiagnostics,
+    /// Story 24-2: an Operator's in-place upgrade request reaches the serve
+    /// loop here.
+    pub(crate) upgrade: Arc<tokio::sync::Notify>,
+    /// Story 24-2: what `GET /v0/host` answers (this host's mode and the
+    /// service-manager check, settled at start).
+    pub(crate) host: Arc<serde_json::Value>,
 }
 
 /// The API's request activity (story 21-4): how many authenticated requests
@@ -242,6 +248,20 @@ fn router(state: ApiState) -> Router {
         // Story 23-3: inbound OTLP/HTTP+JSON under an announce credential.
         .route("/v1/metrics", post(crate::otlp::intake::metrics_intake))
         .route("/v0/runs/{id}/heartbeat", post(routes::run_heartbeat))
+        // Story 19-5: a Run's confirmed usage (Operator bearer only).
+        .route(
+            "/v0/runs/{id}/reconciliation",
+            get(routes::run_reconciliations).post(routes::run_reconcile),
+        )
+        // Story 23-4: the hold family, single-Run and set forms.
+        .route("/v0/runs/{id}/hold", post(routes::run_hold))
+        .route("/v0/runs/{id}/release", post(routes::run_release))
+        .route("/v0/runs/{id}/reject", post(routes::run_reject))
+        .route("/v0/runs/{id}/reroute", post(routes::run_reroute))
+        .route("/v0/runs/hold", post(routes::runs_hold))
+        .route("/v0/runs/release", post(routes::runs_release))
+        .route("/v0/runs/reject", post(routes::runs_reject))
+        .route("/v0/runs/reroute", post(routes::runs_reroute))
         .route("/v0/runs/{id}/revoke-keys", post(routes::run_revoke_keys))
         .route("/v0/runs/{id}/keys", get(routes::run_keys))
         // Story 21-6: the Run-grain lifecycle verbs, Run-level limits, and
@@ -310,7 +330,18 @@ fn router(state: ApiState) -> Router {
         )
         // Story 23-1: where the shared Metering Proxy listens (or why it is
         // not running).
-        .route("/v0/proxy", get(routes::proxy_show))
+        .route(
+            "/v0/proxy",
+            get(routes::proxy_show).patch(routes::proxy_update),
+        )
+        // Story 24-2: hand this host over to a fresh one in place.
+        .route("/v0/host", get(routes::host_show))
+        .route("/v0/host/upgrade", post(routes::host_upgrade))
+        // Story 24-4: the retention windows and the compaction state.
+        .route(
+            "/v0/retention",
+            get(routes::retention_show).put(routes::retention_update),
+        )
         // Live events (SSE).
         .route("/v0/events", get(sse::live_events))
         // The ephemeral-host export surface (story 17-4): the global outbox
@@ -384,6 +415,8 @@ pub(crate) mod test_support {
                 sets: sets::SetStore::new(None),
                 loopback: true,
                 auth_diagnostics: auth::AuthDiagnostics::new(None, auth::AuthDiagnostics::INTERVAL),
+                upgrade: Arc::new(tokio::sync::Notify::new()),
+                host: Arc::new(serde_json::json!({ "handoff": false })),
             };
             // Leak the engine (never dropped) and the temp root.
             std::mem::forget(engine);
@@ -414,6 +447,8 @@ pub(crate) mod test_support {
                 sets: sets::SetStore::new(None),
                 loopback: true,
                 auth_diagnostics: auth::AuthDiagnostics::new(None, auth::AuthDiagnostics::INTERVAL),
+                upgrade: Arc::new(tokio::sync::Notify::new()),
+                host: Arc::new(serde_json::json!({ "handoff": false })),
             };
             std::mem::forget(engine);
             std::mem::forget(root);
@@ -442,6 +477,8 @@ pub(crate) struct ControlApi {
     accept_tasks: Vec<JoinHandle<()>>,
     /// The request activity clock.
     activity: Activity,
+    /// Story 24-2: the in-place upgrade requests.
+    upgrade: Arc<tokio::sync::Notify>,
 }
 
 /// The Control API's sockets, BOUND but not yet serving (story 21-4): the
@@ -497,6 +534,7 @@ impl BoundListeners {
         notes: NoteTap,
         sink: DiagnosticSink,
         set_token_ttl: Option<Duration>,
+        host: serde_json::Value,
     ) -> Result<ControlApi, String> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = Activity::new();
@@ -515,7 +553,10 @@ impl BoundListeners {
                 Some(Notifier::over(sink.clone())),
                 auth::AuthDiagnostics::INTERVAL,
             ),
+            upgrade: Arc::new(tokio::sync::Notify::new()),
+            host: Arc::new(host),
         };
+        let upgrade = Arc::clone(&state.upgrade);
         let mut tasks = Vec::with_capacity(self.bound.len());
         let mut accept_tasks = Vec::new();
         for (listener, local_addr, tls) in self.bound {
@@ -544,12 +585,18 @@ impl BoundListeners {
             tasks,
             accept_tasks,
             activity,
+            upgrade,
         })
     }
 }
 
 impl ControlApi {
     /// The request activity clock (the auto-started host's idle exit).
+    /// Story 24-2: the in-place upgrade requests (`POST /v0/host/upgrade`).
+    pub(crate) fn upgrade_requests(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.upgrade)
+    }
+
     pub(crate) fn activity(&self) -> Activity {
         self.activity.clone()
     }

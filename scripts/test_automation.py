@@ -17,6 +17,7 @@ from pathlib import Path
 
 import generate_release_docs as release_docs
 import generate_homebrew_formula as homebrew_formula
+import ci_changes
 
 try:  # the upload-rider guard parses ci.yml through PyYAML
     import yaml  # noqa: F401
@@ -268,7 +269,7 @@ class ReleaseDocsTests(unittest.TestCase):
         # governance-vectors job story 19-1 added, so a vectors artifact that
         # fails Host-side verification blocks coverage too.
         self.assertIn(
-            "needs: [fmt, clippy, test, build, docs, boundary, semver, governance-vectors]",
+            "needs: [changes, fmt, clippy, test, build, docs, boundary, semver, governance-vectors]",
             ci,
         )
         # Wedge forensics (2026-10-17, #292; UNIFIED 2026-11-20): the
@@ -325,157 +326,93 @@ class ReleaseDocsTests(unittest.TestCase):
         # the identical reason — assert its rm + rebuild pair in BOTH jobs too.
         self.assertIn("rm -f target/debug/hermes_shim target/debug/hermes_shim.exe", ci)
         self.assertIn("cargo +stable build -p hekma-conformance --bin hermes_shim", ci)
-        # The COVERAGE job needs the very same guard, for the same reason, and a
-        # workspace-wide assertIn cannot tell the two jobs apart — so scope this
-        # pair to the coverage step's own script. The stale-helper defect has now
-        # bitten twice: first the test job (macOS/Windows metering), then the
-        # coverage job, whose `target/` cache key is Cargo.lock-derived, so a
-        # helper-only change cannot bust it and the frozen binary silently
-        # ignores flags added since (unknown args are `_ => {}`), making the
-        # spawning tests wait out deadlines for output that can never arrive.
-        # (The step name is QUOTED in ci.yml — its `#101` provenance marker
-        # would otherwise parse as a YAML comment and truncate the name.)
-        coverage_step = ci[ci.index('- name: "Enforce coverage') :]
-        self.assertIn(
-            "rm -f target/debug/fake_agent target/debug/fake_agent.exe",
-            coverage_step,
-        )
-        self.assertIn(
-            "cargo +stable build -p hekma-conformance --bin fake_agent",
-            coverage_step,
-        )
-        # hermes_shim's pair is asserted in the coverage job's own script too.
-        self.assertIn(
-            "rm -f target/debug/hermes_shim target/debug/hermes_shim.exe",
-            coverage_step,
-        )
-        self.assertIn(
-            "cargo +stable build -p hekma-conformance --bin hermes_shim",
-            coverage_step,
-        )
-        # The pinned-prebuilt install: exact version + per-OS sha256 pins +
-        # the release-tarball URL + the hash gate. The old floating source
-        # install and the obsolete nextest-bin cache key must both stay GONE
-        # (that cache was the eviction victim that forced the ~6m rebuilds).
+        # The pinned-prebuilt nextest install: exact version + per-OS sha256
+        # pins in the job env, the release-tarball URL, and the verified,
+        # cached, retried fetch (scripts/ci_fetch_verified.sh, 2026-11-30:
+        # GitHub's release downloads throttled four test jobs to failure with
+        # HTTP 618 in one day). The old floating source install and the
+        # evicted ~/.cargo/bin cache key must both stay GONE.
         self.assertIn('NEXTEST_VERSION: "0.9.149"', ci)
+        self.assertIn("cargo-nextest-${NEXTEST_VERSION}-${art}.tar.gz", ci)
         self.assertIn(
-            "cargo-nextest-${NEXTEST_VERSION}-${art}.tar.gz",
-            ci,
+            "key: ${{ runner.os }}-cargo-nextest-tarball-${{ env.NEXTEST_VERSION }}", ci
         )
-        self.assertIn('sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp"', ci)
-        # The Windows path normalization: Git Bash's $RUNNER_TEMP is a
-        # Windows drive-letter path whose colon GNU tar parses as a REMOTE
-        # HOST spec ("Cannot connect to D:") — without this guard the
-        # extract can never succeed on windows-latest. Digest marker strip:
-        # MSYS sha256sum prefixes digests of backslash paths with '\'.
-        self.assertIn('tmp="$(cygpath -u "$RUNNER_TEMP")/cargo-nextest.tar.gz"', ci)
-        self.assertIn('got="${got#\\\\}"', ci)
+        self.assertIn('bash scripts/ci_fetch_verified.sh "$url" "$want" "$tarball"', ci)
+        # The Windows path normalization (a drive-letter colon is a REMOTE
+        # HOST to GNU tar) and the MSYS digest-marker strip.
+        self.assertIn('cache_dir="$(cygpath -u "$cache_dir")"', ci)
+        fetch = (release_docs.ROOT / "scripts" / "ci_fetch_verified.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"', fetch)
+        self.assertIn('printf \'%s\' "${got#\\\\}"', fetch)
         self.assertNotIn("cargo +stable install cargo-nextest", ci)
         self.assertNotIn("${{ runner.os }}-cargo-nextest-bin", ci)
         # The old plain-`cargo test` suite command must be GONE — the only
         # remaining `cargo +stable test` in the test job is the `--doc` pass.
         self.assertNotIn("cargo +stable test --workspace --all-targets", ci)
-        # Coverage runs tarpaulin ONCE PER CRATE (#101), not one --workspace pass:
-        # the --workspace instrumented run OOM'd the 7 GB runner even after the
-        # AI-23 fixes. Each per-crate run keeps its resident set small; the UNION of
-        # the per-crate LCOV tracefiles reproduces the --workspace result exactly
-        # (tarpaulin reports coverage for ALL workspace source each test binary
-        # touches, so cross-crate coverage is credited), and the merged aggregate is
-        # gated at the SAME workspace >= 95. Assert the whole structure so a
-        # regression to the OOM-prone single --workspace pass — or a dropped merge /
-        # gate — is caught. The old `--workspace --fail-under 95` command must be
-        # GONE (tarpaulin's own per-run fail-under is replaced by the merged gate).
-        self.assertNotIn("--workspace --fail-under 95", ci)
-        # The per-crate tarpaulin invocation shape (llvm + skip-clean + the
-        # per-crate --timeout budget + verbose preserved; -p "$pkg" + Lcov out
-        # into cov/$pkg replaces --workspace).
-        # Whitespace-normalized (line-continuation backslashes and indentation
-        # collapsed): the 2026-09-28 bounded retry loop (#239) wraps the
-        # invocation in an `if`, which necessarily re-indents the continuation
-        # lines — the STRUCTURE (the full flag sequence, in order) is the pin,
-        # not the column it starts at.
-        ci_flat = " ".join(ci.replace("\\\n", " ").split())
+
+        # Coverage: cargo-llvm-cov + nextest (2026-11-30; tarpaulin before).
+        # Pin the whole shape, scoped to the coverage step's own script.
+        coverage_step = ci[ci.index("- name: Enforce coverage (cargo-llvm-cov") :]
+        coverage_step = coverage_step[: coverage_step.index("- name: Upload the coverage")]
+        flat = " ".join(coverage_step.replace("\\\n", " ").split())
+        self.assertNotIn("tarpaulin --", ci)
+        self.assertIn('eval "$(cargo +stable llvm-cov show-env --sh </dev/null)"', flat)
+        self.assertIn("cargo +stable llvm-cov clean --workspace", flat)
+        self.assertIn("cargo +stable nextest run --workspace --all-targets --no-run", flat)
+        # The PLAIN helpers (a SIGKILLed instrumented helper leaves a partial
+        # profile that breaks the merge): built outside the coverage env,
+        # copied over the instrumented copies, and the suite then runs from
+        # reuse-build metadata written BEFORE the copy, so no later cargo
+        # build re-uplifts the instrumented helpers.
         self.assertIn(
-            'cargo +stable tarpaulin --engine llvm --skip-clean --timeout "$tarp_timeout" '
-            "--verbose --exclude-files 'crates/hekma-conformance/src/bin/*' "
-            "--exclude-files 'crates/hekma-engine/examples/*' "
-            '-p "$pkg" --out Lcov --output-dir "cov/$pkg"',
-            ci_flat,
+            "cargo +stable build -p hekma-conformance --target-dir target/plain-helpers "
+            "--bin fake_agent --bin hermes_shim --bin fake_acp_agent",
+            flat,
         )
-        # Per-crate tarpaulin budget (#334): --timeout is tarpaulin's
-        # PER-TEST-BINARY cap, and the engine's wall-clock-bound integration
-        # suites (exit_codes/drain/liveness/readiness, serial under
-        # RUST_TEST_THREADS=1) outgrew the flat 180 s — killed at exactly
-        # 180 s mid-suite, deterministically, on 8/8 attempts across two
-        # stacked PRs. The case arm is the budget: the engine gets 420 s,
-        # every other crate keeps 180 s. Pin BOTH arms so a future edit
-        # cannot silently drop the engine budget (back to the deterministic
-        # overrun) or inflate the default for every crate.
-        self.assertIn('case "$pkg" in', ci)
-        self.assertIn("hekma-engine) tarp_timeout=420 ;;", ci)
-        self.assertIn("*) tarp_timeout=180 ;;", ci)
-        # The exact six workspace crates, lightest → heaviest with hekma-engine
-        # LAST (so a heavy-crate OOM still leaves the lighter crates' numbers
-        # logged). Story 17-2 added hekma-host before the engines.
+        self.assertIn("env -u RUSTC_WRAPPER -u RUSTFLAGS -u LLVM_PROFILE_FILE", flat)
+        self.assertLess(
+            flat.index("--list-type binaries-only"), flat.index("target/plain-helpers")
+        )
         self.assertIn(
-            "set -- hekma-adapter-api hekma-conformance hekma-adapters-hermes "
-            "hekma-host hekma hekma-engine",
-            ci,
+            "cargo +stable nextest run --profile default "
+            "--binaries-metadata target/nextest-binaries.json "
+            "--cargo-metadata target/nextest-cargo-metadata.json",
+            flat,
         )
-        # Each per-crate run is grouped and dumps free/df first, so a per-crate OOM
-        # is diagnosable (which crate, at what memory/disk) instead of one opaque
-        # --workspace failure.
-        self.assertIn("::group::tarpaulin -p $pkg", ci)
-        self.assertIn("free -h || true", ci)
-        self.assertIn("df -h / || true", ci)
-        # lcov merges the per-crate tracefiles into the workspace aggregate; apt
-        # installs it. --ignore-errors inconsistent tolerates lcov 2.x's benign
-        # cross-run FN-start-line drift (line data unaffected).
-        self.assertIn("sudo apt-get install -y -qq lcov", ci)
-        self.assertIn("-o cov/merged.info --ignore-errors inconsistent", ci)
-        # The merged aggregate is gated at the SAME workspace >= 95: parse the
-        # `(<hit> of <found> lines)` fraction from `lcov --summary` and fail (exit 1,
-        # ::error::) below 95, else pass.
-        self.assertIn("lcov --summary cov/merged.info", ci)
+        self.assertLess(flat.index("cp -f"), flat.index("--binaries-metadata target"))
+        # The same denominator as before: helper bins, engine examples and
+        # test code excluded; the tarpaulin_include cfg still drops the items
+        # no test can honestly run.
         self.assertIn(
-            r"sed -E 's/.*\(([0-9]+) of ([0-9]+) lines\).*/\1 \2/'", ci
+            "ignore='crates/hekma-conformance/src/bin/|crates/hekma-engine/examples/"
+            "|(^|/)tests(/|\\.rs$)'",
+            flat,
         )
-        self.assertIn("BEGIN { exit (p + 0 >= 95) ? 0 : 1 }", ci)
+        # Never set tarpaulin_include as a real cfg: it is a marker
+        # tarpaulin's source analysis reads, and compiling with it drops
+        # `main` from the helper bins (E0601 on hermes_shim).
+        self.assertNotIn("--cfg tarpaulin_include", ci)
+        # The >= 95 gate (AGENTS.md), on the workspace line total.
+        self.assertIn("BEGIN { exit (p + 0 >= 95) ? 0 : 1 }", coverage_step)
         self.assertIn(
-            "::error::Merged workspace coverage ${pct}% (${hit}/${found} lines) "
-            "is below the 95% gate",
-            ci,
+            "::error::Workspace line coverage ${pct}% (${hit}/${found} lines) "
+            "is below the 95% gate.",
+            coverage_step,
         )
-        # --engine llvm: parity with the local macOS gate (ptrace is unavailable
-        # there). llvm-tools-preview supplies the llvm-profdata/llvm-cov it shells
-        # out to. --timeout "$tarp_timeout" lifts tarpaulin's 60 s per-test-binary
-        # default (per-crate budget: 180 s, 420 s for the engine — see the
-        # case-arm pin above) so a heavy survival suite under instrumentation is
-        # not killed spuriously.
-        self.assertIn("rustup component add llvm-tools-preview", ci)
-        # The coverage TIMEOUT fix (AI-23): a DEDICATED cache key so the instrumented
-        # target — whose fingerprints differ from the other jobs' normal-profile
-        # build — actually persists. The shared key gave coverage nothing reusable
-        # and, running last, never saved its own, so every run recompiled the graph
-        # cold and blew the cap — not the engine, not the tarpaulin binary install.
+        # Tools: pinned, verified, cached tarballs for nextest + llvm-cov, and
+        # llvm-tools-preview for the +stable toolchain the commands run on.
+        self.assertIn('LLVM_COV_VERSION: "0.9.2"', ci)
+        self.assertIn("rustup toolchain install stable --profile minimal --component llvm-tools-preview", ci)
+        self.assertIn('"$LLVM_COV_SHA_LINUX" "$llvmcov"', ci)
+        # A DEDICATED instrumented-target cache key (AI-23), not shared with
+        # tarpaulin's old entries or the normal-profile jobs.
         self.assertIn(
-            "${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}", ci
+            "${{ runner.os }}-cargo-llvm-cov-${{ hashFiles('**/Cargo.lock') }}", ci
         )
-        # The source-installed tarpaulin binary is still cached and its install made
-        # idempotent (hygiene, mirroring the semver gate's binary cache, AI-1).
-        self.assertIn("${{ runner.os }}-cargo-tarpaulin-bin", ci)
-        self.assertIn(
-            "command -v cargo-tarpaulin >/dev/null 2>&1 "
-            "|| cargo +stable install cargo-tarpaulin --locked",
-            ci,
-        )
-        # The instrumented run is serialised, given swap headroom, has `/` disk
-        # reclaimed, and builds with line-tables-only debuginfo — the OOM ("runner
-        # lost communication", AI-23) came from RAM+disk pressure of the instrumented
-        # build (coverage counters + full debuginfo + subprocess-spawning tests), not
-        # the engine. CARGO_PROFILE_DEV_DEBUG=1 leaves coverage unchanged (llvm needs
-        # only line tables); the SDK cleanup frees ~30 GB on `/` where target/ lives.
-        self.assertIn('RUST_TEST_THREADS: "1"', ci)
+        self.assertNotIn("cargo-tarpaulin", ci)
+        # Kept insurance from AI-23: line-tables debuginfo, swap, disk reclaim.
         self.assertIn('CARGO_PROFILE_DEV_DEBUG: "1"', ci)
         self.assertIn("swapon /mnt/covswap", ci)
         self.assertIn("rm -rf /usr/share/dotnet", ci)
@@ -483,7 +420,8 @@ class ReleaseDocsTests(unittest.TestCase):
     def test_ci_runs_on_feature_branch_pushes_and_a_nightly_schedule(self) -> None:
         # Story 11-5 (AI-37/AI-54): the full CI — the 3-OS matrix + coverage
         # included — runs on EVERY branch push (not only main, not only PRs)
-        # plus a nightly schedule and manual dispatch. The old
+        # plus a nightly schedule and manual dispatch — and NOT on
+        # `pull_request` (the push run is the PR's CI). The old
         # `branches: [main]` push filter is what let a feature branch reach a
         # PR with locally-verified-only commits (Epic 2's merge-pressure
         # lesson); the `**` glob keeps main's push runs AND covers every
@@ -495,7 +433,13 @@ class ReleaseDocsTests(unittest.TestCase):
 
         self.assertIn('branches:\n      - "**"', ci)
         self.assertNotIn("branches: [main]", ci)
-        self.assertIn("pull_request:", ci)
+        # No `pull_request` trigger (2026-11-30): it started a second full run
+        # on the PR merge ref for every PR push, which the per-ref concurrency
+        # group could not dedupe. The push run reports the required checks on
+        # the PR head commit. Checked per LINE at the trigger indent so the
+        # explanatory comment cannot false-fail (or false-pass) the pin.
+        self.assertNotIn("  pull_request:", [line.rstrip() for line in ci.splitlines()])
+        self.assertNotIn("  pull_request_target:", [line.rstrip() for line in ci.splitlines()])
         self.assertIn('cron: "17 7 * * *"', ci)
         self.assertIn("workflow_dispatch:", ci)
         # The dedupe story stays true: a per-ref concurrency group collapses
@@ -571,7 +515,12 @@ class ReleaseDocsTests(unittest.TestCase):
         )
 
         self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", ci)
-        self.assertIn("runs-on: ${{ matrix.os }}", ci)
+        # A docs/records-only push (changes job: rust=false) runs every leg's
+        # skipped steps on ubuntu; a Rust push runs each leg on its own OS.
+        self.assertIn(
+            "runs-on: ${{ needs.changes.outputs.rust != 'false' && matrix.os || 'ubuntu-latest' }}",
+            ci,
+        )
         self.assertIn("fail-fast: false", ci)
         # Only the `test` job matrixes; the other jobs stay ubuntu-only. The
         # coverage job still stays Linux-only (now a per-crate tarpaulin split
@@ -854,7 +803,10 @@ class ReleaseDocsTests(unittest.TestCase):
         )
         self.assertIn("id: semver_version", ci)
         self.assertIn("echo \"installed=true\" >> \"$GITHUB_OUTPUT\"", ci)
-        self.assertIn("if: steps.semver_check.outputs.installed == 'true'", ci)
+        self.assertIn(
+            "if: needs.changes.outputs.rust != 'false' && (steps.semver_check.outputs.installed == 'true')",
+            ci,
+        )
         self.assertIn("uses: actions/cache/restore@", ci)
         self.assertIn("uses: actions/cache/save@", ci)
         # AI-3 hardening (review of 6-6): a resolved version is VALIDATED
@@ -1127,6 +1079,25 @@ class ReleaseDocsTests(unittest.TestCase):
                 f"the stand-in Host must require the `{kind}` case kind",
             )
 
+    def test_ci_runs_the_ad17_lock_debt_ratchet(self) -> None:
+        # AD-18 Step 2: the docs job runs the lock-debt ratchet and its
+        # self-test, and the committed debt file passes it.
+        import sys
+
+        ci = (release_docs.ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("python3 scripts/check_ad17_debt.py --self-test", ci)
+        self.assertIn("python3 scripts/check_ad17_debt.py\n", ci)
+        self.assertTrue((release_docs.ROOT / ".ad17-debt.txt").is_file())
+        for args in (["--self-test"], []):
+            done = subprocess.run(
+                [sys.executable, str(release_docs.ROOT / "scripts" / "check_ad17_debt.py"), *args],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_ci_perf_budgets_job_runs_the_harness_blocking(self) -> None:
         # Story 7-5 (NFR-4): the designated perf job runs the perf-budgets
         # harness on every PR and GATES the measured budgets — reads p99 and
@@ -1324,6 +1295,30 @@ class ReleaseDocsTests(unittest.TestCase):
             perf_job[calls_step : perf_job.index("- name: Upload the measured report", calls_step)],
         )
         self.assertIn("perf-budgets-calls-report.json", perf_job)
+        # Story 24-4: the Run-scale ladder's 100k rung, after the calls run,
+        # pinned the same way.
+        scale_step = perf_job.index("- name: Run the Run-scale ladder at 100k")
+        self.assertGreater(scale_step, calls_step, "the ladder follows the calls run")
+        scale_text = perf_job[perf_job.index("run: |", scale_step) :]
+        next_scale_step = _re.search(r"\n      - name:", scale_text[1:])
+        scale_block = (
+            scale_text[: 1 + next_scale_step.start()] if next_scale_step else scale_text
+        )
+        scale_last_line = next(
+            line for line in reversed(scale_block.splitlines()) if line.strip()
+        )
+        self.assertEqual(
+            scale_last_line.strip(),
+            "target/release/examples/perf-budgets --run-scale 100000",
+        )
+        self.assertIn("set -euo pipefail", scale_block)
+        self.assertNotIn("|| true", scale_block)
+        self.assertNotIn("--baseline", scale_block)
+        self.assertIn(
+            "PERF_BUDGETS_REPORT_PATH: perf-budgets-scale-report.json",
+            perf_job[scale_step : perf_job.index("- name: Upload the measured report", scale_step)],
+        )
+        self.assertIn("perf-budgets-scale-report.json", perf_job)
         ps_upload = perf_job.index("- name: Upload the measured report", ps_step)
         self.assertIn(
             "PERF_BUDGETS_REPORT_PATH: perf-budgets-ps-report.json",
@@ -1392,7 +1387,7 @@ class ReleaseDocsTests(unittest.TestCase):
             "perf-budgets/Run the perf harness (NFR-4 budgets; regressions fail this job)",
             "perf-budgets/Run the serve-shape scenario (story 17-1; regressions fail this job)",
             "perf-budgets/Run the Run-scale listing scenario (story 21-5; regressions fail this job)",
-            "coverage/Enforce coverage (per-crate split + merged aggregate gate, #101)",
+            "coverage/Enforce coverage (cargo-llvm-cov + nextest, >= 95% lines)",
         ]
 
         carriers = []
@@ -1434,7 +1429,9 @@ class ReleaseDocsTests(unittest.TestCase):
             )
             step = steps_by_name[handle]
             self.assertIs(step.get("continue-on-error"), True, handle)
-            self.assertEqual(step.get("if"), "always()", handle)
+            self.assertEqual(
+                step.get("if"), "needs.changes.outputs.rust != 'false' && (always())", handle
+            )
             self.assertTrue(
                 str(step.get("uses", "")).startswith("actions/upload-artifact@"),
                 handle,
@@ -1640,6 +1637,312 @@ class ReleaseDocsTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn('channel = "1.96.1"', toolchain_toml)
+
+
+    def test_the_gateways_page_states_the_line_two_example_recipes_and_no_support_claim(
+        self,
+    ) -> None:
+        # Hekma in front of a gateway: the not-a-model-gateway sentence
+        # with what stays with gateways, exactly two recipes, every
+        # gateway-side fact marked to verify, and never a validated or
+        # supported claim for the recipes.
+        page = (release_docs.ROOT / "docs" / "gateways.md").read_text(encoding="utf-8")
+        self.assertIn("**Hekma is not a model gateway.**", page)
+        for stays in ("routing", "caching", "fallback chains", "key vault"):
+            self.assertIn(stays, page)
+        self.assertEqual(2, page.count("\n## Recipe "))
+        self.assertGreaterEqual(page.count("to verify against the gateway's docs"), 3)
+        lowered = page.lower()
+        for claim in ("supported integration", "is supported", "are supported", "officially"):
+            self.assertNotIn(claim, lowered)
+        self.assertIn("**examples**", page)
+        attach = (release_docs.ROOT / "docs" / "attach.md").read_text(encoding="utf-8")
+        self.assertIn("(gateways.md)", attach)
+
+
+class CiChangesTests(unittest.TestCase):
+    """The records/docs-only fast path (scripts/ci_changes.py + the
+    `changes` job in ci.yml): what counts as docs-only, which base a push
+    is diffed against, and that the Rust jobs skip STEPS, never the job."""
+
+    GATED = (
+        "clippy", "test", "build", "perf-budgets", "agents-in-ci", "boundary",
+        "semver", "audit", "msrv", "governance-vectors", "coverage",
+    )
+    GATE = "needs.changes.outputs.rust != 'false'"
+
+    def test_classifier(self) -> None:
+        docs_only = [
+            ".ktesio/intents/int-x.md",
+            ".ktesio/decisions/dec-x.md",
+            "_bmad-output/implementation-artifacts/sprint-status.yaml",
+            "docs/testing.md",
+            "docs/runner.md",
+            "README.md",
+            "AGENTS.md",
+            "crates/hekma/README.md",
+        ]
+        rust = [
+            "crates/hekma/src/main.rs",
+            "Cargo.lock",
+            "Cargo.toml",
+            ".github/workflows/ci.yml",
+            ".config/nextest.toml",
+            "scripts/ci_changes.py",
+            "rust-toolchain.toml",
+            "docs/adapters/manifests/hermes.toml",
+            "docs/adapters.md",
+            "docs/manifest.md",
+            "docs/meta.json",
+            "docs/source.config.ts",
+        ]
+        for path in docs_only:
+            self.assertFalse(ci_changes.needs_rust(path), path)
+        for path in rust:
+            self.assertTrue(ci_changes.needs_rust(path), path)
+
+    def test_every_docs_path_a_crate_reads_runs_rust(self) -> None:
+        # A crate test that reads a docs file must not be skipped when that
+        # file changes. Scan every Rust source for a docs/ path literal and
+        # require the classifier to send it (and anything under it) to Rust.
+        import re
+
+        literal = re.compile(r'"(?:\.\./)*(docs/[^"\s{}]+)"')
+        found: dict[str, str] = {}
+        for rs in (release_docs.ROOT / "crates").rglob("*.rs"):
+            text = rs.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                if not re.search(r"\bjoin\(|read_to_string|include_str!|read_dir", line):
+                    continue
+                for m in literal.finditer(line):
+                    found.setdefault(m.group(1), str(rs.relative_to(release_docs.ROOT)))
+        self.assertTrue(found, "expected the gallery/gateway docs reads to be found")
+        for path, source in sorted(found.items()):
+            probe = path if "." in path.rsplit("/", 1)[-1] else path.rstrip("/") + "/x"
+            self.assertTrue(
+                ci_changes.needs_rust(probe),
+                f"{source} reads {path}; add it to RUST_READS_GLOBS in scripts/ci_changes.py",
+            )
+
+    def _decide(self, event, before, *, ancestors=(), green=(), main_base="m" * 40,
+                head="h" * 40, diffs=None):
+        diffs = diffs or {}
+
+        def git(*args):
+            if args[:1] == ("rev-parse",):
+                return head
+            if args[:2] == ("merge-base", "--is-ancestor"):
+                return "" if args[2] in ancestors else None
+            if args[:1] == ("merge-base",):
+                return main_base
+            if args[:1] == ("diff",):
+                return diffs.get(args[-2])
+            raise AssertionError(args)
+
+        return ci_changes.decide(event, before, git=git, green=lambda sha: sha in green)
+
+    def test_base_choice(self) -> None:
+        b, m = "b" * 40, "m" * 40
+        diffs = {b: "docs/testing.md", m: "docs/testing.md\ncrates/hekma/src/lib.rs"}
+        # Non-push events always run everything.
+        for event in ("schedule", "workflow_dispatch"):
+            self.assertTrue(self._decide(event, b, diffs=diffs)[0])
+        # Green ancestor `before`: only this push's docs change counts.
+        rust, why = self._decide("push", b, ancestors=[b], green=[b], diffs=diffs)
+        self.assertFalse(rust, why)
+        # `before` not green (cancelled/failed/in progress): whole branch.
+        self.assertTrue(self._decide("push", b, ancestors=[b], diffs=diffs)[0])
+        # Force-push (before not an ancestor): whole branch.
+        self.assertTrue(self._decide("push", b, green=[b], diffs=diffs)[0])
+        # New branch (zero before), docs-only against main: skipped.
+        rust, _ = self._decide("push", "0" * 40, diffs={m: ".ktesio/intents/x.md"})
+        self.assertFalse(rust)
+        # On main with no green before (merge-base == HEAD): full CI.
+        self.assertTrue(self._decide("push", b, main_base="h" * 40, diffs=diffs)[0])
+        # Empty diff or a failed git diff: full CI.
+        self.assertTrue(self._decide("push", "0" * 40, diffs={m: ""})[0])
+        self.assertTrue(self._decide("push", "0" * 40, diffs={})[0])
+        # Any exception in detection is a full run, never a skip.
+        def boom(*_args):
+            raise RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            ci_changes.decide("push", b, git=boom, green=lambda _s: True)
+
+    def test_main_fails_safe_to_full_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            event = Path(tmp) / "event.json"
+            event.write_text("not json", encoding="utf-8")
+            env = dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_EVENT_PATH=str(event),
+                       GITHUB_OUTPUT=str(out), GITHUB_REPOSITORY="", GH_TOKEN="")
+            env.pop("GITHUB_STEP_SUMMARY", None)
+            proc = subprocess.run(
+                ["python3", str(release_docs.ROOT / "scripts" / "ci_changes.py")],
+                cwd=tmp, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out.read_text(encoding="utf-8"), "rust=true\n")
+
+    def test_a_rename_out_of_rust_needs_rust(self) -> None:
+        # git diff detects renames by default and then lists only the
+        # destination: `git mv crates/x.rs docs/x.rs` must not read as docs.
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.run(["git", "-C", tmp, *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "t@example.invalid")
+            git("config", "user.name", "t")
+            (Path(tmp) / "crates").mkdir()
+            (Path(tmp) / "docs").mkdir()
+            (Path(tmp) / "crates" / "m.rs").write_text("fn main() {}\n" * 20, encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("mv", "crates/m.rs", "docs/m.md")
+            git("commit", "-qm", "rename")
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                rust, why = ci_changes.decide(
+                    "push", base, green=lambda sha: sha == base
+                )
+            finally:
+                os.chdir(cwd)
+            self.assertTrue(rust, why)
+            self.assertIn("crates/m.rs", why)
+
+    def test_rust_jobs_skip_steps_never_the_job(self) -> None:
+        if yaml is None:
+            self.skipTest("PyYAML not installed")
+        ci = yaml.safe_load(
+            (release_docs.ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        jobs = ci["jobs"]
+        self.assertEqual(
+            jobs["changes"]["outputs"]["rust"], "${{ steps.decide.outputs.rust }}"
+        )
+        self.assertEqual(jobs["changes"]["permissions"].get("actions"), "read")
+        for name in ("fmt", "docs", "changes"):
+            needs = jobs[name].get("needs") or []
+            self.assertNotIn("changes", needs if isinstance(needs, list) else [needs], name)
+        for name in ("fmt", "docs", "changes"):
+            self.assertNotIn("if", jobs[name], name)
+        # A failed `changes` job must not skip a Rust job (a skipped
+        # required check counts as passing): each runs unless cancelled.
+        for name in self.GATED:
+            cond = str(jobs[name].get("if", ""))
+            self.assertIn("!cancelled()", cond, name)
+            self.assertNotIn("needs.changes.result", cond, name)
+            self.assertNotIn("needs.changes.outputs", cond, name)
+        coverage_if = str(jobs["coverage"]["if"])
+        for gate in ("fmt", "clippy", "test", "build", "docs", "boundary", "semver",
+                     "governance-vectors"):
+            self.assertIn(f"needs.{gate}.result == 'success'", coverage_if)
+        for name in self.GATED:
+            job = jobs[name]
+            needs = job.get("needs")
+            needs = needs if isinstance(needs, list) else [needs]
+            self.assertIn("changes", needs, name)
+            steps = job["steps"]
+            first = steps[0]
+            self.assertEqual(first.get("if"), "needs.changes.outputs.rust == 'false'", name)
+            for step in steps[1:]:
+                cond = str(step.get("if", ""))
+                self.assertTrue(
+                    cond == self.GATE or cond.startswith(self.GATE + " && ("),
+                    f"{name}/{step.get('name')}: if: {cond!r}",
+                )
+        # A new job must choose: gated (Rust) or always-on (fmt, docs).
+        self.assertEqual(set(jobs), set(self.GATED) | {"fmt", "docs", "changes"})
+
+
+class CiFetchVerifiedTests(unittest.TestCase):
+    """scripts/ci_fetch_verified.sh: the cached, sha256-verified, retried
+    download the test and coverage jobs install cargo-nextest and
+    cargo-llvm-cov with. A fake `curl` on PATH stands in for GitHub."""
+
+    SCRIPT = release_docs.ROOT / "scripts" / "ci_fetch_verified.sh"
+
+    def _run(self, tmp: Path, *, fail_first: int, payload: bytes, want: str):
+        import hashlib  # noqa: F401  (want is computed by the caller)
+
+        bindir = tmp / "bin"
+        bindir.mkdir(exist_ok=True)
+        (tmp / "payload").write_bytes(payload)
+        counter = tmp / "calls"
+        counter.write_text("0", encoding="utf-8")
+        curl = bindir / "curl"
+        curl.write_text(
+            "#!/usr/bin/env bash\n"
+            f'n=$(( $(cat "{counter}") + 1 )); echo "$n" > "{counter}"\n'
+            f'if [ "$n" -le {fail_first} ]; then echo "curl: (56) error: 618" >&2; exit 56; fi\n'
+            'out=""; while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done\n'
+            f'cp "{tmp / "payload"}" "$out"\n',
+            encoding="utf-8",
+        )
+        curl.chmod(0o755)
+        dest = tmp / "cache" / "tool.tar.gz"
+        env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
+                   CI_FETCH_BASE_DELAY="0", CI_FETCH_ATTEMPTS="3")
+        proc = subprocess.run(
+            ["bash", str(self.SCRIPT), "https://example.invalid/tool.tar.gz", want, str(dest)],
+            env=env, capture_output=True, text=True,
+        )
+        return proc, dest, int(counter.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _sha(data: bytes) -> str:
+        import hashlib
+
+        return hashlib.sha256(data).hexdigest()
+
+    def test_downloads_verifies_and_retries_with_visible_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            proc, dest, calls = self._run(tmp, fail_first=2, payload=b"ok", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, 3)
+            self.assertEqual(dest.read_bytes(), b"ok")
+            self.assertEqual(proc.stdout.count("::warning::download attempt"), 2)
+
+    def test_a_verified_cached_copy_downloads_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            (tmp / "cache").mkdir()
+            (tmp / "cache" / "tool.tar.gz").write_bytes(b"ok")
+            proc, _dest, calls = self._run(tmp, fail_first=99, payload=b"x", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, 0)
+
+    def test_a_bad_cached_copy_is_fetched_again(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            (tmp / "cache").mkdir()
+            (tmp / "cache" / "tool.tar.gz").write_bytes(b"poisoned")
+            proc, dest, calls = self._run(tmp, fail_first=0, payload=b"ok", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, 1)
+            self.assertEqual(dest.read_bytes(), b"ok")
+            self.assertIn("::warning::cached tool.tar.gz has sha256", proc.stdout)
+
+    def test_a_mismatched_download_fails_and_leaves_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            proc, dest, _calls = self._run(tmp, fail_first=0, payload=b"evil", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("sha256 mismatch", proc.stderr)
+            self.assertFalse(dest.exists())
+            self.assertFalse(Path(str(dest) + ".part").exists())
+
+    def test_exhausted_retries_fail_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            proc, dest, calls = self._run(tmp, fail_first=99, payload=b"ok", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(calls, 3)
+            self.assertIn("::error::download failed after 3 attempts", proc.stderr)
+            self.assertFalse(dest.exists())
 
 
 class InstallerScriptTests(unittest.TestCase):

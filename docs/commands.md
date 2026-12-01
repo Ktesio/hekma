@@ -521,10 +521,70 @@ child Run (closing an ended one changes nothing); a Run that owns an agent's
 process is stopped with `hekma agent stop`, never closed. Exit codes: `3` when
 no Run has the id, `4` when the agent has no open Run, the parent has ended or
 the Run owns a process, `2` for a malformed flag, more than 8 levels of
-nesting, or a Breach Action the child cannot execute. `close` also takes
+nesting, or a Breach Action the child cannot execute. A Run compacted past
+the [retention window](#hekma-run-retention) is not found by `close`, but
+`show` answers its summary: its usage totals, labels, end cause, depth and
+timestamps (`--json`: `{"schema_version": 1, "compacted_run": {…}}`). `close` also takes
 `--selector`, `--dry-run`, `--yes` and `--json` like the
 [lifecycle verbs](#selectors-on-the-lifecycle-verbs); a Run that owns an
 agent's process is that Run's refusal.
+
+## `hekma run reconcile <run-id> --input <tokens> --output <tokens> [...]`
+
+Submit a Run's confirmed usage, as the provider's invoice or your own gateway
+states it, so it sits beside Hekma's estimated figures (see
+[Runs](runs.md#reconciliation)). A write: it goes through the local Service
+Host.
+
+```bash
+hekma run reconcile run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --input 120000 --output 18000 --dollars 2.41 --source provider --ref inv-2026-11
+```
+
+| Flag | Meaning |
+|---|---|
+| `--input <tokens>`, `--output <tokens>` | The confirmed totals for the Run and its descendants (required) |
+| `--cached <tokens>` | The confirmed cached input, when known |
+| `--dollars <dollars>` | The confirmed cost, when known; no cost means no dollar drift |
+| `--source provider\|host` | Who confirmed the figures (default `host`) |
+| `--ref <id>` | A reference that makes a retry safe, such as an invoice id; without it the reference is built from the figures |
+| `--note <text>` | A note kept with the submission (at most 512 characters) |
+| `--json` | Print `{"schema_version": 1, "reconciliation": {…}, "replayed": false}` |
+
+The newest submission is the Run's reconciled figure; `hekma run show` prints
+it as RECONCILED, labelled `(reconciled)`, with the drift against the
+`(estimated)` USAGE. Resubmitting the same reference with the same figures
+changes nothing. Exit codes:
+
+- `4`: the same reference with different figures;
+- `3`: no Run has the id;
+- `2`: a bad flag, source or dollar figure.
+
+Budgets keep acting on the estimated figures.
+
+## `hekma run retention [--runs <days>] [--calls <days>] [--json]`
+
+How long ended Runs and per-call records are kept. With no option it reads
+the state directory and starts nothing; with one it goes through the local
+Service Host, like every write.
+
+```bash
+hekma run retention
+hekma run retention --runs 30
+hekma run retention --calls 90 --json
+```
+
+| Flag | Meaning |
+|---|---|
+| `--runs <days>` | Keep ended Runs in full for this many days (1 to 3650; default 7), then compact them |
+| `--calls <days>` | Keep per-call records for this many days (1 to 3650; default 7), then delete their file whole |
+| `--json` | Print `{"schema_version": 1, "settings": {"run_retention_days", "calls_retention_days", "updated_at"}, "compaction": {"last_pass_at", "runs_compacted", "segments_dropped"}}` |
+
+The Run window is also `hekma ps`'s window: an ended Run is listed while it
+is inside it. A compacted Run keeps its run id, usage totals, labels, end
+cause, depth and timestamps (see [Runs](runs.md#retention)); a Run with an
+open descendant waits for the last one to end. The Service Host compacts
+when it starts and then once a day. Exit `2` for a window outside 1 to 3650
+days.
 
 ## Run Keys
 
@@ -574,7 +634,8 @@ hekma ps --all --limit 100 --json
 | `--json` | Print `{"schema_version": 1, "view", "selector", "items", "next_cursor", "counts"}` — one document |
 
 The default view is **exception-first**: a Run is listed when it carries an
-Anomaly (an ended Run only within seven days of its end) or a `held`,
+Anomaly (an ended Run only within the Run retention window, seven days
+unless changed) or a `held`,
 `silent` or `stale` status; healthy open Runs are counted in the footer,
 not listed, and `--all` adds every Run inside the window. Rows are ordered
 by run id, newest first, and the cursor pages without duplicates. The
@@ -623,6 +684,26 @@ hekma label remove --selector team=core tier --yes
 A label set here is bound with origin `label-verb`: it outranks the agent's
 `labels.<key>` configuration and any caller label on the key, and stays with
 the Run across a relaunch.
+
+## `hekma hold|release|reject <run-id|--selector <selector>>` / `hekma reroute <run-id|--selector <selector>> --via <binding>/<route>|--off` `[--dry-run] [--yes] [--json]`
+
+Act on a Run's model calls at the [metering proxy](metering-proxy.md#hold-release-reroute-and-reject): hold them, release them, send them to another binding route, or refuse them. The process keeps running, and calls already sent complete and are billed.
+
+```bash
+hekma hold run_01JZ6Q9G3S8V2X7K4M1N5P0R2T
+hekma reroute --selector team=core --via openai/backup --yes
+hekma release --selector team=core --yes
+hekma reroute run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --off
+hekma reject run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --json
+```
+
+- Each verb sets or clears only its own reason, and prints the reasons standing afterwards. `release` leaves a reroute or a reject in place; a reject lasts until the Run ends.
+- `reroute` takes exactly one of `--via <binding>/<route>` (a route stored with `hekma binding route add`) or `--off`.
+- Held calls are released in the order they arrived, each checked again first. Each Run holds at most 32; past that, calls get a retryable `503 hekma_hold_full`.
+- `--selector`, `--dry-run`, `--yes` and `--json` work as for every set-taking verb: the set is listed and confirmed when it holds more than one Run, and each Run reports its own result.
+- Exit `3` for an unknown Run, `4` for a Run whose state refuses the verb (ended, `observed`, or calls that skip the metering proxy), `2` for an invalid request.
+
+`hekma agent pause`, `resume`, `stop` and `drain` given such a Run's id act on its calls the same way (`pause` holds, `resume` releases, `stop` and `drain` reject and end the Run), with a note saying so.
 
 ## `hekma budget show|set <run-id|agent|--selector <selector>> [flags] [--dry-run] [--yes] [--json]`
 
@@ -738,6 +819,7 @@ hekma binding list [--after <name>] [--limit <n>] [--json]
 hekma binding show openai [--json]
 hekma binding set openai --label team=platform
 hekma binding set openai --clear-labels
+hekma binding set litellm --identity-headers on
 hekma binding delete openai
 hekma binding route add openai backup --upstream https://backup.example.com/v1
 hekma binding route remove openai backup
@@ -752,13 +834,29 @@ hekma binding credential list openai [--json]
   - The custodied key is stored as a `secret:NAME` reference only. It is inert until key custody ships, and `create` says so.
 - `show` prints the **client base URL**: the proxy's address plus the prefix, for example `http://127.0.0.1:8400/openai`. Point the client's base URL there. Before any host has served the state directory, no port is recorded yet, and `show` says so.
 - `set` changes the prefix, the upstream, the labels (`--label` replaces the whole set; `--clear-labels` removes them) or the custodied-key reference (`--clear-custodied-key` removes it). A prefix or upstream change keeps the binding's Runs. A label change updates its open Runs.
+- `set --identity-headers on|off|inherit` decides whether this binding's calls carry `x-hekma-run-id` and `x-hekma-labels`, whatever the proxy setting is; `inherit` follows the proxy setting again. It applies to the next call. `show` names a binding's own setting. See [`hekma proxy`](#hekma-proxy-show--set-identity-headers-onoff).
 - `delete` ends the binding's Run and its split Runs with cause `binding-removed`. Further calls on its prefix get `404 hekma_no_route`.
 - `route add|remove` manages up to 16 **reroute routes** per binding. They are stored and checked now, and used when reroute ships.
 - `credential issue --class announce|proxy-access` prints the binding's credential once, on stdout, with a note on stderr: `hk_ann_…` for announce, `hk_pxy_…` for proxy-access. Only its hash is stored. Issuing again revokes the previous credential of that class. `revoke` works per class, and `list` shows token ids and states, never a value. The announce credential [announces](announce.md) Runs beneath its binding, and heartbeats or closes the Runs it created; the note says so. **Nothing accepts a proxy-access credential yet**; the release that adds the proxy beyond loopback will.
 
 There are at most 256 bindings. A refusal names the field or the clash: a bad prefix, upstream or reference, a duplicate name or prefix, or a `/` binding while an upgraded agent holds the legacy route. A refusal exits `2`, and a missing binding or route exits `3`. The same operations are on the Control API under [`/v0/bindings`](control-api.md), for the Operator bearer only.
 
-## `hekma serve [--stop-window <secs>] [--metering-listen <port>] [--no-identity-headers] [--proxy-allowed-hosts <name,...>] [--proxy-allowed-origins <origin,...>] [--listen <addr> --bearer-secret <name> [--tls-cert <pem> --tls-key <pem>]] [--state-dir <dir>] [--log-capture <mode>] [--otlp-endpoint <url> [--otlp-headers <k=v,...>] [--otlp-flush-interval <secs>]]`
+## `hekma proxy show | set identity-headers <on|off>`
+
+Show or change the [metering proxy's](metering-proxy.md) settings. Today there is one: whether forwarded calls carry the **identity headers**, `x-hekma-run-id` and `x-hekma-labels` (the Run's id and labels, never content or a credential). They are on by default.
+
+```bash
+hekma proxy show [--json]
+hekma proxy set identity-headers off [--json]
+```
+
+- `show` reads the state directory read-only and starts nothing. It prints the proxy's recorded address and `identity-headers on|off`. When a running host was started with a flag that overrides the stored setting, it says so.
+- `set identity-headers on|off` goes through the local Service Host, like every write. The setting is stored in the state directory, so an auto-started host reads it too, and it applies to the very next forwarded call, with no restart. It is one `proxy_setting` event.
+- A binding's own setting (`hekma binding set <name> --identity-headers`) wins over this one, and `hekma serve --identity-headers` or `--no-identity-headers` overrides it for one run.
+
+The same setting is `PATCH /v0/proxy` on the [Control API](control-api.md#endpoint-bindings-and-the-metering-proxy). See [Hekma in front of a gateway](gateways.md).
+
+## `hekma serve [--stop-window <secs>] [--metering-listen <port|ip:port> [--proxy-tls-cert <pem> --proxy-tls-key <pem>] [--proxy-public-host <name>]] [--no-identity-headers | --identity-headers] [--handoff | --no-handoff] [--upgrade] [--proxy-allowed-hosts <name,...>] [--proxy-allowed-origins <origin,...>] [--listen <addr> --bearer-secret <name> [--tls-cert <pem> --tls-key <pem>]] [--state-dir <dir>] [--log-capture <mode>] [--otlp-endpoint <url> [--otlp-headers <k=v,...>] [--otlp-flush-interval <secs>] [--otlp-exposition <v1|v2>] [--otlp-label-keys <key,...>] [--otlp-label-cardinality <n>] [--otlp-ca-file <pem>]]`
 
 Run the long-running **Service Host**: one process that owns a state directory for its whole lifetime — it adopts every live agent at open, holds the single-writer host lock, and waits. On SIGTERM (or Ctrl+C / SIGINT) it stops every RUNNING agent through the bounded graceful ladder, surfaces each per-instance outcome, and only then exits. While it runs, stdout stays silent — the command's "result" is the long-running process itself, and everything of operator consequence is a `[hekma] `-prefixed diagnostic line on **stderr** (host startup naming the state root, the signal receipt, each per-instance stop outcome, shutdown complete), interleaved with the engine's own diagnostics on the same stream.
 
@@ -776,8 +874,12 @@ hekma serve --otlp-endpoint http://127.0.0.1:4318 --otlp-headers authorization=s
 Every serve — explicit or auto-started by a `hekma agent` write — binds a **loopback local endpoint** for the CLI and records it in `<state-dir>/control.json` (owner-only; removed at shutdown); a `local control endpoint on <addr>` notice names it. While a host serves the directory, every `hekma agent` write goes through it (see [How the CLI reaches the Service Host](#how-the-cli-reaches-the-service-host)). If an auto-started host already holds the directory, an explicit `hekma serve` there is refused like any second host — stop that host's agents and let it idle out (or end its process; `control.json` names the pid), then start yours.
 
 - `--stop-window <secs>` — the graceful stop window, in whole seconds, each running agent gets to exit on before the stop ladder escalates to a forced kill (default `30`, the same default as `hekma agent stop`; bounded `1..=86400` — `0` and out-of-range values are refused as a usage error, on this flag and on every other serve surface).
-- `--metering-listen <port>` — the loopback port of the host's **metering proxy**, the one listener every metered model call goes through (see [The metering proxy](metering-proxy.md)). Without it the host uses the port recorded for this state directory, or lets the OS pick one the first time and records it, so a restart binds the same port and adopted agents keep a live base URL. A port that is already in use never makes the host move to another: the host keeps serving the Control API, names the port and why in a diagnostic (and in `GET /v0/proxy`), and refuses `engine-observed` starts until you free the port or pass another.
-- `--no-identity-headers` — stop adding the outbound identity headers. By default every call the metering proxy forwards carries `x-hekma-run-id` and `x-hekma-labels` (the Run's id and labels) to the model provider; with this flag neither is sent.
+- `--metering-listen <port|ip:port>` — the port of the host's **metering proxy** (a bare port binds `127.0.0.1`), or an IP literal and a port (`0.0.0.0:8400`, `[::]:8400`; a host name is refused). An address beyond loopback needs `--proxy-tls-cert` and `--proxy-tls-key`, and every call from another machine must then carry a credential; see [Beyond loopback](metering-proxy.md#beyond-loopback). It is the one listener every metered model call goes through (see [The metering proxy](metering-proxy.md)). Without it the host uses the port recorded for this state directory, or lets the OS pick one the first time and records it, so a restart binds the same port and adopted agents keep a live base URL. A port that is already in use never makes the host move to another: the host keeps serving the Control API, names the port and why in a diagnostic (and in `GET /v0/proxy`), and refuses `engine-observed` starts until you free the port or pass another.
+- `--proxy-tls-cert <pem>` / `--proxy-tls-key <pem>` — the metering proxy's own TLS certificate chain and private key, for a `--metering-listen` address beyond loopback (both or neither; refused on a loopback bind). Both files must be readable only by their owner, as must `--tls-cert`/`--tls-key`. A bind beyond loopback without them is refused with exit code `2` before anything opens.
+- `--proxy-public-host <name>` — the host name clients on other machines use for the metering proxy, shown in its `https://` address (display only; needs a bind beyond loopback).
+- `--no-identity-headers` / `--identity-headers` — override the stored identity-header setting for this run only. By default every call the metering proxy forwards carries `x-hekma-run-id` and `x-hekma-labels` (the Run's id and labels) to the model provider, unless [`hekma proxy set identity-headers off`](#hekma-proxy-show--set-identity-headers-onoff) stored otherwise. `--no-identity-headers` sends neither until this host stops; `--identity-headers` sends both. The flag is never stored, a binding's own setting still wins, and the started notice says when the flag disagrees with the stored setting. Passing both is a usage error.
+- `--handoff` / `--no-handoff` — Handoff Mode (a preview, off by default): when the host stops, agents running in their own Shim (`HEKMA_SHIM=1`) are released instead of stopped, keep running, and the next host reconnects to them; agents held directly are still stopped. Without a flag, `HEKMA_HANDOFF=on` (or `1`) turns it on and `off` (or `0`) keeps it off; any other value is a usage error. Passing both flags is a usage error. See [Agents in their own Shim](hosting.md#agents-in-their-own-shim-a-preview).
+- `--upgrade` — do not serve: ask the host already serving this state directory to hand over in place to the `hekma` binary now installed (Unix), and wait until `control.json` names the new host. Agents in their own Shim keep running and the metering proxy refuses no connection. With no host serving it changes nothing and exits `2`. See [In-place upgrades](hosting.md#agents-in-their-own-shim-a-preview).
 - `--proxy-allowed-hosts <name,...>` — `Host` header values the metering proxy accepts besides loopback addresses and `localhost` (comma-separated; a listed name matches with or without a port). Any other `Host` is refused with `403 hekma_bad_host`, which stops DNS-rebinding pages.
 - `--proxy-allowed-origins <origin,...>` — `Origin` values the metering proxy accepts, as a browser sends them (`https://app.example`). By default a request carrying any `Origin` is refused; SDKs send none.
 - `--listen <addr>` / `--bearer-secret <name>` — expose the **Control API** (v0, unstable) on an operator address too: an HTTP/JSON surface over the hosted fleet — registration, lifecycle, config, budgets and usage, input, memory, live SSE events — guarded by the resolved bearer token. Both flags or neither (a half-configured API is a usage error); the secret NAME resolves like every Hekma secret (env var, then the state root's `secrets.toml`), and an unresolvable name — or a secret that resolved to an EMPTY value — refuses the startup before anything binds. Operator tooling for a trusted operator — not a multi-tenant service. See [the Control API reference](control-api.md).
@@ -795,7 +897,7 @@ Every serve — explicit or auto-started by a `hekma agent` write — binds a **
 
   **The `hekma-host` binary.** The container-oriented `hekma-host` binary (the bin+lib shape the host crate ships in) takes the SAME flags and values — `--log-capture <full|metadata|off>` included — so a container image can reach every capture posture without the `hekma` CLI present; an unparseable mode is the same usage refusal naming the three values. Its full operator surface (flags, env wiring, health exposure) is a future host-release scope.
 
-- `--otlp-endpoint <url>` / `--otlp-headers <k=v,...>` / `--otlp-flush-interval <secs>` — **opt-in OTLP telemetry export**: POST the host's governance metrics (token usage, budget breaches, derived cost, lifecycle state) to your collector over OTLP/HTTP+JSON, on a bounded flush cadence (default 10s). With NO `--otlp-endpoint` the exporter does not exist — no task, no dial, nothing leaves the machine. Header values may be `secret:NAME` references (resolved at startup; an unresolvable one refuses the startup naming the secret) and are never logged. http:// only in v1 (https is a documented deferral — put a local collector in front). The full versioned exposition (`otlp-metrics v1`: metric names, types, attributes, histogram bounds, the mandatory estimate label on every dollar, and the drop/diagnostic honesty rules) lives in [Telemetry export](telemetry.md).
+- `--otlp-endpoint <url>` / `--otlp-headers <k=v,...>` / `--otlp-flush-interval <secs>` / `--otlp-exposition <v1|v2>` / `--otlp-label-keys <key,...>` / `--otlp-label-cardinality <n>` / `--otlp-ca-file <pem>` — **opt-in OTLP telemetry export**: POST the host's governance metrics (token usage, budget breaches, derived cost, lifecycle state) to your collector over OTLP/HTTP+JSON, on a bounded flush cadence (default 10s). With NO `--otlp-endpoint` the exporter does not exist — no task, no dial, nothing leaves the machine. Header values may be `secret:NAME` references (resolved at startup; an unresolvable one refuses the startup naming the secret) and are never logged. The collector may be `http://` or `https://` (`--otlp-ca-file` adds a root to trust). The default exposition is `otlp-metrics v2`, grouped by Control Depth, Policy and the label keys you allow-list with `--otlp-label-keys` (none by default; each key capped at `--otlp-label-cardinality` distinct values, 200 by default), with Run ids only in exemplars; `--otlp-exposition v1` keeps the deprecated Run-keyed exposition. Every flag but `--otlp-endpoint` requires it. The full versioned exposition (metric names, types, attributes, histogram bounds, the mandatory estimate label on every dollar, and the drop/diagnostic honesty rules) lives in [Telemetry export](telemetry.md).
 
 ### Placing the state directory on a Host-chosen volume
 
@@ -908,9 +1010,9 @@ Two environment variables control `hekma`'s own behavior (they are never injecte
 
 When a `hekma` subcommand runs, Hekma checks whether a newer GitHub Release is available, using an hourly cache. If an update is available, it prints a short stderr notice asking you to run `hekma self-update`. Machine-readable JSON on stdout is unaffected. `hekma serve` is exempt — a long-running host is not a point-in-time command, and its stderr stream carries host diagnostics, not update notices. Disable checks with `KTESIO_NO_UPDATE_CHECK=1` (also skipped when `CI=true`).
 
-### `hekma self-update`
+### `hekma self-update [--no-restart]`
 
-Update the `hekma` binary itself, preserving the current install channel (Homebrew, Cargo, or a manual release binary). Running instances already hold their own process image: they keep executing the binary they were started with until their next start, so a self-update does not interrupt them — restart agents to pick up the new version.
+Update the `hekma` binary itself, preserving the current install channel (Homebrew, Cargo, or a manual release binary). Running instances already hold their own process image: they keep executing the binary they were started with until their next start, so a self-update does not interrupt them — restart agents to pick up the new version. After an update, a host serving the state directory is asked to move onto the new binary in place, as [`hekma serve --upgrade`](hosting.md#agents-in-their-own-shim-a-preview) does (Unix; agents in their own Shim keep running and the metering proxy refuses no connection); with no host running nothing is asked, and if the host cannot upgrade the note says to restart it. `--no-restart` replaces the binaries only.
 
 ```bash
 hekma self-update

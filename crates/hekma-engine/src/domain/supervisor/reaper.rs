@@ -7,6 +7,49 @@ use crate::domain::liveness::{self, LivenessSignal, WindowDecision};
 use crate::domain::runs::ops::RunFate;
 use crate::ports::StoreError;
 
+impl Supervisor {
+    /// Story 24-3 (the 18-1 deferral): an adopted live process whose row
+    /// says `starting` — its host died during the start. Without a declared
+    /// readiness probe it is `running` (it outlived the start's survival
+    /// window, the same fact `adapter-ready` records). With one, the probe's
+    /// answer died with the host: it is adopted as `running` with that said
+    /// (`adopted-unconfirmed`), never as if no gate had been declared.
+    pub(super) fn settle_adopted_starting(&mut self, registry: &Registry, name: &InstanceName) {
+        let gate = registry
+            .adapter_launch_facts(name)
+            .ok()
+            .and_then(|(kind, manifest, _)| {
+                crate::adapter::resolve_readiness_probe(&kind, manifest.as_deref())
+                    .ok()
+                    .flatten()
+            });
+        let cause = match &gate {
+            Some(gate) => TransitionCause::AdoptedUnconfirmed {
+                detail: crate::domain::readiness::describe(&gate.probe),
+            },
+            None => TransitionCause::AdapterReady,
+        };
+        match self.transition(
+            registry,
+            name,
+            LifecycleState::Starting,
+            LifecycleState::Running,
+            cause,
+        ) {
+            Ok(_) if gate.is_some() => self.emit_diagnostic(&format!(
+                "{}: its previous host stopped while waiting for the readiness probe; the \
+                 live process is adopted as running, but the probe never answered",
+                name.as_str()
+            )),
+            Ok(_) => {}
+            Err(err) => self.emit_diagnostic(&format!(
+                "{}: adopted while starting, but could not be marked running ({err})",
+                name.as_str()
+            )),
+        }
+    }
+}
+
 /// The portable classification domain (story 18-3): only a code in
 /// `0..=255` can match a declared class — the `[exit_codes]` lists are
 /// validated to exactly that domain (the portable exit-code domain: unix
@@ -52,8 +95,8 @@ impl Supervisor {
     /// handle insert (start / adopt), so a removed — or replaced — handle can
     /// never bequeath a stale error streak to the instance's next Run.
     pub(super) fn clear_poll_error_streak(&mut self, name: &InstanceName) {
-        self.poll_error_streaks.remove(name);
-        self.poll_last_errors.remove(name);
+        self.instances.poll_error_streaks.remove(name);
+        self.instances.poll_last_errors.remove(name);
     }
 
     /// Arm the cfg(test) poll-fault seam for `pid`: every `backend.poll` of
@@ -107,16 +150,17 @@ impl Supervisor {
     /// this; the supervisor tests reach into `running` directly instead).
     #[cfg(test)]
     pub(crate) fn held_pid(&self, name: &InstanceName) -> Option<u32> {
-        self.running
+        self.instances
+            .running
             .get(name)
-            .map(|supervised| self.backend.pid(&supervised.handle))
+            .map(|supervised| self.shared.backend.pid(&supervised.handle))
     }
 
     /// The injected stop result for `pid` at a `backend.stop(Duration::ZERO)`
     /// site: `Some` carries the fault's synthesized `Result` (a failed stop,
     /// or the graceful-not-forced lie); `None` means run the REAL stop. An
     /// ASSOCIATED fn over the fault map (not a `&self` method) so a call site
-    /// holding a `&mut` handle borrow of `self.running` stays legal.
+    /// holding a `&mut` handle borrow of `self.instances.running` stays legal.
     /// Mirrors the `injected_poll_fault` wiring shape (cfg(test) only).
     #[cfg(test)]
     pub(super) fn injected_zero_stop(
@@ -154,7 +198,7 @@ impl Supervisor {
     /// cfg-free (the engine calls it via `spawn_blocking` on an interval); it
     /// performs NO sleeping itself. Idempotent per exit: once an instance is
     /// moved to `failed` and its handle removed, a later pass will not see it in
-    /// `self.running` again.
+    /// `self.instances.running` again.
     ///
     /// **Persistent poll errors are crash input (AI-12):** a `backend.poll` error
     /// is tolerated as transient only while its PER-INSTANCE consecutive streak
@@ -219,8 +263,11 @@ impl Supervisor {
         // the queue cap per instance.
         self.drain_acp_notices_all();
 
-        // Snapshot the currently-held names (we mutate self.running as we react).
-        let names: Vec<InstanceName> = self.running.keys().cloned().collect();
+        // Story 22-4: record each Shim's new bypass report on its Run.
+        self.record_bypass_reports(registry);
+
+        // Snapshot the currently-held names (we mutate self.instances.running as we react).
+        let names: Vec<InstanceName> = self.instances.running.keys().cloned().collect();
         let mut plans = Vec::new();
 
         // FIRST — drain restart plans QUEUED by the start path (Epic 18): an
@@ -245,6 +292,7 @@ impl Supervisor {
         // un-pollable HANDLE amid readable peers is exactly the crash signal
         // AI-12 exists to surface.
         let mut outcomes: Vec<(InstanceName, PollOutcome)> = Vec::with_capacity(names.len());
+        let mut shims_lost: Vec<InstanceName> = Vec::new();
         for name in &names {
             // AI-12 wiring seam (cfg(test)): the armed pid's poll fails with an
             // injected error — the fault-injection front for the backend's poll
@@ -254,23 +302,37 @@ impl Supervisor {
             #[cfg(test)]
             {
                 let pid = self
+                    .instances
                     .running
                     .get(name)
-                    .map(|supervised| self.backend.pid(&supervised.handle));
+                    .map(|supervised| self.shared.backend.pid(&supervised.handle));
                 if let Some(err) = pid.and_then(|pid| self.injected_poll_fault(pid)) {
                     outcomes.push((name.clone(), PollOutcome::Errored(err)));
                     continue;
                 }
             }
-            let Some(supervised) = self.running.get_mut(name) else {
+            let Some(supervised) = self.instances.running.get_mut(name) else {
                 continue;
             };
-            let outcome = match self.backend.poll(&mut supervised.handle) {
+            let held_by_shim = self.shared.backend.is_shim(&supervised.handle);
+            let outcome = match self.shared.backend.poll(&mut supervised.handle) {
                 Ok(ProcessStatus::Alive) => PollOutcome::Alive,
                 Ok(ProcessStatus::Exited { code }) => PollOutcome::Exited(code),
                 Err(err) => PollOutcome::Errored(err),
             };
+            // Story 24-3 (T4): the Shim died and its agent lives on, now held
+            // directly.
+            if held_by_shim && !self.shared.backend.is_shim(&supervised.handle) {
+                shims_lost.push(name.clone());
+            }
             outcomes.push((name.clone(), outcome));
+        }
+        for name in shims_lost {
+            self.emit_diagnostic(&format!(
+                "{}: its Shim is gone, but the agent is still running; it is supervised directly \
+                 from now on (no input over stdin, and it no longer outlives this host)",
+                name.as_str()
+            ));
         }
 
         // PHASE 2 — same-tick corroboration (AI-12 amendment a). Count how many
@@ -311,7 +373,7 @@ impl Supervisor {
             // every streak stays where it is and every handle stays alive.
             for (name, outcome) in &outcomes {
                 if let PollOutcome::Errored(err) = outcome {
-                    self.poll_last_errors.insert(
+                    self.instances.poll_last_errors.insert(
                         name.clone(),
                         truncate_for_cause(&err.to_string(), POLL_ERROR_CAUSE_MAX_CHARS),
                     );
@@ -364,7 +426,7 @@ impl Supervisor {
                 PollOutcome::Errored(err) => {
                     // Record the error's text FIRST (AI-12b): whatever the
                     // verdict, a later persistent trip must carry this why.
-                    self.poll_last_errors.insert(
+                    self.instances.poll_last_errors.insert(
                         name.clone(),
                         truncate_for_cause(&err.to_string(), POLL_ERROR_CAUSE_MAX_CHARS),
                     );
@@ -374,16 +436,24 @@ impl Supervisor {
                     // instead of the old silent `Err(_) => None` that swallowed
                     // every error forever. Reap on exit is done inside `poll`.
                     let (verdict, streak) = poll_verdict(
-                        self.poll_error_streaks.get(&name).copied().unwrap_or(0),
+                        self.instances
+                            .poll_error_streaks
+                            .get(&name)
+                            .copied()
+                            .unwrap_or(0),
                         Err(err),
                     );
                     match verdict {
                         PollVerdict::TransientError => {
-                            self.poll_error_streaks.insert(name.clone(), streak);
+                            self.instances
+                                .poll_error_streaks
+                                .insert(name.clone(), streak);
                             continue;
                         }
                         PollVerdict::PersistentError => {
-                            self.poll_error_streaks.insert(name.clone(), streak);
+                            self.instances
+                                .poll_error_streaks
+                                .insert(name.clone(), streak);
                             CrashInput::PersistentPollFailure {
                                 sole_handle: held_handles == 1,
                             }
@@ -429,8 +499,8 @@ impl Supervisor {
                     self.clear_poll_error_streak(&name);
                     // 18-3 review: the row's chain is over with the row —
                     // drop its requested-recycle streak too (no leak).
-                    self.requested_restart_streaks.remove(&name);
-                    self.running.remove(&name);
+                    self.instances.requested_restart_streaks.remove(&name);
+                    self.instances.running.remove(&name);
                     continue;
                 }
             };
@@ -457,12 +527,17 @@ impl Supervisor {
                 // which never sets `stop_unconfirmed`) keeps its EXISTING,
                 // unchanged silent-drop behavior.
                 let stuck_stopping = state == LifecycleState::Stopping
-                    && self.running.get(&name).is_some_and(|s| s.stop_unconfirmed);
-                if stuck_stopping {
-                    let log_capture = self
+                    && self
+                        .instances
                         .running
                         .get(&name)
-                        .and_then(|s| self.backend.log_capture(&s.handle));
+                        .is_some_and(|s| s.stop_unconfirmed);
+                if stuck_stopping {
+                    let log_capture = self
+                        .instances
+                        .running
+                        .get(&name)
+                        .and_then(|s| self.shared.backend.log_capture(&s.handle));
                     // Story 14-1: surface any queued acp notices BEFORE the
                     // connection drops with the handle.
                     self.drain_acp_notices_for(&name);
@@ -470,8 +545,8 @@ impl Supervisor {
                     // 18-3 review: a stop ends any requested-recycle chain —
                     // drop its streak too (no leak; the next start paces
                     // from the base).
-                    self.requested_restart_streaks.remove(&name);
-                    self.running.remove(&name);
+                    self.instances.requested_restart_streaks.remove(&name);
+                    self.instances.running.remove(&name);
                     // Story 14-2: the settle retains an acp session id (see
                     // the ordinary stop path); identical to a clear otherwise.
                     if registry.settle_spawn_record(&name).is_ok() {
@@ -499,8 +574,8 @@ impl Supervisor {
                 // 18-3 review: a stop ends any requested-recycle chain —
                 // drop its streak too (no leak; the next start paces
                 // from the base).
-                self.requested_restart_streaks.remove(&name);
-                self.running.remove(&name);
+                self.instances.requested_restart_streaks.remove(&name);
+                self.instances.running.remove(&name);
                 continue;
             }
 
@@ -517,14 +592,15 @@ impl Supervisor {
             // handle is not the engine's child, so a `code: None` exit means "the
             // exit code is UNAVAILABLE", and the cause must say so instead of
             // asserting a signal termination it cannot prove.
-            let adopted = self.running.get(&name).is_some_and(|s| s.adopted);
+            let adopted = self.instances.running.get(&name).is_some_and(|s| s.adopted);
             let crash_log_capture = self
+                .instances
                 .running
                 .get(&name)
-                .and_then(|s| self.backend.log_capture(&s.handle));
+                .and_then(|s| self.shared.backend.log_capture(&s.handle));
             // AI-12b: capture the last poll error's text BEFORE the bookkeeping
             // clear below (the cause build needs it).
-            let last_poll_error = self.poll_last_errors.get(&name).cloned();
+            let last_poll_error = self.instances.poll_last_errors.get(&name).cloned();
             // Story 18-3: read the CLASSIFICATION inputs BEFORE the remove
             // below — the declared classes (the per-Run lens), the prior
             // state, and the stability anchor. The state gate: the classes
@@ -533,7 +609,7 @@ impl Supervisor {
             // verbatim — the CleanExit edge is `running → stopped`, and a
             // pause-interval never counts toward stability), and the anchor
             // is measured only on that same gate.
-            let (exit_codes, running_for) = match self.running.get(&name) {
+            let (exit_codes, running_for) = match self.instances.running.get(&name) {
                 Some(supervised) => {
                     let running_for = (state == LifecycleState::Running)
                         .then(|| supervised.running_since.elapsed());
@@ -558,8 +634,8 @@ impl Supervisor {
                 // cause, NO plan, NO counter action — the operator's next
                 // fresh start is the counter reset, exactly as it has always
                 // been.
-                self.requested_restart_streaks.remove(&name);
-                self.running.remove(&name);
+                self.instances.requested_restart_streaks.remove(&name);
+                self.instances.running.remove(&name);
                 // Story 14-2: the settle retains an acp session id (see the
                 // ordinary stop path); identical to a clear otherwise. A
                 // store hiccup degrades to the pre-18-3 silence — the record
@@ -585,7 +661,7 @@ impl Supervisor {
                 );
                 continue;
             }
-            self.running.remove(&name);
+            self.instances.running.remove(&name);
             let base_detail = match crash {
                 // AI-12: the handle went permanently un-pollable — the recorded
                 // cause names the persistent poll failure, never a fabricated
@@ -719,18 +795,18 @@ impl Supervisor {
         }
 
         // PHASE 4 — DECLARED LIVENESS (story 18-2). After crash handling: any
-        // handle phase 3 reaped is gone from `self.running`, so this snapshot
+        // handle phase 3 reaped is gone from `self.instances.running`, so this snapshot
         // holds only the SURVIVING instances. Each one whose adapter declared
         // a `[liveness]` check and whose persisted state is EXACTLY `running`
         // gets ONE attempt per pass (see the tick-stretch honesty in this
         // fn's docs). The window bookkeeping is the PURE
         // `WindowDecision`; expiry runs the crash-path sequence verbatim.
-        let surviving: Vec<InstanceName> = self.running.keys().cloned().collect();
+        let surviving: Vec<InstanceName> = self.instances.running.keys().cloned().collect();
         for name in surviving {
             // Read the declared check + the open window (if any) up front, so
             // the mutable borrows below start clean.
             let (check, failing_since) = {
-                let Some(supervised) = self.running.get(&name) else {
+                let Some(supervised) = self.instances.running.get(&name) else {
                     continue;
                 };
                 match &supervised.liveness_check {
@@ -767,7 +843,11 @@ impl Supervisor {
                 // staged in-process). The SAME episode bookkeeping as the
                 // real Err arm — the seam exercises the whole arm, not just
                 // the diagnostic.
-                if self.liveness_lookup_err_names.insert(name.clone()) {
+                if self
+                    .instances
+                    .liveness_lookup_err_names
+                    .insert(name.clone())
+                {
                     self.emit_liveness_lookup_degraded(
                         &name,
                         "injected cfg(test) liveness-lookup fault (store read failed)",
@@ -780,13 +860,17 @@ impl Supervisor {
                     // A successful read ends the degraded-read episode (if
                     // one was open) — silently; recovery is not news, the
                     // ONE degradation diagnostic already covered it.
-                    self.liveness_lookup_err_names.remove(&name);
+                    self.instances.liveness_lookup_err_names.remove(&name);
                     if instance.state != LifecycleState::Running {
                         continue;
                     }
                 }
                 Err(lookup_err) => {
-                    if self.liveness_lookup_err_names.insert(name.clone()) {
+                    if self
+                        .instances
+                        .liveness_lookup_err_names
+                        .insert(name.clone())
+                    {
                         // First Err THIS episode: the ONE diagnostic.
                         self.emit_liveness_lookup_degraded(&name, &lookup_err.to_string());
                     }
@@ -816,7 +900,7 @@ impl Supervisor {
                     // The window itself always opens and always still
                     // expires; only the chatter is bounded.
                     let suppressed = {
-                        let Some(supervised) = self.running.get_mut(&name) else {
+                        let Some(supervised) = self.instances.running.get_mut(&name) else {
                             continue;
                         };
                         supervised.liveness_failing_since = Some(std::time::Instant::now());
@@ -844,7 +928,7 @@ impl Supervisor {
                     // further reopen diagnostics are suppressed; later
                     // recoveries are silent (the operator has been told).
                     let reopens = {
-                        let Some(supervised) = self.running.get_mut(&name) else {
+                        let Some(supervised) = self.instances.running.get_mut(&name) else {
                             continue;
                         };
                         supervised.liveness_failing_since = None;
@@ -888,16 +972,21 @@ impl Supervisor {
                     // charges as #1). The phase-4 gate guarantees the
                     // persisted state is EXACTLY `running`, so the anchor
                     // always measures here.
-                    let running_for = self.running.get(&name).map(|s| s.running_since.elapsed());
+                    let running_for = self
+                        .instances
+                        .running
+                        .get(&name)
+                        .map(|s| s.running_since.elapsed());
                     // Capture BEFORE the remove — the drop of the (possibly
                     // hung) handle is the sanctioned teardown (kill-on-drop,
                     // the AI-12 PersistentPollFailure precedent: a wedged
                     // agent will not stop on request, and a bounded-stop
                     // ladder must not wedge the reaper).
                     let liveness_log_capture = self
+                        .instances
                         .running
                         .get(&name)
-                        .and_then(|s| self.backend.log_capture(&s.handle));
+                        .and_then(|s| self.shared.backend.log_capture(&s.handle));
                     self.drain_acp_notices_for(&name);
                     self.clear_poll_error_streak(&name);
                     // P4 (review round 1): a DETACHED handle has NO
@@ -920,7 +1009,7 @@ impl Supervisor {
                         .map(|record| record.detach)
                         .unwrap_or(false);
                     if detached {
-                        if let Some(supervised) = self.running.get_mut(&name) {
+                        if let Some(supervised) = self.instances.running.get_mut(&name) {
                             // AI-18 honesty (windows-latest triage 2026-10-24):
                             // every path here that does NOT kill a live wedge
                             // must SAY so — a silent skip leaves the wedged
@@ -940,7 +1029,7 @@ impl Supervisor {
                                 // did-not-poll-alive skip arm below.
                                 #[cfg(test)]
                                 let poll = {
-                                    let pid = self.backend.pid(&supervised.handle);
+                                    let pid = self.shared.backend.pid(&supervised.handle);
                                     if self.poll_fault_pids.contains(&pid) {
                                         Err(BackendError::Control {
                                             op: "poll",
@@ -949,11 +1038,11 @@ impl Supervisor {
                                                 .to_string(),
                                         })
                                     } else {
-                                        self.backend.poll(&mut supervised.handle)
+                                        self.shared.backend.poll(&mut supervised.handle)
                                     }
                                 };
                                 #[cfg(not(test))]
-                                let poll = self.backend.poll(&mut supervised.handle);
+                                let poll = self.shared.backend.poll(&mut supervised.handle);
                                 poll
                             };
                             if matches!(poll, Ok(ProcessStatus::Alive)) {
@@ -964,17 +1053,20 @@ impl Supervisor {
                                 // without staging a real unstoppable process.
                                 #[cfg(test)]
                                 let stop = {
-                                    let pid = self.backend.pid(&supervised.handle);
+                                    let pid = self.shared.backend.pid(&supervised.handle);
                                     match Self::injected_zero_stop(&self.stop_fault_pids, pid) {
                                         Some(injected) => injected,
                                         None => self
+                                            .shared
                                             .backend
                                             .stop(&mut supervised.handle, Duration::ZERO),
                                     }
                                 };
                                 #[cfg(not(test))]
-                                let stop =
-                                    self.backend.stop(&mut supervised.handle, Duration::ZERO);
+                                let stop = self
+                                    .shared
+                                    .backend
+                                    .stop(&mut supervised.handle, Duration::ZERO);
                                 match stop {
                                     Ok(outcome) if !outcome.forced => {
                                         self.emit_diagnostic(&format!(
@@ -1013,7 +1105,7 @@ impl Supervisor {
                             }
                         }
                     }
-                    self.running.remove(&name);
+                    self.instances.running.remove(&name);
                     // P7 (review round 1): the honest onset note.
                     // `failing_for_ms` counts from the FIRST OBSERVED
                     // failure; for a heartbeat file the engine CAN say how
@@ -1203,7 +1295,7 @@ impl Supervisor {
         // funnel through this fn), and the stable-reset forgiveness: a run
         // that proved stability forgives the pacing history, so the next
         // requested chain paces from the base, not the old depth.
-        self.requested_restart_streaks.remove(name);
+        self.instances.requested_restart_streaks.remove(name);
         let record = registry.spawn_record(name).ok().flatten();
         let policy = record
             .as_ref()
@@ -1229,7 +1321,8 @@ impl Supervisor {
         // (interim `set_restart_count(name, 0, None)`, then the charge) is
         // GONE — a single write cannot strand a half-reset streak between
         // the two lines if the engine dies in between.
-        let (next, reset) = next_consecutive_failures(current, running_for, self.stable_run_window);
+        let (next, reset) =
+            next_consecutive_failures(current, running_for, self.shared.stable_run_window);
         let crash_detail = match (reset, running_for) {
             (true, Some(run)) => format!(
                 "{crash_detail}; the previous run was stable for {}s — consecutive-failure \
@@ -1255,7 +1348,7 @@ impl Supervisor {
         // Schedule a restart: persist the incremented count + the crash cause,
         // and return the plan with the backoff delay for this attempt.
         let _ = registry.set_restart_count(name, next, Some(&crash_detail));
-        let delay = self.backoff.delay_for(next);
+        let delay = self.shared.backoff.delay_for(next);
         RestartDecision {
             crash_cause: crash_detail,
             plan: Some(RestartPlan {
@@ -1316,7 +1409,7 @@ impl Supervisor {
             // counter action (the transition to `failed` + the cause's
             // policy verdict are the caller's). 18-3 review: terminal ends
             // the chain — drop its streak (no leak).
-            self.requested_restart_streaks.remove(name);
+            self.instances.requested_restart_streaks.remove(name);
             self.settle_terminal_record(registry, name, policy);
             return None;
         }
@@ -1326,16 +1419,19 @@ impl Supervisor {
         // count starts higher than the base) — and each later relaunch in
         // the chain doubles it, the cap clamping.
         let streak = self
+            .instances
             .requested_restart_streaks
             .get(name)
             .copied()
             .unwrap_or(0);
-        let delay = self.backoff.delay_for(current + streak + 1);
+        let delay = self.shared.backoff.delay_for(current + streak + 1);
         // The POST-increment depth rides back to the caller so the cause
         // can surface `requested-recycle N` — the pacing is visible, not
         // silent (18-3 review).
         let depth = streak + 1;
-        self.requested_restart_streaks.insert(name.clone(), depth);
+        self.instances
+            .requested_restart_streaks
+            .insert(name.clone(), depth);
         Some((
             RestartPlan {
                 name: name.clone(),
@@ -1399,7 +1495,7 @@ impl Supervisor {
         // read once — the identity a record's owner is compared against (a
         // record this process itself spawned or adopted is always adoptable
         // by this process; the boundary only guards OTHER live engines).
-        let self_owner = self.backend.self_fingerprint();
+        let self_owner = self.shared.backend.self_fingerprint();
         let mut adopted = 0;
         // Story 23-1 (Design Notes: Migration): every adopted engine-observed
         // agent is a legacy-root candidate until the decision below sorts them
@@ -1436,7 +1532,7 @@ impl Supervisor {
             if !record.detach {
                 if let Some(owner) = record.owner {
                     let owner_is_self = self_owner.is_some_and(|me| me.matches(&owner));
-                    if !owner_is_self && self.backend.probe_alive(&owner) == Some(true) {
+                    if !owner_is_self && self.shared.backend.probe_alive(&owner) == Some(true) {
                         self.emit_diagnostic(&format!(
                             "{}: supervised by another live engine (pid {}) — its spawn \
                              record is left untouched and THIS engine holds no handle for \
@@ -1481,7 +1577,7 @@ impl Supervisor {
                     let lease_is_self = record.lease.is_some_and(|held| me.matches(&held));
                     if !lease_is_self {
                         if let Some(held) = record.lease {
-                            if self.backend.probe_alive(&held) == Some(true) {
+                            if self.shared.backend.probe_alive(&held) == Some(true) {
                                 self.emit_diagnostic(&format!(
                                     "{}: adopted by another live engine (pid {}) — its spawn \
                                      record is left untouched and THIS engine holds no handle \
@@ -1544,7 +1640,39 @@ impl Supervisor {
             // (its Drop does not kill), so this engine's clean exit leaves the
             // agent alive for the command after it; a supervised spawn's
             // handle keeps the story 1-6 kill-on-drop guarantee.
-            match self.backend.adopt(&record.fingerprint, record.detach) {
+            // Story 24-1: a process launched through a Shim is re-held by
+            // reconnecting to its Shim; a Shim another engine holds is that
+            // engine's (skipped, like a live owner); no Shim answering falls
+            // back to the child's fingerprint.
+            let (reacquired, note) = self
+                .shared
+                .backend
+                .reacquire_shim(&record, registry.paths.state_base());
+            if let Some(note) = note {
+                self.emit_diagnostic(&format!("{}: {note}", name.as_str()));
+            }
+            let held = match reacquired {
+                proc::ShimReacquire::Held(handle) => Ok(Some(handle)),
+                proc::ShimReacquire::Busy => {
+                    self.emit_diagnostic(&format!(
+                        "{}: its Shim is held by another engine — THIS engine holds no \
+                         handle for it",
+                        name.as_str(),
+                    ));
+                    continue;
+                }
+                proc::ShimReacquire::None => {
+                    // Story 24-3: a recorded Shim that no longer answers is
+                    // lost, whatever became of its agent.
+                    if record.shim.is_some() {
+                        self.shims_lost.push(name.clone());
+                    }
+                    self.shared
+                        .backend
+                        .adopt(&record.fingerprint, record.detach)
+                }
+            };
+            match held {
                 Ok(Some(handle)) => {
                     // Live match: re-hold the handle. State stays as persisted
                     // (running/paused). AI-7: a paused process is now resumable.
@@ -1798,8 +1926,8 @@ impl Supervisor {
                     // a charged count survived (18-3 review: the old
                     // "waits the base backoff again" wording misstated the
                     // formula `plan_requested_restart` actually computes).
-                    self.requested_restart_streaks.remove(&name);
-                    self.running.insert(
+                    self.instances.requested_restart_streaks.remove(&name);
+                    self.instances.running.insert(
                         name.clone(),
                         Supervised {
                             handle,
@@ -1888,10 +2016,25 @@ impl Supervisor {
                         },
                     );
                     adopted += 1;
+                    // Story 24-3: a detached start was asked to outlive any
+                    // host, so it is never an orphan to clean up.
+                    if !record.detach {
+                        self.adopted_names.push(name.clone());
+                    }
+                    // Story 24-3: a row left `starting` by a host that died
+                    // mid-start (its readiness wait among them) is settled
+                    // here, never left `starting`.
+                    if registry
+                        .lookup(&name)
+                        .is_ok_and(|instance| instance.state == LifecycleState::Starting)
+                    {
+                        self.settle_adopted_starting(registry, &name);
+                    }
                     // Story 21-2: the adoption KEEPS the Run (created here if
                     // the record predates Runs) and re-syncs its wire path
                     // and bound labels from this engine's view.
                     let adopted_source = self
+                        .instances
                         .running
                         .get(&name)
                         .map(|supervised| supervised.metering_source.clone())

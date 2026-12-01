@@ -38,6 +38,7 @@ mod drain;
 mod local;
 mod lock;
 mod otlp;
+mod service_manager;
 mod signals;
 pub mod wire;
 
@@ -47,7 +48,7 @@ pub mod engine_notes {
     pub use crate::control::notes::{decode, encode, ENGINE_NOTES_HEADER};
 }
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use drain::{drain_and_stop, drain_plan, DrainOutcome, StopResult};
@@ -59,7 +60,7 @@ pub use lock::{read_holder_pid, HostLock, LockRefusal};
 // The exporter's operator-facing configuration types (AD-21): ServeOptions
 // carries the parsed flags; the parse itself lives on ONE site
 // (`OtlpOptions::from_flags`) both CLI surfaces call.
-pub use otlp::{OtlpExporter, OtlpHeaderValue, OtlpOptions};
+pub use otlp::{Exposition, OtlpExporter, OtlpHeaderValue, OtlpOptions};
 
 /// The engine's diagnostic sink contract, re-used verbatim: one
 /// `Arc<Mutex<Box<dyn Write + Send>>>` the host's (and the engine's)
@@ -92,11 +93,29 @@ pub struct ServeOptions {
     /// port never hops: the host serves on, says which port and why, and
     /// refuses `engine-observed` starts until it is free.
     pub metering_listen_port: u16,
-    /// Story 23-1 (`--no-identity-headers`): when `false` (the default) the
-    /// proxy adds `x-hekma-run-id` and `x-hekma-labels` to outbound calls
-    /// (the run id and labels sent to the model provider — on by default);
-    /// `true` sends neither.
-    pub identity_headers: bool,
+    /// Story 22-5 (`--metering-listen IP:PORT`): the address the metering
+    /// proxy binds. `None` (the default, and a bare port) is `127.0.0.1`.
+    /// An address beyond loopback requires [`ServeOptions::proxy_tls_cert`]
+    /// and [`ServeOptions::proxy_tls_key`]; every call from another machine
+    /// must then carry a credential.
+    pub metering_listen_addr: Option<std::net::IpAddr>,
+    /// Story 22-5 (`--proxy-tls-cert`): the PEM certificate chain the
+    /// metering proxy serves beyond loopback (owner-only on Unix).
+    pub proxy_tls_cert: Option<PathBuf>,
+    /// Story 22-5 (`--proxy-tls-key`): its PEM private key (owner-only on
+    /// Unix).
+    pub proxy_tls_key: Option<PathBuf>,
+    /// Story 22-5 (`--proxy-public-host`): the host name clients beyond
+    /// loopback use, shown in the proxy's URLs (display only; without it
+    /// the bind address is shown).
+    pub proxy_public_host: Option<String>,
+    /// Story 23-1 / 21-8 (`--no-identity-headers`, `--identity-headers`):
+    /// this run's override of the stored outbound identity-header setting
+    /// (`x-hekma-run-id` and `x-hekma-labels`, the run id and labels sent
+    /// to the model provider). `None` (the default) follows the stored
+    /// setting, on unless an Operator turned it off; `Some(on)` forces it
+    /// for this run only and is never stored.
+    pub identity_headers: Option<bool>,
     /// Story 22-2 (`--proxy-allowed-hosts`): `Host` header values the
     /// metering proxy accepts beyond the loopback literals (`127.0.0.0/8`,
     /// `::1`, `localhost`). Empty (the default) = the loopback literals
@@ -160,6 +179,27 @@ pub struct ServeOptions {
     /// keeps 10 minutes. Not an operator surface.
     #[doc(hidden)]
     pub set_token_ttl_override: Option<std::time::Duration>,
+    /// Story 24-1: the Shim program supervised processes launch through
+    /// (see `EngineOptions::shim_exe`); `None` (the default) holds them
+    /// directly. `hekma serve` sets it when `HEKMA_SHIM=1`, a preview
+    /// switch until the Shim is on by default.
+    pub shim_exe: Option<PathBuf>,
+    /// Story 24-2: Handoff Mode — at shutdown, agents held through a Shim
+    /// are released (they keep running; the next host reconnects to them)
+    /// instead of stopped. Off by default; agents held directly are always
+    /// stopped.
+    pub handoff: bool,
+    /// Story 24-3: whether the Operator chose the mode (a flag or the
+    /// environment) rather than taking the default. Only a chosen "off"
+    /// asks for a crashed host's agents to be cleaned up.
+    pub handoff_chosen: bool,
+    /// Story 24-2: this host is the successor of an in-place upgrade — the
+    /// previous host's handoff channel, which hands over the metering
+    /// proxy's socket and the host lock (instead of acquiring it).
+    pub handoff_from: Option<PathBuf>,
+    /// Story 24-2: the one-time token the previous host passed in
+    /// `HEKMA_HANDOFF_TOKEN` (required with `handoff_from`).
+    pub handoff_token: Option<String>,
 }
 
 /// Story 21-4: how long an AUTO-STARTED host waits with no live agent and no
@@ -191,6 +231,10 @@ impl std::fmt::Debug for ServeOptions {
             .field("state_base", &self.state_base)
             .field("stop_window", &self.stop_window)
             .field("metering_listen_port", &self.metering_listen_port)
+            .field("metering_listen_addr", &self.metering_listen_addr)
+            .field("proxy_tls_cert", &self.proxy_tls_cert)
+            .field("proxy_tls_key", &self.proxy_tls_key)
+            .field("proxy_public_host", &self.proxy_public_host)
             .field("control_listen", &self.control_listen)
             .field("bearer_secret", &self.bearer_secret)
             .field("log_capture", &self.log_capture)
@@ -401,6 +445,10 @@ where
         state_base,
         stop_window,
         metering_listen_port,
+        metering_listen_addr,
+        proxy_tls_cert,
+        proxy_tls_key,
+        proxy_public_host,
         identity_headers,
         proxy_allowed_hosts,
         proxy_allowed_origins,
@@ -415,7 +463,13 @@ where
         build_version,
         autostart_idle_override,
         set_token_ttl_override,
+        shim_exe,
+        handoff,
+        handoff_chosen,
+        handoff_from,
+        handoff_token,
     } = options;
+    let shim_launches = shim_exe.is_some();
     let has_caller_sink = diagnostics.is_some();
     let notifier = match diagnostics {
         Some(sink) => Notifier::over(sink.clone()),
@@ -455,12 +509,17 @@ where
         && (control_listen.is_some()
             || bearer_secret.is_some()
             || tls_cert.is_some()
-            || tls_key.is_some())
+            || tls_key.is_some()
+            || proxy_tls_cert.is_some()
+            || proxy_tls_key.is_some()
+            || proxy_public_host.is_some()
+            || metering_listen_addr.is_some_and(|addr| !addr.is_loopback()))
     {
         return Err(refuse(ServeError::InvalidOptions {
             message: "--autostart refuses the explicit-listener flags (--listen, \
-                      --bearer-secret, --tls-cert, --tls-key): an auto-started host serves \
-                      only its loopback local endpoint"
+                      --bearer-secret, --tls-cert, --tls-key, --proxy-tls-cert, \
+                      --proxy-tls-key, --proxy-public-host, and a --metering-listen address \
+                      beyond loopback): an auto-started host serves only on loopback"
                 .to_string(),
         }));
     }
@@ -514,6 +573,52 @@ where
             }
         }
     };
+    // (0.3) Story 22-5: the metering proxy beyond loopback. Its own PEM
+    // pair (both or neither), only with a bind beyond loopback, and
+    // REQUIRED there; read and checked (owner-only) before the lock.
+    let proxy_beyond_loopback = metering_listen_addr.is_some_and(|addr| !addr.is_loopback());
+    let proxy_tls = match (&proxy_tls_cert, &proxy_tls_key) {
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(refuse(ServeError::InvalidOptions {
+                message: "--proxy-tls-cert and --proxy-tls-key go together: pass both PEM \
+                          files (or neither, for a loopback metering proxy)"
+                    .to_string(),
+            }));
+        }
+        (Some(cert), Some(key)) => {
+            if !proxy_beyond_loopback {
+                return Err(refuse(ServeError::InvalidOptions {
+                    message: "--proxy-tls-cert/--proxy-tls-key require a --metering-listen \
+                              address beyond loopback (for example 0.0.0.0:8400): on \
+                              loopback the metering proxy serves plain HTTP"
+                        .to_string(),
+                }));
+            }
+            match control::tls::load_server_config(cert, key) {
+                Ok(config) => Some(hekma_engine::ProxyTls(config)),
+                Err(message) => return Err(refuse(ServeError::InvalidOptions { message })),
+            }
+        }
+    };
+    if let Some(addr) = metering_listen_addr.filter(|_| proxy_beyond_loopback) {
+        if proxy_tls.is_none() {
+            return Err(refuse(ServeError::InvalidOptions {
+                message: format!(
+                    "the metering proxy cannot bind {addr} beyond loopback without transport \
+                     encryption: pass --proxy-tls-cert and --proxy-tls-key (PEM files), or \
+                     bind 127.0.0.1"
+                ),
+            }));
+        }
+    }
+    if proxy_public_host.is_some() && !proxy_beyond_loopback {
+        return Err(refuse(ServeError::InvalidOptions {
+            message: "--proxy-public-host requires a --metering-listen address beyond \
+                      loopback: it names the host clients on other machines use"
+                .to_string(),
+        }));
+    }
     if let Some(addr) = control_listen {
         if !addr.ip().is_loopback() && tls_config.is_none() {
             return Err(refuse(ServeError::InvalidOptions {
@@ -559,7 +664,41 @@ where
     // (2) The single-writer lock. With a caller sink the refusal is noted
     // through it AND returned (AI-18); with none, the caller's own print of
     // the returned error is the single surfacing (no double line).
-    let _lock = match HostLock::acquire(&lock_path) {
+    // Story 24-2: a successor takes the previous host's lock over the
+    // handoff channel (the same lock, never a second acquisition) along with
+    // the metering proxy's listening socket.
+    let mut joined: Option<hekma_engine::handoff::Joined> = None;
+    let acquired = match &handoff_from {
+        Some(channel) => {
+            let token = handoff_token.as_deref().ok_or_else(|| {
+                refuse(ServeError::InvalidOptions {
+                    message: format!(
+                        "--handoff-from needs the token the previous host passes in {}",
+                        hekma_engine::handoff::HANDOFF_TOKEN_ENV
+                    ),
+                })
+            })?;
+            let mut taken = hekma_engine::handoff::join(
+                channel,
+                token,
+                hekma_engine::handoff::SUCCESSOR_READY_BOUND,
+            )
+            .map_err(|err| {
+                refuse(ServeError::Startup {
+                    message: format!("could not take over from the previous host: {err}"),
+                })
+            })?;
+            let file = taken.take_lock().ok_or_else(|| {
+                refuse(ServeError::Startup {
+                    message: "the previous host handed over no host lock".to_string(),
+                })
+            })?;
+            joined = Some(taken);
+            Ok(HostLock::adopt(file, &lock_path))
+        }
+        None => HostLock::acquire(&lock_path),
+    };
+    let _lock = match acquired {
         Ok(lock) => lock,
         Err(LockRefusal::Held { holder }) => {
             return Err(refuse(ServeError::StateDirLocked {
@@ -753,11 +892,22 @@ where
                 metering_proxy: hekma_engine::MeteringProxyOptions {
                     enabled: true,
                     port: metering_listen_port,
+                    // Story 22-5: the bind and its TLS (beyond loopback).
+                    bind: metering_listen_addr,
+                    tls: proxy_tls,
+                    public_host: proxy_public_host,
                     sticky: true,
                     identity_headers,
                     // Story 22-2: the Host/Origin guard's Operator lists.
                     allowed_hosts: proxy_allowed_hosts,
                     allowed_origins: proxy_allowed_origins,
+                    // Story 24-2: a successor serves on the socket the
+                    // previous host kept open (no connection refused).
+                    inherited_listener: joined
+                        .as_mut()
+                        .and_then(|joined| joined.take_listener())
+                        .map(hekma_engine::InheritedListener::new)
+                        .unwrap_or_default(),
                     ..hekma_engine::MeteringProxyOptions::default()
                 },
                 child_env_allowlist: !autostart,
@@ -772,6 +922,15 @@ where
                 // standalone pause-command cap (the test-only seam stays
                 // `None`).
                 pause_command_cap_override: None,
+                // Story 24-1: the Shim program, when the host was given one.
+                shim_exe,
+                // Story 24-3: this host owns the data path; its Handoff Mode
+                // is recorded before anything is adopted.
+                host_posture: Some(match (handoff, handoff_chosen) {
+                    (true, _) => hekma_engine::HandoffPosture::On,
+                    (false, true) => hekma_engine::HandoffPosture::Off,
+                    (false, false) => hekma_engine::HandoffPosture::Unset,
+                }),
                 // Route the ENGINE's own diagnostics (adoption notes, the
                 // re-bind notes, enforcement breadcrumbs) through the SAME
                 // sink the host notices use — one interleaved, honest stream.
@@ -790,10 +949,96 @@ where
     // beside the state root — the address every metered agent and binding
     // client points at. (A bind failure was already surfaced by the
     // engine's open note; this stays silent then.)
-    let proxy_url = engine.metering_proxy().map(|info| info.url);
-    if let Some(url) = &proxy_url {
-        notifier.note(&format!("the metering proxy is listening on {url}."));
+    let proxy_info = engine.metering_proxy();
+    let proxy_url = proxy_info.as_ref().map(|info| info.url.clone());
+    // Story 22-5: beyond loopback, the address other machines use (the
+    // public host when given, else the bind address).
+    let proxy_public_url = proxy_info.as_ref().and_then(|info| info.public_url.clone());
+    match (&proxy_url, &proxy_public_url) {
+        (Some(_), Some(public)) => {
+            notifier.note(&format!(
+                "the metering proxy is listening on {public}. Every call to it from another \
+                 machine must carry a credential."
+            ));
+            if !engine.proxy_access_active() {
+                notifier.note(
+                    "no proxy-access credential is active yet, so every call from other \
+                     machines will be refused until you issue one (hekma binding credential \
+                     issue <name> --class proxy-access).",
+                );
+            }
+        }
+        (Some(url), None) => {
+            notifier.note(&format!("the metering proxy is listening on {url}."));
+        }
+        _ => {}
     }
+    if proxy_url.is_some() {
+        notifier.note(&port_squatting_note(hekma_engine::interactive_users_hint()));
+    }
+    // Story 21-8: a serve flag that overrides the stored identity-header
+    // setting says so, so the per-run override is never silent.
+    if let Some(note) = engine
+        .blocking()
+        .proxy_settings()
+        .ok()
+        .and_then(|settings| identity_headers_note(&settings))
+    {
+        notifier.note(&note);
+    }
+
+    // Story 24-3: what the previous owner left behind. A crashed host
+    // with Handoff Mode off asked for its agents to be cleaned up: each is
+    // stopped the ordinary way and its Run ends `engine-crash`. On, or not
+    // recorded: they were adopted and keep running.
+    let mut recovered: Option<hekma_engine::RecoveryEvent> = None;
+    if let Some(recovery) = engine.host_recovery() {
+        let (cleaned, failed) = match recovery.previous {
+            hekma_engine::PreviousHost::Gone { handoff: false } => {
+                let mut cleaned = Vec::new();
+                let mut failed = Vec::new();
+                for name in &recovery.adopted {
+                    match engine.blocking().clean_up_after_crash(name, Some(window)) {
+                        Ok(_) => cleaned.push(name.clone()),
+                        Err(err) => failed.push(format!("{name} ({err})")),
+                    }
+                }
+                (cleaned, failed)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        if let Some(note) = recovery_note(&recovery, &cleaned, &failed) {
+            notifier.note(&note);
+        }
+        // The one durable summary of this reconcile.
+        let (event, note) = recovery_committed(engine.blocking().commit_recovery(cleaned.len()));
+        recovered = event;
+        if let Some(note) = note {
+            notifier.note(&note);
+        }
+    }
+
+    // Story 24-2: say what a shutdown will do to the agents, and whether
+    // the service manager would take them down with this host anyway.
+    if let Some(note) = handoff_note(handoff, shim_launches) {
+        notifier.note(note);
+    }
+    let handoff_check = service_manager::check();
+    if shim_launches {
+        notifier.note(&handoff_check.note());
+    }
+    let host_doc = serde_json::json!({
+        "pid": std::process::id(),
+        "hekma_version": build_version.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+        "handoff": handoff,
+        "handoff_chosen": handoff_chosen,
+        "shim": shim_launches,
+        "handoff_check": handoff_check.as_str(),
+        "handoff_check_detail": handoff_check.detail(),
+        // Story 24-3: what this start reconciled (the `recovery` event it
+        // committed), or null.
+        "recovery": recovered,
+    });
 
     // (5.5) The Control API mounts here: AFTER the engine opens and the
     // started notice lands, BEFORE the signal wait. The LOCAL endpoint
@@ -831,6 +1076,7 @@ where
         // Story 23-1: where the shared Metering Proxy listens (absent when
         // it could not bind — `GET /v0/proxy` and the open note say why).
         metering_proxy_url: proxy_url,
+        metering_proxy_public_url: proxy_public_url,
     };
     if let Err(err) = local::write_discovery(&state_root, &discovery) {
         drop(bound);
@@ -849,6 +1095,7 @@ where
         note_tap,
         notifier.sink.clone(),
         set_token_ttl_override,
+        host_doc,
     )) {
         Ok(api) => api,
         Err(message) => {
@@ -896,6 +1143,17 @@ where
                     otlp_options.effective_flush_interval(),
                 ),
                 service_instance_id: otlp::service_instance_id(&state_root),
+                // Story 24-5: the exposition and its label allow-list, the
+                // collector's CA root, and the engine's counters sampled at
+                // each flush.
+                exposition: otlp_options.effective_exposition(),
+                label_keys: otlp_options.label_keys.clone(),
+                label_cardinality: otlp_options.effective_label_cardinality(),
+                ca_file: otlp_options.ca_file.clone(),
+                counters: Some({
+                    let engine = Arc::clone(&engine);
+                    std::sync::Arc::new(move || engine.export_counters())
+                }),
             };
             let rx = engine.subscribe();
             let exporter =
@@ -904,15 +1162,36 @@ where
         }
     };
 
+    // Story 24-2: a successor now serves — tell the previous host, which
+    // exits on it.
+    if let Some(joined) = joined.take() {
+        let reattached = rt
+            .block_on(engine.fleet())
+            .map(|fleet| drain_plan(&fleet).len())
+            .unwrap_or(0);
+        match joined.ready(reattached) {
+            Ok(()) => notifier.note(&format!(
+                "took over from the previous host in place; {reattached} agent(s) reconnected"
+            )),
+            Err(err) => notifier.note(&format!(
+                "took over, but the previous host could not be told ({err}); it exits when its \
+                 wait ends"
+            )),
+        }
+    }
+
     // (6) Resolve why the host ends — the received signal (it may already
     // have arrived during the arming window or the open, held by the armed
     // streams), or, in AUTO mode, idleness / a vanished state root. The
     // streams stay armed through the whole drain (the holder task inside the
     // signal source; review finding 3): a second SIGTERM mid-drain is
     // swallowed and noted, never lethal.
+    let upgrade_requests = api.upgrade_requests();
+    let mut upgrade_link: Option<hekma_engine::handoff::Link> = None;
     let ending: Ending = match early_signal {
         Some(name) => Ending::Signal(name),
-        None => {
+        None => loop {
+            let upgrade_wait = upgrade_requests.notified();
             let signal_wait = async {
                 match (&mut wait_task).await {
                     Ok(Ok(name)) => Ok(Ending::Signal(name)),
@@ -935,29 +1214,68 @@ where
                     tokio::select! {
                         signaled = signal_wait => signaled,
                         reason = idle => Ok(Ending::Auto(reason)),
+                        () = upgrade_wait => Ok(Ending::Upgrade),
                     }
                 })
             } else {
-                rt.block_on(signal_wait)
+                rt.block_on(async {
+                    tokio::select! {
+                        signaled = signal_wait => signaled,
+                        () = upgrade_wait => Ok(Ending::Upgrade),
+                    }
+                })
             };
             match outcome {
-                Ok(ending) => ending,
+                // Story 24-2: launch the successor and wait for its hello;
+                // until then nothing has stopped, so a failure here keeps
+                // this host serving.
+                Ok(Ending::Upgrade) => match begin_upgrade(
+                    &state_root,
+                    std::env::current_exe(),
+                    hekma_engine::handoff::SUCCESSOR_CONNECT_BOUND,
+                ) {
+                    Ok(link) => {
+                        notifier.note(&format!(
+                            "upgrading in place: the successor (pid {}) connected; handing \
+                             over",
+                            link.successor_pid()
+                        ));
+                        upgrade_link = Some(link);
+                        break Ending::Upgrade;
+                    }
+                    Err(message) => {
+                        notifier.note(&format!(
+                            "the in-place upgrade did not start ({message}); this host keeps \
+                             serving"
+                        ));
+                        continue;
+                    }
+                },
+                Ok(ending) => break ending,
                 Err(err) => {
                     let _ = rt.block_on(api.shutdown());
                     local::remove_discovery(&state_root, std::process::id());
                     return Err(err);
                 }
             }
-        }
+        },
+    };
+    let what = if handoff || matches!(ending, Ending::Upgrade) {
+        "releasing agents in their own Shim and stopping the rest"
+    } else {
+        "stopping running and paused agents"
     };
     match ending {
+        Ending::Upgrade => notifier.note(&format!(
+            "in-place upgrade; {what} (graceful window {}s) ...",
+            window.as_secs_f32()
+        )),
         Ending::Signal(name) => notifier.note(&format!(
-            "{name} received; stopping running and paused agents (graceful window {}s) ...",
+            "{name} received; {what} (graceful window {}s) ...",
             window.as_secs_f32()
         )),
         Ending::Auto(reason) => notifier.note(&format!(
-            "auto-started host exiting ({reason}); stopping running and paused agents \
-             (graceful window {}s) ...",
+            "auto-started host exiting ({reason}); {what} (graceful window {}s) ...",
             window.as_secs_f32()
         )),
     }
@@ -993,7 +1311,11 @@ where
     // AI-18). The discovery file goes with it (story 21-4): a CLI that reads
     // it from now on starts a new host instead of calling a dead one.
     let aborted = rt.block_on(api.shutdown());
-    local::remove_discovery(&state_root, std::process::id());
+    // Story 24-2: an upgrade leaves the discovery file for the successor to
+    // rewrite (removing it would let a CLI start a third host meanwhile).
+    if upgrade_link.is_none() {
+        local::remove_discovery(&state_root, std::process::id());
+    }
     notifier.note("control api stopped; no requests are accepted for the rest of the shutdown");
     if aborted {
         notifier.note(
@@ -1008,12 +1330,49 @@ where
     // re-enumerated once (finding 5), every per-instance outcome noted by
     // the drain itself (AI-18) AND returned (the vec is the API return for
     // programmatic callers).
-    let _outcomes = rt.block_on(drain::drain_and_stop(&engine, window, &notifier.sink));
+    // Story 24-2: the in-place upgrade — release, keep the proxy's socket,
+    // close the engine (its store writer with it), hand the socket and the
+    // lock over, and exit once the successor serves.
+    if let Some(link) = upgrade_link {
+        let (handed, listener) = engine
+            .blocking()
+            .shutdown_for_upgrade(window, Some(&notifier.sink));
+        if !handed.released.is_empty() {
+            notifier.note(&format!(
+                "{} agent(s) left running in their Shims for the successor: {}",
+                handed.released.len(),
+                handed.released.join(", ")
+            ));
+        }
+        close_engine(engine, std::time::Duration::from_secs(10));
+        let outcome = hand_over(link, listener.as_ref(), _lock.file());
+        drop(rt);
+        let (note, result) = upgrade_outcome(outcome);
+        notifier.note(&note);
+        return result;
+    }
+    // Story 24-2: in Handoff Mode, agents held through a Shim are released
+    // (they keep running; the next host reconnects), the rest drain.
+    if handoff {
+        let handed = engine
+            .blocking()
+            .shutdown_for_handoff(window, Some(&notifier.sink));
+        if !handed.released.is_empty() {
+            notifier.note(&format!(
+                "{} agent(s) left running in their Shims for the next host: {}",
+                handed.released.len(),
+                handed.released.join(", ")
+            ));
+        }
+    } else {
+        let _outcomes = rt.block_on(drain::drain_and_stop(&engine, window, &notifier.sink));
+    }
     // Review finding 20: the completion notice names what ended the host —
     // the stream reads as one story (X received → ... → complete).
     let label = match ending {
         Ending::Signal(name) => name,
         Ending::Auto(reason) => reason,
+        Ending::Upgrade => "upgrade",
     };
     notifier.note(&format!("shutdown complete ({label})"));
     // The engine drops HERE (after the block_on joined): the Drop teardown
@@ -1023,11 +1382,191 @@ where
     Ok(())
 }
 
+/// Story 24-2: open the handoff channel, launch the successor — this
+/// binary, with this process's own arguments plus `--handoff-from`, the
+/// token in its environment only — and wait for its checked hello.
+fn begin_upgrade(
+    state_root: &Path,
+    exe: std::io::Result<PathBuf>,
+    bound: std::time::Duration,
+) -> Result<hekma_engine::handoff::Link, String> {
+    use hekma_engine::handoff;
+    if !handoff::supported() {
+        return Err("an in-place upgrade is not available on this operating system yet".into());
+    }
+    let channel = handoff::Predecessor::open(state_root).map_err(|err| err.to_string())?;
+    let exe = exe.map_err(|err| format!("this binary's path: {err}"))?;
+    let mut child = std::process::Command::new(exe)
+        .args(successor_args(std::env::args_os().skip(1), channel.path()))
+        .env(handoff::HANDOFF_TOKEN_ENV, channel.token())
+        .spawn()
+        .map_err(|err| format!("the successor could not be launched: {err}"))?;
+    match channel.await_successor(bound) {
+        Ok(link) => Ok(link),
+        Err(err) => {
+            // It never took anything over: end it.
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(err.to_string())
+        }
+    }
+}
+
+/// The successor's arguments: this process's own, without an earlier
+/// `--handoff-from <channel>`, plus the new channel.
+fn successor_args(
+    args: impl Iterator<Item = std::ffi::OsString>,
+    channel: &Path,
+) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::new();
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--handoff-from" {
+            args.next();
+            continue;
+        }
+        out.push(arg);
+    }
+    out.push("--handoff-from".into());
+    out.push(channel.as_os_str().to_owned());
+    out
+}
+
+/// Drop the engine once nothing else holds it (its store writer closes
+/// with it, before the successor opens its own). The Control API and the
+/// exporter released their handles at their shutdown; a straggler is
+/// waited for briefly.
+fn close_engine(engine: Arc<hekma_engine::Engine>, bound: std::time::Duration) {
+    let mut engine = engine;
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        match Arc::try_unwrap(engine) {
+            Ok(engine) => {
+                drop(engine);
+                return;
+            }
+            Err(shared) if std::time::Instant::now() < deadline => {
+                engine = shared;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(shared) => {
+                drop(shared);
+                return;
+            }
+        }
+    }
+}
+
+/// The predecessor's last note and its exit, from the hand-over's outcome.
+fn upgrade_outcome(outcome: Result<(u32, usize), String>) -> (String, Result<(), ServeError>) {
+    match outcome {
+        Ok((pid, reattached)) => (
+            format!(
+                "handed over to the successor (pid {pid}, {reattached} agent(s) reconnected); \
+                 shutdown complete (upgrade)"
+            ),
+            Ok(()),
+        ),
+        Err(message) => (
+            format!(
+                "the successor did not finish taking over ({message}); agents in their Shims \
+                 keep running, and the next hekma write starts a host that reconnects to them"
+            ),
+            Err(ServeError::Startup {
+                message: format!("the in-place upgrade did not complete: {message}"),
+            }),
+        ),
+    }
+}
+
+/// Hand the socket and the lock over and wait for the successor's `ready`.
+fn hand_over(
+    mut link: hekma_engine::handoff::Link,
+    listener: Option<&std::net::TcpListener>,
+    lock: &std::fs::File,
+) -> Result<(u32, usize), String> {
+    link.offer(listener, lock).map_err(|err| err.to_string())?;
+    link.await_ready(hekma_engine::handoff::SUCCESSOR_READY_BOUND)
+        .map_err(|err| err.to_string())
+}
+
+/// Story 24-3: what a commit of the `recovery` summary leaves for
+/// `GET /v0/host`, and the note when it could not be recorded.
+fn recovery_committed(
+    result: Result<Option<hekma_engine::RecoveryEvent>, hekma_engine::EngineError>,
+) -> (Option<hekma_engine::RecoveryEvent>, Option<String>) {
+    match result {
+        Ok(event) => (event, None),
+        Err(err) => (
+            None,
+            Some(format!(
+                "the recovery summary could not be recorded ({err}); the agents and calls \
+                 above are settled all the same"
+            )),
+        ),
+    }
+}
+
+/// Story 24-3: the started notice's line about the previous owner's agents.
+fn recovery_note(
+    recovery: &hekma_engine::HostRecovery,
+    cleaned: &[String],
+    failed: &[String],
+) -> Option<String> {
+    use hekma_engine::PreviousHost;
+    let adopted = recovery.adopted.join(", ");
+    match recovery.previous {
+        PreviousHost::Gone { handoff: false } if !recovery.adopted.is_empty() => {
+            let mut note = format!(
+                "the previous host stopped without Handoff Mode and left {} agent(s) running; \
+                 stopped {} of them ({}); their Runs end with cause engine-crash",
+                recovery.adopted.len(),
+                cleaned.len(),
+                cleaned.join(", ")
+            );
+            if !failed.is_empty() {
+                note.push_str(&format!(
+                    "; could not stop: {} — they stay supervised here",
+                    failed.join(", ")
+                ));
+            }
+            Some(note)
+        }
+        PreviousHost::Gone { handoff: true } if !recovery.adopted.is_empty() => Some(format!(
+            "the previous host ran in Handoff Mode; reconnected to its {} agent(s): {adopted}",
+            recovery.adopted.len()
+        )),
+        PreviousHost::Unknown if !recovery.adopted.is_empty() => Some(format!(
+            "no record of the previous host's Handoff Mode, so its {} agent(s) were adopted, not \
+             stopped: {adopted}",
+            recovery.adopted.len()
+        )),
+        _ => None,
+    }
+}
+
+/// Story 24-2: the started notice's Handoff Mode line, when there is one.
+fn handoff_note(handoff: bool, shim_launches: bool) -> Option<&'static str> {
+    match (handoff, shim_launches) {
+        (true, true) => Some(
+            "Handoff Mode is on: agents in their own Shim keep running when this host stops, \
+             and the next host reconnects to them",
+        ),
+        (true, false) => Some(
+            "Handoff Mode is on, but agents are not launched in their own Shim (set \
+             HEKMA_SHIM=1), so every agent is still stopped when this host stops",
+        ),
+        _ => None,
+    }
+}
+
 /// Why the host's serve wait ended.
 #[derive(Clone, Copy)]
 enum Ending {
     /// An OS shutdown signal (its name).
     Signal(&'static str),
+    /// Story 24-2: an Operator asked for an in-place upgrade.
+    Upgrade,
     /// The auto-started host's own exit (story 21-4): idle, or the state
     /// root disappeared.
     Auto(&'static str),
@@ -1082,5 +1621,215 @@ async fn autostart_idle_exit(
         if matches!(activity.idle_for(), Some(idle) if idle >= window) {
             return "idle: no live agent and no request";
         }
+    }
+}
+
+/// Parse a `--metering-listen` value (story 22-5): a bare port keeps the
+/// loopback meaning (`127.0.0.1`), `IP:PORT` names the address (`[IPv6]:PORT`
+/// for IPv6). A host name is refused: the proxy binds an address, and only
+/// an IP literal says which one. Shared by `hekma serve` and `hekma-host`.
+pub fn parse_metering_listen(raw: &str) -> Result<(Option<std::net::IpAddr>, u16), String> {
+    let raw = raw.trim();
+    if let Ok(port) = raw.parse::<u16>() {
+        return Ok((None, port));
+    }
+    if let Ok(addr) = raw.parse::<std::net::SocketAddr>() {
+        return Ok((Some(addr.ip()), addr.port()));
+    }
+    Err(format!(
+        "--metering-listen {raw:?} is not a port or an IP:PORT address: pass a port (0-65535), \
+         or an IP literal and a port such as 0.0.0.0:8400 or [::]:8400 (a host name is not \
+         accepted)"
+    ))
+}
+
+/// The started notice's port-squatting line (story 22-5): whenever the
+/// proxy binds, since its sticky port is what another user could take
+/// while no host holds it.
+pub(crate) fn port_squatting_note(other_users: Option<usize>) -> String {
+    match other_users {
+        Some(0) => "this machine has no other user accounts that can log in, so no other user \
+                    can listen on the metering proxy's port while Hekma is not running."
+            .to_string(),
+        Some(_) => "this machine has other user accounts that can log in. While Hekma is not \
+                    running, another user could listen on the metering proxy's port and \
+                    collect what is sent to it. Use socket activation (systemd or launchd), run \
+                    Hekma on a machine you do not share, or bind a privileged port where the \
+                    operating system allows one."
+            .to_string(),
+        None => "Hekma cannot tell whether this machine has other interactive users. If it \
+                 does, another user could listen on the metering proxy's port while Hekma is \
+                 not running; see the metering proxy docs on port squatting."
+            .to_string(),
+    }
+}
+
+/// The started notice's line when this run's serve flag disagrees with the
+/// stored identity-header setting (story 21-8).
+fn identity_headers_note(settings: &hekma_engine::ProxySettings) -> Option<String> {
+    let word = |on: bool| if on { "on" } else { "off" };
+    (settings.forced_by_flag && settings.identity_headers != settings.stored_identity_headers).then(
+        || {
+            format!(
+                "outbound identity headers are {} for this run (a serve flag); the stored \
+                 setting is {}, and the next start without the flag uses it.",
+                word(settings.identity_headers),
+                word(settings.stored_identity_headers)
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+mod identity_headers_note_tests {
+    use super::identity_headers_note;
+    use hekma_engine::ProxySettings;
+
+    #[test]
+    fn the_started_notice_names_a_flag_that_disagrees_with_the_stored_setting() {
+        let settings = |identity_headers, stored_identity_headers, forced_by_flag| ProxySettings {
+            identity_headers,
+            stored_identity_headers,
+            forced_by_flag,
+        };
+        let note = identity_headers_note(&settings(false, true, true)).unwrap();
+        assert!(note.contains("off for this run"), "{note}");
+        assert!(note.contains("stored setting is on"), "{note}");
+        let note = identity_headers_note(&settings(true, false, true)).unwrap();
+        assert!(
+            note.contains("on for this run") && note.contains("is off"),
+            "{note}"
+        );
+        // A flag that agrees, or no flag, says nothing.
+        assert!(identity_headers_note(&settings(true, true, true)).is_none());
+        assert!(identity_headers_note(&settings(false, false, false)).is_none());
+    }
+
+    #[test]
+    fn the_port_squatting_line_says_what_the_account_list_shows() {
+        let others = super::port_squatting_note(Some(2));
+        assert!(
+            others.contains("other user accounts that can log in"),
+            "{others}"
+        );
+        assert!(others.contains("socket activation"), "{others}");
+        assert!(super::port_squatting_note(Some(0)).contains("no other user accounts"));
+        assert!(super::port_squatting_note(None).contains("cannot tell"));
+    }
+
+    #[test]
+    fn the_handoff_note_says_what_a_shutdown_will_do() {
+        assert!(super::handoff_note(false, true).is_none());
+        assert!(super::handoff_note(false, false).is_none());
+        assert!(super::handoff_note(true, true)
+            .unwrap()
+            .contains("keep running when this host stops"));
+        assert!(super::handoff_note(true, false)
+            .unwrap()
+            .contains("every agent is still stopped"));
+    }
+
+    #[test]
+    fn the_successor_replays_this_hosts_arguments_with_the_new_channel() {
+        let args = ["serve", "--handoff-from", "/old.sock", "--autostart"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        let out = super::successor_args(args, std::path::Path::new("/new.sock"));
+        assert_eq!(
+            out,
+            ["serve", "--autostart", "--handoff-from", "/new.sock"]
+                .map(std::ffi::OsString::from)
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn an_upgrade_whose_successor_never_connects_keeps_this_host_and_reports_why() {
+        if !hekma_engine::handoff::supported() {
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let bound = std::time::Duration::from_millis(400);
+        let err =
+            super::begin_upgrade(state.path(), Ok("/usr/bin/true".into()), bound).unwrap_err();
+        assert!(err.contains("connected"), "{err}");
+        let err =
+            super::begin_upgrade(state.path(), Ok(state.path().join("no-such-binary")), bound)
+                .unwrap_err();
+        assert!(err.contains("could not be launched"), "{err}");
+        let err = super::begin_upgrade(state.path(), Err(std::io::Error::other("unknown")), bound)
+            .unwrap_err();
+        assert!(err.contains("this binary's path"), "{err}");
+    }
+
+    #[test]
+    fn the_hand_overs_outcome_is_the_predecessors_last_word() {
+        let (note, result) = super::upgrade_outcome(Ok((42, 3)));
+        assert!(note.contains("pid 42, 3 agent(s)"), "{note}");
+        assert!(result.is_ok());
+        let (note, result) = super::upgrade_outcome(Err("it died".to_string()));
+        assert!(
+            note.contains("it died") && note.contains("keep running"),
+            "{note}"
+        );
+        assert!(matches!(result, Err(super::ServeError::Startup { .. })));
+    }
+
+    #[test]
+    fn closing_waits_for_a_straggling_handle_only_within_its_bound() {
+        let state = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap(),
+        );
+        let straggler = std::sync::Arc::clone(&engine);
+        let started = std::time::Instant::now();
+        super::close_engine(engine, std::time::Duration::from_millis(100));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        // Alone, it closes at once.
+        super::close_engine(straggler, std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_recovery_summary_that_cannot_be_recorded_is_noted_and_left_null() {
+        let (event, note) = super::recovery_committed(Err(hekma_engine::EngineError::NotFound {
+            name: "ghost".into(),
+        }));
+        assert!(event.is_none());
+        assert!(note.unwrap().contains("could not be recorded"));
+        assert_eq!(super::recovery_committed(Ok(None)), (None, None));
+    }
+
+    #[test]
+    fn the_recovery_note_says_what_happened_to_the_previous_hosts_agents() {
+        use hekma_engine::{HostRecovery, PreviousHost};
+        let recovery = |previous, adopted: &[&str]| HostRecovery {
+            previous,
+            adopted: adopted.iter().map(|name| name.to_string()).collect(),
+            shims_lost: Vec::new(),
+            calls_closed_crash: 0,
+            calls_closed_recovered: 0,
+        };
+        let off = recovery(PreviousHost::Gone { handoff: false }, &["a", "b"]);
+        let note = super::recovery_note(&off, &["a".into()], &["b (busy)".into()]).unwrap();
+        assert!(
+            note.contains("left 2 agent(s) running; stopped 1 of them (a)"),
+            "{note}"
+        );
+        assert!(note.contains("engine-crash") && note.contains("could not stop: b (busy)"));
+        let on = recovery(PreviousHost::Gone { handoff: true }, &["a"]);
+        assert!(super::recovery_note(&on, &[], &[])
+            .unwrap()
+            .contains("reconnected to its 1"));
+        let unknown = recovery(PreviousHost::Unknown, &["a"]);
+        assert!(super::recovery_note(&unknown, &[], &[])
+            .unwrap()
+            .contains("adopted, not stopped"));
+        assert!(super::recovery_note(&recovery(PreviousHost::Live, &["a"]), &[], &[]).is_none());
+        assert!(super::recovery_note(
+            &recovery(PreviousHost::Gone { handoff: false }, &[]),
+            &[],
+            &[]
+        )
+        .is_none());
     }
 }

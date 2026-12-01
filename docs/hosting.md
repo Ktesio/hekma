@@ -179,6 +179,10 @@ Under [key custody](run-keys.md#key-custody-preview--not-yet-supported) (a previ
 
 The secrets file lives in the state directory, so backups, snapshots and sync tools copy it with the volume. Exclude it, or give `hekma serve` its keys through its own environment instead, which the resolver reads first.
 
+## Held calls across a stop
+
+A hold is stored with its Run, so it outlives the Service Host. A graceful stop answers each call the metering proxy is holding with `503 hekma_hold_interrupted` (`x-should-retry: true`); the SDK retries, and the next host holds the call again. A hard kill breaks the held connections; their calls are closed as `crash` at the next start, and the hold is back in place before the new proxy accepts a call.
+
 ## Inbound telemetry
 
 The Control API listener also serves [`POST /v1/metrics`](telemetry.md#inbound-telemetry-v1metrics), OTLP/HTTP+JSON under a binding's announce credential. It is always on and does nothing until you issue an announce credential. It binds nothing new and follows the listener's TLS and loopback rules.
@@ -188,6 +192,130 @@ The Control API listener also serves [`POST /v1/metrics`](telemetry.md#inbound-t
 The Service Host that owns the metering proxy also runs its **sweeper**: every 5 seconds it marks `silent` each [announced](announce.md) Run whose Lease lapsed and each Run without a Lease that had no traffic for 15 minutes, and ends each Run that stayed `silent` for 60 minutes (cause `silent-window`, its keys revoked). Silence never stops, pauses or fences a Run, and a supervised agent's Run is never swept: its process is its heartbeat. Only the engine that owns the proxy sweeps: a read-only open, such as `hekma ps`, never does. Statuses are stored, so a host restarted after a crash resumes from them: a Run that went silent before the crash is still silent, with no second event.
 
 A Host embedding the engine sets the windows in `MeteringProxyOptions.leases` (`LeaseOptions { lease_secs, wire_inactivity_secs, silent_window_secs, sweep_interval_secs }`, defaults 60, 900, 3600 and 5). They are host settings, not Policy limits.
+
+## Agents in their own Shim (a preview)
+
+Set `HEKMA_SHIM=1` in the environment of `hekma serve` (or of the `hekma`
+command that starts the host) and the host launches each agent through its
+own small supervisor, a Shim, which this binary runs as the hidden internal
+command `hekma shim`. The Shim owns the agent's process, so the agent keeps
+running when the host exits or crashes, and the next host reconnects to it.
+Unix only, and ACP agents stay held directly. It is off by default: without
+the variable, nothing changes.
+
+**Handoff Mode (a preview).** By default a stopping host stops every agent,
+Shim-held or not. Start the host with `--handoff` (or `HEKMA_HANDOFF=on`) and
+a stopping host — on SIGTERM, SIGINT or an auto-started host's idle exit —
+instead releases each agent held through a Shim: it closes the connection
+without sending a stop, so the agent keeps running in its Shim, and notes
+`<name> released to its Shim`. The next host, started by you or by the next
+`hekma` write, reconnects to each one. Agents held directly (ACP agents, or
+any agent while `HEKMA_SHIM` is off) are still stopped, and the started
+notice says so when Handoff Mode is on without Shims. After a plain stop,
+nothing serves the metering proxy or the Control API until the next host
+starts, and calls in that window are refused.
+
+**Your service manager must leave the Shims alone.** Handoff Mode and
+in-place upgrades keep agents running only if whatever stops the host stops
+the host's own process and nothing else. When agents run in their own Shim,
+the started notice says what Hekma could check, and `GET /v0/host` carries
+it as `handoff_check`:
+
+- **systemd** keeps them with `KillMode=process` or `none`. The default, `control-group`, and `mixed` stop them with the host. Hekma reports `verified` or `unsafe`, naming the unit and its setting.
+- **launchd** keeps them with `AbandonProcessGroup=true`; the default stops them. Hekma finds its job from `XPC_SERVICE_NAME` and reads the job with `launchctl print`: `verified` when the property is set, `unsafe` (with the plist key to set) when it is not, and `unverified` when the job cannot be read.
+- **A container** ends every process in it when it stops, and ends when its first process exits. When the host is that first process (PID 1), Hekma reports `unsafe`: its exit ends the container. Otherwise it reports `unverified`, since agents outlive the host only while the container's first process keeps running. Hekma recognizes a container from `/.dockerenv`, `/run/.containerenv`, or a Docker, containerd, Kubernetes or Podman cgroup.
+- **Windows** is not checked yet: `unverified`.
+
+Hekma never refuses to start on `unsafe`: it warns, and stopping every agent
+with the host remains a working configuration.
+
+**After a crash.** A host that is killed (`kill -9`, out of memory, a power
+cut) cannot stop anything. Each host records in the state directory, before
+it adopts anything, which Handoff Mode it runs, and the next host acts on
+what the dead one recorded:
+
+| The crashed host ran | Its agents in their Shims (or detached) |
+|---|---|
+| `--handoff` (or `HEKMA_HANDOFF=on`) | Kept: the next host reconnects to each and says how many. |
+| `--no-handoff` (or `HEKMA_HANDOFF=off`) | Cleaned up: the next host stops each one the ordinary way (the graceful signal, then the forced kill after the stop window), its Run ends with cause `engine-crash`, and the started notice names them. A detached start is never cleaned up: it was asked to outlive any host. |
+| No mode chosen (the default), or a state directory from before this record | Kept: an unknown wish never stops anything, and the notice says so. |
+
+Agents held directly die with the host only if the operating system takes
+their process group with it; those that survive are treated the same way.
+
+A host start that had anything to reconcile then records one `recovery`
+event that sums it up: the dead host's mode (`posture`: `on`, `off` or `unknown`), the
+agents it kept (`runs_adopted`) and stopped (`runs_cleaned`), the agents
+whose Shim was gone (`shims_lost`), and the proxied calls it closed as
+`crash` or `recovered`. A start that found nothing (no agent left running,
+no call left open) records none, and so does an in-place upgrade. `GET /v0/host`
+carries the event this start recorded as `recovery` (or `null`). It is on `GET /v0/events` and in
+the export like any other event.
+
+**What a crash can lose.** Everything a command or the Control API changes
+(a Run, a label, a limit, a Policy, a hold, a Lease, a revocation) is
+committed before the command answers, so a crash loses none of it. The only
+window is the per-call stream the metering proxy writes in the background:
+call records and their usage are written in batches of at most 250 ms or 512
+records. A call relayed in the last batch before a hard kill can go
+uncounted; its record closes at the next start as `crash` with unknown
+tokens, an under-count, never a double count. Held calls are connections, not
+records: their bytes die with the host, and their records close as `crash`.
+The 5-second loss bound promised for usage is the outer limit; the batch
+window is what the build guarantees.
+
+An agent the dead host was still starting is never left `starting`: if its
+process is alive, the next host marks it `running`. When its adapter
+declares a readiness probe, the probe's answer died with the host, so the
+transition says so (cause `adopted-unconfirmed`, naming the probe) instead
+of passing as an ordinary start.
+
+**In-place upgrades (a preview, Unix).** After installing a new `hekma`, run
+`hekma serve --upgrade` (or `POST /v0/host/upgrade`) to move the running host
+onto it without stopping agents or refusing a connection:
+
+1. The host launches the new binary with its own arguments, and the two
+   connect over a socket only your user can open, inside the state
+   directory. A one-time token, passed in the environment and never written
+   anywhere, proves the new process is the one this host launched.
+2. Until the new host answers, nothing has stopped: if it fails to start or
+   connect within 30 seconds, the old host notes why and keeps serving.
+3. The old host then stops its Control API, releases the agents held through
+   their Shims (whatever `--handoff` says), stops the agents held directly,
+   and closes its store. It hands over the metering proxy's listening
+   socket, which never closes, so a connection that arrives meanwhile waits
+   rather than being refused, and its host lock, so no third host can take
+   the state directory in between.
+4. The new host opens the state directory, reconnects to every Shim, serves
+   on the same socket, writes `control.json`, and tells the old host, which
+   exits.
+
+`hekma serve --upgrade` waits until `control.json` names the new host and
+prints both pids. With no host serving the state directory it does nothing:
+the next `hekma` command starts a host on the new binary anyway. If the new
+host fails after the hand-over, the old one exits with an error saying so;
+the agents keep running in their Shims and the next `hekma` command starts a
+host that reconnects to them. Calls that were in flight or held at the
+proxy when the old host stopped get the same retryable answer as at any
+shutdown.
+
+If a Shim dies while its agent keeps running, the host does not treat the
+agent as crashed and never starts a second copy: it holds the agent directly
+from then on, notes `<name>: its Shim is gone`, and its stop still ends it.
+Held that way, the agent takes no input over stdin and no longer outlives
+the host. If the agent died with its Shim, the host records an exit whose
+code is unavailable and the Restart Policy applies as for any exit.
+
+Each Shim also watches its agent's process tree for direct connections to
+known provider hosts, every 5 seconds, and the host records what it finds on
+the agent's Run: [bypass detection](run-keys.md#bypass-detection-preview).
+The host resolves the provider-host list and hands it to each Shim; the Shim
+itself does no DNS. A Shim keeps its findings while no host is connected and
+hands them to the next host.
+
+## Retention
+
+The same host keeps the state directory from growing without bound. An ended Run keeps its full detail for seven days, then is reduced to its totals, labels and end cause; per-call records are kept for seven days, then their daily file is deleted whole. The host does this when it starts and then once a day. Change either window with `hekma run retention --runs <days>` or `--calls <days>`, or `PUT /v0/retention`, from 1 to 3650 days; usage records, events and the export outbox are not touched.
 
 ## The meter is cooperative — the container is not a fence
 
@@ -385,8 +513,9 @@ unauthenticated probe gets `401`, not a health answer). The honest liveness
 signal is the process being up and the `[hekma] ` notice stream on stderr.
 
 For feeding the fleet's governance metrics to an observability stack, the
-host has an opt-in OTLP export (`--otlp-endpoint`, http:// on loopback or an
-in-network collector; the exporter does not exist without the flag). The
+host has an opt-in OTLP export (`--otlp-endpoint`, an `http://` or `https://`
+collector on loopback or in the network; the exporter does not exist without
+the flag). The
 versioned metric exposition and its container-relevant honesty rules
 (bounded POSTs, the drop counter, the bounded shutdown flush) live in
 [Telemetry export](telemetry.md).
@@ -404,8 +533,21 @@ container restart, with no surviving observed agent to re-adopt. The proxy's
 port is recorded in the state directory anyway. Pin it with
 `--metering-listen` when a client in the same container that Hekma did not
 start, reaching the proxy through an endpoint binding, needs a fixed address.
-The proxy listens on `127.0.0.1` only, so a sidecar or a published container
-port cannot reach it.
+By default the proxy listens on `127.0.0.1`, so a sidecar or a published
+container port cannot reach it. To serve clients outside the container, add
+`--metering-listen 0.0.0.0:8400 --proxy-tls-cert /certs/proxy-cert.pem
+--proxy-tls-key /certs/proxy-key.pem` (owner-only PEM files from a read-only
+mount) and publish the port: every call from outside then needs a
+proxy-access credential or a Run Key. See
+[Beyond loopback](metering-proxy.md#beyond-loopback), and its port-squatting
+note for shared machines.
+
+The outbound identity headers (`x-hekma-run-id` and `x-hekma-labels`) are on
+by default. `hekma proxy set identity-headers off` stores the setting in the
+state directory, so it reaches the volume too: every container that mounts it
+follows the setting without a flag in the ENTRYPOINT. `--no-identity-headers`
+in the ENTRYPOINT overrides it for that container's run only. See
+[Hekma in front of a gateway](gateways.md#turning-the-identity-headers-off).
 
 If the grace is cut short instead, the metadata-mode crash window above is the
 honest description of what remains on the volume — and the next container that

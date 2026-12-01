@@ -21,6 +21,9 @@ Details:
   Updates the hekma binary using the current install channel. Homebrew installs run
   brew upgrade, Cargo installs run cargo install --force, and manual binary
   installs download and verify the latest GitHub Release archive.
+  After an update, a host serving the state directory is asked to move onto
+  the new binary in place (on Unix: agents in their own Shim keep running);
+  --no-restart skips that.
 
 Example:
   hekma self-update";
@@ -154,6 +157,26 @@ Examples:
   hekma label set --selector team=core,env=prod tier=gold --dry-run
   hekma label remove --selector team=core tier --yes";
 
+const RECONCILE_AFTER_HELP: &str = "\
+Details:
+  The figures are the Run's confirmed totals for the Run and its descendants,
+  as a provider's invoice or your own gateway states them. They are stored
+  beside Hekma's estimated figures and never replace them; `hekma run show`
+  prints both, each labelled, with the drift between them. The newest
+  submission is the current one. Resubmitting the same --ref with the same
+  figures changes nothing; with different figures it is refused (exit 4).
+  Budgets keep acting on the estimated figures.";
+
+const RETENTION_AFTER_HELP: &str = "\
+Details:
+  With no option, prints both windows and what compaction has done; it reads
+  the state directory and starts nothing. An ended Run is kept in full for the
+  Run window (7 days unless set), then reduced to its usage totals, labels and
+  end cause; a Run with an open descendant waits for it. Per-call records are
+  kept for the calls window (7 days unless set), then their file is deleted
+  whole. A change goes through the local Service Host, which compacts once a
+  day and when it starts.";
+
 const SET_VERB_AFTER_HELP: &str = "\
 Details:
   The target is an agent, a run id, or --selector key=value[,key=value...],
@@ -250,7 +273,12 @@ enum Commands {
         about = "Update the hekma binary",
         after_help = SELF_UPDATE_AFTER_HELP
     )]
-    SelfUpdate,
+    SelfUpdate {
+        /// Replace the binaries only: do not ask a running host to move
+        /// onto the new binary in place
+        #[arg(long)]
+        no_restart: bool,
+    },
     /// Manage Agent Instances in the Fleet
     #[command(
         about = "Manage Agent Instances in the Fleet",
@@ -290,11 +318,95 @@ enum Commands {
         #[command(subcommand)]
         command: BindingCommands,
     },
+    /// Show or change the metering proxy's settings
+    #[command(about = "Show or change the metering proxy's settings")]
+    Proxy {
+        #[command(subcommand)]
+        command: ProxyCommands,
+    },
     /// Read the metering proxy's per-call records
     #[command(about = "Read the metering proxy's per-call records")]
     Calls {
         #[command(subcommand)]
         command: CallsCommands,
+    },
+    /// Hold a Run's model calls at the metering proxy
+    #[command(about = "Hold a Run's model calls at the metering proxy")]
+    Hold {
+        /// A run id (or use --selector)
+        target: Option<String>,
+        /// Every open Run carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// Show what would change; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Act on several Runs without asking
+        #[arg(long)]
+        yes: bool,
+        /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Release a held Run's model calls
+    #[command(about = "Release a held Run's model calls")]
+    Release {
+        /// A run id (or use --selector)
+        target: Option<String>,
+        /// Every open Run carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// Show what would change; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Act on several Runs without asking
+        #[arg(long)]
+        yes: bool,
+        /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a Run's model calls to another binding route
+    #[command(about = "Send a Run's model calls to another binding route")]
+    Reroute {
+        /// A run id (or use --selector)
+        target: Option<String>,
+        /// Every open Run carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// The route to send the calls to (`<binding>/<route>`)
+        #[arg(long, value_name = "BINDING/ROUTE")]
+        via: Option<String>,
+        /// Send the calls back to the Run's own upstream
+        #[arg(long)]
+        off: bool,
+        /// Show what would change; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Act on several Runs without asking
+        #[arg(long)]
+        yes: bool,
+        /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refuse a Run's model calls at the metering proxy
+    #[command(about = "Refuse a Run's model calls at the metering proxy")]
+    Reject {
+        /// A run id (or use --selector)
+        target: Option<String>,
+        /// Every open Run carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// Show what would change; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Act on several Runs without asking
+        #[arg(long)]
+        yes: bool,
+        /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
     },
     /// List the Runs that need you, newest first
     #[command(
@@ -319,6 +431,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Internal: the Shim that owns one supervised process. Started by the
+    /// Service Host, never by hand; its arguments and protocol (shim-rpc
+    /// 1.0) are internal and versioned.
+    #[command(hide = true)]
+    Shim {
+        /// The socket to listen on (given by the host)
+        #[arg(long, value_name = "PATH")]
+        listen: std::path::PathBuf,
+        /// The SHA-256 of the connection secret, in hex (given by the host)
+        #[arg(long, value_name = "HEX")]
+        expect_secret_hash: String,
+        /// The launch this Shim serves (given by the host)
+        #[arg(long, value_name = "ID")]
+        launch_id: String,
+    },
     /// Serve a state directory as a long-running host
     #[command(
         about = "Serve a state directory as a long-running host",
@@ -332,17 +459,58 @@ enum Commands {
             value_parser = clap::value_parser!(u64).range(1..=86_400)
         )]
         stop_window: Option<u64>,
-        /// The shared metering proxy's loopback port (default 0 = the port
-        /// recorded for this state directory, else an OS pick that is then
-        /// recorded — one stable address across restarts). A port already in
-        /// use is surfaced and engine-observed agents cannot start until it
-        /// is free (never a silent hop).
-        #[arg(long, value_name = "PORT", default_value_t = 0)]
-        metering_listen: u16,
+        /// The shared metering proxy's port (default 0 = the port recorded
+        /// for this state directory, else an OS pick that is then recorded —
+        /// one stable address across restarts), or an IP:PORT address. A
+        /// bare port binds 127.0.0.1; an address beyond loopback (such as
+        /// 0.0.0.0:8400) needs --proxy-tls-cert and --proxy-tls-key, and every
+        /// call from another machine must carry a credential. A port already
+        /// in use is surfaced, never a silent hop.
+        #[arg(
+            long,
+            value_name = "PORT|IP:PORT",
+            default_value = "0",
+            value_parser = hekma_host::parse_metering_listen
+        )]
+        metering_listen: (Option<std::net::IpAddr>, u16),
+        /// The metering proxy's PEM certificate chain, for a --metering-listen
+        /// address beyond loopback (readable only by its owner)
+        #[arg(long, value_name = "PEM", requires = "proxy_tls_key")]
+        proxy_tls_cert: Option<String>,
+        /// The PEM private key for --proxy-tls-cert (readable only by its
+        /// owner)
+        #[arg(long, value_name = "PEM", requires = "proxy_tls_cert")]
+        proxy_tls_key: Option<String>,
+        /// The host name clients on other machines use for the metering
+        /// proxy, shown in its URLs (display only)
+        #[arg(long, value_name = "NAME")]
+        proxy_public_host: Option<String>,
         /// Send neither x-hekma-run-id nor x-hekma-labels to the model
-        /// provider (identity headers are on by default)
-        #[arg(long)]
+        /// provider for this run only, whatever `hekma proxy set
+        /// identity-headers` stored (identity headers are on by default)
+        #[arg(long, conflicts_with = "identity_headers")]
         no_identity_headers: bool,
+        /// Handoff Mode: on shutdown, agents running in their own Shim are
+        /// released, not stopped, and the next host reconnects to them
+        /// (overrides HEKMA_HANDOFF; off by default)
+        #[arg(long, conflicts_with = "no_handoff")]
+        handoff: bool,
+        /// Stop every agent on shutdown, whatever HEKMA_HANDOFF says
+        #[arg(long)]
+        no_handoff: bool,
+        /// Hand the running host for this state directory over to a fresh
+        /// copy of this binary, in place: agents in their own Shim keep
+        /// running and the metering proxy refuses no connection (Unix)
+        #[arg(long)]
+        upgrade: bool,
+        /// Internal: take over from the host that launched this one (an
+        /// in-place upgrade), over its handoff channel
+        #[arg(long, hide = true, value_name = "CHANNEL")]
+        handoff_from: Option<std::path::PathBuf>,
+        /// Send x-hekma-run-id and x-hekma-labels to the model provider for
+        /// this run only, whatever `hekma proxy set identity-headers` stored
+        #[arg(long)]
+        identity_headers: bool,
         /// Host header values the metering proxy accepts besides 127.0.0.1,
         /// ::1 and localhost (comma-separated; any other Host is refused)
         #[arg(long, value_name = "NAME,...", value_delimiter = ',')]
@@ -402,6 +570,24 @@ enum Commands {
             requires = "otlp_endpoint"
         )]
         otlp_flush_interval: Option<u64>,
+        /// The OTLP exposition: v2 (the default) or v1 (deprecated; the
+        /// Run-keyed series). Requires --otlp-endpoint
+        #[arg(long, value_name = "v1|v2", requires = "otlp_endpoint")]
+        otlp_exposition: Option<String>,
+        /// Label keys exported as hekma.label.<key> attributes in v2
+        /// (comma-separated, at most 8; none by default). Requires
+        /// --otlp-endpoint
+        #[arg(long, value_name = "KEY,...", requires = "otlp_endpoint")]
+        otlp_label_keys: Option<String>,
+        /// Each label key's distinct-value cap, 2..=10000 (default 200);
+        /// further values fold into one overflow value. Requires
+        /// --otlp-endpoint
+        #[arg(long, value_name = "N", requires = "otlp_endpoint")]
+        otlp_label_cardinality: Option<u64>,
+        /// A PEM root certificate to trust for an https:// collector, beside
+        /// the built-in public roots. Requires --otlp-endpoint
+        #[arg(long, value_name = "PEM", requires = "otlp_endpoint")]
+        otlp_ca_file: Option<String>,
         /// Serve --listen over HTTPS with this PEM certificate chain (with
         /// --tls-key). Required for a non-loopback --listen.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "listen"])]
@@ -415,7 +601,15 @@ enum Commands {
         #[arg(
             long,
             hide = true,
-            conflicts_with_all = ["listen", "bearer_secret", "tls_cert", "tls_key"]
+            conflicts_with_all = [
+                "listen",
+                "bearer_secret",
+                "tls_cert",
+                "tls_key",
+                "proxy_tls_cert",
+                "proxy_tls_key",
+                "proxy_public_host"
+            ]
         )]
         autostart: bool,
         /// Internal: the auto-started host's idle window in seconds (default
@@ -485,6 +679,50 @@ enum RunCommands {
         /// The run id
         run_id: String,
         /// Print the Run as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Submit a Run's confirmed usage (from the provider or the Host)
+    #[command(after_help = RECONCILE_AFTER_HELP)]
+    Reconcile {
+        /// The run id
+        run_id: String,
+        /// Confirmed input tokens (the Run and its descendants)
+        #[arg(long, value_name = "TOKENS")]
+        input: u64,
+        /// Confirmed output tokens (the Run and its descendants)
+        #[arg(long, value_name = "TOKENS")]
+        output: u64,
+        /// Confirmed cached input tokens
+        #[arg(long, value_name = "TOKENS")]
+        cached: Option<u64>,
+        /// Confirmed cost in dollars ("3.00")
+        #[arg(long, value_name = "DOLLARS")]
+        dollars: Option<String>,
+        /// Who confirmed the figures: provider or host
+        #[arg(long, value_name = "SOURCE", default_value = "host")]
+        source: String,
+        /// A reference that makes a retry safe (an invoice id); defaults to
+        /// one built from the figures
+        #[arg(long = "ref", value_name = "ID")]
+        reference: Option<String>,
+        /// A note kept with the submission
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Print the stored submission as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or change how long ended Runs and per-call records are kept
+    #[command(after_help = RETENTION_AFTER_HELP)]
+    Retention {
+        /// Keep ended Runs in full for this many days, then compact them (1-3650)
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
+        runs: Option<u32>,
+        /// Keep per-call records for this many days, then delete their file (1-3650)
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
+        calls: Option<u32>,
+        /// Print the settings as JSON
         #[arg(long)]
         json: bool,
     },
@@ -689,6 +927,10 @@ enum BindingCommands {
         /// Remove the custodied-key reference
         #[arg(long)]
         clear_custodied_key: bool,
+        /// Whether this binding's calls carry the identity headers: on, off,
+        /// or inherit (follow the proxy setting)
+        #[arg(long, value_name = "on|off|inherit", value_parser = ["on", "off", "inherit"])]
+        identity_headers: Option<String>,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -707,6 +949,30 @@ enum BindingCommands {
     Credential {
         #[command(subcommand)]
         command: BindingCredentialCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProxyCommands {
+    /// Show the proxy's address and whether forwarded calls carry the
+    /// identity headers (reads only; starts nothing)
+    Show {
+        /// Print the settings as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a setting; it applies to the next forwarded call
+    Set {
+        /// The setting: identity-headers (x-hekma-run-id and x-hekma-labels
+        /// on forwarded calls)
+        #[arg(value_parser = ["identity-headers"])]
+        setting: String,
+        /// on or off
+        #[arg(value_parser = ["on", "off"])]
+        value: String,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1206,11 +1472,34 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match cli.command {
-        Some(Commands::SelfUpdate) => cli::self_update::run(),
+        Some(Commands::SelfUpdate { no_restart }) => cli::self_update::run(no_restart),
+        // Story 24-1: the Shim (internal). It touches no state.db; a bad
+        // argument is a usage refusal.
+        Some(Commands::Shim {
+            listen,
+            expect_secret_hash,
+            launch_id: _,
+        }) => hekma_engine::shim::run(&listen, &expect_secret_hash)
+            .map(|_| ())
+            .map_err(|message| {
+                Box::new(crate::error::ServeOptionsInvalid {
+                    message: format!(
+                        "{message} (hekma shim is internal: the Service Host starts it)"
+                    ),
+                }) as Box<dyn std::error::Error>
+            }),
         Some(Commands::Serve {
             stop_window,
             metering_listen,
+            proxy_tls_cert,
+            proxy_tls_key,
+            proxy_public_host,
             no_identity_headers,
+            handoff,
+            no_handoff,
+            upgrade,
+            handoff_from,
+            identity_headers,
             proxy_allowed_hosts,
             proxy_allowed_origins,
             state_dir,
@@ -1220,6 +1509,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             otlp_endpoint,
             otlp_headers,
             otlp_flush_interval,
+            otlp_exposition,
+            otlp_label_keys,
+            otlp_label_cardinality,
+            otlp_ca_file,
             tls_cert,
             tls_key,
             autostart,
@@ -1227,7 +1520,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }) => cli::serve::run(cli::serve::ServeFlags {
             stop_window,
             metering_listen,
+            proxy_tls_cert,
+            proxy_tls_key,
+            proxy_public_host,
             no_identity_headers,
+            handoff: match (handoff, no_handoff) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            },
+            handoff_from,
+            upgrade,
+            identity_headers,
             proxy_allowed_hosts,
             proxy_allowed_origins,
             state_dir,
@@ -1240,6 +1544,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             otlp_endpoint,
             otlp_headers,
             otlp_flush_interval,
+            otlp_exposition,
+            otlp_label_keys,
+            otlp_label_cardinality,
+            otlp_ca_file,
             tls_cert,
             tls_key,
             autostart,
@@ -1345,6 +1653,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 timeout_ms: None,
             }),
             RunCommands::Show { run_id, json } => cli::run::show(&run_id, json),
+            RunCommands::Reconcile {
+                run_id,
+                input,
+                output,
+                cached,
+                dollars,
+                source,
+                reference,
+                note,
+                json,
+            } => cli::run::reconcile(cli::run::ReconcileArgs {
+                run_id,
+                input,
+                output,
+                cached,
+                dollars,
+                source,
+                reference,
+                note,
+                json,
+            }),
+            RunCommands::Retention { runs, calls, json } => cli::run::retention(runs, calls, json),
             RunCommands::Keys { run_id, json } => cli::run::keys(&run_id, json),
             RunCommands::RevokeKeys {
                 run_id,
@@ -1386,6 +1716,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }),
             CallsCommands::Show { call_id, json } => cli::calls::show(&call_id, json),
         },
+        Some(Commands::Proxy { command }) => match command {
+            ProxyCommands::Show { json } => cli::proxy::show(json),
+            ProxyCommands::Set { value, json, .. } => cli::proxy::set(value == "on", json),
+        },
         Some(Commands::Binding { command }) => match command {
             BindingCommands::List { after, limit, json } => {
                 cli::binding::list(after, limit.unwrap_or(100), json)
@@ -1414,6 +1748,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 clear_labels,
                 custodied_key,
                 clear_custodied_key,
+                identity_headers,
                 json,
             } => cli::binding::set(cli::binding::SetArgs {
                 name,
@@ -1423,6 +1758,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 clear_labels,
                 custodied_key,
                 clear_custodied_key,
+                identity_headers,
                 json,
             }),
             BindingCommands::Delete { name } => cli::binding::delete(&name),
@@ -1497,6 +1833,83 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 json,
             } => cli::policy::delete(&name, dry_run, json),
         },
+        Some(Commands::Hold {
+            target,
+            selector,
+
+            dry_run,
+            yes,
+            json,
+        }) => cli::hold::run(
+            cli::hold::HoldVerb::Hold,
+            cli::hold::HoldArgs {
+                target,
+                selector,
+
+                dry_run,
+                yes,
+                json,
+                ..Default::default()
+            },
+        ),
+        Some(Commands::Release {
+            target,
+            selector,
+
+            dry_run,
+            yes,
+            json,
+        }) => cli::hold::run(
+            cli::hold::HoldVerb::Release,
+            cli::hold::HoldArgs {
+                target,
+                selector,
+
+                dry_run,
+                yes,
+                json,
+                ..Default::default()
+            },
+        ),
+        Some(Commands::Reroute {
+            target,
+            selector,
+            via,
+            off,
+            dry_run,
+            yes,
+            json,
+        }) => cli::hold::run(
+            cli::hold::HoldVerb::Reroute,
+            cli::hold::HoldArgs {
+                target,
+                selector,
+                via,
+                off,
+                dry_run,
+                yes,
+                json,
+            },
+        ),
+        Some(Commands::Reject {
+            target,
+            selector,
+
+            dry_run,
+            yes,
+            json,
+        }) => cli::hold::run(
+            cli::hold::HoldVerb::Reject,
+            cli::hold::HoldArgs {
+                target,
+                selector,
+
+                dry_run,
+                yes,
+                json,
+                ..Default::default()
+            },
+        ),
         Some(Commands::Budget { command }) => match command {
             BudgetCommands::Show {
                 target,
@@ -1617,7 +2030,7 @@ fn lifecycle_args(
 }
 
 fn should_check_for_updates(command: &Option<Commands>) -> bool {
-    matches!(command, Some(command) if !matches!(command, Commands::SelfUpdate | Commands::Serve { .. }))
+    matches!(command, Some(command) if !matches!(command, Commands::SelfUpdate { .. } | Commands::Serve { .. } | Commands::Shim { .. }))
 }
 
 /// Classify a returned diagnostic into the documented, stable numeric exit
@@ -1633,9 +2046,133 @@ pub fn handle_error_and_exit(err: Box<dyn std::error::Error>) -> ! {
     std::process::exit(code.code());
 }
 
+/// Stack reserved for the thread the CLI runs on ([`run_on_cli_stack`]).
+///
+/// The OS main thread cannot be trusted with the CLI: it is 8 MiB on
+/// Linux/macOS but only 1 MiB on Windows, and clap's derive expands every
+/// subcommand tree into ONE builder function per enum whose UNOPTIMIZED
+/// (dev-profile) frame holds all the `Command` temporaries at once — the
+/// `Commands` enum alone is ~600 KiB, its `agent` child ~330 KiB, nested
+/// calls on top of each other. That sum crossed 1 MiB on Windows when two
+/// stories each added subcommands (24-1's shim + 19-5's flags passed CI
+/// separately; the merge overflowed the stack inside `Cli::parse()` before
+/// a single line of `main` logic ran, e.g. `hekma agent register`). Every
+/// further subcommand grows it again, so the CLI gets a stack sized for the
+/// growth, not for today. Reserved, not committed: pages are touched only
+/// as used (Unix `mmap`, Windows reserve-then-commit).
+pub const CLI_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Run `work` on a thread with [`CLI_STACK_BYTES`] of stack and wait for it.
+///
+/// Surfaced, not silent (AI-18): when the big-stack thread cannot be created
+/// the fact is noted on stderr and `work` runs on the calling thread
+/// instead (a smaller stack, but the command still runs). A panic in `work`
+/// is re-raised on the caller, so the process keeps Rust's own panic exit.
+/// The worker is named `main`, so a panic message names the same thread it
+/// always did.
+pub fn run_on_cli_stack<F>(work: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    // The closure moves into the thread; hand it back through a shared slot
+    // so a failed spawn can still run it inline.
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
+    let worker_slot = std::sync::Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(move || {
+            let work = worker_slot.lock().ok().and_then(|mut taken| taken.take());
+            if let Some(work) = work {
+                work();
+            }
+        });
+    match spawned {
+        Ok(handle) => {
+            if let Err(panic) = handle.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(err) => {
+            ui::warning(format!(
+                "could not start the {} MiB command thread ({err}); running on the default \
+                 stack, which may be too small for this command",
+                CLI_STACK_BYTES / (1024 * 1024)
+            ));
+            let work = slot.lock().ok().and_then(|mut taken| taken.take());
+            if let Some(work) = work {
+                work();
+            }
+        }
+    }
+}
+
+/// The body of both shipped binaries' `main`: [`run`] on the CLI stack
+/// ([`run_on_cli_stack`]), a failure mapped to its exit code
+/// ([`handle_error_and_exit`]).
+#[cfg(not(tarpaulin_include))]
+pub fn main_entry() {
+    run_on_cli_stack(|| {
+        if let Err(err) = run() {
+            handle_error_and_exit(err);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_stack_runs_work_deeper_than_a_windows_main_thread_allows() {
+        // A Windows main thread has 1 MiB; the CLI thread must hold a frame
+        // several times that (the dev-profile clap builders are ~1 MiB deep
+        // today and grow with every subcommand).
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_on_cli_stack(move || {
+            let big = [7u8; 4 * 1024 * 1024];
+            tx.send(
+                std::hint::black_box(&big)
+                    .iter()
+                    .map(|b| u64::from(*b))
+                    .sum::<u64>(),
+            )
+            .unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), 7 * 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn the_cli_stack_thread_is_named_main_and_reraises_a_panic() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_on_cli_stack(move || {
+            tx.send(std::thread::current().name().map(str::to_owned))
+                .unwrap();
+        });
+        assert_eq!(rx.recv().unwrap().as_deref(), Some("main"));
+
+        let outcome = std::panic::catch_unwind(|| {
+            run_on_cli_stack(|| panic!("boom from the command thread"));
+        });
+        let payload = outcome.expect_err("the worker's panic must reach the caller");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("boom from the command thread")
+        );
+    }
+
+    #[test]
+    fn parsing_the_whole_command_tree_works_on_the_cli_stack() {
+        // The overflow happened inside clap's builder expansion: build the
+        // full tree and parse a deep command on the same kind of thread the
+        // binaries use.
+        run_on_cli_stack(|| {
+            Cli::command().debug_assert();
+            let cli = Cli::try_parse_from(["hekma", "agent", "register", "demo", "--kind", "mock"])
+                .expect("a registered command parses");
+            assert!(cli.command.is_some());
+        });
+    }
 
     #[test]
     fn test_cli_struct_valid() {

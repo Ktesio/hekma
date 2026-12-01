@@ -255,7 +255,9 @@ fn open(state: &TempDir, identity_headers: bool) -> (Engine, u16) {
         Some(state.path().to_path_buf()),
         EngineOptions {
             metering_proxy: MeteringProxyOptions {
-                identity_headers,
+                // Story 21-8: `false` forces them off for this run (the
+                // serve flag); `true` follows the stored setting (on).
+                identity_headers: (!identity_headers).then_some(false),
                 ..MeteringProxyOptions::default()
             },
             ..EngineOptions::default()
@@ -278,6 +280,7 @@ fn bind(engine: &Engine, name: &str, prefix: &str, upstream: &str, labels: &[(&s
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect(),
             custodied_key: None,
+            identity_headers: None,
         })
         .unwrap();
 }
@@ -711,6 +714,7 @@ fn the_binding_lifecycle_through_the_engine_with_its_refusals_and_the_proxy_in_s
         upstream: upstream.into(),
         labels: Vec::new(),
         custodied_key: key.map(str::to_string),
+        identity_headers: None,
     };
 
     // Create refusals, each with its stable code.
@@ -2222,6 +2226,62 @@ fn the_sweeper_silences_renews_and_ends_an_announced_run() {
     assert_ne!(fresh.record.run_id, gone.record.run_id);
 }
 
+/// Story 24-3: a Lease that lapses while no host runs is swept by the next
+/// one from the stored Lease: the Run goes `silent` once (one status
+/// change, never re-issued on later sweeps), and the restart itself renews
+/// nothing.
+#[test]
+fn a_lease_that_lapses_while_no_host_runs_goes_silent_once_at_the_next_start() {
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let options = || EngineOptions {
+        metering_proxy: MeteringProxyOptions {
+            leases: hekma_engine::LeaseOptions {
+                lease_secs: 2,
+                wire_inactivity_secs: 600,
+                silent_window_secs: 600,
+                sweep_interval_secs: 1,
+            },
+            ..MeteringProxyOptions::default()
+        },
+        ..EngineOptions::default()
+    };
+    let identity = ("binding:openai", "nightly");
+    let (run_id, lease) = {
+        let engine =
+            Engine::open_with_options(Some(state.path().to_path_buf()), options()).unwrap();
+        let port = engine.metering_proxy().unwrap().port;
+        bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+        let call = post(port, "/openai/chat", &[("x-hekma-announce", "nightly")]);
+        assert_eq!(call.status, 200, "{}", call.body);
+        let run = wait_for_status(&engine, identity, "active");
+        let view = engine.blocking().run(run.record.run_id.as_str()).unwrap();
+        (run.record.run_id.clone(), view.lease_expires_at)
+        // The host goes away with the Lease still held.
+    };
+    assert!(lease.is_some());
+    // The Lease lapses while no host runs.
+    std::thread::sleep(Duration::from_secs(3));
+    let engine = Engine::open_with_options(Some(state.path().to_path_buf()), options()).unwrap();
+    let silent = wait_for_status(&engine, identity, "silent");
+    assert_eq!(silent.record.run_id, run_id);
+    let view = engine.blocking().run(run_id.as_str()).unwrap();
+    assert_eq!(view.lease_expires_at, lease, "the restart renewed nothing");
+    // Later sweeps re-issue nothing.
+    std::thread::sleep(Duration::from_secs(3));
+    let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+    let silenced: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE event LIKE '%\"kind\":\"run\"%' \
+             AND event LIKE '%\"change\":\"status-changed\"%' AND event LIKE ?1 \
+             AND event LIKE '%\"status\":\"silent\"%'",
+            [format!("%{}%", run_id.as_str())],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(silenced, 1, "one silent change, never re-issued");
+}
+
 /// Story 23-2: concurrent first announces of one identity converge on ONE
 /// Run and exactly one minted pair (the writer serializes the claims).
 #[test]
@@ -2679,4 +2739,622 @@ fn telemetry_skips_wire_runs_and_breaches_observed_runs_as_warn() {
         facade.ingest_telemetry(report(&credential, "observed", &[], &[("input", 1300)])),
         Err(RunError::CredentialRevoked)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Story 23-4: hold, release, reroute and reject at the metering proxy.
+// ---------------------------------------------------------------------------
+
+/// The open Run with `identity`.
+fn run_with(engine: &Engine, identity: (&str, &str)) -> RunSummary {
+    runs(engine)
+        .into_iter()
+        .find(|run| {
+            run.identity
+                .as_ref()
+                .is_some_and(|(ns, id)| ns == identity.0 && id == identity.1)
+        })
+        .unwrap_or_else(|| panic!("no Run {identity:?}"))
+}
+
+/// The calls the calls store holds for a Run: `(disposition, hold_end)`,
+/// once at least `expected` are recorded.
+fn call_dispositions(
+    engine: &Engine,
+    run_id: &str,
+    expected: usize,
+) -> Vec<(String, Option<String>)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed = engine
+            .blocking()
+            .list_calls(CallsQuery {
+                run: Some(run_id.to_string()),
+                limit: 100,
+                ..CallsQuery::default()
+            })
+            .unwrap();
+        let items: Vec<(String, Option<String>)> = listed
+            .items
+            .iter()
+            .map(|call| (call.disposition.as_str().to_string(), call.hold_end.clone()))
+            .collect();
+        if items.len() >= expected || Instant::now() > deadline {
+            return items;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_held_run_parks_its_calls_and_release_forwards_them_all() {
+    use hekma_engine::DispositionVerb;
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let run = wait_for_usage(&engine, ("binding", "openai"), 10);
+    let run_id = run.record.run_id.as_str().to_string();
+    let facade = engine.blocking();
+    let held = facade
+        .set_disposition(&run_id, DispositionVerb::Hold, "operator")
+        .unwrap();
+    assert!(held.changed && held.reasons == vec!["hold".to_string()]);
+    assert_eq!(
+        run_with(&engine, ("binding", "openai"))
+            .record
+            .status
+            .as_str(),
+        "held"
+    );
+    // The snapshot carries the hold before the next call arrives.
+    std::thread::sleep(Duration::from_millis(300));
+    let served = upstream.served().len();
+    let calls: Vec<_> = (0..3)
+        .map(|n| {
+            let path = format!("/openai/chat/{n}");
+            let handle = std::thread::spawn(move || post(port, &path, &[]));
+            // Arrival order: each call is parked before the next is sent.
+            std::thread::sleep(Duration::from_millis(150));
+            handle
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        upstream.served().len(),
+        served,
+        "nothing is forwarded while held"
+    );
+    // A safe method passes a hold? No: a hold parks every method but the
+    // fence's exempt ones.
+    let listing = send(port, "GET /openai/models HTTP/1.1", &[], None);
+    assert_eq!(listing.status, 200);
+    let released = facade
+        .set_disposition(&run_id, DispositionVerb::Release, "operator")
+        .unwrap();
+    assert!(released.changed && released.reasons.is_empty());
+    for call in calls {
+        assert_eq!(call.join().unwrap().status, 200);
+    }
+    // Released calls leave the queue in arrival order (pinned in
+    // `hold.rs`), then are forwarded concurrently: the upstream may
+    // receive them in any order, so only the set is checked here.
+    let mut forwarded: Vec<String> = upstream
+        .served()
+        .iter()
+        .skip(served + 1)
+        .map(|seen| seen.request_line.clone())
+        .collect();
+    forwarded.sort();
+    assert_eq!(
+        forwarded,
+        (0..3)
+            .map(|n| format!("POST /v1/chat/{n} HTTP/1.1"))
+            .collect::<Vec<_>>(),
+        "every held call is forwarded once on release"
+    );
+    assert_eq!(
+        run_with(&engine, ("binding", "openai"))
+            .record
+            .status
+            .as_str(),
+        "active"
+    );
+    let dispositions = call_dispositions(&engine, &run_id, 5);
+    assert_eq!(
+        dispositions
+            .iter()
+            .filter(|(_, end)| end.as_deref() == Some("released"))
+            .count(),
+        3,
+        "{dispositions:?}"
+    );
+}
+
+#[test]
+fn reject_refuses_reroute_retargets_and_a_full_hold_queue_is_retryable() {
+    use hekma_engine::{DispositionVerb, RouteSpec};
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let backup = Upstream::start();
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            metering_proxy: MeteringProxyOptions {
+                max_held_per_run: 1,
+                ..MeteringProxyOptions::default()
+            },
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let port = engine.metering_proxy().unwrap().port;
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    let facade = engine.blocking();
+    facade
+        .put_binding_route(
+            "openai",
+            RouteSpec {
+                name: "backup".to_string(),
+                upstream: backup.base(),
+                custodied_key: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let run_id = wait_for_usage(&engine, ("binding", "openai"), 10)
+        .record
+        .run_id
+        .as_str()
+        .to_string();
+    // Reroute: the call goes to the route's upstream, its own rest kept.
+    facade
+        .set_disposition(
+            &run_id,
+            DispositionVerb::Reroute(Some("openai/backup".to_string())),
+            "operator",
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    assert_eq!(backup.served().len(), 1);
+    assert!(backup.served()[0].request_line.starts_with("POST /v1/chat"));
+    // An unknown route is refused at set time.
+    assert!(facade
+        .set_disposition(
+            &run_id,
+            DispositionVerb::Reroute(Some("openai/nope".into())),
+            "operator"
+        )
+        .is_err());
+    facade
+        .set_disposition(&run_id, DispositionVerb::Reroute(None), "operator")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let before = upstream.served().len();
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    assert_eq!(
+        upstream.served().len(),
+        before + 1,
+        "back on its own upstream"
+    );
+    // A full hold queue: one parked, the next refused retryably.
+    facade
+        .set_disposition(&run_id, DispositionVerb::Hold, "operator")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let parked = std::thread::spawn(move || post(port, "/openai/chat", &[]));
+    std::thread::sleep(Duration::from_millis(300));
+    let full = post(port, "/openai/chat", &[]);
+    assert_eq!(full.status, 503, "{}", full.body);
+    assert_eq!(full.error_type(), "hekma_hold_full");
+    assert_eq!(full.header("x-should-retry"), Some("true"));
+    // Reject wins over the hold: the parked call and new calls get the
+    // non-retryable 402; a safe method still passes.
+    facade
+        .set_disposition(&run_id, DispositionVerb::Reject, "operator")
+        .unwrap();
+    let rejected = parked.join().unwrap();
+    assert_eq!(rejected.status, 402, "{}", rejected.body);
+    assert_eq!(rejected.error_type(), "hekma_run_reject");
+    assert_eq!(rejected.header("x-should-retry"), Some("false"));
+    let fresh = post(port, "/openai/chat", &[]);
+    assert_eq!(fresh.error_type(), "hekma_run_reject");
+    assert_eq!(
+        send(port, "GET /openai/models HTTP/1.1", &[], None).status,
+        200
+    );
+    let dispositions = call_dispositions(&engine, &run_id, 7);
+    assert!(
+        dispositions.contains(&("reject".to_string(), Some("rejected".to_string()))),
+        "{dispositions:?}"
+    );
+    assert!(
+        dispositions.contains(&("hold".to_string(), None)),
+        "the hold-full refusal"
+    );
+    assert!(dispositions.iter().any(|(d, _)| d == "reroute"));
+}
+
+#[test]
+fn disposition_verbs_need_a_wire_path_and_an_open_run() {
+    use hekma_engine::{DispositionVerb, RunError};
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let facade = engine.blocking();
+    // An observed Run (from telemetry) fails fast naming its depth.
+    let issued = facade
+        .issue_binding_credential("openai", hekma_engine::BindingCredentialClass::Announce)
+        .unwrap();
+    let hekma_engine::AnnounceCredentialState::Active(credential) = facade
+        .announce_credential(issued.token.expose_secret())
+        .unwrap()
+    else {
+        panic!("credential")
+    };
+    let outcome = facade
+        .ingest_telemetry(hekma_engine::TelemetryReport {
+            credential,
+            external_id: "tel".into(),
+            labels: Vec::new(),
+            points: vec![hekma_engine::TelemetryPoint {
+                token_type: hekma_engine::TelemetryTokenType::Input,
+                value: 1,
+                model: None,
+            }],
+        })
+        .unwrap();
+    let hekma_engine::TelemetryOutcome::Committed { run, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    let refused = facade
+        .set_disposition(
+            run.record.run_id.as_str(),
+            DispositionVerb::Hold,
+            "operator",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(refused, RunError::VerbUnavailable { .. }),
+        "{refused:?}"
+    );
+    assert!(refused.to_string().contains("observed"));
+    // An unknown Run, and an ended one.
+    assert!(matches!(
+        facade.set_disposition("run_NONE", DispositionVerb::Hold, "operator"),
+        Err(RunError::NotFound { .. })
+    ));
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let wire = wait_for_usage(&engine, ("proxy", "unattributed"), 10);
+    facade.close_run(wire.record.run_id.as_str()).unwrap();
+    assert!(matches!(
+        facade.set_disposition(
+            wire.record.run_id.as_str(),
+            DispositionVerb::Reject,
+            "operator"
+        ),
+        Err(RunError::RunEnded { .. })
+    ));
+}
+
+/// Story 23-4 (R1.7): a call parked under a Run Key that is revoked
+/// before the release is refused with the revoked-key 401, never
+/// forwarded; a graceful stop answers a parked call with the retryable
+/// interruption.
+#[test]
+fn a_parked_call_is_re_validated_at_release_and_a_stop_interrupts_it() {
+    use hekma_engine::DispositionVerb;
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let first = post(port, "/openai/chat", &[("x-hekma-announce", "job")]);
+    let key = first.header("x-hekma-run-key").unwrap().to_string();
+    let run_id = wait_for_usage(&engine, ("binding:openai", "job"), 10)
+        .record
+        .run_id
+        .as_str()
+        .to_string();
+    let facade = engine.blocking();
+    facade
+        .set_disposition(&run_id, DispositionVerb::Hold, "operator")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let served = upstream.served().len();
+    let presented = key.clone();
+    let parked =
+        std::thread::spawn(move || post(port, "/openai/chat", &[("x-hekma-run-key", &presented)]));
+    std::thread::sleep(Duration::from_millis(400));
+    facade.revoke_run_keys(&run_id, true).unwrap();
+    facade
+        .set_disposition(&run_id, DispositionVerb::Release, "operator")
+        .unwrap();
+    let answer = parked.join().unwrap();
+    assert_eq!(answer.status, 401, "{}", answer.body);
+    assert_eq!(answer.error_type(), "hekma_credential_revoked");
+    assert_eq!(upstream.served().len(), served, "never forwarded");
+    // A graceful stop with a call parked: the retryable interruption.
+    facade
+        .set_disposition(&run_id, DispositionVerb::Hold, "operator")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // The announce names the held Run (a bare call would go to the
+    // unattributed Run).
+    let parked =
+        std::thread::spawn(move || post(port, "/openai/chat", &[("x-hekma-announce", "job")]));
+    std::thread::sleep(Duration::from_millis(400));
+    facade.stop_metering_proxy(Duration::from_secs(2));
+    let interrupted = parked.join().unwrap();
+    assert_eq!(interrupted.status, 503, "{}", interrupted.body);
+    assert_eq!(interrupted.error_type(), "hekma_hold_interrupted");
+    assert_eq!(interrupted.header("x-should-retry"), Some("true"));
+}
+
+#[test]
+fn a_parked_call_whose_client_leaves_records_a_hold_and_a_rerouted_release_goes_to_the_route() {
+    // Story 23-4: a call dropped while parked is recorded as a held call
+    // (`hold_end` disconnect, never forwarded); a held call released onto a
+    // reroute goes to the route's upstream and ends `rerouted`.
+    use hekma_engine::{DispositionVerb, RouteSpec};
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let backup = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    let facade = engine.blocking();
+    facade
+        .put_binding_route(
+            "openai",
+            RouteSpec {
+                name: "backup".to_string(),
+                upstream: backup.base(),
+                custodied_key: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let run = wait_for_usage(&engine, ("binding", "openai"), 10);
+    let run_id = run.record.run_id.as_str().to_string();
+    facade
+        .set_disposition(&run_id, DispositionVerb::Hold, "operator")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    // A parked call whose client hangs up.
+    let body = r#"{"model":"m","messages":[]}"#;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "POST /openai/chat/gone HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    drop(stream);
+    let dispositions = call_dispositions(&engine, &run_id, 2);
+    assert!(
+        dispositions.contains(&("hold".to_string(), Some("disconnect".to_string()))),
+        "{dispositions:?}"
+    );
+
+    // A parked call released onto a reroute.
+    let served = upstream.served().len();
+    let parked = std::thread::spawn(move || post(port, "/openai/chat/later", &[]));
+    std::thread::sleep(Duration::from_millis(400));
+    facade
+        .set_disposition(
+            &run_id,
+            DispositionVerb::Reroute(Some("openai/backup".to_string())),
+            "operator",
+        )
+        .unwrap();
+    facade
+        .set_disposition(&run_id, DispositionVerb::Release, "operator")
+        .unwrap();
+    assert_eq!(parked.join().unwrap().status, 200);
+    assert_eq!(
+        upstream.served().len(),
+        served,
+        "never the binding's upstream"
+    );
+    assert_eq!(backup.served().len(), 1);
+    let dispositions = call_dispositions(&engine, &run_id, 3);
+    assert!(
+        dispositions.contains(&("reroute".to_string(), Some("rerouted".to_string()))),
+        "{dispositions:?}"
+    );
+}
+
+#[test]
+fn the_stored_identity_header_switch_applies_to_the_next_call_and_a_binding_overrides_it() {
+    // Story 21-8: on by default; `set_proxy_identity_headers(false)` is
+    // stored, published before it returns, and the very next call carries
+    // neither header; a binding's own `on` wins over a stored `off`;
+    // `inherit` follows the root again; a client's own `x-hekma-*` headers
+    // never reach the upstream in either position; nothing but the run id
+    // and labels is ever added.
+    use hekma_engine::{BindingPatch, EngineEvent};
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    let facade = engine.blocking();
+    let settings = facade.proxy_settings().unwrap();
+    assert!(settings.identity_headers && settings.stored_identity_headers);
+    assert!(!settings.forced_by_flag);
+    let sentinel = "SENTINEL-21-8-CONTENT";
+    let client_headers = [("x-hekma-evil", sentinel), ("x-hekma-run-id", "run_FORGED")];
+    let call = |n: usize| {
+        assert_eq!(post(port, "/openai/chat", &client_headers).status, 200);
+        upstream.served()[n].clone()
+    };
+    let added = |seen: &Seen| -> Vec<String> {
+        let mut names: Vec<String> = seen
+            .headers
+            .iter()
+            .filter(|(key, _)| key.to_ascii_lowercase().starts_with("x-hekma-"))
+            .map(|(key, _)| key.to_ascii_lowercase())
+            .collect();
+        names.sort();
+        names
+    };
+    let no_sentinel = |seen: &Seen| {
+        assert!(
+            seen.headers
+                .iter()
+                .all(|(_, value)| !value.contains(sentinel) && !value.contains("hk_")),
+            "{:?}",
+            seen.headers
+        );
+    };
+
+    let on = call(0);
+    assert_eq!(added(&on), vec!["x-hekma-labels", "x-hekma-run-id"]);
+    assert_eq!(on.header("x-hekma-labels"), Some("team=core"));
+    assert!(on.header("x-hekma-run-id").unwrap().starts_with("run_"));
+    assert_ne!(on.header("x-hekma-run-id"), Some("run_FORGED"));
+    no_sentinel(&on);
+
+    let mut events = engine.subscribe();
+    let settings = facade.set_proxy_identity_headers(false).unwrap();
+    assert!(!settings.identity_headers && !settings.stored_identity_headers);
+    let off = call(1);
+    assert!(added(&off).is_empty(), "{:?}", off.headers);
+    no_sentinel(&off);
+    let event = events.try_recv().expect("one proxy_setting event");
+    match event {
+        EngineEvent::ProxySetting(setting) => {
+            assert_eq!(setting.setting, "identity-headers");
+            assert_eq!(setting.value, "off");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The binding's own setting wins over the stored root, then inherits.
+    facade
+        .update_binding(
+            "openai",
+            BindingPatch {
+                identity_headers: Some(Some(true)),
+                ..BindingPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        facade.binding("openai").unwrap().unwrap().identity_headers,
+        Some(true)
+    );
+    assert_eq!(added(&call(2)), vec!["x-hekma-labels", "x-hekma-run-id"]);
+    facade
+        .update_binding(
+            "openai",
+            BindingPatch {
+                identity_headers: Some(None),
+                ..BindingPatch::default()
+            },
+        )
+        .unwrap();
+    assert!(added(&call(3)).is_empty());
+
+    // Stored: a reopen of the state directory reads it.
+    drop(engine);
+    let (engine, port) = open(&state, true);
+    assert!(!engine.blocking().proxy_settings().unwrap().identity_headers);
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    assert!(added(&upstream.served()[4]).is_empty());
+}
+
+#[test]
+fn a_serve_flag_overrides_the_stored_identity_header_setting_for_its_run_only() {
+    // Story 21-8: `Some(false)` over a stored `on` sends neither header and
+    // reports `forced_by_flag`; the stored value is untouched.
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, false);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let settings = engine.blocking().proxy_settings().unwrap();
+    assert!(!settings.identity_headers && settings.stored_identity_headers);
+    assert!(settings.forced_by_flag);
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    assert!(upstream.served()[0].header("x-hekma-run-id").is_none());
+    // A Run-route call has no binding: it follows the run's setting too,
+    // and a stored change keeps the flag's value in force.
+    let settings = engine.blocking().set_proxy_identity_headers(true).unwrap();
+    assert!(!settings.identity_headers && settings.stored_identity_headers);
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    assert!(upstream.served()[1].header("x-hekma-run-id").is_none());
+}
+
+#[test]
+fn a_proxied_calls_usage_event_carries_its_runs_depth_and_labels() {
+    // Story 24-5: the usage event is stamped with its Run's context in the
+    // job that commits it (the exporter reads it from the event).
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    let mut events = engine.subscribe();
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let update = loop {
+        match events.try_recv() {
+            Ok(hekma_engine::EngineEvent::UsageUpdate(update)) => break update,
+            Ok(_) => {}
+            Err(_) => {
+                assert!(Instant::now() < deadline, "no usage event");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    assert_eq!(update.control_depth, Some(hekma_engine::ControlDepth::Wire));
+    assert_eq!(
+        update.labels,
+        vec![("team".to_string(), "core".to_string())]
+    );
+    assert!(
+        update.policies.contains(&"default".to_string()),
+        "{:?}",
+        update.policies
+    );
+    // The fields are additive: an older event without them still decodes.
+    let mut wire = serde_json::to_value(&update).unwrap();
+    for key in ["control_depth", "policies", "labels"] {
+        wire.as_object_mut().unwrap().remove(key);
+    }
+    let older: hekma_engine::UsageUpdateEvent = serde_json::from_value(wire).unwrap();
+    assert!(older.control_depth.is_none() && older.labels.is_empty());
 }

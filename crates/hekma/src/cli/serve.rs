@@ -35,11 +35,28 @@ use crate::error::{ServeOptionsInvalid, ServeStartupFailed, ServeStateDirBusy};
 pub struct ServeFlags {
     /// `--stop-window <secs>`.
     pub stop_window: Option<u64>,
-    /// `--metering-listen <port>`.
-    pub metering_listen: u16,
+    /// `--metering-listen <port|ip:port>` (story 22-5: the address too).
+    pub metering_listen: (Option<std::net::IpAddr>, u16),
+    /// `--proxy-tls-cert <pem>` (story 22-5).
+    pub proxy_tls_cert: Option<String>,
+    /// `--proxy-tls-key <pem>` (story 22-5).
+    pub proxy_tls_key: Option<String>,
+    /// `--proxy-public-host <name>` (story 22-5).
+    pub proxy_public_host: Option<String>,
     /// `--no-identity-headers` (story 23-1): send neither
     /// `x-hekma-run-id` nor `x-hekma-labels` to the model provider.
     pub no_identity_headers: bool,
+    /// `--identity-headers` (story 21-8): send them for this run only,
+    /// over a stored `off`.
+    pub identity_headers: bool,
+    /// `--handoff` (`Some(true)`) or `--no-handoff` (`Some(false)`) (story
+    /// 24-2); `None` follows `HEKMA_HANDOFF`.
+    pub handoff: Option<bool>,
+    /// The hidden `--handoff-from <channel>` (story 24-2): this host is an
+    /// in-place upgrade's successor.
+    pub handoff_from: Option<PathBuf>,
+    /// `--upgrade` (story 24-2): ask the running host to hand over in place.
+    pub upgrade: bool,
     /// `--proxy-allowed-hosts <name,...>` (story 22-2).
     pub proxy_allowed_hosts: Vec<String>,
     /// `--proxy-allowed-origins <origin,...>` (story 22-2).
@@ -58,6 +75,12 @@ pub struct ServeFlags {
     pub otlp_headers: Option<String>,
     /// `--otlp-flush-interval <secs>`.
     pub otlp_flush_interval: Option<u64>,
+    /// Story 24-5: `--otlp-exposition`, `--otlp-label-keys`,
+    /// `--otlp-label-cardinality`, `--otlp-ca-file`.
+    pub otlp_exposition: Option<String>,
+    pub otlp_label_keys: Option<String>,
+    pub otlp_label_cardinality: Option<u64>,
+    pub otlp_ca_file: Option<String>,
     /// `--tls-cert <pem>` (story 21-4).
     pub tls_cert: Option<String>,
     /// `--tls-key <pem>` (story 21-4).
@@ -82,6 +105,10 @@ pub struct ServeFlags {
 /// user gets from clap — and the host alone refuses a non-loopback `--listen`
 /// without TLS (exit 2, before anything binds).
 pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
+    // Story 24-2: `--upgrade` asks the running host; it never serves.
+    if flags.upgrade {
+        return upgrade(flags.state_dir.map(PathBuf::from));
+    }
     // The OTLP flags parse through the ONE site both surfaces share (the
     // host bin's hand-rolled loop calls the same `OtlpOptions::from_flags`);
     // a malformed combination (bad scheme, out-of-bounds interval, headers
@@ -93,12 +120,36 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         flags.otlp_headers.as_deref(),
         flags.otlp_flush_interval,
     )
+    .and_then(|options| {
+        options.with_exposition_flags(
+            flags.otlp_exposition.as_deref(),
+            flags.otlp_label_keys.as_deref(),
+            flags.otlp_label_cardinality,
+            flags.otlp_ca_file.map(PathBuf::from),
+        )
+    })
+    .map_err(|message| ServeOptionsInvalid { message })?;
+    // Story 24-3: whether the Operator chose a mode, and which.
+    let chosen_handoff = handoff_mode(
+        flags.handoff,
+        std::env::var("HEKMA_HANDOFF").ok().as_deref(),
+    )
     .map_err(|message| ServeOptionsInvalid { message })?;
     let options = hekma_host::ServeOptions {
         state_base: flags.state_dir.map(PathBuf::from),
         stop_window: flags.stop_window,
-        metering_listen_port: flags.metering_listen,
-        identity_headers: !flags.no_identity_headers,
+        metering_listen_port: flags.metering_listen.1,
+        metering_listen_addr: flags.metering_listen.0,
+        proxy_tls_cert: flags.proxy_tls_cert.map(PathBuf::from),
+        proxy_tls_key: flags.proxy_tls_key.map(PathBuf::from),
+        proxy_public_host: flags.proxy_public_host,
+        // Story 21-8: a flag overrides the stored setting for this run
+        // only; none follows it.
+        identity_headers: match (flags.identity_headers, flags.no_identity_headers) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        },
         proxy_allowed_hosts: proxy_allowed_hosts(flags.proxy_allowed_hosts)
             .map_err(|message| ServeOptionsInvalid { message })?,
         proxy_allowed_origins: proxy_allowed_origins(flags.proxy_allowed_origins)
@@ -122,6 +173,19 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         build_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         autostart_idle_override: flags.idle_window.map(std::time::Duration::from_secs),
         set_token_ttl_override: None,
+        // Story 24-1: the Shim preview — this binary is its own Shim
+        // program (the hidden `hekma shim`).
+        shim_exe: shim_exe_from_env(),
+        // Story 24-2: a successor's one-time token, taken out of the
+        // environment so no agent this host starts inherits it.
+        handoff_token: flags
+            .handoff_from
+            .as_ref()
+            .and_then(|_| take_handoff_token()),
+        handoff_from: flags.handoff_from,
+        // Story 24-2: the flag, then HEKMA_HANDOFF, then off.
+        handoff: chosen_handoff.unwrap_or(false),
+        handoff_chosen: chosen_handoff.is_some(),
     };
     hekma_host::serve(options).map_err(|err| {
         // The typed refusal carries its full holder-naming/remediation text
@@ -195,6 +259,110 @@ fn proxy_allowed_origins(values: Vec<String>) -> Result<Vec<String>, String> {
     Ok(origins)
 }
 
+/// `hekma serve --upgrade` (story 24-2): ask the host serving this state
+/// directory to hand over in place, then wait (bounded) until `control.json`
+/// names its successor. With no host serving, nothing is started: there is
+/// nothing to upgrade.
+pub(crate) fn upgrade(state_dir: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let root = hekma_engine::paths::EnginePaths::new(state_dir)
+        .map_err(|err| ServeOptionsInvalid {
+            message: err.to_string(),
+        })?
+        .state_base()
+        .to_path_buf();
+    let Some(host) = crate::cli::host_client::HostClient::find(&root) else {
+        return Err(Box::new(ServeOptionsInvalid {
+            message: format!(
+                "no host serves {}, so there is nothing to upgrade; the next hekma command \
+                 starts one on the binary now installed",
+                root.display()
+            ),
+        }));
+    };
+    let before = host_pid(&root);
+    host.bounded(std::time::Duration::from_secs(10))
+        .call("POST", "/v0/host/upgrade", None)
+        .map_err(|err| ServeStartupFailed {
+            message: format!("the host refused the upgrade: {}", call_message(&err)),
+        })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+    loop {
+        let now = host_pid(&root);
+        if now.is_some() && now != before {
+            eprintln!(
+                "[hekma] upgraded in place: host pid {} handed over to pid {}",
+                before.map_or("?".to_string(), |pid| pid.to_string()),
+                now.map_or("?".to_string(), |pid| pid.to_string())
+            );
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Box::new(ServeStartupFailed {
+                message: format!(
+                    "the host accepted the upgrade, but no successor took over within 150s; \
+                     see {} for what happened",
+                    root.join("serve.log").display()
+                ),
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The pid `control.json` names, when it names one.
+fn host_pid(root: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(root.join("control.json")).ok()?;
+    serde_json::from_str::<serde_json::Value>(&text).ok()?["pid"].as_u64()
+}
+
+/// A host call's failure, as words.
+fn call_message(err: &crate::cli::host_client::CallError) -> String {
+    use crate::cli::host_client::CallError;
+    match err {
+        CallError::Coded { message, .. } | CallError::Refused(message) => message.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Story 24-2: the in-place upgrade's token, read once and removed from
+/// this process's environment (the host then inherits it to no agent).
+fn take_handoff_token() -> Option<String> {
+    let name = hekma_engine::handoff::HANDOFF_TOKEN_ENV;
+    let token = std::env::var(name).ok();
+    // SAFETY-free on this edition: `serve` runs this before the host starts
+    // any thread that reads the environment.
+    std::env::remove_var(name);
+    token
+}
+
+/// Story 24-2: Handoff Mode — `--handoff`/`--no-handoff`, else
+/// `HEKMA_HANDOFF` (`on`/`1` or `off`/`0`), else not chosen (`None`: off by
+/// default).
+fn handoff_mode(flag: Option<bool>, env: Option<&str>) -> Result<Option<bool>, String> {
+    if let Some(on) = flag {
+        return Ok(Some(on));
+    }
+    match env.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some("on" | "1") => Ok(Some(true)),
+        Some("off" | "0") => Ok(Some(false)),
+        Some(other) => Err(format!(
+            "HEKMA_HANDOFF={other} is not a Handoff Mode: use on or off (or the --handoff / \
+             --no-handoff flags)"
+        )),
+    }
+}
+
+/// Story 24-1: `HEKMA_SHIM=1` launches supervised agents through a Shim (this
+/// binary's hidden `hekma shim`), so they outlive the host. Off unless set,
+/// until the Shim is on by default.
+fn shim_exe_from_env() -> Option<std::path::PathBuf> {
+    match std::env::var("HEKMA_SHIM") {
+        Ok(value) if value == "1" => std::env::current_exe().ok(),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -261,5 +429,35 @@ mod tests {
             .downcast_ref::<ServeOptionsInvalid>()
             .expect("the InvalidOptions arm maps to the Usage class");
         assert!(mapped.message.contains("--tls-cert"), "{}", mapped.message);
+    }
+
+    #[test]
+    fn handoff_mode_follows_the_flag_then_the_environment_then_off() {
+        assert_eq!(super::handoff_mode(Some(true), Some("off")), Ok(Some(true)));
+        assert_eq!(
+            super::handoff_mode(Some(false), Some("on")),
+            Ok(Some(false))
+        );
+        assert_eq!(super::handoff_mode(None, Some("on")), Ok(Some(true)));
+        assert_eq!(super::handoff_mode(None, Some("1")), Ok(Some(true)));
+        assert_eq!(super::handoff_mode(None, Some("off")), Ok(Some(false)));
+        assert_eq!(super::handoff_mode(None, Some("")), Ok(None));
+        assert_eq!(super::handoff_mode(None, None), Ok(None));
+        let err = super::handoff_mode(None, Some("maybe")).unwrap_err();
+        assert!(err.contains("HEKMA_HANDOFF=maybe"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_upgrade_says_why_in_words() {
+        use crate::cli::host_client::CallError;
+        let coded = CallError::Coded {
+            code: "upgrade-unsupported".to_string(),
+            message: "not on this OS".to_string(),
+        };
+        assert_eq!(super::call_message(&coded), "not on this OS");
+        assert_eq!(
+            super::call_message(&CallError::Refused("no".to_string())),
+            "no"
+        );
     }
 }

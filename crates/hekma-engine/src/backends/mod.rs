@@ -55,6 +55,115 @@ pub fn current() -> Backend {
 /// OS-agnostic file resolver ([`crate::ports::FileSecretResolver`]) calls THIS, so
 /// no `#[cfg]` leaks out of `backends/`. Re-exported cfg-selected exactly like
 /// [`Backend`].
+/// Story 24-1: listen for an engine on the Shim socket at `path` (its
+/// directory is created owner-only). Unix only for now; the Windows named
+/// pipe arrives with the Shim's wiring.
+pub fn shim_listen(
+    path: &std::path::Path,
+) -> std::io::Result<Box<dyn crate::shim::server::ShimListener>> {
+    #[cfg(unix)]
+    {
+        Ok(Box::new(unix::shim::listen(path)?))
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the Shim's Windows transport is not built yet",
+        ))
+    }
+}
+
+/// Story 24-1: connect to the Shim socket at `path`.
+pub fn shim_connect(
+    path: &std::path::Path,
+) -> std::io::Result<Box<dyn crate::shim::server::ShimStream>> {
+    #[cfg(unix)]
+    {
+        unix::shim::connect(path)
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the Shim's Windows transport is not built yet",
+        ))
+    }
+}
+
+/// Story 22-5: how many OTHER accounts could log in on this machine, read
+/// from the OS's account list; `None` when this cannot be told (Windows,
+/// or an account list that does not name the current user, as on macOS or
+/// a directory-service host). Drives the metering proxy's port-squatting
+/// warning.
+pub fn interactive_users_hint() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        let me = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .ok()?;
+        other_interactive_users(&passwd, &me)
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
+/// The OS-agnostic rule over a `passwd`-format account list: an account
+/// can log in when its uid is at least 1000 (not `nobody`, 65534) and its
+/// shell is not a no-login stub. `None` when `me` is not among them (the
+/// list cannot speak for this machine).
+pub(crate) fn other_interactive_users(passwd: &str, me: &str) -> Option<usize> {
+    let humans: Vec<&str> = passwd
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            let (name, uid, shell) = (fields.first()?, fields.get(2)?, fields.get(6)?);
+            let uid: u32 = uid.parse().ok()?;
+            let shell = shell.trim();
+            let no_login = shell.is_empty()
+                || ["nologin", "false", "sync", "shutdown", "halt"]
+                    .iter()
+                    .any(|stub| shell.ends_with(stub));
+            (uid >= 1000 && uid != 65534 && !no_login).then_some(*name)
+        })
+        .collect();
+    humans
+        .contains(&me)
+        .then(|| humans.iter().filter(|name| **name != me).count())
+}
+
+#[cfg(test)]
+mod interactive_users_tests {
+    use super::other_interactive_users;
+
+    #[test]
+    fn other_login_capable_accounts_are_counted_and_an_unlisted_self_cannot_tell() {
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1::/usr/sbin:/usr/sbin/nologin
+nobody:x:65534:65534::/nonexistent:/bin/sh
+ana:x:1000:1000::/home/ana:/bin/bash
+bo:x:1001:1001::/home/bo:/bin/zsh
+svc:x:1002:1002::/srv:/usr/sbin/nologin
+# a comment
+";
+        assert_eq!(other_interactive_users(passwd, "ana"), Some(1));
+        assert_eq!(
+            other_interactive_users("ana:x:1000:1000::/h:/bin/sh", "ana"),
+            Some(0)
+        );
+        assert_eq!(other_interactive_users(passwd, "svc"), None);
+        assert_eq!(other_interactive_users(passwd, "root"), None);
+        assert_eq!(other_interactive_users("broken line", "ana"), None);
+    }
+}
+
 #[cfg(unix)]
 pub use unix::check_secrets_file_permissions;
 #[cfg(windows)]
@@ -83,9 +192,9 @@ pub use windows::harden_host_memory;
 
 /// Owner-only file permissions (`0600` on Unix; a fresh profile file
 /// already is on Windows) — the secrets-file posture.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 pub use unix::restrict_to_owner;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 pub use windows::restrict_to_owner;
 
 // ---- Story 11-2 review-1: atomic-write filesystem glue (the cfg home) ----
@@ -145,6 +254,160 @@ pub fn spawn_detached_process(
         .stderr(err);
     let child = spawn_detached_command(&mut command)?;
     Ok(child.id())
+}
+
+/// Create (or check) the owner-only Shim socket directory (story 24-1):
+/// the engine prepares it before starting a Shim, the same way the Shim
+/// checks it before listening.
+pub fn shim_prepare_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::shim::prepare_dir(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Story 22-4: the remote addresses of the established TCP connections held
+/// by the process tree rooted at `root` — bypass detection's per-OS
+/// enumerator. `Err` names why the tree could not be read (reported as
+/// `unavailable`, never as clean).
+pub fn tree_remote_addrs(root: u32) -> Result<Vec<std::net::SocketAddr>, String> {
+    #[cfg(unix)]
+    {
+        unix::bypass::tree_remote_addrs(root)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Err("bypass detection is not implemented on this operating system yet".to_string())
+    }
+}
+
+/// Story 24-2: the handoff channel's transport (Unix: a socket with
+/// `SCM_RIGHTS`; elsewhere every call reports `Unsupported`).
+#[cfg(unix)]
+pub use unix::handoff::{Conn as HandoffConn, Listener as HandoffListener};
+
+/// Story 24-2: bind the handoff channel at `path`.
+pub fn handoff_listen(path: &std::path::Path) -> std::io::Result<HandoffListener> {
+    #[cfg(unix)]
+    {
+        unix::handoff::listen(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(handoff_unsupported())
+    }
+}
+
+/// Story 24-2: connect to the handoff channel at `path`.
+pub fn handoff_connect(path: &std::path::Path) -> std::io::Result<HandoffConn> {
+    #[cfg(unix)]
+    {
+        unix::handoff::connect(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(handoff_unsupported())
+    }
+}
+
+#[cfg(not(unix))]
+fn handoff_unsupported() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "an in-place upgrade is not available on this operating system yet",
+    )
+}
+
+/// Story 24-2: the handoff listener where no transport exists (never built).
+#[cfg(not(unix))]
+pub struct HandoffListener;
+
+/// Story 24-2: the handoff connection where no transport exists.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct HandoffConn;
+
+#[cfg(not(unix))]
+impl HandoffListener {
+    pub fn accept(&self, _bound: std::time::Duration) -> std::io::Result<HandoffConn> {
+        Err(handoff_unsupported())
+    }
+}
+
+#[cfg(not(unix))]
+impl HandoffConn {
+    pub fn send(&mut self, _line: &str) -> std::io::Result<()> {
+        Err(handoff_unsupported())
+    }
+    pub fn send_with(
+        &mut self,
+        _line: &str,
+        _listener: Option<&std::net::TcpListener>,
+        _lock: &std::fs::File,
+    ) -> std::io::Result<()> {
+        Err(handoff_unsupported())
+    }
+    pub fn recv(&mut self, _bound: std::time::Duration) -> std::io::Result<String> {
+        Err(handoff_unsupported())
+    }
+    pub fn recv_with(
+        &mut self,
+        _bound: std::time::Duration,
+    ) -> std::io::Result<(String, Option<std::fs::File>, Option<std::net::TcpListener>)> {
+        Err(handoff_unsupported())
+    }
+}
+
+/// Whether this OS has a Shim transport (story 24-1: Unix sockets now;
+/// the Windows named pipe follows).
+pub fn shim_supported() -> bool {
+    cfg!(unix)
+}
+
+/// Spawn the Shim program DETACHED, like [`spawn_detached_process`], but
+/// with a cleared environment (story 24-1, R2.3's Shim half): only `PATH`,
+/// `HOME` and `TMPDIR` pass, so no provider variable rides into the Shim.
+/// The agent's own environment travels in its launch request.
+pub fn spawn_shim_process(
+    exe: &std::path::Path,
+    args: &[std::ffi::OsString],
+    log: &std::path::Path,
+) -> std::io::Result<u32> {
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    let err = out.try_clone()?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    for key in ["PATH", "HOME", "TMPDIR", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = spawn_detached_command(&mut command)?;
+    let pid = child.id();
+    // The engine is the Shim's parent: reap it when it leaves, so a
+    // long-running host never collects zombies (the Shim outliving the
+    // engine is unaffected — the thread dies with the engine).
+    let _ = std::thread::Builder::new()
+        .name("hekma-shim-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
 }
 
 #[cfg(test)]

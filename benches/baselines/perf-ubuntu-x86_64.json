@@ -22,7 +22,7 @@
   "environment": {
     "ci": true,
     "cpu_model": "AMD EPYC 9V74 80-Core Processor",
-    "git_sha": "3fce65b",
+    "git_sha": "5495837",
     "logical_cores": 4,
     "os": "linux",
     "tolerance_factor": 1.5
@@ -41,10 +41,10 @@
       "budget": 1000.0,
       "effective_budget": 1000.0,
       "hard": true,
-      "measured": 1.244462,
+      "measured": 1.118838,
       "name": "read_p99_lt_1s",
       "status": "pass",
-      "strict_margin": 998.755538,
+      "strict_margin": 998.881162,
       "tolerance": 1.0
     },
     {
@@ -52,10 +52,10 @@
       "budget": 50.0,
       "effective_budget": 50.0,
       "hard": true,
-      "measured": 1.157421875,
+      "measured": 1.32890625,
       "name": "rss_per_instance_le_50mib",
       "status": "pass",
-      "strict_margin": 48.842578125,
+      "strict_margin": 48.67109375,
       "tolerance": 1.0
     },
     {
@@ -63,10 +63,10 @@
       "budget": 100.0,
       "effective_budget": 100.0,
       "hard": true,
-      "measured": 1.157421875,
+      "measured": 1.32890625,
       "name": "rss_max_spike_le_2x_budget",
       "status": "pass",
-      "strict_margin": 98.842578125,
+      "strict_margin": 98.67109375,
       "tolerance": 1.0
     },
     {
@@ -74,10 +74,10 @@
       "budget": 2.0,
       "effective_budget": 3.0,
       "hard": true,
-      "measured": 0.10947892882607199,
+      "measured": 0.1094790437004783,
       "name": "cpu_per_instance_le_2pct",
       "status": "pass",
-      "strict_margin": 1.890521071173928,
+      "strict_margin": 1.8905209562995218,
       "tolerance": 1.5
     },
     {
@@ -85,10 +85,10 @@
       "budget": 0.25,
       "effective_budget": 0.375,
       "hard": true,
-      "measured": 0.00920551906932486,
+      "measured": 0.018319327181035808,
       "name": "subscriber_cpu_delta_le_budget",
       "status": "pass",
-      "strict_margin": 0.24079448093067513,
+      "strict_margin": 0.2316806728189642,
       "tolerance": 1.5
     },
     {
@@ -96,10 +96,10 @@
       "budget": 2.0,
       "effective_budget": 3.0,
       "hard": true,
-      "measured": 0.007421874999999911,
+      "measured": 0.010156250000000089,
       "name": "subscriber_rss_delta_le_budget",
       "status": "pass",
-      "strict_margin": 1.992578125,
+      "strict_margin": 1.98984375,
       "tolerance": 1.5
     },
     {
@@ -107,10 +107,10 @@
       "budget": 100.0,
       "effective_budget": 150.0,
       "hard": true,
-      "measured": 0.11027399999999998,
+      "measured": -0.017881000000000036,
       "name": "subscriber_read_p99_delta_le_budget",
       "status": "pass",
-      "strict_margin": 99.889726,
+      "strict_margin": 100.017881,
       "tolerance": 1.5
     }
   ],
@@ -148,7 +148,7 @@
   ],
   "provenance": {
     "generated_on": "ci-leg",
-    "git_sha": "3fce65bd92cf6cc2afb365bf9307a6339ffdf09b",
+    "git_sha": "5495837ebf8e533b68400b3897c11c24b557f529",
     "seed": false
   },
   "read_gate_retry": {
@@ -158,73 +158,73 @@
   },
   "read_latency_ms": {
     "effective_config": {
-      "max_ms": 0.063464,
-      "p50_ms": 0.041792,
-      "p95_ms": 0.052336999999999995,
-      "p99_ms": 0.061440999999999996,
+      "max_ms": 0.084535,
+      "p50_ms": 0.041461000000000005,
+      "p95_ms": 0.053449,
+      "p99_ms": 0.063624,
       "samples": 200
     },
     "fleet": {
-      "max_ms": 1.486711,
-      "p50_ms": 1.077255,
-      "p95_ms": 1.117184,
-      "p99_ms": 1.244462,
+      "max_ms": 1.38781,
+      "p50_ms": 1.029962,
+      "p95_ms": 1.0717940000000001,
+      "p99_ms": 1.118838,
       "samples": 200
     },
     "instance_status": {
-      "max_ms": 0.07418,
-      "p50_ms": 0.050234,
-      "p95_ms": 0.061411,
-      "p99_ms": 0.069173,
+      "max_ms": 0.230991,
+      "p50_ms": 0.051656,
+      "p95_ms": 0.068711,
+      "p99_ms": 0.076057,
       "samples": 200
     },
     "usage_via_fleet": {
-      "max_ms": 1.153578,
-      "p50_ms": 1.076724,
-      "p95_ms": 1.11436,
-      "p99_ms": 1.140278,
+      "max_ms": 1.173804,
+      "p50_ms": 1.0328760000000001,
+      "p95_ms": 1.059836,
+      "p99_ms": 1.088628,
       "samples": 200
     }
   },
-  "read_p99_overall_ms": 1.244462,
+  "read_p99_overall_ms": 1.118838,
   "schema_version": 1,
   "status": "pass",
   "steady_state": {
-    "cpu_percent_aggregate_median": 1.09478928826072,
-    "cpu_percent_per_instance": 0.10947892882607199,
-    "rss_mib_aggregate_median": 11.57421875,
-    "rss_mib_per_instance_max": 1.157421875,
-    "rss_mib_per_instance_mean": 1.157421875,
+    "cpu_percent_aggregate_median": 1.094790437004783,
+    "cpu_percent_per_instance": 0.1094790437004783,
+    "rss_mib_aggregate_median": 13.2890625,
+    "rss_mib_per_instance_max": 1.32890625,
+    "rss_mib_per_instance_mean": 1.32890625,
     "windows": [
       {
-        "cpu_percent_aggregate_mean": 1.09478928826072,
-        "rss_mib_max": 11.57421875,
-        "rss_mib_mean": 11.572088068181818,
+        "cpu_percent_aggregate_mean": 1.094790437004783,
+        "rss_mib_max": 13.2890625,
+        "rss_mib_mean": 13.286931818181818,
+        "samples": 11
+      },
+      {
+        "cpu_percent_aggregate_mean": 1.1875314495780251,
+        "rss_mib_max": 13.2890625,
+        "rss_mib_mean": 13.2890625,
         "samples": 11
       },
       {
         "cpu_percent_aggregate_mean": 1.094561446796764,
-        "rss_mib_max": 11.57421875,
-        "rss_mib_mean": 11.57421875,
-        "samples": 11
-      },
-      {
-        "cpu_percent_aggregate_mean": 1.1863864985379307,
-        "rss_mib_max": 11.57421875,
-        "rss_mib_mean": 11.57421875,
+        "rss_mib_max": 13.2890625,
+        "rss_mib_mean": 13.2890625,
         "samples": 11
       }
     ]
   },
   "story": "7-5",
   "subscriber_overhead": {
-    "cpu_delta_vs_unsubscribed_pct_points": 0.00920551906932486,
-    "cpu_percent_per_instance": 0.11868444789539685,
+    "cpu_delta_vs_unsubscribed_pct_points": 0.018319327181035808,
+    "cpu_percent_per_instance": 0.1277983708815141,
     "policy": "GATED at the story-10-3 ratified subscriber-active delta budgets (strict locally; the shared-runner tolerance on CI, one window even on CI — the deltas gate, the absolutes are context); the gated zero-subscriber figures above were measured BEFORE the subscriber attached, by design",
-    "read_p99_delta_vs_unsubscribed_ms": 0.11027399999999998,
-    "read_p99_overall_ms": 1.354736,
-    "rss_delta_vs_unsubscribed_mib": 0.007421874999999911,
-    "rss_mib_per_instance_mean": 1.16484375,
+    "read_p99_delta_vs_unsubscribed_ms": -0.017881000000000036,
+    "read_p99_overall_ms": 1.100957,
+    "rss_delta_vs_unsubscribed_mib": 0.010156250000000089,
+    "rss_mib_per_instance_mean": 1.3390625,
     "subscriber_count": 1,
     "window_count": 1,
     "window_note": "one steady-state window even in CI mode — the ratified delta budgets are sized for single-window noise (docs/testing.md)"

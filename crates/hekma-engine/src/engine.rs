@@ -82,7 +82,7 @@ use crate::domain::{
     IssuedBindingCredential, RouteSpec,
 };
 use crate::ports::{LogCaptureMode, SpawnRecord};
-use crate::shutdown::DrainOutcome;
+use crate::shutdown::{DrainOutcome, HandoffShutdown};
 
 /// How often the crash-detection reaper polls supervised processes (story 1-6,
 /// `[ASSUMPTION]`). Small enough that a crash is detected promptly, large enough
@@ -245,14 +245,8 @@ impl Drop for Engine {
         // abort the whole process, and the release pass is best-effort by
         // contract.
         let inner = Arc::clone(&self.inner);
-        let registry = inner
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut supervisor = inner
-            .supervisor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let registry = inner.registry.critical_recovering();
+        let mut supervisor = inner.supervisor.after_recovering(&registry);
         supervisor.release_detached_paused(&registry);
     }
 }
@@ -277,8 +271,14 @@ struct EngineInner {
     /// owning Service Host's supervisor holds), since its own supervisor is
     /// empty.
     read_only: bool,
-    registry: Mutex<Registry>,
-    supervisor: Mutex<Supervisor>,
+    /// Story 24-4 (AD-18 Step 0): the state directory's paths, held OUTSIDE
+    /// the registry mutex, so path arithmetic takes no lock.
+    paths: crate::paths::EnginePaths,
+    /// Story 24-4 (AD-18 Step 1): the two engine locks record their holds
+    /// per call site when lock timing is on ([`Engine::set_lock_timing`]).
+    registry: crate::domain::bounded::RegistryCell,
+    supervisor: crate::domain::bounded::SupervisorCell,
+    lock_timing: Arc<crate::domain::timed_mutex::LockTiming>,
     /// The supervisor's event bus clone (story 7-2): held OUTSIDE the mutex so
     /// [`Engine::subscribe`] hands out receivers without ever contending on
     /// the supervisor lock. Both clones share one broadcast channel.
@@ -302,6 +302,100 @@ struct EngineInner {
     /// Story 23-2: the Lease and window knobs (the proxy's sweeper and the
     /// announce and heartbeat jobs read the same values).
     leases: crate::domain::runs::lease::LeaseOptions,
+    /// Story 21-8: this run's serve-flag override of the stored
+    /// identity-header setting (`None` follows the stored setting).
+    identity_headers_flag: Option<bool>,
+    /// Story 24-5: inbound telemetry points accepted and skipped since open
+    /// (the exporter's `hekma.telemetry.received`).
+    telemetry_points: [std::sync::atomic::AtomicU64; 2],
+    /// Story 22-4: the provider-host list Shims compare against (`None`
+    /// when launches are direct).
+    bypass_feed: Option<Arc<crate::domain::bypass::BypassFeed>>,
+    /// Story 24-3: what the open found of the previous data-path owner.
+    recovery: Mutex<Option<HostRecovery>>,
+    /// AD-18: the log-capture posture, fixed at open (read without the
+    /// supervisor lock).
+    log_capture: LogCaptureMode,
+    /// AD-18: the custody cache the supervisor and the proxy share, held
+    /// here too so the cache-miss test seam needs no supervisor lock.
+    #[cfg(test)]
+    custody_cache: Option<Arc<crate::domain::custody::CustodyCache>>,
+}
+
+impl EngineInner {
+    /// Story 22-4: re-compose and re-resolve the provider-host list from
+    /// the published snapshot (no lock held while resolving) and push a
+    /// changed list to every live Shim (under the supervisor lock: one
+    /// local request per Shim).
+    fn refresh_bypass_hosts(&self) {
+        let Some(feed) = &self.bypass_feed else {
+            return;
+        };
+        let snapshot = self.run_snapshot.current();
+        if let Some(config) = feed.refresh(&snapshot) {
+            let registry = self.registry.critical();
+            self.supervisor.after(&registry).push_bypass_hosts(&config);
+        }
+    }
+}
+
+/// Story 24-3: the Handoff Mode a data-path owner records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffPosture {
+    /// The Operator chose Handoff Mode: after a crash, keep the agents.
+    On,
+    /// The Operator chose against it: after a crash, clean them up.
+    Off,
+    /// The default, not chosen: after a crash, keep the agents (an unknown
+    /// wish never stops anything).
+    Unset,
+}
+
+/// Story 24-3: what the previous data-path owner recorded, as seen at this
+/// engine's open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviousHost {
+    /// No owner was recorded (a state directory from before the record, or
+    /// an embedder that keeps none), or it ran the default Handoff Mode
+    /// without choosing one: its agents are adopted, never stopped.
+    Unknown,
+    /// The recorded owner is still alive (an in-place upgrade's
+    /// predecessor, mid-hand-over).
+    Live,
+    /// The recorded owner is gone — crashed, or exited — and ran with this
+    /// Handoff Mode. Agents it left running are its orphans.
+    Gone {
+        /// Its Handoff Mode: on asks for them to be kept; off asks for them
+        /// to be cleaned up.
+        handoff: bool,
+    },
+}
+
+/// Story 24-3: what this engine found of the previous owner at open, and
+/// which agents its open adopted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRecovery {
+    /// The previous owner.
+    pub previous: PreviousHost,
+    /// The agents this engine's open took over (still running), sorted.
+    pub adopted: Vec<String>,
+    /// The agents whose recorded Shim was gone at adoption, sorted.
+    pub shims_lost: Vec<String>,
+    /// Proxied calls left open that this open closed as `crash`.
+    pub calls_closed_crash: u64,
+    /// Proxied calls left open that this open closed as `recovered`.
+    pub calls_closed_recovered: u64,
+}
+
+/// The counters the OTLP exporter samples at each flush (story 24-5): the
+/// metering proxy's unscented calls and the inbound telemetry points, each
+/// since this engine opened. Counts only — never a value a client sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportCounters {
+    pub unscented_served: u64,
+    pub unscented_refused: u64,
+    pub telemetry_accepted: u64,
+    pub telemetry_skipped: u64,
 }
 
 /// Open-time options for the long-running Host (story 17-2) — the additive,
@@ -368,6 +462,22 @@ pub struct EngineOptions {
     /// `#[doc(hidden)]` so it never reads as one.
     #[doc(hidden)]
     pub pause_command_cap_override: Option<Duration>,
+    /// Story 24-3: this engine owns the data path (a Service Host) — its
+    /// Handoff Mode is recorded in the state directory at open, before any
+    /// agent is adopted, so the next open knows what a crashed owner asked
+    /// for. The open also reads the previous owner's record (see
+    /// [`Engine::host_recovery`]). `None` (the default): nothing is recorded
+    /// or read.
+    pub host_posture: Option<HandoffPosture>,
+    /// Story 24-1: the Shim program (a binary that runs the engine's Shim
+    /// entry for `shim --listen … --expect-secret-hash … --launch-id …`,
+    /// such as `hekma`). `Some`: every supervised launch (except an ACP
+    /// agent's) goes through a per-process Shim that owns the child, so the
+    /// child outlives this engine and a later engine reconnects to it — and
+    /// dropping this engine does NOT stop it. `None` (the default): launches
+    /// are held directly, exactly as before. Unix only for now; elsewhere
+    /// it is ignored.
+    pub shim_exe: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for EngineOptions {
@@ -387,6 +497,7 @@ impl std::fmt::Debug for EngineOptions {
                 "pause_command_cap_override",
                 &self.pause_command_cap_override,
             )
+            .field("shim_exe", &self.shim_exe)
             .finish()
     }
 }
@@ -526,6 +637,8 @@ impl Engine {
             diagnostics,
             stable_run_window_override,
             pause_command_cap_override,
+            shim_exe,
+            host_posture,
         } = options;
         let registry = Registry::open(base)?;
         let rt = Self::build_runtime()?;
@@ -579,6 +692,16 @@ impl Engine {
             .map_err(|err| RegistryError::ServeOptionsOpenTimeOnly {
                 detail: err.to_string(),
             })?;
+        // Story 24-1: launches go through a Shim when one is configured.
+        // Story 22-4: and each Shim watches its tree against the provider
+        // list (refreshed by the reaper task, never under a lock).
+        let bypass_feed = (shim_exe.is_some() && crate::backends::shim_supported())
+            .then(|| Arc::new(crate::domain::bypass::BypassFeed::default()));
+        supervisor.set_shim_launcher(shim_exe.map(|exe| crate::domain::ShimLauncher {
+            exe,
+            state_dir: registry.paths.state_base().to_path_buf(),
+        }));
+        supervisor.set_bypass_feed(bypass_feed.clone());
         // Story 18-3: thread the TEST SCALING SEAM through — `None` (every
         // production caller) leaves the pinned 30 s window untouched.
         if let Some(window) = stable_run_window_override {
@@ -600,27 +723,88 @@ impl Engine {
         let run_snapshot = Arc::clone(registry.run_publisher());
         let credential_reader = Mutex::new(registry.open_credential_reader(false)?);
         let calls_dir = registry.calls_dir();
+        let paths = registry.paths.clone();
         let leases = metering_proxy.leases;
+        let identity_headers_flag = metering_proxy.identity_headers;
+        let lock_timing = Arc::new(crate::domain::timed_mutex::LockTiming::default());
         let inner = Arc::new(EngineInner {
+            log_capture: supervisor.log_capture_mode(),
+            #[cfg(test)]
+            custody_cache: supervisor.custody_cache(),
             metering_proxy: Mutex::new(proxy),
             metering_proxy_error: proxy_error,
             read_only: false,
-            registry: Mutex::new(registry),
-            supervisor: Mutex::new(supervisor),
+            paths,
+            registry: crate::domain::bounded::RegistryCell::new(
+                crate::domain::timed_mutex::TimedMutex::new(
+                    "registry",
+                    Arc::clone(&lock_timing),
+                    registry,
+                ),
+            ),
+            supervisor: crate::domain::bounded::SupervisorCell::new(
+                crate::domain::timed_mutex::TimedMutex::new(
+                    "supervisor",
+                    Arc::clone(&lock_timing),
+                    supervisor,
+                ),
+            ),
+            lock_timing,
             events,
             run_snapshot,
             credential_reader,
             calls_dir,
             leases,
+            identity_headers_flag,
+            telemetry_points: Default::default(),
+            bypass_feed,
+            recovery: Mutex::new(None),
         });
 
         // (1) Orphan adoption on open (AC-B / AI-7 / AI-8). Reconcile BEFORE the
         // reaper starts so an adopted process is already held when the first poll
         // runs (and a phantom row is already `failed`).
         {
-            let mut registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let mut registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
+            // Story 24-3: read the previous owner's record, then replace it
+            // with this one's, BEFORE adopting anything.
+            let previous = host_posture.map(|posture| {
+                let previous = supervisor.previous_host(&registry);
+                let handoff = match posture {
+                    HandoffPosture::On => Some(true),
+                    HandoffPosture::Off => Some(false),
+                    HandoffPosture::Unset => None,
+                };
+                supervisor.record_host_posture(&registry, handoff);
+                previous
+            });
             supervisor.adopt_orphans(&registry);
+            let mut adopted: Vec<String> = supervisor
+                .take_adopted_names()
+                .into_iter()
+                .map(|name| name.as_str().to_string())
+                .collect();
+            adopted.sort();
+            let mut shims_lost: Vec<String> = supervisor
+                .take_shims_lost()
+                .into_iter()
+                .map(|name| name.as_str().to_string())
+                .collect();
+            shims_lost.sort();
+            if let Some(previous) = previous {
+                let (calls_closed_crash, calls_closed_recovered) = registry.closed_calls;
+                let found = HostRecovery {
+                    previous,
+                    adopted,
+                    shims_lost,
+                    calls_closed_crash,
+                    calls_closed_recovered,
+                };
+                crate::domain::bounded::cell_scope(&inner.recovery, "recovery", |recovery| {
+                    *recovery = Some(found)
+                });
+            }
             // Story 21-3: publish what the open produced (the policy sweep's
             // Run events, the FR-21 upgrade's one event) on the bus — they
             // are already durable in the outbox; this makes them live too
@@ -668,17 +852,40 @@ impl Engine {
         let run_snapshot = Arc::clone(registry.run_publisher());
         let credential_reader = Mutex::new(registry.open_credential_reader(true)?);
         let calls_dir = registry.calls_dir();
+        let paths = registry.paths.clone();
+        let lock_timing = Arc::new(crate::domain::timed_mutex::LockTiming::default());
         let inner = Arc::new(EngineInner {
+            log_capture: supervisor.log_capture_mode(),
+            #[cfg(test)]
+            custody_cache: supervisor.custody_cache(),
             metering_proxy: Mutex::new(None),
             metering_proxy_error: None,
             read_only: true,
-            registry: Mutex::new(registry),
-            supervisor: Mutex::new(supervisor),
+            paths,
+            registry: crate::domain::bounded::RegistryCell::new(
+                crate::domain::timed_mutex::TimedMutex::new(
+                    "registry",
+                    Arc::clone(&lock_timing),
+                    registry,
+                ),
+            ),
+            supervisor: crate::domain::bounded::SupervisorCell::new(
+                crate::domain::timed_mutex::TimedMutex::new(
+                    "supervisor",
+                    Arc::clone(&lock_timing),
+                    supervisor,
+                ),
+            ),
+            lock_timing,
             events,
             run_snapshot,
             credential_reader,
             calls_dir,
             leases: crate::domain::runs::lease::LeaseOptions::default(),
+            identity_headers_flag: None,
+            telemetry_points: Default::default(),
+            bypass_feed: None,
+            recovery: Mutex::new(None),
         });
         Ok(Self {
             rt: Arc::new(rt),
@@ -754,6 +961,7 @@ impl Engine {
             inbox: supervisor.proxy_inbox(),
             diagnostics,
             custody: Arc::clone(custody),
+            calls_dir: Some(registry.calls_dir()),
         };
         match crate::metering::proxy::MeteringProxy::start(rt.handle(), &chosen, deps) {
             Ok(proxy) => {
@@ -790,22 +998,16 @@ impl Engine {
     pub(crate) fn proxy_shared_for_tests(
         &self,
     ) -> Option<Arc<crate::metering::proxy::forward::ProxyShared>> {
-        self.inner
-            .metering_proxy
-            .lock()
-            .expect("metering proxy mutex poisoned")
-            .as_ref()
-            .map(|proxy| Arc::clone(proxy.shared()))
+        crate::domain::bounded::cell_scope(&self.inner.metering_proxy, "metering proxy", |proxy| {
+            proxy.as_ref().map(|proxy| Arc::clone(proxy.shared()))
+        })
     }
 
     /// Where the shared Metering Proxy listens (story 23-1), when it runs.
     pub fn metering_proxy(&self) -> Option<crate::metering::proxy::ProxyInfo> {
-        self.inner
-            .metering_proxy
-            .lock()
-            .expect("metering proxy mutex poisoned")
-            .as_ref()
-            .map(|proxy| proxy.info().clone())
+        crate::domain::bounded::cell_scope(&self.inner.metering_proxy, "metering proxy", |proxy| {
+            proxy.as_ref().map(|proxy| proxy.info().clone())
+        })
     }
 
     /// The metering proxy port RECORDED for this state directory (story
@@ -815,12 +1017,53 @@ impl Engine {
     pub fn recorded_metering_port(&self) -> Option<u16> {
         self.inner
             .registry
-            .lock()
-            .expect("registry mutex poisoned")
+            .critical()
             .reader()
             .proxy_port()
             .ok()
             .flatten()
+    }
+
+    /// Story 24-5: record one inbound telemetry batch's accepted and skipped
+    /// points (the Control API's `/v1/metrics` calls this once per batch).
+    pub fn note_telemetry_points(&self, accepted: u64, skipped: u64) {
+        use std::sync::atomic::Ordering;
+        self.inner.telemetry_points[0].fetch_add(accepted, Ordering::Relaxed);
+        self.inner.telemetry_points[1].fetch_add(skipped, Ordering::Relaxed);
+    }
+
+    /// Story 24-5: the counters the OTLP exporter samples (see
+    /// [`ExportCounters`]). Lock-free but for the proxy handle's mutex.
+    pub fn export_counters(&self) -> ExportCounters {
+        use std::sync::atomic::Ordering;
+        let (unscented_served, unscented_refused) = crate::domain::bounded::cell_scope(
+            &self.inner.metering_proxy,
+            "metering proxy",
+            |proxy| {
+                proxy
+                    .as_ref()
+                    .map(|proxy| proxy.unscented_counts())
+                    .unwrap_or_default()
+            },
+        );
+        ExportCounters {
+            unscented_served,
+            unscented_refused,
+            telemetry_accepted: self.inner.telemetry_points[0].load(Ordering::Relaxed),
+            telemetry_skipped: self.inner.telemetry_points[1].load(Ordering::Relaxed),
+        }
+    }
+
+    /// Whether any binding holds an active proxy-access credential (story
+    /// 22-5): beyond loopback, calls from other machines are refused until
+    /// one does (the started notice says so). Read from the published
+    /// snapshot; no lock, no store read.
+    pub fn proxy_access_active(&self) -> bool {
+        self.inner
+            .run_snapshot
+            .current()
+            .bindings
+            .has_proxy_access()
     }
 
     /// Why the shared Metering Proxy is not running, when it was enabled
@@ -833,12 +1076,11 @@ impl Engine {
     /// accepting, let in-flight calls finish within `grace`, abort the rest
     /// (recorded `shutdown`), then close its record pump. Idempotent.
     pub async fn stop_metering_proxy(&self, grace: Duration) {
-        let proxy = self
-            .inner
-            .metering_proxy
-            .lock()
-            .expect("metering proxy mutex poisoned")
-            .take();
+        let proxy = crate::domain::bounded::cell_scope(
+            &self.inner.metering_proxy,
+            "metering proxy",
+            Option::take,
+        );
         if let Some(mut proxy) = proxy {
             proxy.shutdown(grace).await;
         }
@@ -870,15 +1112,11 @@ impl Engine {
             + Send
             + 'static,
     ) -> Result<crate::domain::runs::bindings::BindingOutcome, BindingError> {
-        inner
-            .registry
-            .lock()
-            .expect("registry mutex poisoned")
-            .run_binding(op)
-            .inspect(|outcome| {
-                let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
-                supervisor.publish_run_events(outcome.events.clone());
-            })
+        let registry = inner.registry.critical();
+        registry.run_binding(op).inspect(|outcome| {
+            let supervisor = inner.supervisor.after(&registry);
+            supervisor.publish_run_events(outcome.events.clone());
+        })
     }
 
     /// Story 22-2 (P7): a binding naming a custodied key must send it only
@@ -912,8 +1150,7 @@ impl Engine {
         }
         let declared = inner
             .registry
-            .lock()
-            .expect("registry mutex poisoned")
+            .critical()
             .custody_pin(name)
             .map_err(|err| invalid(err.to_string()))?;
         crate::domain::custody::resolve_origin(
@@ -947,6 +1184,49 @@ impl Engine {
         .and_then(|outcome| Self::bound_binding(outcome, "create"))
     }
 
+    /// The shared Metering Proxy's Operator settings (story 21-8): the
+    /// stored outbound identity-header setting and this run's serve-flag
+    /// override of it. A read: no writer job.
+    pub async fn proxy_settings(&self) -> Result<crate::domain::ProxySettings, BindingError> {
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            let stored = inner
+                .registry
+                .critical()
+                .reader()
+                .proxy_identity_headers()?;
+            Ok(crate::domain::ProxySettings::of(
+                stored,
+                inner.identity_headers_flag,
+            ))
+        })
+        .await
+    }
+
+    /// Turn the outbound identity headers on or off for every forwarded
+    /// call (story 21-8): persisted in the state directory, so every host
+    /// start reads it; one `proxy_setting` event; published before the
+    /// acknowledgement, so the very next call follows it. A binding's own
+    /// override and this run's serve flag still win.
+    pub async fn set_proxy_identity_headers(
+        &self,
+        on: bool,
+    ) -> Result<crate::domain::ProxySettings, BindingError> {
+        self.refuse_if_read_only().map_err(BindingError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            Self::binding_write(&inner, move |job, _| {
+                let at = crate::time::now_rfc3339();
+                crate::domain::runs::bindings::set_identity_headers(job, on, &at)
+            })?;
+            Ok(crate::domain::ProxySettings::of(
+                on,
+                inner.identity_headers_flag,
+            ))
+        })
+        .await
+    }
+
     /// Change a binding (story 23-1): a prefix or upstream change keeps its
     /// Runs; a label change re-resolves them in the same job. One event.
     pub async fn update_binding(
@@ -961,7 +1241,7 @@ impl Engine {
             // touches its key or its upstream.
             if patch.custodied_key.is_some() || patch.upstream.is_some() {
                 let current = {
-                    let registry = inner.registry.lock().expect("registry mutex poisoned");
+                    let registry = inner.registry.critical();
                     registry.reader().binding(&name)?
                 };
                 if let Some(current) = current {
@@ -1100,7 +1380,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             match registry.reader().binding(&name)? {
                 Some(row) => crate::domain::runs::bindings::view(registry.reader(), row)
                     .map(Some)
@@ -1121,7 +1401,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let after = after.map(str::to_string);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             crate::domain::runs::bindings::list(registry.reader(), after.as_deref(), limit)
                 .map_err(BindingError::Store)
         })
@@ -1138,7 +1418,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             crate::domain::runs::bindings::credentials(registry.reader(), &name)
         })
         .await
@@ -1151,13 +1431,24 @@ impl Engine {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
+                // Story 22-4: refresh the provider-host list when it is due
+                // (DNS with no lock held; the snapshot is lock-free), and
+                // hand a changed list to every live Shim.
+                if inner
+                    .bypass_feed
+                    .as_ref()
+                    .is_some_and(|feed| feed.refresh_due(&inner.run_snapshot.current()))
+                {
+                    let refresh_inner = Arc::clone(&inner);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        refresh_inner.refresh_bypass_hosts();
+                    })
+                    .await;
+                }
                 let poll_inner = Arc::clone(&inner);
                 let plans = tokio::task::spawn_blocking(move || {
-                    let registry = poll_inner.registry.lock().expect("registry mutex poisoned");
-                    let mut supervisor = poll_inner
-                        .supervisor
-                        .lock()
-                        .expect("supervisor mutex poisoned");
+                    let registry = poll_inner.registry.critical();
+                    let mut supervisor = poll_inner.supervisor.after(&registry);
                     supervisor.poll_once(&registry)
                 })
                 .await
@@ -1172,14 +1463,8 @@ impl Engine {
                         tokio::time::sleep(plan.delay).await;
                         let name = plan.name.as_str().to_string();
                         let _ = tokio::task::spawn_blocking(move || {
-                            let registry = restart_inner
-                                .registry
-                                .lock()
-                                .expect("registry mutex poisoned");
-                            let mut supervisor = restart_inner
-                                .supervisor
-                                .lock()
-                                .expect("supervisor mutex poisoned");
+                            let registry = restart_inner.registry.critical();
+                            let mut supervisor = restart_inner.supervisor.after(&registry);
                             supervisor.restart(&registry, &name, plan.attempt, plan.delay)
                         })
                         .await;
@@ -1229,10 +1514,10 @@ impl Engine {
     /// reaper-fired diagnostics for adopted instances in the open-to-install
     /// window, prefer [`Engine::open_with_diagnostics`].
     pub fn with_diagnostics(&self, sink: DiagnosticSink) {
+        let registry = self.inner.registry.critical();
         self.inner
             .supervisor
-            .lock()
-            .expect("supervisor mutex poisoned")
+            .after(&registry)
             .install_diagnostics(sink);
     }
 
@@ -1273,15 +1558,29 @@ impl Engine {
         self.inner.events.subscribe_sequenced()
     }
 
+    /// Switch lock timing on or off (story 24-4, AD-18 Step 1). While on,
+    /// every hold of the engine's registry and supervisor locks is recorded
+    /// against its call site; switching on clears earlier records. Off by
+    /// default; a diagnostic surface for lock-contention work, not a
+    /// stable contract.
+    pub fn set_lock_timing(&self, on: bool) {
+        self.inner.lock_timing.set_enabled(on);
+    }
+
+    /// The recorded lock holds per call site, the longest first (story
+    /// 24-4, AD-18 Step 1): each site's hold count, max and p99 over its
+    /// most recent holds. Empty while lock timing is off.
+    pub fn lock_hold_stats(&self) -> Vec<crate::domain::timed_mutex::LockHoldStats> {
+        self.inner.lock_timing.snapshot()
+    }
+
     /// The engine-computed Agent Home path for `name` (display helper).
     ///
-    /// Pure path arithmetic — no I/O, no blocking pool needed.
+    /// Pure path arithmetic — no I/O, no blocking pool, and (story 24-4,
+    /// AD-18 Step 0) no lock: a stop holding the registry for seconds never
+    /// delays it.
     pub fn agent_home(&self, name: &InstanceName) -> PathBuf {
-        self.inner
-            .registry
-            .lock()
-            .expect("registry mutex poisoned")
-            .agent_home(name)
+        self.inner.paths.agent_home(name)
     }
 
     /// Register a new Agent Instance of a native `kind`.
@@ -1296,9 +1595,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .register(&name, &kind)
+                .gate(|registry| registry.register(&name, &kind))
         })
         .await
     }
@@ -1316,8 +1613,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
+                .critical()
                 .register_with_adapter(&name, &reference)
         })
         .await
@@ -1367,8 +1663,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             // (1) Stop a live/adopted instance FIRST so no unsupervised process is
             // ever orphaned (AI-11). Only when we will actually delete the row —
             // i.e. `force`, or a live state other than `running` (a `running`
@@ -1393,11 +1689,19 @@ impl Engine {
                     }
                 }
             }
-            // (2) Delete the row (+ handle the Agent Home per disposition). The
-            // authoritative name validation and the `running` running-guard live
-            // here, so a malformed name / not-found / running-without-force is
-            // reported exactly as before.
-            registry.remove(&name, disposition, force)
+            // (2) Delete the row. The authoritative name validation and the
+            // `running` running-guard live here, so a malformed name /
+            // not-found / running-without-force is reported exactly as
+            // before.
+            let removed = registry.remove_row(&name, force)?;
+            // (3) AD-18 Step 3: the Agent Home is deleted after both locks
+            // drop — a slow recursive delete never holds the store.
+            drop(supervisor);
+            drop(registry);
+            if disposition == RemoveDisposition::Delete {
+                crate::domain::delete_home(&inner.paths, &removed)?;
+            }
+            Ok(())
         })
         .await
     }
@@ -1405,14 +1709,8 @@ impl Engine {
     /// List the whole Fleet, ordered by name.
     pub async fn list(&self) -> Result<Vec<AgentInstance>, RegistryError> {
         let inner = Arc::clone(&self.inner);
-        self.run_blocking(move || {
-            inner
-                .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .list()
-        })
-        .await
+        self.run_blocking(move || inner.registry.gate(|registry| registry.list()))
+            .await
     }
 
     /// The whole Fleet as serializable [`FleetEntry`] rows (story 1-7, FR-4 /
@@ -1450,8 +1748,8 @@ impl Engine {
     pub async fn fleet(&self) -> Result<Vec<FleetEntry>, RegistryError> {
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             let instances = registry.list()?;
             // AI-16: ONE batched spawn-record read while the locks are held,
             // keyed by name and threaded into `fleet_entry_for` — replacing the
@@ -1511,8 +1809,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             let iname = InstanceName::new(&name).map_err(|reason| RegistryError::InvalidName {
                 name: name.clone(),
                 reason,
@@ -1826,9 +2124,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .effective_capabilities(&name)
+                .gate(|registry| registry.effective_capabilities(&name))
         })
         .await
     }
@@ -1845,8 +2141,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.start(&registry, &name)
         })
         .await
@@ -1865,8 +2161,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.start_detached(&registry, &name)
         })
         .await
@@ -1888,8 +2184,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.stop(&registry, &name, window)
         })
         .await
@@ -1939,6 +2235,156 @@ impl Engine {
         crate::shutdown::drain_and_stop(self, window, &notes).await
     }
 
+    /// Story 24-2 (Handoff Mode): the shutdown that keeps agents running.
+    /// The metering proxy stops first, exactly as in [`Engine::shutdown`];
+    /// then every agent held through a Shim is RELEASED — its connection
+    /// closes and no stop is sent, so the Shim keeps the agent for the next
+    /// engine, which reconnects to it on open — and every agent still held
+    /// directly goes through the same bounded drain as `shutdown` (a direct
+    /// handle has no one to keep it). Each release and each outcome is
+    /// noted on `notes` and returned.
+    pub async fn shutdown_for_handoff(
+        &self,
+        window: Duration,
+        notes: Option<&DiagnosticSink>,
+    ) -> HandoffShutdown {
+        self.stop_metering_proxy(window).await;
+        let notes = crate::shutdown::Notes::over(notes);
+        crate::shutdown::release_and_drain(self, window, &notes).await
+    }
+
+    /// Story 24-2 (the in-place upgrade): [`Engine::shutdown_for_handoff`],
+    /// except that the metering proxy's listening socket is NOT closed: it
+    /// stops accepting (a connection that arrives meanwhile waits in the
+    /// kernel's backlog) and is handed back for the successor, which serves
+    /// on it ([`MeteringProxyOptions::inherited_listener`]). `None` when no
+    /// proxy was running.
+    pub async fn shutdown_for_upgrade(
+        &self,
+        window: Duration,
+        notes: Option<&DiagnosticSink>,
+    ) -> (HandoffShutdown, Option<std::net::TcpListener>) {
+        let proxy = crate::domain::bounded::cell_scope(
+            &self.inner.metering_proxy,
+            "metering proxy",
+            Option::take,
+        );
+        let listener = match proxy {
+            Some(mut proxy) => proxy.shutdown_keeping_listener(window).await,
+            None => None,
+        };
+        let notes = crate::shutdown::Notes::over(notes);
+        let handed = crate::shutdown::release_and_drain(self, window, &notes).await;
+        (handed, listener)
+    }
+
+    /// Story 24-3: what this engine's open found of the previous data-path
+    /// owner and which agents it adopted — `None` unless the engine was
+    /// opened with [`EngineOptions::host_posture`].
+    pub fn host_recovery(&self) -> Option<HostRecovery> {
+        crate::domain::bounded::cell_scope(&self.inner.recovery, "recovery", |recovery| {
+            recovery.clone()
+        })
+    }
+
+    /// Story 24-3: commit and publish the one `recovery` event that sums up
+    /// this open's reconcile, once the Service Host has cleaned up after
+    /// the previous owner (`runs_cleaned` agents stopped). `None` without a
+    /// recorded posture, while the previous owner is still alive (an
+    /// in-place upgrade hands over; nothing was recovered), and when the
+    /// open found nothing to reconcile (no agent left, no Shim lost, no
+    /// call left open). The host calls it once per start.
+    pub async fn commit_recovery(
+        &self,
+        runs_cleaned: usize,
+    ) -> Result<Option<crate::domain::recovery::RecoveryEvent>, EngineError> {
+        use crate::domain::recovery::{
+            RecoveryChange, RecoveryEvent, RecoveryPosture, RECOVERY_SCHEMA_VERSION,
+        };
+        self.refuse_if_read_only().map_err(EngineError::Store)?;
+        let Some(recovery) = self.host_recovery() else {
+            return Ok(None);
+        };
+        let posture = match recovery.previous {
+            PreviousHost::Live => return Ok(None),
+            PreviousHost::Unknown => RecoveryPosture::Unknown,
+            PreviousHost::Gone { handoff: true } => RecoveryPosture::On,
+            PreviousHost::Gone { handoff: false } => RecoveryPosture::Off,
+        };
+        // A start that found nothing to reconcile records nothing: the
+        // event marks work done, not every start.
+        if recovery.adopted.is_empty()
+            && recovery.shims_lost.is_empty()
+            && recovery.calls_closed_crash == 0
+            && recovery.calls_closed_recovered == 0
+        {
+            return Ok(None);
+        }
+        let event = RecoveryEvent {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            change: RecoveryChange::Recovered,
+            posture,
+            runs_adopted: recovery.adopted.len().saturating_sub(runs_cleaned) as u64,
+            runs_cleaned: runs_cleaned as u64,
+            calls_closed_crash: recovery.calls_closed_crash,
+            calls_closed_recovered: recovery.calls_closed_recovered,
+            shims_lost: recovery.shims_lost.len() as u64,
+            at: crate::time::now_rfc3339(),
+        };
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let append = registry
+                .commit_event(EngineEvent::Recovery(event.clone()))
+                .map_err(EngineError::Store)?;
+            let supervisor = inner.supervisor.after(&registry);
+            supervisor.note_outbox_append(&append);
+            supervisor.publish(append.seq, EngineEvent::Recovery(event.clone()));
+            Ok(Some(event))
+        })
+        .await
+    }
+
+    /// Story 24-3: stop an agent that a crashed owner left running while
+    /// its Handoff Mode was off — the ordinary stop ladder, recorded with
+    /// the `engine-crash` cause, which is also its Run's end cause. The
+    /// Service Host calls it for each adopted agent when
+    /// [`HostRecovery::previous`] is `Gone { handoff: false }`.
+    pub async fn clean_up_after_crash(
+        &self,
+        name: &str,
+        window: Option<Duration>,
+    ) -> Result<AgentInstance, EngineError> {
+        self.refuse_if_read_only().map_err(EngineError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        let name = name.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
+            supervisor.stop_after_crash(&registry, &name, window)
+        })
+        .await
+    }
+
+    /// Story 24-2: release every Shim-held agent without stopping it (see
+    /// [`Engine::shutdown_for_handoff`]); the released names, sorted.
+    pub(crate) async fn release_shim_held(&self) -> Vec<String> {
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
+            Ok::<_, std::convert::Infallible>(
+                supervisor
+                    .release_shim_held(&registry)
+                    .into_iter()
+                    .map(|name| name.as_str().to_string())
+                    .collect(),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Epic 20-1 coverage seam (cfg(test) only — the established
     /// fault-injection idiom, see [`Supervisor`]'s `stop_fault_pids` field
     /// docs): arm the stop fault for a HELD instance's pid, so the shutdown
@@ -1951,7 +2397,8 @@ impl Engine {
         use crate::domain::StopFault;
         let inner = Arc::clone(&self.inner);
         let name = InstanceName::new(name).expect("test instance name");
-        let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+        let registry = inner.registry.critical();
+        let mut supervisor = inner.supervisor.after(&registry);
         if let Some(pid) = supervisor.held_pid(&name) {
             supervisor.arm_stop_fault(pid, StopFault::Fail);
         }
@@ -1969,8 +2416,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.pause(&registry, &name)
         })
         .await
@@ -1984,8 +2431,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.resume(&registry, &name)
         })
         .await
@@ -2010,8 +2457,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor
                 .drain(&registry, &name, timeout_override)
                 .map(|(instance, outcome)| DrainReport { instance, outcome })
@@ -2039,8 +2486,8 @@ impl Engine {
         let name = name.to_string();
         let text = text.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.send_input(&registry, &name, &text)
         })
         .await
@@ -2062,7 +2509,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             let iname = InstanceName::new(&name).map_err(|reason| EngineError::InvalidName {
                 name: name.clone(),
                 reason,
@@ -2084,8 +2531,7 @@ impl Engine {
                 && record.as_ref().is_some_and(|record| {
                     inner
                         .supervisor
-                        .lock()
-                        .expect("supervisor mutex poisoned")
+                        .after(&registry)
                         .record_process_gone(record)
                 });
             if gone {
@@ -2140,7 +2586,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             let iname = InstanceName::new(&name).map_err(|reason| EngineError::InvalidName {
                 name: name.clone(),
                 reason,
@@ -2178,8 +2624,7 @@ impl Engine {
             })?;
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
+                .critical()
                 .effective_config(&iname, overrides)
         })
         .await
@@ -2207,9 +2652,7 @@ impl Engine {
             })?;
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .reveal_secrets(&iname, overrides)
+                .gate(|registry| registry.reveal_secrets(&iname, overrides))
         })
         .await
     }
@@ -2217,13 +2660,7 @@ impl Engine {
     /// Empty the custody cache (cfg(test): the proxy's cache-miss tests).
     #[cfg(test)]
     pub(crate) fn clear_custody_cache_for_test(&self) {
-        if let Some(cache) = self
-            .inner
-            .supervisor
-            .lock()
-            .expect("supervisor mutex poisoned")
-            .custody_cache()
-        {
+        if let Some(cache) = &self.inner.custody_cache {
             cache.clear();
         }
     }
@@ -2247,7 +2684,7 @@ impl Engine {
                 name: name.clone(),
                 reason: reason.to_string(),
             })?;
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             let effective = registry.effective_config(&iname, ConfigLayer::empty())?;
             let Some(secret) = crate::domain::config::custodied_secret(&effective) else {
                 return Ok(None);
@@ -2265,7 +2702,7 @@ impl Engine {
                     name: name.clone(),
                     detail: format!("the reveal could not be recorded ({err})"),
                 })?;
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.note_outbox_append(&append);
             supervisor.publish(append.seq, EngineEvent::SecretRevealed(event.clone()));
             Ok(Some(event))
@@ -2309,15 +2746,14 @@ impl Engine {
                 name: name.clone(),
                 reason: reason.to_string(),
             })?;
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             let warnings = registry.set_config(&iname, &key, &value)?;
             // Story 21-2: a `labels.*` write re-binds the open Run's labels
             // (Registry → Supervisor, the fixed lock order).
             if key.starts_with(crate::domain::runs::labels::LABELS_PREFIX) {
                 inner
                     .supervisor
-                    .lock()
-                    .expect("supervisor mutex poisoned")
+                    .after(&registry)
                     .sync_run_labels(&registry, &iname);
             }
             // Story 21-3: an explicit `budget.breach_action` write clears
@@ -2333,8 +2769,7 @@ impl Engine {
             if key.starts_with("budget.") || key.starts_with("cost.rate.") {
                 inner
                     .supervisor
-                    .lock()
-                    .expect("supervisor mutex poisoned")
+                    .after(&registry)
                     .sync_run_policy(&registry, &iname);
             }
             Ok(warnings)
@@ -2354,8 +2789,8 @@ impl Engine {
     pub async fn open_child_run(&self, request: ChildRunRequest) -> Result<RunView, RunError> {
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.open_child_run(&registry, request)
         })
         .await
@@ -2368,8 +2803,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.close_run(&registry, &run_id)
         })
         .await
@@ -2380,14 +2815,115 @@ impl Engine {
     pub async fn run(&self, run_id: &str) -> Result<RunView, RunError> {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
+        self.run_blocking(move || inner.registry.gate(|registry| registry.run_view(&run_id)))
+            .await
+    }
+
+    /// Submit a Run's confirmed usage (story 19-5, PRD FR-45): totals for
+    /// the Run and its descendants, as a provider or the Host confirmed
+    /// them. Stored beside the estimated figures, never over them; the
+    /// newest submission is the Run's reconciled figure. A retry with the
+    /// same reference and figures is a replay (`replayed`, nothing stored);
+    /// with different figures [`RunError::ReconciliationConflict`]. Only the
+    /// Operator or a Host may submit: a Run's own Caller is refused
+    /// ([`RunError::RunOutOfScope`]). Budgets keep acting on estimated
+    /// figures.
+    pub async fn reconcile_run(
+        &self,
+        run_id: &str,
+        request: crate::domain::runs::reconcile::ReconcileRequest,
+        actor: crate::RunActor,
+    ) -> Result<crate::domain::runs::reconcile::ReconcileOutcome, RunError> {
+        let submitted_by = match actor {
+            crate::RunActor::Operator => "operator",
+            crate::RunActor::Host => "host",
+            crate::RunActor::Caller { .. } => {
+                return Err(RunError::RunOutOfScope {
+                    run_id: run_id.to_string(),
+                })
+            }
+        };
+        self.refuse_if_read_only().map_err(RunError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
+            let (outcome, events) = registry.reconcile_run(&run_id, request, submitted_by)?;
+            supervisor.publish_run_events(events);
+            Ok(outcome)
+        })
+        .await
+    }
+
+    /// Every confirmed-usage submission for a Run, newest first (story
+    /// 19-5). Reads only.
+    pub async fn run_reconciliations(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::domain::runs::reconcile::Reconciliation>, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .run_view(&run_id)
+                .gate(|registry| registry.run_reconciliations(&run_id))
         })
         .await
+    }
+
+    /// A compacted Run's summary (story 24-4): what an ended Run keeps once
+    /// it is past the Run retention window — its id, usage totals, labels,
+    /// end cause, Control Depth and timestamps. `None` when `run_id` was
+    /// never compacted. Reads only.
+    pub async fn compacted_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::domain::runs::retention::CompactedRun>, crate::ports::StoreError>
+    {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        self.run_blocking(move || {
+            inner
+                .registry
+                .gate(|registry| registry.compacted_run(&run_id))
+        })
+        .await
+    }
+
+    /// The retention windows and the compaction state (story 24-4). Reads
+    /// only.
+    pub async fn retention(
+        &self,
+    ) -> Result<crate::domain::runs::retention::RetentionView, crate::ports::StoreError> {
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || inner.registry.gate(|registry| registry.retention_view()))
+            .await
+    }
+
+    /// Change the retention windows (story 24-4): the Run window moves the
+    /// listing's ended-Run cutoff and the compaction pass together; the
+    /// calls window moves when per-call record files are deleted. A window
+    /// outside 1..=3650 days is [`RetentionError::Invalid`].
+    ///
+    /// [`RetentionError::Invalid`]: crate::domain::runs::retention::RetentionError::Invalid
+    pub async fn set_retention(
+        &self,
+        change: crate::domain::runs::retention::RetentionChange,
+    ) -> Result<
+        crate::domain::runs::retention::RetentionView,
+        crate::domain::runs::retention::RetentionError,
+    > {
+        change.validate()?;
+        self.refuse_if_read_only()?;
+        let inner = Arc::clone(&self.inner);
+        Ok(self
+            .run_blocking(move || {
+                inner
+                    .registry
+                    .gate(|registry| registry.set_retention(change))
+            })
+            .await?)
     }
 
     /// The open Run that owns an instance's supervised process (story
@@ -2399,9 +2935,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .instance_run(&instance)
+                .gate(|registry| registry.instance_run(&instance))
         })
         .await
     }
@@ -2426,8 +2960,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.label_run(&registry, &run_id, change, dry_run)
         })
         .await
@@ -2443,9 +2977,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .select_runs(&selector)
+                .gate(|registry| registry.select_runs(&selector))
         })
         .await
     }
@@ -2463,9 +2995,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .select_run_summaries(&selector)
+                .gate(|registry| registry.select_run_summaries(&selector))
         })
         .await
     }
@@ -2483,13 +3013,16 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             let record = registry
                 .run_record(&run_id)?
                 .ok_or_else(|| RunError::NotFound {
                     run_id: run_id.as_str().to_string(),
                 })?;
-            crate::domain::runs::verbs::run_verb_target(verb, &record)?;
+            // Story 23-4: on a wire Run the verb maps to a disposition.
+            if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
+                crate::domain::runs::verbs::run_verb_target(verb, &record)?;
+            }
             Ok(record)
         })
         .await
@@ -2510,8 +3043,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             let record = registry
                 .run_record(&run_id)?
                 .ok_or_else(|| RunError::NotFound {
@@ -2611,8 +3144,8 @@ impl Engine {
         }
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             let ids: Vec<RunId> = run_ids.into_iter().map(RunId::from_wire).collect();
             supervisor.set_run_limits(&registry, &ids, &change, actor, dry_run)
         })
@@ -2670,11 +3203,9 @@ impl Engine {
     ) -> Result<crate::domain::PresentedState, RunError> {
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let reader = inner
-                .credential_reader
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::domain::registry_keys::presented_state(&reader, &secret)
+            crate::domain::bounded::cell_scope_recovering(&inner.credential_reader, |reader| {
+                crate::domain::registry_keys::presented_state(reader, &secret)
+            })
         })
         .await
     }
@@ -2695,8 +3226,8 @@ impl Engine {
         self.refuse_if_read_only().map_err(RunError::Store)?;
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.open_child_run_as(&registry, actor, request)
         })
         .await
@@ -2717,11 +3248,11 @@ impl Engine {
         let hash = crate::domain::credential::hash_presented(&secret);
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let reader = inner
-                .credential_reader
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(match reader.announce_credential(&hash)? {
+            let found = crate::domain::bounded::cell_scope_recovering(
+                &inner.credential_reader,
+                |reader| reader.announce_credential(&hash),
+            )?;
+            Ok(match found {
                 None => AnnounceCredentialState::Unknown,
                 Some((_, _, false)) => AnnounceCredentialState::Revoked,
                 Some((binding, token_id, true)) => {
@@ -2752,8 +3283,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let external = external_id.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.announce(&registry, credential, external, labels, inner.leases)
         })
         .await
@@ -2773,9 +3304,33 @@ impl Engine {
         self.refuse_if_read_only().map_err(RunError::Store)?;
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.ingest_telemetry(&registry, report, inner.leases)
+        })
+        .await
+    }
+
+    /// Hold, release, reroute or reject one Run's model calls at the shared
+    /// Metering Proxy (story 23-4). Each verb sets or clears only its own
+    /// reason; the proxy acts on the strongest over the Run's ancestor chain
+    /// (reject > hold > reroute > pass) from the next published snapshot.
+    /// A Run with no wire path fails fast naming its depth or Metering
+    /// Source. `set_by` is recorded (`operator`, `host`).
+    pub async fn set_disposition(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+        set_by: &str,
+    ) -> Result<crate::domain::DispositionOutcome, RunError> {
+        self.refuse_if_read_only().map_err(RunError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        let set_by = set_by.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
+            supervisor.set_disposition(&registry, &run_id, verb, &set_by)
         })
         .await
     }
@@ -2793,8 +3348,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.heartbeat(&registry, actor, &run_id, inner.leases)
         })
         .await
@@ -2811,8 +3366,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.close_run_by(&registry, actor, &run_id)
         })
         .await
@@ -2829,8 +3384,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.close_run_as(&registry, actor, &run_id)
         })
         .await
@@ -2851,8 +3406,8 @@ impl Engine {
         }
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             let ids: Vec<RunId> = run_ids.into_iter().map(RunId::from_wire).collect();
             supervisor.set_run_limits_as(&registry, &ids, &change, actor, dry_run)
         })
@@ -2886,8 +3441,8 @@ impl Engine {
         let presented = SecretString::new(presented.expose_secret());
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.refresh_credentials(&registry, &presented)
         })
         .await
@@ -2907,8 +3462,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.revoke_run_keys(&registry, &run_id, cascade)
         })
         .await
@@ -2947,8 +3502,8 @@ impl Engine {
         let presented = resolved;
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             supervisor.revoke_exposed(&registry, &presented)
         })
         .await
@@ -2963,14 +3518,8 @@ impl Engine {
     ) -> Result<Vec<crate::domain::CredentialSummary>, RunError> {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
-        self.run_blocking(move || {
-            inner
-                .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .run_keys(&run_id)
-        })
-        .await
+        self.run_blocking(move || inner.registry.gate(|registry| registry.run_keys(&run_id)))
+            .await
     }
 
     /// The budget read of one Run (story 21-6, `hekma budget show`): the
@@ -2983,9 +3532,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .run_limits_view(&run_id)
+                .gate(|registry| registry.run_limits_view(&run_id))
         })
         .await
     }
@@ -3002,14 +3549,8 @@ impl Engine {
     /// lock, read-only connection) — this is `hekma ps`'s read.
     pub async fn list_runs(&self, query: ListRunsQuery) -> Result<RunListing, RunError> {
         let inner = Arc::clone(&self.inner);
-        self.run_blocking(move || {
-            inner
-                .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .list_runs(&query)
-        })
-        .await
+        self.run_blocking(move || inner.registry.gate(|registry| registry.list_runs(&query)))
+            .await
     }
 
     /// The per-call records listing (the calls store's read surface): one
@@ -3067,9 +3608,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .seed_perf_rows(&instance, &rows)
+                .gate(|registry| registry.seed_perf_rows(&instance, &rows))
         })
         .await
     }
@@ -3101,7 +3640,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let event = event.clone();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             let Some(run_id) = registry.event_subject_run(&event) else {
                 return Ok(None);
             };
@@ -3119,8 +3658,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
+                .critical()
                 .policies()
                 .map_err(RunError::Store)
         })
@@ -3135,8 +3673,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
+                .critical()
                 .policy(&name)
                 .map_err(RunError::Store)?
                 .ok_or(RunError::PolicyNotFound { name })
@@ -3162,7 +3699,7 @@ impl Engine {
         }
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             if registry
                 .policy(&change.name)
                 .map_err(RunError::Store)?
@@ -3170,7 +3707,7 @@ impl Engine {
             {
                 return Err(RunError::PolicyExists { name: change.name });
             }
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.change_policy(&registry, change, dry_run)
         })
         .await
@@ -3193,7 +3730,7 @@ impl Engine {
         }
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             if registry
                 .policy(&change.name)
                 .map_err(RunError::Store)?
@@ -3201,7 +3738,7 @@ impl Engine {
             {
                 return Err(RunError::PolicyNotFound { name: change.name });
             }
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.change_policy(&registry, change, dry_run)
         })
         .await
@@ -3221,8 +3758,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let mut supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let mut supervisor = inner.supervisor.after(&registry);
             supervisor.delete_policy(&registry, &name, dry_run)
         })
         .await
@@ -3255,9 +3792,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .attach_memory(&name, kind)
+                .gate(|registry| registry.attach_memory(&name, kind))
         })
         .await
     }
@@ -3275,9 +3810,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .detach_memory(&name)
+                .gate(|registry| registry.detach_memory(&name))
         })
         .await
     }
@@ -3299,9 +3832,7 @@ impl Engine {
         self.run_blocking(move || {
             inner
                 .registry
-                .lock()
-                .expect("registry mutex poisoned")
-                .memory_status(&name)
+                .gate(|registry| registry.memory_status(&name))
         })
         .await
     }
@@ -3313,7 +3844,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             Supervisor::read_events(&registry, &name)
         })
         .await
@@ -3330,7 +3861,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             Supervisor::read_breach_events(&registry, &name)
         })
         .await
@@ -3399,7 +3930,7 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             let iname = InstanceName::new(&name).map_err(|reason| EngineError::InvalidName {
                 name: name.clone(),
                 reason,
@@ -3424,11 +3955,8 @@ impl Engine {
         };
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            inner
-                .supervisor
-                .lock()
-                .expect("supervisor mutex poisoned")
-                .has_live_capture(&name)
+            let registry = inner.registry.critical();
+            inner.supervisor.after(&registry).has_live_capture(&name)
         })
         .await
     }
@@ -3438,15 +3966,7 @@ impl Engine {
     /// self-description carries it, so a Host learns what `output.log`
     /// holds and which capture surfaces serve, without a failed round-trip.
     pub async fn log_capture_mode(&self) -> LogCaptureMode {
-        let inner = Arc::clone(&self.inner);
-        self.run_blocking(move || {
-            inner
-                .supervisor
-                .lock()
-                .expect("supervisor mutex poisoned")
-                .log_capture_mode()
-        })
-        .await
+        self.inner.log_capture
     }
 
     /// Pull ONE bounded batch of committed events from the engine's global
@@ -3477,7 +3997,7 @@ impl Engine {
     ) -> Result<ExportBatch, EngineError> {
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             export_core(&registry, after, max)
         })
         .await
@@ -3499,13 +4019,13 @@ impl Engine {
         self.refuse_if_read_only().map_err(EngineError::Store)?;
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             // The SUPERVISOR lock is held across the ack: it serializes the
             // cursor advance against any append's compaction decision (a
             // compaction deciding what to keep against a MOVING ack cursor is
             // the one unsound interleaving). The guard binding is what holds
             // it.
-            let _supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let _supervisor = inner.supervisor.after(&registry);
             ack_core(&registry, seq)
         })
         .await
@@ -3528,16 +4048,12 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             // Story 17-4: the capture-mode guard is evaluated HERE (the
             // supervisor owns the engine-wide mode) — an Off engine never
             // captured anything, and a Metadata engine's `output.log` is
             // metadata-shaped, so neither can return attributable lines.
-            let mode = inner
-                .supervisor
-                .lock()
-                .expect("supervisor mutex poisoned")
-                .log_capture_mode();
+            let mode = inner.supervisor.after(&registry).log_capture_mode();
             let iname = InstanceName::new(&name).map_err(|reason| EngineError::InvalidName {
                 name: name.clone(),
                 reason,
@@ -3545,7 +4061,11 @@ impl Engine {
             if let Some(err) = capture_read_refusal(mode, &iname, true, &registry) {
                 return Err(err);
             }
-            Supervisor::read_agent_log(&registry, &name)
+            // Story 24-4 (AD-18 Step 0): the lookup and the paths under the
+            // guard; the whole-file read after it drops.
+            let paths = Supervisor::agent_log_paths(&registry, &name)?;
+            drop(registry);
+            Supervisor::read_agent_log_at(&paths)
         })
         .await
     }
@@ -3564,14 +4084,10 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
+            let registry = inner.registry.critical();
             // Story 17-4: same capture-mode guard as `read_agent_log` (the
             // follow loop surfaces the refusal every poll).
-            let mode = inner
-                .supervisor
-                .lock()
-                .expect("supervisor mutex poisoned")
-                .log_capture_mode();
+            let mode = inner.supervisor.after(&registry).log_capture_mode();
             let iname = InstanceName::new(&name).map_err(|reason| EngineError::InvalidName {
                 name: name.clone(),
                 reason,
@@ -3579,7 +4095,9 @@ impl Engine {
             if let Some(err) = capture_read_refusal(mode, &iname, true, &registry) {
                 return Err(err);
             }
-            Supervisor::read_agent_log_since(&registry, &name, cursor)
+            let paths = Supervisor::agent_log_paths(&registry, &name)?;
+            drop(registry);
+            Supervisor::read_agent_log_since_at(&paths, cursor)
         })
         .await
     }
@@ -3598,8 +4116,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             // Story 17-4: OFF refuses honestly (nothing was ever captured —
             // an empty vector would LIE by implying a captured-then-exhausted
             // log). METADATA proceeds: the raw file exists while the instance
@@ -3634,8 +4152,8 @@ impl Engine {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         self.run_blocking(move || {
-            let registry = inner.registry.lock().expect("registry mutex poisoned");
-            let supervisor = inner.supervisor.lock().expect("supervisor mutex poisoned");
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
             // Story 17-4: the same Off guard as `read_raw_output_since` (its
             // companion priming call — an Off engine refuses at the prime,
             // before the follow loop starts polling).
@@ -3783,6 +4301,49 @@ impl Blocking<'_> {
     /// Blocking [`Engine::stop`].
     pub fn stop(&self, name: &str, window: Option<Duration>) -> Result<AgentInstance, EngineError> {
         self.engine.rt.block_on(self.engine.stop(name, window))
+    }
+
+    /// Blocking [`Engine::commit_recovery`] (story 24-3).
+    pub fn commit_recovery(
+        &self,
+        runs_cleaned: usize,
+    ) -> Result<Option<crate::domain::recovery::RecoveryEvent>, EngineError> {
+        self.engine
+            .rt
+            .block_on(self.engine.commit_recovery(runs_cleaned))
+    }
+
+    /// Blocking [`Engine::clean_up_after_crash`] (story 24-3).
+    pub fn clean_up_after_crash(
+        &self,
+        name: &str,
+        window: Option<Duration>,
+    ) -> Result<AgentInstance, EngineError> {
+        self.engine
+            .rt
+            .block_on(self.engine.clean_up_after_crash(name, window))
+    }
+
+    /// Blocking [`Engine::shutdown_for_upgrade`] (story 24-2).
+    pub fn shutdown_for_upgrade(
+        &self,
+        window: Duration,
+        notes: Option<&DiagnosticSink>,
+    ) -> (HandoffShutdown, Option<std::net::TcpListener>) {
+        self.engine
+            .rt
+            .block_on(self.engine.shutdown_for_upgrade(window, notes))
+    }
+
+    /// Blocking [`Engine::shutdown_for_handoff`] (story 24-2).
+    pub fn shutdown_for_handoff(
+        &self,
+        window: Duration,
+        notes: Option<&DiagnosticSink>,
+    ) -> HandoffShutdown {
+        self.engine
+            .rt
+            .block_on(self.engine.shutdown_for_handoff(window, notes))
     }
 
     /// Blocking [`Engine::shutdown`] — the fleet-wide stop ladder for
@@ -3985,6 +4546,55 @@ impl Blocking<'_> {
         self.engine.rt.block_on(self.engine.run(run_id))
     }
 
+    /// Blocking twin of [`Engine::reconcile_run`].
+    pub fn reconcile_run(
+        &self,
+        run_id: &str,
+        request: crate::domain::runs::reconcile::ReconcileRequest,
+        actor: crate::RunActor,
+    ) -> Result<crate::domain::runs::reconcile::ReconcileOutcome, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.reconcile_run(run_id, request, actor))
+    }
+
+    /// Blocking twin of [`Engine::run_reconciliations`].
+    pub fn run_reconciliations(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::domain::runs::reconcile::Reconciliation>, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.run_reconciliations(run_id))
+    }
+
+    /// Blocking twin of [`Engine::compacted_run`].
+    pub fn compacted_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::domain::runs::retention::CompactedRun>, crate::ports::StoreError>
+    {
+        self.engine.rt.block_on(self.engine.compacted_run(run_id))
+    }
+
+    /// Blocking twin of [`Engine::retention`].
+    pub fn retention(
+        &self,
+    ) -> Result<crate::domain::runs::retention::RetentionView, crate::ports::StoreError> {
+        self.engine.rt.block_on(self.engine.retention())
+    }
+
+    /// Blocking twin of [`Engine::set_retention`].
+    pub fn set_retention(
+        &self,
+        change: crate::domain::runs::retention::RetentionChange,
+    ) -> Result<
+        crate::domain::runs::retention::RetentionView,
+        crate::domain::runs::retention::RetentionError,
+    > {
+        self.engine.rt.block_on(self.engine.set_retention(change))
+    }
+
     /// Blocking twin of [`Engine::instance_run`].
     pub fn instance_run(&self, instance: &str) -> Result<RunView, RunError> {
         self.engine.rt.block_on(self.engine.instance_run(instance))
@@ -4146,6 +4756,18 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.ingest_telemetry(report))
+    }
+
+    /// Blocking twin of [`Engine::set_disposition`].
+    pub fn set_disposition(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+        set_by: &str,
+    ) -> Result<crate::domain::DispositionOutcome, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.set_disposition(run_id, verb, set_by))
     }
 
     /// Blocking twin of [`Engine::heartbeat`].
@@ -4353,6 +4975,21 @@ impl Blocking<'_> {
             .block_on(self.engine.stop_metering_proxy(grace))
     }
 
+    /// Blocking twin of [`Engine::proxy_settings`].
+    pub fn proxy_settings(&self) -> Result<crate::domain::ProxySettings, BindingError> {
+        self.engine.rt.block_on(self.engine.proxy_settings())
+    }
+
+    /// Blocking twin of [`Engine::set_proxy_identity_headers`].
+    pub fn set_proxy_identity_headers(
+        &self,
+        on: bool,
+    ) -> Result<crate::domain::ProxySettings, BindingError> {
+        self.engine
+            .rt
+            .block_on(self.engine.set_proxy_identity_headers(on))
+    }
+
     /// Blocking twin of [`Engine::create_binding`].
     pub fn create_binding(&self, spec: BindingSpec) -> Result<Binding, BindingError> {
         self.engine.rt.block_on(self.engine.create_binding(spec))
@@ -4508,7 +5145,7 @@ mod tests {
             "self-reported",
             "t",
         ));
-        let guard = engine.inner.registry.lock().unwrap();
+        let guard = engine.inner.registry.critical();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let engine = &engine;
@@ -4658,8 +5295,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
-        let registry = engine.inner.registry.lock().unwrap();
-        let supervisor = engine.inner.supervisor.lock().unwrap();
+        let registry = engine.inner.registry.critical();
+        let supervisor = engine.inner.supervisor.after(&registry);
         // Let anything already in flight land before counting.
         std::thread::sleep(std::time::Duration::from_millis(200));
         let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
@@ -4715,6 +5352,363 @@ mod tests {
                 "no writer job ran for an unresolvable credential"
             );
         });
+    }
+
+    /// A state directory holding one open, announced Run `run_ROOT` — the
+    /// parent the credential fixtures open a child under.
+    fn state_dir_with_a_root_run() -> tempfile::TempDir {
+        let tmp = tempfile::TempDir::new().unwrap();
+        drop(Engine::open(Some(tmp.path().to_path_buf())).unwrap());
+        rusqlite::Connection::open(tmp.path().join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 process_owner, created_at, updated_at) \
+                 VALUES ('run_ROOT', 'announced', 0, 'active', '', 0, 't', 't');",
+            )
+            .unwrap();
+        tmp
+    }
+
+    /// An engine opened WITHOUT its Metering Proxy (story 23-2). The proxy's
+    /// Lease sweeper queues one writer job as it starts and one more on every
+    /// sweep interval, so a test that counts the store writer's jobs opens
+    /// the engine this way: the counter then sees only the calls under test.
+    fn engine_without_proxy(base: Option<PathBuf>) -> Engine {
+        Engine::open_with_options(
+            base,
+            EngineOptions {
+                metering_proxy: crate::metering::proxy::MeteringProxyOptions {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// Open a credentialed child of `parent` as the Operator: the Run Key
+    /// and refresh credential it issued.
+    fn credentialed_child(engine: &Engine, parent: &str) -> crate::domain::IssuedCredentials {
+        let mut request = crate::domain::ChildRunRequest::under(crate::domain::RunParent::Run(
+            RunId::from_wire(parent),
+        ));
+        request.issue_credentials = true;
+        engine
+            .blocking()
+            .open_child_run_as(crate::domain::RunActor::Operator, request)
+            .unwrap()
+            .credentials
+            .expect("credentials are issued once")
+    }
+
+    #[test]
+    fn a_presentation_that_is_not_token_shaped_is_unknown() {
+        // Cites int-b9fve6#ac1.
+        // Story 22-1: `credential_state` shape-checks a presentation on
+        // public structure before anything is hashed or read — a value that
+        // is not a token is unknown, whichever way it misses the shape.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let body = "A".repeat(52);
+        for presented in [
+            String::new(),
+            format!("hk_run_{}", &body[..51]),
+            format!("hk_run_{}", body.to_ascii_lowercase()),
+            format!("Bearer hk_run_{body}"),
+            format!(" hk_run_{body}"),
+        ] {
+            assert_eq!(
+                facade.credential_state(&presented).unwrap(),
+                crate::domain::PresentedState::Unknown,
+                "a presentation that is not token-shaped is unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn a_revoked_refresh_credential_is_refused_as_revoked_before_any_job() {
+        // Cites int-b9fve6#ac2.
+        // Story 22-1: the refresh route resolves a presentation on the
+        // credential reader first. A refresh credential the Operator has
+        // revoked since answers `credential-revoked` there — the refusal
+        // that tells its holder it is gone — and costs no writer job.
+        use std::sync::atomic::Ordering;
+        let tmp = state_dir_with_a_root_run();
+        let engine = engine_without_proxy(Some(tmp.path().to_path_buf()));
+        let facade = engine.blocking();
+        let issued = credentialed_child(&engine, "run_ROOT");
+        facade
+            .revoke_run_keys(issued.run_id().as_str(), false)
+            .unwrap();
+        assert_eq!(
+            facade
+                .credential_state(issued.refresh_credential().expose_secret())
+                .unwrap(),
+            crate::domain::PresentedState::Revoked
+        );
+        // Count with both engine locks held: the refusal is answered on the
+        // credential reader before either lock, and the reaper's tick (which
+        // takes the registry lock first) can queue no job meanwhile. A
+        // barrier job lets anything already queued land before the count.
+        // The call runs on a thread with a bounded wait, and the locks are
+        // released on every path before the scope joins — a refusal that
+        // went on to mint would fail on the wait, not hang.
+        let registry = engine.inner.registry.lock().unwrap();
+        let supervisor = engine.inner.supervisor.lock().unwrap();
+        registry.writer().call(|_| Ok(())).unwrap();
+        let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
+        let before = jobs(&registry);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let facade = &facade;
+        let presented = issued.refresh_credential();
+        let (answered, after) = std::thread::scope(move |scope| {
+            scope.spawn(move || {
+                let _ = tx.send(facade.refresh_credentials(presented));
+            });
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(5));
+            let after = jobs(&registry);
+            drop(supervisor);
+            drop(registry);
+            (answered, after)
+        });
+        let answered = answered.expect("answered while both engine locks were held");
+        assert!(matches!(answered, Err(RunError::CredentialRevoked)));
+        assert_eq!(
+            after, before,
+            "no writer job ran for a revoked refresh credential"
+        );
+    }
+
+    #[test]
+    fn an_active_run_key_on_the_refresh_route_is_unknown_and_costs_no_job() {
+        // Cites int-b9fve6#ac3.
+        // Story 22-1: only a refresh credential goes on to mint. A Run Key
+        // — issued, active and indexed — presented on the refresh route is
+        // refused as unknown on the credential reader, before the engine's
+        // locks and the store writer; it stays honoured and its Run's
+        // refresh credential still rotates once afterwards.
+        use std::sync::atomic::Ordering;
+        let tmp = state_dir_with_a_root_run();
+        let engine = engine_without_proxy(Some(tmp.path().to_path_buf()));
+        let facade = engine.blocking();
+        let issued = credentialed_child(&engine, "run_ROOT");
+        // Count with both engine locks held: the refusal is answered on the
+        // credential reader before either lock, and the reaper's tick (which
+        // takes the registry lock first) can queue no job meanwhile. A
+        // barrier job lets anything already queued land before the count.
+        // The call runs on a thread with a bounded wait, and the locks are
+        // released on every path before the scope joins — a refusal that
+        // went on to mint would fail on the wait, not hang.
+        let registry = engine.inner.registry.lock().unwrap();
+        let supervisor = engine.inner.supervisor.lock().unwrap();
+        registry.writer().call(|_| Ok(())).unwrap();
+        let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
+        let before = jobs(&registry);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let facade = &facade;
+        let presented = issued.run_key();
+        let (answered, after) = std::thread::scope(move |scope| {
+            scope.spawn(move || {
+                let _ = tx.send(facade.refresh_credentials(presented));
+            });
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(5));
+            let after = jobs(&registry);
+            drop(supervisor);
+            drop(registry);
+            (answered, after)
+        });
+        let answered = answered.expect("answered while both engine locks were held");
+        assert!(matches!(answered, Err(RunError::CredentialUnknown)));
+        assert_eq!(
+            after, before,
+            "no writer job ran for a Run Key on the refresh route"
+        );
+        assert!(
+            engine
+                .authenticate(issued.run_key().expose_secret())
+                .is_some(),
+            "the Run Key is still honoured"
+        );
+        let rotated = facade
+            .refresh_credentials(issued.refresh_credential())
+            .unwrap();
+        assert_ne!(rotated.token_id(), issued.token_id());
+    }
+
+    #[test]
+    fn a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock() {
+        // Cites int-b9fve6#ac4.
+        // Story 21-3: the engine checks the name against the registry's
+        // Policy cache before it takes the supervisor mutex or submits a
+        // job. A change naming no Policy is answered `policy-not-found`
+        // (the dry run and the real one alike) while the supervisor is held
+        // elsewhere, and writes nothing.
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = engine_without_proxy(Some(tmp.path().to_path_buf()));
+        let facade = engine.blocking();
+        let ghost = PolicyChange {
+            name: "ghost".to_string(),
+            selector: None,
+            set: Default::default(),
+            clear: Vec::new(),
+            rates: Default::default(),
+        };
+        let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
+        // A barrier job first, so anything the open already queued lands
+        // before the count (with the proxy off, nothing else produces jobs
+        // on a fresh state directory).
+        engine
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .writer()
+            .call(|_| Ok(()))
+            .unwrap();
+        let before = jobs(&engine.inner.registry.lock().unwrap());
+        for dry_run in [true, false] {
+            assert!(
+                matches!(
+                    facade.change_policy(ghost.clone(), dry_run),
+                    Err(RunError::PolicyNotFound { name }) if name == "ghost"
+                ),
+                "a change naming no Policy is not found by name"
+            );
+        }
+        assert_eq!(
+            jobs(&engine.inner.registry.lock().unwrap()),
+            before,
+            "no writer job ran for a change naming no Policy"
+        );
+        // Answered while the supervisor mutex is held elsewhere. The
+        // crash-detection reaper takes the registry and then the supervisor
+        // every 250 ms; with the supervisor held here, a tick landing in
+        // that window sits on the registry while `change_policy` waits for
+        // it — an intermittent trip of the 5 s budget (review round 1). Stop
+        // it first and let any poll already in flight finish (it lets go of
+        // the registry when its poll returns), so the refusal can wait on
+        // nothing but the supervisor this test holds.
+        engine
+            .reaper
+            .as_ref()
+            .expect("a writable engine runs the reaper")
+            .abort();
+        drop(engine.inner.registry.lock().unwrap());
+        let supervisor = engine.inner.supervisor.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let engine = &engine;
+            let ghost = &ghost;
+            scope.spawn(move || {
+                let _ = tx.send(engine.blocking().change_policy(ghost.clone(), false));
+            });
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(supervisor);
+            let refused = answered
+                .expect("refused while the supervisor lock was held")
+                .unwrap_err();
+            assert!(
+                matches!(refused, RunError::PolicyNotFound { name } if name == "ghost"),
+                "a change naming no Policy is not found by name"
+            );
+        });
+    }
+
+    #[test]
+    fn a_traded_refresh_credential_presented_again_is_reuse_and_disarms_its_run() {
+        // Cites int-b9fve6#ac5.
+        // Story 22-1: a refresh credential traded once stays behind as a
+        // `retired` row, so presenting it again is reuse. The engine route
+        // forwards it to the job — it is refused as `credential-revoked`,
+        // never as unknown — where the reuse response revokes the Run's
+        // live pair.
+        let tmp = state_dir_with_a_root_run();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let issued = credentialed_child(&engine, "run_ROOT");
+        let rotated = facade
+            .refresh_credentials(issued.refresh_credential())
+            .unwrap();
+        let state = facade
+            .credential_state(issued.refresh_credential().expose_secret())
+            .unwrap();
+        assert!(
+            matches!(
+                state,
+                crate::domain::PresentedState::Used(ref matched)
+                    if matched.class == crate::domain::TokenClass::Refresh
+            ),
+            "a traded refresh credential reads as used"
+        );
+        assert!(
+            matches!(
+                facade.refresh_credentials(issued.refresh_credential()),
+                Err(RunError::CredentialRevoked)
+            ),
+            "a traded refresh credential presented again is refused as revoked"
+        );
+        assert!(
+            engine
+                .authenticate(rotated.run_key().expose_secret())
+                .is_none(),
+            "the reuse response revoked the Run's live pair"
+        );
+        assert_eq!(
+            facade
+                .credential_state(rotated.run_key().expose_secret())
+                .unwrap(),
+            crate::domain::PresentedState::Revoked
+        );
+    }
+
+    #[test]
+    fn the_blocking_select_run_summaries_is_the_async_selectors_twin() {
+        // Cites int-b9fve6#ac6.
+        // Story 21-6: the blocking facade's `select_run_summaries` is the
+        // async method's twin — the same matched Runs, each assembled as its
+        // listing row, beside `select_runs`' bare rows.
+        use crate::domain::Selector;
+        let tmp = state_dir_with_a_root_run();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let mut request = crate::domain::ChildRunRequest::under(crate::domain::RunParent::Run(
+            RunId::from_wire("run_ROOT"),
+        ));
+        request.labels = vec![("team".to_string(), "credentials".to_string())];
+        let child = engine
+            .blocking()
+            .open_child_run_as(crate::domain::RunActor::Operator, request)
+            .unwrap()
+            .view
+            .record
+            .run_id;
+        let facade = engine.blocking();
+        let selector = Selector::parse("team=credentials").unwrap();
+        let summaries = facade.select_run_summaries(&selector).unwrap();
+        let runs = facade.select_runs(&selector).unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|summary| &summary.record.run_id)
+                .collect::<Vec<_>>(),
+            vec![&child],
+            "the blocking twin answers the matched Run as its listing row"
+        );
+        assert!(
+            summaries[0]
+                .labels
+                .iter()
+                .any(|label| label.key == "team" && label.value == "credentials"),
+            "the listing row carries the Run's labels"
+        );
+        assert_eq!(
+            runs.iter().map(|run| &run.run_id).collect::<Vec<_>>(),
+            vec![&child],
+            "beside the bare rows"
+        );
     }
 
     #[test]
@@ -4899,7 +5893,7 @@ mod tests {
         ));
         let owner = RunId::mint();
         {
-            let registry = engine.inner.registry.lock().unwrap();
+            let registry = engine.inner.registry.critical();
             registry
                 .ensure_supervised_run(crate::domain::runs::ops::SupervisedRun {
                     instance: InstanceName::new("demo").unwrap(),
@@ -4951,7 +5945,7 @@ mod tests {
         facade.register("demo", "mock").unwrap();
         let owner = RunId::mint();
         {
-            let registry = engine.inner.registry.lock().unwrap();
+            let registry = engine.inner.registry.critical();
             registry
                 .ensure_supervised_run(crate::domain::runs::ops::SupervisedRun {
                     instance: InstanceName::new("demo").unwrap(),
@@ -5141,7 +6135,7 @@ mod tests {
         ));
         let owner = RunId::mint();
         {
-            let registry = engine.inner.registry.lock().unwrap();
+            let registry = engine.inner.registry.critical();
             registry
                 .ensure_supervised_run(crate::domain::runs::ops::SupervisedRun {
                     instance: InstanceName::new("demo").unwrap(),
@@ -5189,7 +6183,7 @@ mod tests {
             .collect();
         assert_eq!(committed.len(), 1);
         {
-            let registry = engine.inner.registry.lock().unwrap();
+            let registry = engine.inner.registry.critical();
             let snapshot = registry.run_snapshot();
             assert!(snapshot
                 .run(&owner)
@@ -5362,7 +6356,7 @@ mod tests {
         // start).
         let owner = RunId::mint();
         {
-            let registry = engine.inner.registry.lock().unwrap();
+            let registry = engine.inner.registry.critical();
             registry
                 .ensure_supervised_run(crate::domain::runs::ops::SupervisedRun {
                     instance: InstanceName::new("demo").unwrap(),
@@ -5386,7 +6380,7 @@ mod tests {
         // seeded here as the upgrade would leave it) clears in the same
         // write.
         {
-            let registry = engine.inner.registry.lock().unwrap();
+            let registry = engine.inner.registry.critical();
             registry
                 .writer
                 .call(|ctx| {
@@ -5563,6 +6557,100 @@ mod tests {
     }
 
     #[test]
+    fn agent_home_takes_no_lock_and_a_log_read_holds_the_registry_only_for_its_lookup() {
+        // Story 24-4 (AD-18 Step 0): with the registry mutex held by
+        // another thread, `agent_home` still answers at once (it used to
+        // block on the lock), and a log read's file work runs after the
+        // guard drops (the read returns the same lines either way).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        engine.blocking().register("demo", "mock").unwrap();
+        let name = InstanceName::new("demo").unwrap();
+        let expected = engine.inner.paths.agent_home(&name);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let inner = Arc::clone(&engine.inner);
+        let holder = std::thread::spawn(move || {
+            let _guard = inner.registry.critical();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        locked_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(engine.agent_home(&name), expected);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // The split read answers what the one-piece read answered.
+        let log = expected.join("logs").join("output.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let registry = engine.inner.registry.critical();
+        let whole = Supervisor::read_agent_log(&registry, "demo").unwrap();
+        let paths = Supervisor::agent_log_paths(&registry, "demo").unwrap();
+        drop(registry);
+        assert_eq!(Supervisor::read_agent_log_at(&paths).unwrap(), whole);
+        assert_eq!(
+            Supervisor::read_agent_log_since_at(&paths, 0).unwrap().1,
+            whole.1
+        );
+        assert!(Supervisor::agent_log_paths(&engine.inner.registry.critical(), "ghost").is_err());
+    }
+
+    #[test]
+    fn the_log_capture_posture_answers_while_both_locks_are_held() {
+        // Story 24-4 (AD-18): the posture is fixed at open and held on the
+        // engine, so a reader never waits on a stuck supervisor.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let expected = engine.inner.log_capture;
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let inner = Arc::clone(&engine.inner);
+        let holder = std::thread::spawn(move || {
+            let registry = inner.registry.critical();
+            let _supervisor = inner.supervisor.after(&registry);
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        locked_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(engine.blocking().log_capture_mode(), expected);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_runs_own_caller_cannot_attest_its_usage() {
+        // Story 19-5 (O2's recommendation): only the Operator or a Host
+        // submits confirmed usage.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let caller = crate::RunActor::Caller {
+            run_id: RunId::from_wire("run_C"),
+            token_hash: crate::domain::credential::TokenHash::from_bytes([7; 32]),
+        };
+        let refused = engine
+            .blocking()
+            .reconcile_run(
+                "run_C",
+                crate::domain::runs::reconcile::ReconcileRequest {
+                    reference: "r".to_string(),
+                    source: crate::domain::runs::reconcile::ReconcileSource::Host,
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cached_tokens: None,
+                    cost_micros: None,
+                    note: None,
+                },
+                caller,
+            )
+            .unwrap_err();
+        assert!(matches!(refused, RunError::RunOutOfScope { .. }));
+    }
+
+    #[test]
     fn failed_cause_detail_names_a_detail_less_unresponsive_or_restart_requested_cause() {
         // A hand-built (or pre-detail) event carries no verdict text: `show`
         // still names the check and its streak, or the declared code, from
@@ -5664,7 +6752,9 @@ mod tests {
         struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Shared {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
+                crate::domain::bounded::cell_scope(&self.0, "test capture", |captured| {
+                    captured.extend_from_slice(buf)
+                });
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -5694,7 +6784,10 @@ mod tests {
         let shared = Shared(Arc::new(std::sync::Mutex::new(Vec::new())));
         let sink: crate::DiagnosticSink = Arc::new(std::sync::Mutex::new(Box::new(shared.clone())));
         let engine = Engine::open_with_diagnostics(Some(tmp.path().to_path_buf()), sink).unwrap();
-        let text = String::from_utf8(shared.0.lock().unwrap().clone()).unwrap();
+        let captured = crate::domain::bounded::cell_scope(&shared.0, "test capture", |captured| {
+            captured.clone()
+        });
+        let text = String::from_utf8(captured).unwrap();
         assert!(
             text.contains("[hekma] ") && text.contains("skipped 1 unreadable line(s)"),
             "{text}"

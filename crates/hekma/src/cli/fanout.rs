@@ -843,6 +843,36 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_not_found_first_refusal_keeps_its_own_class_in_the_summary() {
+        // Cites int-693y2e#ac1.
+        //
+        // The exit mapper keeps the agent-not-found class for itself (like
+        // the Service Host classes above it) instead of folding into the
+        // broader NotFound family's RunNotFound: a partial-failure summary
+        // must still name a missing agent, and folding would keep the same
+        // exit code while silently changing the summary's class.
+        let diagnostic = Box::new(crate::error::AgentNotFound {
+            message: "agent `a` is not running".into(),
+        }) as Box<dyn std::error::Error>;
+        let again = reclassed(
+            diagnostic,
+            "1 of 2 Runs were not stopped; the first refusal: gone".into(),
+        );
+        assert!(
+            again.is::<crate::error::AgentNotFound>(),
+            "the summary must stay AgentNotFound, got: {again}"
+        );
+        let kept = again
+            .downcast_ref::<crate::error::AgentNotFound>()
+            .expect("just asserted the class");
+        assert_eq!(
+            kept.message,
+            "1 of 2 Runs were not stopped; the first refusal: gone"
+        );
+        assert_eq!(crate::exit_code::classify(&*again).code(), 3);
+    }
+
+    #[test]
     fn a_set_acts_error_object_decodes_back_to_its_class() {
         let coded = Refusal::from_error_object(&json!({
             "kind": "conflict",

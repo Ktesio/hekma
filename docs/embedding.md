@@ -165,7 +165,9 @@ Four rules cover the whole contract:
 2. **Payloads are versioned structs.** Every event carries a `schema_version`
    and is one of: a lifecycle transition, a budget breach, a committed usage
    measurement, or a Run event (`EngineEvent::Run`: a Run created, its depth,
-   status, Anomalies or bound labels changed, or ended — published right after
+   status, Anomalies or bound labels changed, a confirmed usage figure was
+   submitted (`reconciled`, whose cause names the source and the reference), or
+   it ended — published right after
    the event that caused it; a `labels-changed` event carries the bound labels
    after and before (`prior_labels`) and its cause, `label-verb` or `config`),
    or a reveal (`EngineEvent::SecretRevealed`: a custodied provider key was
@@ -304,7 +306,10 @@ The contract, in five rules:
 
 Dropping an `Engine` is a **kill-on-drop teardown**: every attached agent's
 process group is terminated outright — no graceful window, no stop
-transition. `Drop` cannot run a stop ladder (it must not block), so the
+transition. The exception is an engine opened with `EngineOptions::shim_exe`
+(the Shim preview): an agent launched through a Shim keeps running when the
+engine is dropped, because its Shim owns it, and the next engine reconnects to it;
+only an explicit stop or `shutdown` ends it. `Drop` cannot run a stop ladder (it must not block), so the
 graceful path is a contract the embedder owns:
 
 - **Stop before drop.** An embedder that wants graceful stops calls
@@ -323,6 +328,37 @@ graceful path is a contract the embedder owns:
   `Graceful`, `Forced` (the window elapsed and the ladder escalated),
   `ExitedOnItsOwn`, `Unverified`, or `Failed` with the reason — so a failed
   stop degrades the shutdown's tidiness, never its honesty.
+- **Handoff Mode: `shutdown_for_handoff(window, notes)`** stops the metering
+  proxy as `shutdown` does, then releases every agent held through a Shim
+  (no stop is sent; the agent keeps running for the next engine, which
+  reconnects to it on open) and drains every agent still held directly. It
+  returns a `HandoffShutdown` with the `released` names and the drain's
+  `outcomes`.
+- **In-place upgrades: `shutdown_for_upgrade(window, notes)`** is
+  `shutdown_for_handoff`, except that the metering proxy's listening socket
+  is not closed: it stops accepting and is returned (as a
+  `std::net::TcpListener`) for the engine that replaces this one, which
+  serves on it through `MeteringProxyOptions::inherited_listener`
+  (`InheritedListener::new(socket)`). A connection that arrives in between
+  waits in the socket's backlog. `hekma_engine::handoff` is the channel the
+  Service Host uses to pass that socket and its host lock to its successor.
+- **After a crash: `EngineOptions::host_posture`.** An engine that owns the
+  data path (a Service Host) passes its Handoff Mode
+  (`HandoffPosture::On`, `Off`, or `Unset` when the Operator chose none).
+  The open records it in the state directory before adopting anything, and
+  first reads what the previous owner recorded: `host_recovery()` returns
+  `HostRecovery { previous, adopted }`, where `previous` is `Unknown`,
+  `Live` or `Gone { handoff }`. When it is `Gone { handoff: false }`, call
+  `clean_up_after_crash(name, window)` for each adopted agent: the
+  ordinary stop, recorded with the `engine-crash` cause. `HostRecovery`
+  also names the agents whose Shim was gone (`shims_lost`) and counts the
+  proxied calls the open closed (`calls_closed_crash`,
+  `calls_closed_recovered`). Then call `commit_recovery(runs_cleaned)` once:
+  it commits and publishes one `EngineEvent::Recovery` summing it up, or
+  returns `None` when the previous owner is still alive (an upgrade) or
+  the open found nothing to reconcile.
+  Without `host_posture` nothing is recorded or read, and adoption is
+  unchanged.
 - **Notices are optional.** Pass `Some(&sink)` (a
   [`DiagnosticSink`](#the-diagnostic-sink)) to get the same `[hekma] `
   progress lines `serve` prints at shutdown; pass `None` for return values

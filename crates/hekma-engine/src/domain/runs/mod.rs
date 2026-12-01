@@ -32,13 +32,19 @@ use crate::ports::StoreError;
 
 pub mod announce;
 pub mod bindings;
+pub(crate) mod context;
+pub use context::RunContext;
+pub mod dispositions;
 pub(crate) mod keys;
 pub(crate) mod labels;
+pub(crate) mod layered;
 pub(crate) mod lease;
 pub(crate) mod limits;
 pub(crate) mod listing;
 pub(crate) mod ops;
 pub(crate) mod policy;
+pub mod reconcile;
+pub mod retention;
 pub mod selector;
 pub(crate) mod snapshot;
 pub mod telemetry;
@@ -51,10 +57,10 @@ pub use limits::{
     RunLimitsView,
 };
 pub use listing::{
-    decode_cursor, encode_cursor, ended_run_cutoff, CustodyView, LatchedBreach, ListRunsQuery,
-    ListingCounts, ListingView, PerfRunRow, RunBudgetView, RunListing, RunListingDocument,
-    RunSummary, ENDED_RUN_RETENTION_DAYS, LISTING_DEFAULT_LIMIT, LISTING_MAX_LIMIT,
-    RUN_LISTING_SCHEMA_VERSION,
+    decode_cursor, encode_cursor, ended_run_cutoff, BypassView, CustodyView, LatchedBreach,
+    ListRunsQuery, ListingCounts, ListingView, PerfRunRow, RunBudgetView, RunListing,
+    RunListingDocument, RunSummary, ENDED_RUN_RETENTION_DAYS, LISTING_DEFAULT_LIMIT,
+    LISTING_MAX_LIMIT, RUN_LISTING_SCHEMA_VERSION,
 };
 pub use policy::{
     BreachDefaultUpgradedEvent, LimitKind, LimitSource, LimitSources, PolicyEvent, PolicyEventKind,
@@ -62,7 +68,9 @@ pub use policy::{
     UpgradedInstance, DEFAULT_POLICY_NAME, POLICY_EVENT_SCHEMA_VERSION,
 };
 pub use selector::{Selector, SelectorScope, MAX_SELECTED_RUNS};
-pub use verbs::{verb_cell, CellBehavior, RunLifecycleVerb, RunVerb, VerbCell, RUN_VERBS};
+pub use verbs::{
+    disposition_for, verb_cell, CellBehavior, RunLifecycleVerb, RunVerb, VerbCell, RUN_VERBS,
+};
 
 /// The schema version stamped on every [`RunEvent`] (AD-14). Independent of
 /// the transition, breach and usage event schemas; bumped only on an
@@ -269,16 +277,22 @@ pub enum Anomaly {
     /// Set by the first such call; cleared when a re-resolution moves the
     /// Run off `shadow`. It never acts — `enforce` refuses, this records.
     UnscentedCall,
+    /// The Run's process tree reached a listed provider host directly
+    /// while its calls go through Hekma with key custody on (story 22-4).
+    /// The hosts are on the Run's bypass slice; it never acts, and it is
+    /// kept until the Run ends.
+    Bypass,
 }
 
 impl Anomaly {
-    const ALL: [Anomaly; 6] = [
+    const ALL: [Anomaly; 7] = [
         Anomaly::Breach,
         Anomaly::Failed,
         Anomaly::DepthFallback,
         Anomaly::UnpricedModel,
         Anomaly::CredentialReuse,
         Anomaly::UnscentedCall,
+        Anomaly::Bypass,
     ];
 
     /// The stable wire form.
@@ -290,6 +304,7 @@ impl Anomaly {
             Anomaly::UnpricedModel => "unpriced-model",
             Anomaly::CredentialReuse => "credential-reuse",
             Anomaly::UnscentedCall => "unscented",
+            Anomaly::Bypass => "bypass",
         }
     }
 
@@ -582,6 +597,10 @@ pub struct RunView {
     pub policy: Option<PolicyResolution>,
     /// Its subtree usage.
     pub usage: RunUsage,
+    /// Story 19-5: its newest confirmed (reconciled) figure beside the
+    /// estimated `usage`, with the drift; absent when none was submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled: Option<reconcile::ReconciledView>,
     /// How many of its children have not ended.
     pub open_children: u64,
     /// Story 22-2: its custody, when it owns a supervised process (the
@@ -598,6 +617,28 @@ pub struct RunView {
     /// Story 23-2: its last identified call or heartbeat (RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity_at: Option<String>,
+    /// Story 23-4: its wire disposition reasons (`hold`, `reject`,
+    /// `reroute <binding>/<route>`); empty when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispositions: Vec<String>,
+    /// Story 23-4: how many of its calls the metering proxy holds now.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held_calls: u64,
+    /// Story 23-4: when its oldest held call started (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_held_at: Option<String>,
+    /// Story 23-4: how its most recent held call ended without a release
+    /// (`disconnect`, `shutdown`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hold_end: Option<String>,
+    /// Story 22-4: its bypass detection, when it owns a supervised process
+    /// (the listing's same slice). Absent on a Run that owns no process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<listing::BypassView>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Where a child Run is opened.
@@ -667,6 +708,20 @@ pub enum RunEventKind {
     LimitsChanged,
     /// It ended.
     Ended,
+    /// An Operator or Host set or cleared one of its wire disposition
+    /// reasons (story 23-4): `hold`, `reject` or `reroute`; the cause names
+    /// which.
+    DispositionChanged,
+    /// A Host or the Operator submitted confirmed usage for it (story
+    /// 19-5); the cause names the source and the reference.
+    Reconciled,
+    /// Its process tree reached a listed provider host directly (story
+    /// 22-4); the cause names the host, and `(informational: no-wire)` or
+    /// `(informational: custody-off)` when direct calls are expected.
+    BypassDetected,
+    /// Its bypass detection state changed (story 22-4): the cause is
+    /// `active`, or `unavailable: <reason>`.
+    BypassDetectionChanged,
 }
 
 impl RunEventKind {
@@ -680,6 +735,10 @@ impl RunEventKind {
             RunEventKind::LabelsChanged => "labels-changed",
             RunEventKind::LimitsChanged => "limits-changed",
             RunEventKind::Ended => "ended",
+            RunEventKind::DispositionChanged => "disposition-changed",
+            RunEventKind::Reconciled => "reconciled",
+            RunEventKind::BypassDetected => "bypass-detected",
+            RunEventKind::BypassDetectionChanged => "bypass-detection-changed",
         }
     }
 }
@@ -994,6 +1053,18 @@ pub enum RunError {
         /// The cap.
         max: u64,
     },
+    /// Story 19-5: a submission reused a reference the Run already holds,
+    /// with different figures.
+    #[error(
+        "Run `{run_id}` already has a reconciliation with the reference `{reference}` and \
+         different figures — use a new reference for new figures"
+    )]
+    ReconciliationConflict {
+        /// The Run.
+        run_id: String,
+        /// The reused reference.
+        reference: String,
+    },
     /// The store refused or failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -1040,6 +1111,7 @@ impl RunError {
             RunError::TooManyChildren { .. } | RunError::TooManyCallerRuns { .. } => {
                 "too-many-children"
             }
+            RunError::ReconciliationConflict { .. } => "reconciliation-conflict",
             RunError::Store(_) => "store",
         }
     }

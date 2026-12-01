@@ -266,11 +266,306 @@ pub fn close(run_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>>
     render(&view, json, "closed")
 }
 
-/// `hekma run show <run-id>` — one Run, read-only.
+/// `hekma run show <run-id>` — one Run, read-only. A Run compacted past
+/// the retention window answers its summary (story 24-4), never a bare
+/// not-found.
 pub fn show(run_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let engine = open_read_only_engine()?;
-    let view = engine.blocking().run(run_id).map_err(map_run_error)?;
+    let view = match engine.blocking().run(run_id) {
+        Ok(view) => view,
+        Err(RunError::NotFound { .. }) => match engine.blocking().compacted_run(run_id) {
+            Ok(Some(compacted)) => return render_compacted(&compacted, json),
+            _ => {
+                return Err(map_run_error(RunError::NotFound {
+                    run_id: run_id.to_string(),
+                }))
+            }
+        },
+        Err(err) => return Err(map_run_error(err)),
+    };
     render(&view, json, "")
+}
+
+/// The flags of `hekma run reconcile`.
+pub struct ReconcileArgs {
+    pub run_id: String,
+    pub input: u64,
+    pub output: u64,
+    pub cached: Option<u64>,
+    pub dollars: Option<String>,
+    pub source: String,
+    pub reference: Option<String>,
+    pub note: Option<String>,
+    pub json: bool,
+}
+
+/// `hekma run reconcile` (story 19-5): submit a Run's confirmed usage
+/// through the local Service Host (`POST /v0/runs/{id}/reconciliation`).
+pub fn reconcile(args: ReconcileArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if hekma_engine::ReconcileSource::from_wire(&args.source).is_none() {
+        return Err(invalid(format!(
+            "--source must be `provider` or `host` (got `{}`)",
+            args.source
+        )));
+    }
+    let cost_micros = match &args.dollars {
+        Some(raw) => Some(
+            hekma_engine::parse_dollars_to_micros(raw)
+                .map_err(|err| invalid(format!("--dollars: {err}")))?
+                .get(),
+        ),
+        None => None,
+    };
+    // Without --ref the figures themselves name the submission, so an
+    // identical retry is a replay and a corrected one is a new submission.
+    let reference = args.reference.clone().unwrap_or_else(|| {
+        format!(
+            "cli-{}-{}-{}-{}",
+            args.input,
+            args.output,
+            args.cached
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "x".into()),
+            cost_micros
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "x".into())
+        )
+    });
+    let routed = route(
+        "POST",
+        &format!("/v0/runs/{}/reconciliation", segment(&args.run_id)),
+        Some(json!({
+            "reference": reference,
+            "source": args.source,
+            "input_tokens": args.input,
+            "output_tokens": args.output,
+            "cached_tokens": args.cached,
+            "cost_micros": cost_micros,
+            "note": args.note,
+        })),
+    )
+    .map_err(|err| match err {
+        RoutedError::Call(CallError::Coded { code, message }) => map_run_code(&code, message),
+        other => other.into_diagnostic(),
+    })?;
+    let document = routed.value.unwrap_or(Value::Null);
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+    let replayed = document["replayed"].as_bool().unwrap_or(false);
+    if replayed {
+        println!(
+            "Run {} already has this reconciliation ({}); nothing changed",
+            args.run_id, reference
+        );
+    } else {
+        println!(
+            "✓ Run {} reconciled: {} in / {} out{} ({}, reference {})",
+            args.run_id,
+            args.input,
+            args.output,
+            cost_micros
+                .map(|micros| format!(
+                    ", {}",
+                    hekma_engine::render_dollars(
+                        hekma_engine::Micros(micros),
+                        hekma_engine::EstimateLabel::Reconciled
+                    )
+                ))
+                .unwrap_or_default(),
+            args.source,
+            reference
+        );
+        println!("  Show the drift with: hekma run show {}", args.run_id);
+    }
+    Ok(())
+}
+
+/// The RECONCILED line of `hekma run show` (story 19-5).
+pub(crate) fn render_reconciled(view: &hekma_engine::ReconciledView) -> String {
+    let figures = &view.current.figures;
+    let signed = |value: i64| {
+        if value > 0 {
+            format!("+{value}")
+        } else {
+            value.to_string()
+        }
+    };
+    let cost = figures
+        .cost_micros
+        .map(|cost| {
+            format!(
+                ", {}",
+                hekma_engine::render_dollars(cost, hekma_engine::EstimateLabel::Reconciled)
+            )
+        })
+        .unwrap_or_default();
+    let mut drift = format!(
+        "{} in / {} out",
+        signed(view.drift.input_tokens),
+        signed(view.drift.output_tokens)
+    );
+    if let Some(cost) = view.drift.cost_micros {
+        let sign = if cost >= 0 { "+" } else { "-" };
+        drift.push_str(&format!(
+            ", {sign}{}",
+            hekma_engine::render_dollars_bare(hekma_engine::Micros(cost.abs()))
+        ));
+    }
+    format!(
+        "  RECONCILED   {} tokens ({} in / {} out){cost} — {}, {}; drift {drift}{}\n",
+        figures.input_tokens + figures.output_tokens,
+        figures.input_tokens,
+        figures.output_tokens,
+        figures.source.as_str(),
+        figures.reference,
+        if view.submissions > 1 {
+            format!(" ({} submissions)", view.submissions)
+        } else {
+            String::new()
+        }
+    )
+}
+
+/// The `--json` document for a compacted Run.
+#[derive(Serialize)]
+struct CompactedDocument<'a> {
+    schema_version: u32,
+    compacted_run: &'a hekma_engine::CompactedRun,
+}
+
+fn render_compacted(
+    run: &hekma_engine::CompactedRun,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        let document = CompactedDocument {
+            schema_version: RUN_DOCUMENT_SCHEMA_VERSION,
+            compacted_run: run,
+        };
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+    print!("{}", render_compacted_text(run));
+    Ok(())
+}
+
+fn render_compacted_text(run: &hekma_engine::CompactedRun) -> String {
+    let mut out = format!(
+        "run {} (compacted)\n  This Run was compacted: its usage totals, labels and end cause \
+         are kept. Its other detail was removed after the retention window.\n",
+        run.run_id
+    );
+    out.push_str(&format!("  depth      {}\n", run.control_depth));
+    out.push_str(&format!("  created    {}\n", run.created_at));
+    out.push_str(&format!(
+        "  ended      {} ({})\n",
+        run.ended_at,
+        if run.end_cause.is_empty() {
+            "no cause recorded"
+        } else {
+            run.end_cause.as_str()
+        }
+    ));
+    out.push_str(&format!("  compacted  {}\n", run.compacted_at));
+    out.push_str(&format!(
+        "  usage      {} in / {} out / cached {}, {}\n",
+        run.input_tokens,
+        run.output_tokens,
+        run.cached_tokens,
+        hekma_engine::render_dollars(
+            hekma_engine::Micros(run.cost_micros),
+            hekma_engine::EstimateLabel::Estimated
+        )
+    ));
+    if run.labels.is_empty() {
+        out.push_str("  labels     none\n");
+    } else {
+        let labels: Vec<String> = run
+            .labels
+            .iter()
+            .map(|label| format!("{}={}", label.key, label.value))
+            .collect();
+        out.push_str(&format!("  labels     {}\n", labels.join(", ")));
+    }
+    out
+}
+
+/// The `--json` document for the retention settings.
+#[derive(Serialize)]
+struct RetentionDocument<'a> {
+    schema_version: u32,
+    settings: &'a hekma_engine::RetentionSettings,
+    compaction: &'a hekma_engine::CompactionState,
+}
+
+/// `hekma run retention [--runs N] [--calls N] [--json]` (story 24-4): with
+/// no window, read the state directory (nothing starts); with one, a
+/// `PUT /v0/retention` routed to the local Service Host.
+pub fn retention(
+    runs: Option<u32>,
+    calls: Option<u32>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let view = if runs.is_none() && calls.is_none() {
+        let engine = open_read_only_engine()?;
+        engine.blocking().retention().map_err(|err| {
+            Box::new(AgentStore {
+                message: format!("the retention settings could not be read: {err}"),
+            }) as Box<dyn std::error::Error>
+        })?
+    } else {
+        let routed = route(
+            "PUT",
+            "/v0/retention",
+            Some(json!({
+                "run_retention_days": runs,
+                "calls_retention_days": calls,
+            })),
+        )
+        .map_err(|err| match err {
+            RoutedError::Call(CallError::Coded { code, message }) => map_run_code(&code, message),
+            other => other.into_diagnostic(),
+        })?;
+        let document = routed.value.unwrap_or(Value::Null);
+        hekma_engine::RetentionView {
+            settings: serde_json::from_value(document["settings"].clone())?,
+            compaction: serde_json::from_value(document["compaction"].clone())?,
+        }
+    };
+    if json {
+        let document = RetentionDocument {
+            schema_version: RUN_DOCUMENT_SCHEMA_VERSION,
+            settings: &view.settings,
+            compaction: &view.compaction,
+        };
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+    print!("{}", render_retention_text(&view));
+    Ok(())
+}
+
+fn render_retention_text(view: &hekma_engine::RetentionView) -> String {
+    let settings = &view.settings;
+    let mut out = format!(
+        "ended Runs        kept in full for {} day(s), then reduced to their totals, labels and \
+         end cause\nper-call records  kept for {} day(s), then their file is deleted whole\n",
+        settings.run_retention_days, settings.calls_retention_days
+    );
+    match &view.compaction.last_pass_at {
+        Some(at) => out.push_str(&format!(
+            "compaction        last pass {at}; {} Run(s) compacted and {} file(s) deleted so \
+             far\n",
+            view.compaction.runs_compacted, view.compaction.segments_dropped
+        )),
+        None => out.push_str(
+            "compaction        no pass yet (the Service Host runs one when it starts, then \
+             daily)\n",
+        ),
+    }
+    out
 }
 
 /// The Run in a routed write's answer (`{"run": …}`), or the refusal mapped
@@ -338,7 +633,9 @@ pub(crate) fn map_run_code(code: &str, message: String) -> Box<dyn std::error::E
         "no-open-run" | "parent-ended" | "owns-process" | "run-ended" | "label-from-config"
         | "label-not-bound" | "label-bound"
         // Story 21-6.
-        | "verb-unavailable" | "raise-forbidden" => RunInvalidState { message }.into(),
+        | "verb-unavailable" | "raise-forbidden"
+        // Story 19-5.
+        | "reconciliation-conflict" => RunInvalidState { message }.into(),
         _ => AgentStore { message }.into(),
     }
 }
@@ -460,7 +757,9 @@ pub(crate) fn run_error_class(err: &RunError, message: String) -> Box<dyn std::e
         // Story 21-6: the Run's depth does not serve the verb yet, and a
         // Caller may only tighten (the Run's state forbids the change).
         | RunError::VerbUnavailable { .. }
-        | RunError::RaiseForbidden { .. } => RunInvalidState { message }.into(),
+        | RunError::RaiseForbidden { .. }
+        // Story 19-5: the reference is already stored with other figures.
+        | RunError::ReconciliationConflict { .. } => RunInvalidState { message }.into(),
         // Story 21-6: a limit scope the Run cannot carry (the request).
         RunError::ScopeUnavailable { .. } => RunInvalid { message }.into(),
         // Story 22-1: a credential refusal or the Caller breadth cap is a
@@ -510,6 +809,10 @@ fn render_text(view: &RunView, verb: &str) -> String {
     );
     if let Some(custody) = &view.custody {
         row("CUSTODY", crate::cli::ps::custody_cell(Some(custody)));
+    }
+    // Story 22-4: the bypass detection slice of a Run that owns a process.
+    if let Some(bypass) = &view.bypass {
+        row("BYPASS", crate::cli::ps::bypass_cell(bypass));
     }
     row("STATUS", record.status.as_str().to_string());
     // Story 23-2: the Lease (announced or heartbeated Runs) and the last
@@ -562,6 +865,10 @@ fn render_text(view: &RunView, verb: &str) -> String {
     row("CHILDREN", format!("{} open", view.open_children));
     if let Some(cause) = &record.end_cause {
         row("ENDED", cause.clone());
+    }
+    // Story 19-5: the confirmed figure beside the estimated one.
+    if let Some(reconciled) = &view.reconciled {
+        out.push_str(&render_reconciled(reconciled));
     }
     out
 }
@@ -703,6 +1010,12 @@ mod tests {
             custody: None,
             last_activity_at: None,
             lease_expires_at: None,
+            reconciled: None,
+            bypass: None,
+            dispositions: Vec::new(),
+            held_calls: 0,
+            oldest_held_at: None,
+            last_hold_end: None,
         }
     }
 
@@ -803,5 +1116,32 @@ mod tests {
             !text.contains("LEASE") && !text.contains("LAST SEEN"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn run_show_renders_the_bypass_slice_of_a_process_owning_run() {
+        let doc = serde_json::json!({
+            "run_id": "run_01JZ6Q9G3S8V2X7K4M1N5P0R2T",
+            "control_depth": "supervised",
+            "wire_path": true,
+            "status": "active",
+            "anomalies": ["bypass"],
+            "process_owner": true,
+            "created_at": "2026-11-13T00:00:00Z",
+            "updated_at": "2026-11-13T00:00:00Z",
+            "labels": [],
+            "limits": {},
+            "usage": {"input_tokens": 0, "output_tokens": 0, "cost_micros": 0,
+                      "estimate": "estimated"},
+            "open_children": 0,
+            "bypass": {"detection": "active", "hosts": ["api.x.com"]},
+        });
+        let view: RunView = serde_json::from_value(doc).unwrap();
+        let text = render_text(&view, "");
+        assert!(
+            text.contains("BYPASS       active · reached api.x.com"),
+            "{text}"
+        );
+        assert!(text.contains("ANOMALIES    bypass"), "{text}");
     }
 }

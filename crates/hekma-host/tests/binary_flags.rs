@@ -247,3 +247,83 @@ fn the_tls_paths_reach_the_host_and_an_unreadable_cert_refuses_before_anything_o
     assert!(stderr.contains("missing-cert.pem"), "{stderr}");
     assert!(!state.exists(), "nothing was created: {state:?}");
 }
+
+/// Story 22-5: the binary's proxy flags parse like `hekma serve`'s — a bad
+/// `--metering-listen` or a valueless proxy flag is a usage refusal, and a
+/// parsed wide bind reaches the host's checks (no TLS: refused, naming the
+/// remediation; a missing PEM: refused, naming the path), before anything
+/// is created.
+#[test]
+fn the_proxy_flags_parse_and_reach_the_hosts_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    for (args, expected) in [
+        (
+            vec!["--metering-listen", "proxy.example:8400"],
+            "IP literal",
+        ),
+        (vec!["--metering-listen"], "--metering-listen needs a port"),
+        (vec!["--proxy-tls-cert"], "--proxy-tls-cert needs a value"),
+        (
+            vec!["--proxy-tls-key", "--listen"],
+            "--proxy-tls-key needs a value",
+        ),
+        (
+            vec!["--proxy-public-host"],
+            "--proxy-public-host needs a value",
+        ),
+        (
+            vec!["--metering-listen", "0.0.0.0:0"],
+            "without transport encryption",
+        ),
+        (
+            vec![
+                "--metering-listen",
+                "0.0.0.0:0",
+                "--proxy-tls-cert",
+                "missing-cert.pem",
+                "--proxy-tls-key",
+                "missing-key.pem",
+                "--proxy-public-host",
+                "proxy.example",
+            ],
+            "missing-cert.pem",
+        ),
+    ] {
+        let output = Command::new(hekma_host_bin())
+            .arg("--state-dir")
+            .arg(&state)
+            .args(&args)
+            .output()
+            .expect("the binary must run");
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!state.exists(), "{args:?} created the state directory");
+    }
+}
+
+/// Story 24-2: the internal `--handoff-from` needs its channel, and a
+/// successor launched without its token is refused before it touches the
+/// state directory.
+#[test]
+fn handoff_from_needs_its_channel_and_its_token() {
+    let output = Command::new(env!("CARGO_BIN_EXE_hekma-host"))
+        .arg("--handoff-from")
+        .output()
+        .expect("the binary must run");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--handoff-from needs"));
+    let state = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hekma-host"))
+        .args(["--handoff-from", "/nonexistent/h.sock", "--state-dir"])
+        .arg(state.path())
+        .env_remove("HEKMA_HANDOFF_TOKEN")
+        .output()
+        .expect("the binary must run");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("HEKMA_HANDOFF_TOKEN"),
+        "{output:?}"
+    );
+}

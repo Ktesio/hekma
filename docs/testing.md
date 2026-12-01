@@ -16,6 +16,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 python3 scripts/check_docs.py
+python3 scripts/check_ad17_debt.py
 python3 scripts/generate_release_docs.py v0.0.0 --output-dir target/release-docs-test
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_automation.py
 ```
@@ -38,10 +39,12 @@ CI is deliberately explicit the other way: its "latest stable" jobs run `cargo +
 
 The per-commit CI policy is **written down, not emergent**. The full job set — `fmt`, `clippy`, the 3-OS `test` matrix, `build`, `perf-budgets`, `docs`, `boundary`, `semver`, `msrv`, `audit` (the supply-chain job that scans `Cargo.lock` with `cargo audit` and fails on a RustSec finding without a documented waiver), and `coverage` — runs on:
 
-- **Every pull request** (`opened` / `synchronize` / `reopened`).
-- **Every branch push** — the `push` trigger carries no branch filter beyond matching all branches (`branches: ["**"]`), so pushing commits to a feature branch with no PR yet runs the FULL cross-OS + coverage CI, not a reduced subset — the 3-OS matrix and coverage must not wait for the PR. Repeated pushes to the same branch collapse into one run via the workflow's per-ref concurrency group (`cancel-in-progress`).
+- **Every branch push** — the `push` trigger carries no branch filter beyond matching all branches (`branches: ["**"]`), so pushing commits to a feature branch with no PR yet runs the FULL cross-OS + coverage CI, not a reduced subset — the 3-OS matrix and coverage must not wait for the PR. Repeated pushes to the same branch collapse into one run via the workflow's per-ref concurrency group (`cancel-in-progress`). This push run is also a pull request's CI: its checks attach to the branch's head commit, which is the commit the PR shows and the ruleset's required checks (`fmt`, `clippy`, `test`, `build`, `docs`, `coverage`) read.
+- **No `pull_request` trigger** (since 2026-11-30). It used to start a second full run on the PR's merge ref for every push; the two runs had different refs, so the concurrency group could not dedupe them. The cost of dropping it: a pull request from a fork gets no CI here until a maintainer pushes its branch to this repository.
 - **A nightly schedule** (cron `17 7 * * *` on the default branch) — an always-fresh cross-OS + coverage record even when nothing pushed.
 - **Manual dispatch** (`workflow_dispatch`) for an on-demand full run of any ref.
+
+**The records/docs-only fast path.** A push that changes only planning records (`.ktesio/**` and the planning-artifact folder), `docs/**` or Markdown files finishes in about a minute. A small `changes` job (`scripts/ci_changes.py`) decides whether the push touches any Rust input; every Rust job (`clippy`, `test`, `build`, `perf-budgets`, `agents-in-ci`, `boundary`, `semver`, `audit`, `msrv`, `governance-vectors`, `coverage`) `needs:` it and, when it says no, skips its **steps** while the job itself still runs and reports success, so every required check is reported (a skipped job would leave one unreported). The skip is surfaced: a notice on the run page and in the `changes` job summary names the reason. It fails safe: the steps run unless the answer is exactly `rust=false`, the Rust jobs run even if the `changes` job fails, and a renamed file counts under both its old and new path. `fmt` and `docs` never wait on it and always run. The `test` matrix runs a skipped leg on ubuntu, so a docs push spends no macOS or Windows runner. The docs files a Rust test reads (`docs/adapters/**`, `docs/adapters.md`, `docs/manifest.md`, `docs/meta.json`, `docs/source.config.ts`) count as Rust inputs; `scripts/test_automation.py` fails if a crate starts reading a docs path the list misses. A push is diffed against its `before` commit only when that commit's CI run passed; otherwise against the branch's merge-base with `main`, so a docs push on top of a Rust commit whose run was cancelled still runs the Rust jobs. Nightly and manual runs always take the full path.
 
 A separate, independent workflow — the **docs probe** (`.github/workflows/docs-probe.yml`, daily cron `3 6 * * *` plus manual dispatch, with no `needs:` coupling to the CI job graph) — watches the DEPLOYED docs site: it fetches every page registered in `docs/meta.json` (mirroring the URL mapping in `docs/lib/source.ts`) at its canonical `/docs/<page>/` mount URL and asserts HTTP 200 plus a content marker on the newest page, failing with `::error::` lines naming each dead page. It also pins the site's two other public contracts: the landing page at `/` must answer 200 with its own title marker, and every legacy flat URL (`/<page>`, still baked into published release bodies and the deprecated crates' READMEs) must keep answering 301 to the exact mount URL. It exists because the Cloudflare Pages deploy once silently died for ~two weeks (August 2026) — four pages 404'd while every repo CI check stayed green; the probe is the watcher CI could never be. Its own history proves the second failure mode just as real: when the site was restructured to the `/docs/` mount (September 2026), the probe stayed flat-URL-shaped and red-failed every scheduled run for three weeks while the site was healthy — the watcher itself had rotted, unnoticed because nothing watched the watcher. The structure (mount URL mapping, landing marker, legacy redirect contract) is pinned by `scripts/test_automation.py`.
 
@@ -217,7 +220,39 @@ The crash-window backfill (`Engine::resync_events` / `Blocking::resync_events`, 
 
 ### The Service Host (`hekma serve`)
 
-The host's test spine is four suites, each owning one layer of the serve contract. **`crates/hekma-engine/tests/serve_host.rs`** proves the ENGINE seams through the public `EngineOptions`/`open_with_options` with the real `fake_agent`: a fixed `metering_listen_port` binds and injects that port (the dump proof), a host restart re-binds the SAME port, an ADOPTED observed instance is re-bound live with no stop/start (the adopted-observed re-bind closure) while an ephemeral open keeps the stranded-listener diagnostic byte-for-byte; the supervisor-path collision pin holds a raw `TcpListener` on the pinned port and asserts the typed `ObservedMetering` start refusal NAMES the port (the never-a-silent-hop contract, driven through the full start path so an ephemeral-fallback mutation ships red); and the env-allowlist legs prove a `child_env_allowlist` child sees EXACTLY its declared mappings plus the OS-baseline floor (Unix `PATH`/`HOME` — nothing else ambient) while the default open inherits byte-identically. The re-bind DECISION itself is a pure seam (`supervisor::adoption_rebind_decision`) unit-tested on every OS — the process-level re-bind legs skip on the x86-64 Linux CI runner (#109) and tarpaulin runs ONLY on linux, so the coverage job reaches the decision logic through the pure seam, not only the OS-gated e2e. **`crates/hekma-host/tests/drain_subprocess.rs`** drives the real-process drain: a cooperative agent stops gracefully inside the window, a SIGTERM-ignoring agent (`trap '' TERM`) escalates after it with the elapsed time pinned, a full `serve_with_signal` run adopts a DETACHED agent at open and drains it — and the exit-0-on-escalated-stop contract is pinned end to end (an escalated outcome still returns `Ok(())`, so a "harden the exit code" regression ships red). **`crates/hekma/tests/serve_cli.rs`** is the CLI-first surface against the REAL binary: SIGTERM stops a running agent and exits 0; a second serve is refused with exit 2 naming the live holder PID and the stop-it-or-switch-roots remediation (and NEVER file-removal advice); a repeated SIGTERM is idempotent; `--state-dir` serves the flagged root; `--metering-listen` pins an adopted observed instance's listener on that port (the re-exec helper pattern builds the crashed-host shape — the detached-start refusal rightly forbids building it with `--detach` for observed instances); and the parse pins refuse `--stop-window 0` and `86401` at clap level. The POSIX-shaped legs runtime-skip on Windows via the data-driven OS id (no `#[cfg]` — outside the backends/ allowlist); the real Windows Ctrl+C e2e needs a console-event harness (see `deferred-work.md`). **`crates/hekma-host/src/signals.rs`** unit-tests the REAL kernel path in-process: arming resolves a delivered SIGTERM to its name, and a second SIGTERM during the "drain" is swallowed with a sink note instead of killing the process (the drain-time repeat-swallow contract; registration failure is a typed error by construction — no `.expect` remains in the module). Two pure guards complete the layer: the drain planner/`StopResult` wording tests (only `Running` rows, honest failed/exited-on-its-own wordings) in `crates/hekma-host/src/drain.rs`, and the serve-options open-time-only guard in the supervisor (`set_serve_options` refuses an already-applied supervisor and — pinned with a real spawn — one whose lifecycle has begun). The routing client's own failure arms are pinned alongside: `crates/hekma/src/cli/host_client.rs`'s unit family drives a discovery probe whose connection BREAKS after accept (the catch-all reads it as an absent host — a stalling one is alive, a broken one is not) and a call that breaks after the request was sent (Unavailable, never NotSent — a retry there could duplicate a write), while `agent_cli.rs` holds the host lock so the auto-started serve refuses into `serve.log` (the write waits out the full 10 s startup bound, then names the log) and plants the state root under a file (the typed `<state-dir>` creation refusal, exit 1).
+The host's test spine is four suites, each owning one layer of the serve contract. **`crates/hekma-engine/tests/serve_host.rs`** proves the ENGINE seams through the public `EngineOptions`/`open_with_options` with the real `fake_agent`: a fixed `metering_listen_port` binds and injects that port (the dump proof), a host restart re-binds the SAME port, an ADOPTED observed instance is re-bound live with no stop/start (the adopted-observed re-bind closure) while an ephemeral open keeps the stranded-listener diagnostic byte-for-byte; the supervisor-path collision pin holds a raw `TcpListener` on the pinned port and asserts the typed `ObservedMetering` start refusal NAMES the port (the never-a-silent-hop contract, driven through the full start path so an ephemeral-fallback mutation ships red); and the env-allowlist legs prove a `child_env_allowlist` child sees EXACTLY its declared mappings plus the OS-baseline floor (Unix `PATH`/`HOME` — nothing else ambient) while the default open inherits byte-identically. The re-bind DECISION itself is a pure seam (`supervisor::adoption_rebind_decision`) unit-tested on every OS — the process-level re-bind legs skip on the x86-64 Linux CI runner (#109) and coverage runs ONLY on linux, so the coverage job reaches the decision logic through the pure seam, not only the OS-gated e2e. **`crates/hekma-host/tests/drain_subprocess.rs`** drives the real-process drain: a cooperative agent stops gracefully inside the window, a SIGTERM-ignoring agent (`trap '' TERM`) escalates after it with the elapsed time pinned, a full `serve_with_signal` run adopts a DETACHED agent at open and drains it — and the exit-0-on-escalated-stop contract is pinned end to end (an escalated outcome still returns `Ok(())`, so a "harden the exit code" regression ships red). **`crates/hekma/tests/serve_cli.rs`** is the CLI-first surface against the REAL binary: SIGTERM stops a running agent and exits 0; a second serve is refused with exit 2 naming the live holder PID and the stop-it-or-switch-roots remediation (and NEVER file-removal advice); a repeated SIGTERM is idempotent; `--state-dir` serves the flagged root; `--metering-listen` pins an adopted observed instance's listener on that port (the re-exec helper pattern builds the crashed-host shape — the detached-start refusal rightly forbids building it with `--detach` for observed instances); and the parse pins refuse `--stop-window 0` and `86401` at clap level. The POSIX-shaped legs runtime-skip on Windows via the data-driven OS id (no `#[cfg]` — outside the backends/ allowlist); the real Windows Ctrl+C e2e needs a console-event harness (see `deferred-work.md`). **`crates/hekma-host/src/signals.rs`** unit-tests the REAL kernel path in-process: arming resolves a delivered SIGTERM to its name, and a second SIGTERM during the "drain" is swallowed with a sink note instead of killing the process (the drain-time repeat-swallow contract; registration failure is a typed error by construction — no `.expect` remains in the module). Two pure guards complete the layer: the drain planner/`StopResult` wording tests (only `Running` rows, honest failed/exited-on-its-own wordings) in `crates/hekma-host/src/drain.rs`, and the serve-options open-time-only guard in the supervisor (`set_serve_options` refuses an already-applied supervisor and — pinned with a real spawn — one whose lifecycle has begun). The routing client's own failure arms are pinned alongside: `crates/hekma/src/cli/host_client.rs`'s unit family drives a discovery probe whose connection BREAKS after accept (the catch-all reads it as an absent host — a stalling one is alive, a broken one is not) and a call that breaks after the request was sent (Unavailable, never NotSent — a retry there could duplicate a write), while `agent_cli.rs` holds the host lock so the auto-started serve refuses into `serve.log` (the write waits out the full 10 s startup bound, then names the log) and plants the state root under a file (the typed `<state-dir>` creation refusal, exit 1).
+
+### No unrequested stops
+
+`hekma_conformance::sm7` audits a state directory's durable event record
+(the export outbox) and maps every action that stops, pauses or blocks
+anything to the only reasons Hekma may take one:
+
+1. an Operator or Host verb, or a shutdown with Handoff Mode off;
+2. a configured Breach Action;
+3. a failed start or a declared probe's failure;
+4. cleaning up after a crashed host that ran with Handoff Mode off.
+
+It fails a test on any action that maps to none of these, naming the event. The
+end-to-end tests assert it, with the exact actions expected, in these
+scenarios:
+
+- SIGTERM with Handoff Mode on (none) and off (the shutdown's stop);
+- an in-place upgrade (none);
+- `kill -9` of the host with Handoff Mode off (the cleanup), on (none) and
+  not chosen (none);
+- a Shim killed under its agent (none).
+
+A `kill -9` drill (`crates/hekma/tests/shim_cli.rs`) commits labels, a token
+ceiling and a hold on a Run of a running agent, SIGKILLs the host, and
+checks that the next host reads that Run back byte-for-byte, along with the
+agent's own Run. The next host already serves the hold, from its first
+snapshot.
+Another announces a Run under a binding's announce credential, SIGKILLs
+the host, and checks that the next host shows the same Run, status and
+Lease. In the first drill, a call parked at the hold sees its connection end
+with no answer, and its record closes once at the next start as `hold`,
+with `hold_end` `crash`.
 
 ## Performance budgets (NFR-4)
 
@@ -252,7 +287,48 @@ The state database has one writer thread per engine process, and its own bench l
 HEKMA_WRITER_BENCH_INSTANCES=1000 HEKMA_WRITER_BENCH_EVENTS=1000000 cargo test --release -p hekma-engine --lib writer_bench_large_seed -- --ignored --nocapture
 ```
 
-The numbers that need Runs and the shared Metering Proxy (the first page of a Run listing at 1M Runs, the proxy's added latency) are measured once those exist.
+### The Run-scale ladder
+
+`perf-budgets --run-scale <N>` (N at least 10,000) measures how the Run model holds as Runs accumulate. It runs on its own, like `--calls-seed`, refused beside the other flags, and seeds rows straight through the store with no processes, so it is Windows-safe. The seed uses the `--ps-seed` mix:
+
+- 2% active with the `breach` Anomaly;
+- 2% `held`;
+- 2% ended with an Anomaly inside the window;
+- 20% ended clean inside the window;
+- 10% ended before the window;
+- the rest active and healthy.
+
+The rung first seeds and measures the **10,000-Run reference**, then seeds to N and measures again. Each measurement:
+
+1. opens a fresh write engine, whose open-time snapshot holds every open seeded Run;
+2. waits for that engine's open-time retention pass, which compacts the seed's old ended Runs;
+3. times 200 acked Run writes (a label change on an open seeded Run, which commits and publishes the snapshot);
+4. times the first `hekma ps` exceptions page plus its counts through read-only engines (`PERF_BUDGETS_RUN_SCALE_ITERATIONS`; default 40, or 10 at 1M).
+
+| Gate | Budget |
+|---|---|
+| `run_scale_ps_first_page_p99_lt_1s` | the first page plus counts, p99 < 1 s at N |
+| `run_scale_acked_write_p99_le_50ms` | the acked write, p99 ≤ 50 ms at N (the writer's acked-write bound; the tail is the background jobs a write can queue behind, such as the Lease sweeper) |
+| `run_scale_publish_p50_le_10ms` | the acked write with its publish, p50 ≤ 10 ms at N |
+| `run_scale_publish_p50_at_seed_le_3x_the_10k_figure` | the p50 at N ≤ max(3 × the reference's, the reference's + 2 ms): the publish does not grow with the Run count |
+
+CI runs the 100k rung on every change (the perf job's sixth step, `perf-budgets-scale-report.json`). The 1M rung is run by hand, and its result is recorded here:
+
+```bash
+cargo run --release -p hekma-engine --example perf-budgets -- --run-scale 1000000
+```
+
+| Date | Platform | Seed | Healthy open | First page p99 | Write p50 / p99 | Reference p50 | Verdict |
+|---|---|---|---|---|---|---|---|
+| 2026-11-14 | macOS arm64 (Apple M5), release | 100,000 | 64,000 | 9.06 ms | 0.47 / 6.0 ms | 0.21 ms | pass |
+| 2026-11-14 | macOS arm64 (Apple M5), release | 1,000,000 | 640,000 | 90.9 ms | 0.54 / 34.5 ms | 0.42 ms | pass |
+
+The ladder found two costs that grew with the Run count, both now fixed and pinned by tests:
+
+- **Every write reloaded the whole snapshot.** The tick's foreign-commit check also fired on the engine's own commits, costing about 1 s per write at 100,000 Runs.
+- **Compaction walked every open Run per candidate,** and a Run delete's cascade scanned a table with no index, costing about 1 s per batch at 100,000 Runs.
+
+The design target beyond the ladder, 10 million Runs per Hub, is recorded and gated nowhere: there is no Hub yet. The Metering Proxy's added latency at each rung's open-Run count is not measured yet.
 
 ### Baseline trend tracking — the ratchet
 
@@ -282,6 +358,7 @@ The measured record (local runs; CI runs append their own via the `perf-budgets`
 | 2026-10-17 | linux x86_64 (8 logical cores), release, CI mode forced (the 15-5 baseline-seed run, regenerated with the review-round-1 provenance writer — the committed `benches/baselines/perf-ubuntu-x86_64.json`) | 1.63 / 2.06 / 2.99 | 0.13 / 0.17 / 0.19 | 0.12 / 0.14 / 0.16 | 1.64 / 2.11 / 2.29 | 0.15% (budget 2%, ×1.5 tolerated in CI) | 0.85 MiB (budget 50 MiB) | +0.018 pts / +0.008 MiB / −0.64 ms (budgets 0.25 / 2 / 100) | ~335× reads, ~13× CPU, ~59× RSS |
 | 2026-11-11 | linux x86_64, release, the CI `perf-budgets` leg at main `728fab0` (the re-anchored canonical baseline: the 2026-10-17 seed's RSS had drifted +28% on main itself, leaving under 0.03 MiB/instance of ratchet headroom) | 0.74 / 0.76 / 1.08 | 0.034 / 0.039 / 0.077 | 0.028 / 0.032 / 0.035 | 0.74 / 0.77 / 0.78 | 0.07% (budget 2%, ×1.5 tolerated in CI) | 1.05 MiB (budget 50 MiB) | +0.00005 pts / +0.006 MiB / −0.29 ms (budgets 0.25 / 2 / 100) | ~930× reads, ~27× CPU, ~48× RSS |
 | 2026-11-19 | linux x86_64, release, the CI `perf-budgets` leg at main `3fce65b` (re-anchored again: the stories merged since `728fab0` grew RSS per instance to 1.16 MiB on main, leaving under 0.15 MiB/instance of ratchet headroom for the next feature) | 1.08 / 1.12 / 1.24 | 0.050 / 0.061 / 0.069 | 0.042 / 0.052 / 0.061 | 1.08 / 1.11 / 1.14 | 0.11% (budget 2%, ×1.5 tolerated in CI) | 1.16 MiB (budget 50 MiB) | +0.009 pts / +0.007 MiB / +0.11 ms (budgets 0.25 / 2 / 100) | ~800× reads, ~18× CPU, ~43× RSS |
+| 2026-11-30 | linux x86_64, release, the CI `perf-budgets` leg at main `5495837` (re-anchored again: the stories merged since `3fce65b` grew RSS per instance to 1.33 MiB on main, and the open stack above it measures 1.37–1.42 MiB, at or past the old 1.41 MiB ratchet limit) | 1.03 / 1.07 / 1.12 | 0.052 / 0.069 / 0.076 | 0.041 / 0.053 / 0.064 | 1.03 / 1.06 / 1.09 | 0.11% (budget 2%, ×1.5 tolerated in CI) | 1.33 MiB (budget 50 MiB) | +0.018 pts / +0.010 MiB / −0.018 ms (budgets 0.25 / 2 / 100) | ~890× reads, ~18× CPU, ~38× RSS |
 
 (One column per measured read kind, named as the report names them — the earlier "status" header was a mislabel: that column carried `instance_status`'s percentiles, not a pass/fail status. The gate status lives in the report's `gates` array, not this table.)
 
@@ -446,34 +523,38 @@ The former Linux-only `_live` tests run on all three legs too. Their spawn+obser
 
 Only the `test` job matrixes; the other jobs (fmt, clippy, build, docs, boundary, semver, msrv, audit, coverage) stay Linux-only.
 
+The CLI's own stack budget is the one cross-OS difference that no backend `cfg` covers: a Windows main thread has 1 MiB (Unix 8 MiB), and clap's derive expands the whole subcommand tree into builder functions whose dev-profile (unoptimized) frames add up to about 1 MiB and grow with every subcommand. The two binaries therefore run the CLI on its own 16 MiB thread (`hekma::main_entry` → `run_on_cli_stack`), and `tests/cli_stack.rs` pins it on the Unix legs by running the real dev-profile binary under `ulimit -s 1024` (the Windows main-thread size), so a subcommand that tips the sum fails on every leg, not only on `windows-latest` (where an overflow reads as an empty-stderr exit on `agent register`).
+
 ## Coverage
 
-The coverage gate is a workspace-aggregate **line coverage `>= 95%`**, measured with `cargo tarpaulin --engine llvm`, on Linux only. Locally a single `--workspace` pass is the simplest way to reproduce it:
+The coverage gate is a workspace-aggregate **line coverage `>= 95%`**, measured on Linux with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov) running the suite through `cargo-nextest`. To reproduce it locally (any OS; numbers differ slightly off Linux, since per-OS code compiles differently):
 
 ```bash
-cargo install cargo-tarpaulin
-cargo tarpaulin --engine llvm --workspace --fail-under 95
+cargo install cargo-llvm-cov cargo-nextest --locked
+rustup component add llvm-tools-preview
+cargo llvm-cov nextest --workspace --all-targets \
+  --ignore-filename-regex 'crates/hekma-conformance/src/bin/|crates/hekma-engine/examples/|(^|/)tests(/|\.rs$)' \
+  --fail-under-lines 95
 ```
 
-CI computes the **same** aggregate a different way — a **per-crate split**. Instead of one `--workspace` run, CI runs `cargo tarpaulin -p <crate>` once for each of the five workspace crates (`hekma-adapter-api`, `hekma-conformance`, `hekma-adapters-hermes`, `hekma`, `hekma-engine`), writes one LCOV tracefile per crate, merges them with `lcov`, and enforces `>= 95%` on the merged result. This is a workaround for the hosted runner's memory limit: a single `--workspace` instrumented run — the whole graph (tokio + bundled-SQLite C + a 13-crate hyper stack) plus all ~1075 tests, instrumented — overflowed the 7 GB runner even after every other lever (dedicated cache, serial tests, swap, disk reclaim, line-tables debuginfo); running one crate at a time keeps each instrumented run's live process tree small enough to fit.
+Add `--html` (and `--open`) for a browsable report.
 
-The split is coverage-neutral because **tarpaulin reports coverage for every workspace source file each built test binary touches, not just the `-p` crate's own source** — so a `hekma-engine` line exercised only by a `hekma` CLI test (which drives the `hekma` binary, and `hekma_engine` in-process, from `crates/hekma/tests/agent_cli.rs`) is still credited under `-p hekma`. The **union** of the five per-crate tracefiles therefore reproduces the `--workspace` number exactly: locally the merged aggregate is **95.22% (5718/6005 lines)**, identical to the single `--workspace` pass to the line (verified: zero lines lost, zero gained). The merge passes `lcov --ignore-errors inconsistent` because lcov 2.x rejects a benign function-start-line drift tarpaulin emits across separate runs — that inconsistency is in function metadata only and does not touch the `DA`/`LF`/`LH` line records the gate reads. The crates run lightest → heaviest (`hekma-engine` last), each inside its own `::group::` with a `free -h`/`df -h /` dump first, so if the heaviest crate ever still exhausts the runner the lighter crates' numbers are already logged and the failure is attributable to a specific crate rather than one opaque `--workspace` OOM.
+What counts toward the denominator:
 
-Both CI and local use the `--engine llvm` (source-based) engine. On macOS the default ptrace engine is unavailable outright — tarpaulin errors with `missing section: CoverageFunctions` — so llvm is the only option on a macOS dev host; running the same engine on CI keeps the two on the same reported percentage. CI adds the `llvm-tools-preview` rustup component, which provides the `llvm-profdata`/`llvm-cov` the engine shells out to.
+- **Excluded:** test code (`tests/` directories and `tests.rs` modules), the conformance test-support binaries (`crates/hekma-conformance/src/bin/`) and the engine's `examples/` targets.
+- **Counted:** everything else in the workspace crates, measured as lines — including the items marked `#[cfg(not(tarpaulin_include))]` (the process entry points, the self-update network calls, the helper locator's on-demand build). That attribute is a marker only tarpaulin's source analysis honours; it is never a real cfg (setting it would compile `main` out of the binaries), and `cargo-llvm-cov` on stable Rust has no per-item exclusion, so those lines now sit in the denominator.
 
-CI also keeps a dedicated cargo cache key for coverage (`<os>-cargo-coverage-<lockhash>`), separate from the other jobs. Tarpaulin compiles the whole dependency graph with coverage instrumentation, whose fingerprints differ from the normal-profile artifacts the other jobs cache — so a shared key gave coverage nothing reusable and, because the job runs last, never saved its own instrumented target either. The effect was a full cold instrumented recompile every run, which is what blew the coverage timeout — not the engine, and not the test run. The dedicated key persists the instrumented target, so only the first run pays the cold-build cost.
+How the CI job runs, and why each step is there:
 
-The coverage step is also tuned to survive the hosted runner's limits, and this is what motivated the per-crate split. The instrumented build (coverage counters + the fleet/adoption suite each spawning several child processes) overflowed the 7 GB runner and it "lost communication" — an OOM that kills the whole job with no log. Four levers, still applied to every per-crate run, reduce the pressure: `RUST_TEST_THREADS=1` runs the instrumented tests serially (one subprocess-spawning test's process tree resident at a time); an 8 GB swap file on the `/mnt` temp disk absorbs any RAM spike; `CARGO_PROFILE_DEV_DEBUG=1` builds with line-tables-only debuginfo, which shrinks the instrumented binaries (less RAM) and the `target/` on `/` (less disk) while leaving coverage unchanged (llvm line-mapping needs only line tables); and the step frees ~30 GB of unused preinstalled SDKs so the instrumented `target/` — which lives on `/`, not the `/mnt` swap disk — has room. Those four were not enough on their own — a single `--workspace` instrumented run still OOM'd — so the per-crate split (above) is the decisive lever: it never holds the whole workspace's instrumented tests resident at once, only one crate's, while the merge preserves the same aggregate 95% gate. (The dedicated coverage cache still persists the one shared instrumented `target/` all five per-crate runs build against, so the split does not multiply the cold-build cost.)
-
-Generate an HTML report:
-
-```bash
-cargo tarpaulin --out Html
-```
+- **Only workspace crates are instrumented.** `cargo-llvm-cov` instruments through a rustc wrapper that skips dependencies, so the instrumented build and every test process are far lighter than tarpaulin's whole-graph instrumentation. That weight is what forced the old per-crate split, serial tests and 90-minute wall; the job still keeps the 8 GB swap file, the SDK cleanup on `/` and line-tables-only debuginfo (`CARGO_PROFILE_DEV_DEBUG=1`) as cheap insurance.
+- **nextest runs the suite** under the same `default` profile as the `test` job, so its retries, slow-test timeouts and serialized test groups apply to coverage too.
+- **The spawned test helpers run plain.** `fake_agent`, `fake_acp_agent` and `hermes_shim` are built uninstrumented in a separate target dir and copied over the instrumented copies. An instrumented child that a stop ladder SIGKILLs mid-exit leaves a partial `.profraw`, which breaks the merge. The suite then runs from nextest's reuse-build metadata (`--binaries-metadata`/`--cargo-metadata`), written before the copy, because any later cargo build would re-link the instrumented helpers over the plain ones.
+- **A dedicated cache key** (`<os>-cargo-llvm-cov-<lockhash>`) persists the instrumented `target/`, separate from the other jobs' normal-profile cache (a shared key once gave coverage nothing reusable and it never saved its own, so every run recompiled cold).
+- **The gate number survives a failure:** the job writes the total and the per-file table to the step summary and uploads `lcov.info` plus the JSON summary as the `coverage-measurement` artifact.
 
 ### Coverage honesty for per-OS code
 
-`cargo tarpaulin` runs on Linux and cannot instrument `#[cfg(windows)]` code, so the 95% gate is measured on Linux against the OS-agnostic core plus the Unix backend (which compiles and runs on the Linux tarpaulin host, so its lines are covered). The Windows backend's lines are `cfg`-excluded on Linux and never enter the Linux coverage denominator, so the reported percentage is honest for what Linux can see. The Windows backend's correctness is proven instead by the `windows-latest` matrix `test` run passing — a real Job-Object spawn, terminate, and no-survivor check — not by a coverage number. The `fake_agent` helper binary runs only as a spawned subprocess, so it too is excluded from coverage (its behavior is proven by the tests that spawn and kill it). The `fake_acp_agent` contract-twin is excluded the same way — and for the same reason it is additionally built **plain** (uninstrumented) by the `test` and coverage jobs before the suites run: a spawned *instrumented* child that a stop ladder SIGKILLs leaves a partial `.profraw` behind, and the coverage merge cannot parse incomplete files (`llvm_profparser` panics on them) — so the spawning helpers must never run instrumented under coverage. The `hermes_shim` launcher is excluded the same way: the integration test copies it to a temp dir and launches it via the engine's PATH resolution, so its lines can never be recorded. The engine's `examples/` targets are excluded the same way (`--exclude-files 'crates/hekma-engine/examples/*'`): `perf-budgets` is the committed-baseline ratchet harness that the `perf-budgets` job builds `--release` and RUNS under its own gate, and `embedding-quickstart` is the docs artifact the build job smoke-runs — neither is ever executed by a unit test, so their lines would otherwise sit in the unit-coverage denominator at 0% as pure cross-lane noise (18 such lines for `perf-budgets` measured 2026-10-22).
+The coverage job runs on Linux, where `#[cfg(windows)]` code does not compile, so the 95% gate is measured against the OS-agnostic core plus the Unix backend (which compiles and runs on the Linux coverage host, so its lines are covered). The Windows backend's lines are `cfg`-excluded on Linux and never enter the Linux coverage denominator, so the reported percentage is honest for what Linux can see. The Windows backend's correctness is proven instead by the `windows-latest` matrix `test` run passing — a real Job-Object spawn, terminate, and no-survivor check — not by a coverage number. The `fake_agent` helper binary runs only as a spawned subprocess, so it too is excluded from coverage (its behavior is proven by the tests that spawn and kill it). The `fake_acp_agent` contract-twin is excluded the same way — and for the same reason it is additionally built **plain** (uninstrumented) by the `test` and coverage jobs before the suites run: a spawned *instrumented* child that a stop ladder SIGKILLs leaves a partial `.profraw` behind, and the coverage merge cannot parse incomplete files — so the spawning helpers must never run instrumented under coverage. The `hermes_shim` launcher is excluded the same way: the integration test copies it to a temp dir and launches it via the engine's PATH resolution, so its lines can never be recorded. The engine's `examples/` targets are excluded the same way (the `crates/hekma-engine/examples/` entry of `--ignore-filename-regex`): `perf-budgets` is the committed-baseline ratchet harness that the `perf-budgets` job builds `--release` and RUNS under its own gate, and `embedding-quickstart` is the docs artifact the build job smoke-runs — neither is ever executed by a unit test, so their lines would otherwise sit in the unit-coverage denominator at 0% as pure cross-lane noise (18 such lines for `perf-budgets` measured 2026-10-22).
 
 ## Documentation Checks
 

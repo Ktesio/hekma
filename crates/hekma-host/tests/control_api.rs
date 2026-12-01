@@ -222,6 +222,12 @@ fn json_body(response: &mut ureq::http::Response<ureq::Body>) -> serde_json::Val
 fn every_route(addr: &str) -> Vec<(&'static str, String)> {
     vec![
         ("GET", format!("http://{addr}/v0/version")),
+        // Story 21-8: the proxy's settings.
+        ("GET", format!("http://{addr}/v0/proxy")),
+        ("PATCH", format!("http://{addr}/v0/proxy")),
+        // Story 24-4: the retention windows.
+        ("GET", format!("http://{addr}/v0/retention")),
+        ("PUT", format!("http://{addr}/v0/retention")),
         ("GET", format!("http://{addr}/v0/fleet")),
         ("GET", format!("http://{addr}/v0/events")),
         ("POST", format!("http://{addr}/v0/instances")),
@@ -403,7 +409,11 @@ fn every_route_401s_without_a_bearer_and_a_wrong_bearer_and_reaches_its_handler_
         || (method == "GET" && url.ends_with("/v0/runs"))
         // The calls listing (story 19-4): no calls recorded is a valid EMPTY
         // listing too (the by-id read keeps its 404).
-        || (method == "GET" && url.ends_with("/v0/calls"));
+        || (method == "GET" && url.ends_with("/v0/calls"))
+        // Story 21-8: the proxy's settings read answers 200.
+        || (method == "GET" && url.ends_with("/v0/proxy"))
+        // Story 24-4: the retention read answers 200.
+        || (method == "GET" && url.ends_with("/v0/retention"));
         let register = method == "POST" && url.ends_with("/v0/instances");
         // The ack POST reached its handler but this loop's register-shaped
         // body carries no `seq` — the Json extractor's 422 is the
@@ -418,7 +428,11 @@ fn every_route_401s_without_a_bearer_and_a_wrong_bearer_and_reaches_its_handler_
         ]
         .iter()
         .any(|route| url.ends_with(&format!("/v0/runs/{route}")))
-            || (method == "PATCH" && url.ends_with("/run_ghost/limits"));
+            || (method == "PATCH" && url.ends_with("/run_ghost/limits"))
+            // Story 21-8: the proxy PATCH denies unknown fields too.
+            || (method == "PATCH" && url.ends_with("/v0/proxy"))
+            // Story 24-4: the retention PUT denies unknown fields too.
+            || (method == "PUT" && url.ends_with("/v0/retention"));
         let ack_wrong_body = ack_wrong_body || set_wrong_body;
         // The Run open POST reached its handler: the register-shaped body
         // names no parent, so the exactly-one-parent rule answers 400.
@@ -2241,14 +2255,15 @@ fn the_api_is_off_by_default_and_the_flag_pair_is_validated() {
         "no operator listener exists by default:\n{text}"
     );
     // The notice SEQUENCE, pinned exactly (review item 27's discipline):
-    // started, the shared metering proxy's address, the local endpoint,
+    // started, the shared metering proxy's address, its port-squatting
+    // line (story 22-5), the local endpoint,
     // signal, the API stop, the drain's zero-agent outcome, complete — in
     // order, and NOTHING else.
     let notices: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     assert_eq!(
         notices.len(),
-        7,
-        "a listener-less serve emits exactly seven notices:\n{text}"
+        8,
+        "a listener-less serve emits exactly eight notices:\n{text}"
     );
     assert!(
         notices[0].starts_with("[hekma] host started; state root "),
@@ -2258,6 +2273,17 @@ fn the_api_is_off_by_default_and_the_flag_pair_is_validated() {
         notices[1].starts_with("[hekma] the metering proxy is listening on http://127.0.0.1:"),
         "the second notice names the shared metering proxy on loopback:\n{text}"
     );
+    assert!(
+        [
+            "[hekma] this machine has other user accounts that can log in.",
+            "[hekma] this machine has no other user accounts that can log in,",
+            "[hekma] Hekma cannot tell whether this machine has other interactive users.",
+        ]
+        .iter()
+        .any(|start| notices[2].starts_with(start)),
+        "the third notice is the port-squatting line:\n{text}"
+    );
+    let notices = [&notices[..2], &notices[3..]].concat();
     assert!(
         notices[2].starts_with(&format!(
             "[hekma] local control endpoint on {} (loopback, for the hekma CLI;",
@@ -2928,6 +2954,9 @@ fn self_signed(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
     let key = dir.join("key.pem");
     std::fs::write(&cert, certified.cert.pem()).unwrap();
     std::fs::write(&key, certified.signing_key.serialize_pem()).unwrap();
+    // Story 22-5: TLS files must be owner-only.
+    hekma_engine::restrict_to_owner(&cert).unwrap();
+    hekma_engine::restrict_to_owner(&key).unwrap();
     (cert, key, certified.cert.der().to_vec())
 }
 
@@ -6226,6 +6255,372 @@ fn the_calls_routes_refuse_every_credential_class_but_the_operator_bearer() {
 }
 
 #[test]
+fn the_reconciliation_route_stores_beside_the_estimate_replays_and_refuses() {
+    // Story 19-5: POST /v0/runs/{id}/reconciliation stores a Run's confirmed
+    // usage (200, `replayed: false`), a retry is a replay, a reused
+    // reference with other figures is 409, an unknown Run 404, a bad
+    // source 400, a wrong shape 422, and a Run Key 403; GET lists the
+    // submissions newest first; GET /v0/runs/{id} carries the drift.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('run_ROOT', 'announced', 0, 'active', '', 0, 't', 't');
+             INSERT INTO usage_rollup_run (run_id, events, input_tokens, output_tokens, \
+             cached_tokens, cached_unknown, cost_micros) \
+             VALUES ('run_ROOT', 1, 900, 250, 0, 1, 4000);",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let url = format!("http://{}/v0/runs/run_ROOT/reconciliation", server.addr);
+    let body = serde_json::json!({
+        "reference": "inv-1", "source": "provider", "input_tokens": 1000,
+        "output_tokens": 200, "cost_micros": 5000, "note": "November",
+    });
+
+    let mut response = call(&client, "POST", &url, Some(body.clone()));
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = json_body(&mut response);
+    assert_eq!(stored["replayed"], false, "{stored}");
+    assert_eq!(
+        stored["reconciliation"]["estimate"], "reconciled",
+        "{stored}"
+    );
+    assert_eq!(
+        stored["reconciliation"]["submitted_by"], "operator",
+        "{stored}"
+    );
+    let mut response = call(&client, "POST", &url, Some(body.clone()));
+    assert_eq!(json_body(&mut response)["replayed"], true);
+    let mut changed = body.clone();
+    changed["input_tokens"] = serde_json::json!(1234);
+    let mut response = call(&client, "POST", &url, Some(changed));
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json_body(&mut response)["error"]["code"],
+        "reconciliation-conflict"
+    );
+    let mut second = body.clone();
+    second["reference"] = serde_json::json!("inv-2");
+    second.as_object_mut().unwrap().remove("source");
+    let mut response = call(&client, "POST", &url, Some(second));
+    assert_eq!(
+        json_body(&mut response)["reconciliation"]["source"],
+        "host",
+        "the source defaults to host"
+    );
+
+    let mut response = get_ok(&client, &server.addr, "/v0/runs/run_ROOT/reconciliation");
+    let listed = json_body(&mut response);
+    let references: Vec<&str> = listed["reconciliations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["reference"].as_str().unwrap())
+        .collect();
+    assert_eq!(references, ["inv-2", "inv-1"], "{listed}");
+    let mut response = get_ok(&client, &server.addr, "/v0/runs/run_ROOT");
+    let run = json_body(&mut response);
+    assert_eq!(run["run"]["usage"]["estimate"], "estimated", "{run}");
+    assert_eq!(run["run"]["reconciled"]["submissions"], 2, "{run}");
+    assert_eq!(
+        run["run"]["reconciled"]["drift"]["input_tokens"], 100,
+        "{run}"
+    );
+
+    let response = call(
+        &client,
+        "POST",
+        &format!("http://{}/v0/runs/run_GHOST/reconciliation", server.addr),
+        Some(body.clone()),
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let mut bad = body.clone();
+    bad["source"] = serde_json::json!("vendor");
+    let response = call(&client, "POST", &url, Some(bad));
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let mut negative = body.clone();
+    negative["input_tokens"] = serde_json::json!(-1);
+    for shape in [
+        negative,
+        serde_json::json!({"reference": "x"}),
+        serde_json::json!({
+            "reference": "x", "input_tokens": 1, "output_tokens": 1, "extra": true,
+        }),
+    ] {
+        let response = call(&client, "POST", &url, Some(shape.clone()));
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{shape}"
+        );
+    }
+
+    // A Run Key is not an Operator.
+    let mut response = client
+        .post(format!("http://{}/v0/runs", server.addr))
+        .header("Authorization", format!("Bearer {BEARER_VALUE}"))
+        .send_json(serde_json::json!({"parent_run_id": "run_ROOT"}))
+        .unwrap();
+    let opened = json_body(&mut response);
+    let key = opened["credentials"]["run_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = call_as(&client, &key, "POST", &url, &body.to_string());
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    server.stop().unwrap();
+}
+
+#[test]
+fn the_retention_route_is_operator_only_and_moves_either_window() {
+    // Story 24-4: GET /v0/retention reads both windows (7 days each by
+    // default) and the compaction state; PUT changes either, refusing a
+    // window outside 1..=3650 days (400 invalid-retention), a change that
+    // names none (400), and a wrong shape (422); a Run Key is refused.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('run_ROOT', 'announced', 0, 'active', '', 0, 't', 't');",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let url = format!("http://{}/v0/retention", server.addr);
+
+    let mut response = get_ok(&client, &server.addr, "/v0/retention");
+    let shown = json_body(&mut response);
+    assert_eq!(shown["settings"]["run_retention_days"], 7, "{shown}");
+    assert_eq!(shown["settings"]["calls_retention_days"], 7, "{shown}");
+    assert_eq!(shown["compaction"]["runs_compacted"], 0, "{shown}");
+
+    let mut response = call(
+        &client,
+        "PUT",
+        &url,
+        Some(serde_json::json!({"run_retention_days": 30})),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let set = json_body(&mut response);
+    assert_eq!(set["settings"]["run_retention_days"], 30, "{set}");
+    assert_eq!(set["settings"]["calls_retention_days"], 7, "{set}");
+    assert!(set["settings"]["updated_at"].is_string(), "{set}");
+    let mut response = call(
+        &client,
+        "PUT",
+        &url,
+        Some(serde_json::json!({"calls_retention_days": 3650})),
+    );
+    let set = json_body(&mut response);
+    assert_eq!(set["settings"]["run_retention_days"], 30, "{set}");
+    assert_eq!(set["settings"]["calls_retention_days"], 3650, "{set}");
+
+    for body in [
+        serde_json::json!({"run_retention_days": 0}),
+        serde_json::json!({"calls_retention_days": 3651}),
+        serde_json::json!({}),
+    ] {
+        let mut response = call(&client, "PUT", &url, Some(body.clone()));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let refused = json_body(&mut response);
+        assert_eq!(refused["error"]["code"], "invalid-retention", "{refused}");
+    }
+    for body in [
+        serde_json::json!({"run_retention_days": -1}),
+        serde_json::json!({"run_retention_days": "seven"}),
+        serde_json::json!({"days": 7}),
+    ] {
+        let response = call(&client, "PUT", &url, Some(body.clone()));
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+    }
+
+    // A Run Key is not an Operator.
+    let mut response = client
+        .post(format!("http://{}/v0/runs", server.addr))
+        .header("Authorization", format!("Bearer {BEARER_VALUE}"))
+        .send_json(serde_json::json!({"parent_run_id": "run_ROOT"}))
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let opened = json_body(&mut response);
+    let key = opened["credentials"]["run_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = client
+        .put(&url)
+        .header("Authorization", format!("Bearer {key}"))
+        .header("Content-Type", "application/json")
+        .send(r#"{"run_retention_days":1}"#)
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let mut response = get_ok(&client, &server.addr, "/v0/retention");
+    assert_eq!(
+        json_body(&mut response)["settings"]["run_retention_days"],
+        30,
+        "nothing a Run Key sent was stored"
+    );
+    server.stop().unwrap();
+}
+
+#[test]
+fn the_proxy_settings_route_is_operator_only_and_stores_the_identity_header_switch() {
+    // Story 21-8: GET /v0/proxy carries the switch; PATCH stores it (200,
+    // the effective settings); a non-boolean or an unknown field is 400;
+    // a Run Key, a refresh credential and a binding's credentials are
+    // refused.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('run_ROOT', 'announced', 0, 'active', '', 0, 't', 't');",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let url = format!("http://{}/v0/proxy", server.addr);
+
+    let mut response = get_ok(&client, &server.addr, "/v0/proxy");
+    let shown = json_body(&mut response);
+    assert_eq!(shown["identity_headers"], true, "{shown}");
+    assert_eq!(shown["stored_identity_headers"], true);
+    assert_eq!(shown["forced_by_flag"], false);
+
+    let mut response = call(
+        &client,
+        "PATCH",
+        &url,
+        Some(serde_json::json!({"identity_headers": false})),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let set = json_body(&mut response);
+    assert_eq!(set["identity_headers"], false, "{set}");
+    assert_eq!(set["stored_identity_headers"], false);
+    assert_eq!(set["running"], true);
+    let mut response = get_ok(&client, &server.addr, "/v0/proxy");
+    assert_eq!(json_body(&mut response)["identity_headers"], false);
+
+    for body in [
+        serde_json::json!({"identity_headers": "banana"}),
+        serde_json::json!({"identity_headers": false, "labels": []}),
+        serde_json::json!({}),
+    ] {
+        let response = call(&client, "PATCH", &url, Some(body.clone()));
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+    }
+
+    // Every other credential class is refused.
+    let mut response = client
+        .post(format!("http://{}/v0/runs", server.addr))
+        .header("Authorization", format!("Bearer {BEARER_VALUE}"))
+        .send_json(serde_json::json!({"parent_run_id": "run_ROOT"}))
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let opened = json_body(&mut response);
+    let mut presented = vec![
+        opened["credentials"]["run_key"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        opened["credentials"]["refresh_credential"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ];
+    let response = call(
+        &client,
+        "POST",
+        &format!("http://{}/v0/bindings", server.addr),
+        Some(serde_json::json!({
+            "name": "gw", "prefix": "/gw", "upstream": "http://127.0.0.1:9/v1",
+        })),
+    );
+    assert_eq!(response.status(), StatusCode::CREATED);
+    for class in ["announce", "proxy-access"] {
+        let mut response = call(
+            &client,
+            "POST",
+            &format!("http://{}/v0/bindings/gw/credentials", server.addr),
+            Some(serde_json::json!({ "class": class })),
+        );
+        presented.push(
+            json_body(&mut response)["token"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    for token in &presented {
+        let response = call_as(
+            &client,
+            token,
+            "PATCH",
+            &url,
+            r#"{"identity_headers":true}"#,
+        );
+        let status = response.status();
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED,
+            "{status}"
+        );
+    }
+    let mut response = get_ok(&client, &server.addr, "/v0/proxy");
+    assert_eq!(
+        json_body(&mut response)["stored_identity_headers"],
+        false,
+        "nothing a refused class sent was stored"
+    );
+
+    // A binding's own setting rides its document.
+    let mut response = call(
+        &client,
+        "PATCH",
+        &format!("http://{}/v0/bindings/gw", server.addr),
+        Some(serde_json::json!({"identity_headers": true})),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(&mut response)["binding"]["identity_headers"],
+        true
+    );
+    let mut response = call(
+        &client,
+        "PATCH",
+        &format!("http://{}/v0/bindings/gw", server.addr),
+        Some(serde_json::json!({"identity_headers": null})),
+    );
+    assert!(json_body(&mut response)["binding"]
+        .get("identity_headers")
+        .is_none());
+
+    server.stop().unwrap();
+}
+
+#[test]
 fn the_reveal_route_records_a_custodied_key_and_nothing_else() {
     // Story 22-2: `POST /v0/instances/{name}/config/revealed` commits one
     // `secret_revealed` event and answers the secret names; an instance
@@ -6742,4 +7137,390 @@ fn the_otlp_intake_accepts_announce_credentials_only_and_meters_forward_differen
             }
         }
     }
+}
+
+#[test]
+fn the_hold_family_routes_act_on_wire_runs_and_refuse_everything_else() {
+    // Story 23-4: POST /v0/runs/{id}/hold|release|reject|reroute and the
+    // set forms — Operator only; a wire Run's reasons set and clear; an
+    // observed Run, an unknown Run and a bad route are refused.
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let base = format!("http://{}", server.addr);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings"),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai",
+            "upstream": "http://127.0.0.1:9/v1", "labels": [["team", "core"]],
+        })),
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        json_body(&mut response)
+    );
+    // One call through the proxy creates the binding's wire Run (the
+    // upstream is unreachable; the Run exists all the same).
+    let mut proxy = get_ok(&client, &server.addr, "/v0/proxy");
+    let proxy_url = json_body(&mut proxy)["url"].as_str().unwrap().to_string();
+    let _ = client
+        .post(format!("{proxy_url}/openai/chat"))
+        .send_json(serde_json::json!({"model": "m", "messages": []}));
+    let mut listing = get_ok(&client, &server.addr, "/v0/runs?view=all");
+    let listing = json_body(&mut listing);
+    let run_id = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["identity"][0] == "binding")
+        .unwrap_or_else(|| panic!("{listing}"))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let runs = format!("{base}/v0/runs/{run_id}");
+
+    let mut response = call(&client, "POST", &format!("{runs}/hold"), None);
+    assert_eq!(response.status(), StatusCode::OK);
+    let held = json_body(&mut response);
+    assert_eq!(held["changed"], true);
+    assert_eq!(held["reasons"], serde_json::json!(["hold"]));
+    assert!(held["note"]
+        .as_str()
+        .unwrap()
+        .contains("calls already sent complete"));
+    let mut shown = get_ok(&client, &server.addr, &format!("/v0/runs/{run_id}"));
+    let shown = json_body(&mut shown);
+    assert_eq!(shown["run"]["status"], "held");
+    assert_eq!(shown["run"]["dispositions"], serde_json::json!(["hold"]));
+    // Reroute: an unknown route is 400; null clears.
+    let response = call(
+        &client,
+        "POST",
+        &format!("{runs}/reroute"),
+        Some(serde_json::json!({"route": "openai/nope"})),
+    );
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{runs}/reroute"),
+        Some(serde_json::json!({"route": null})),
+    );
+    assert_eq!(json_body(&mut response)["changed"], false);
+    let mut response = call(&client, "POST", &format!("{runs}/release"), None);
+    assert_eq!(json_body(&mut response)["reasons"], serde_json::json!([]));
+    // The set form, through a selected set.
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/select"),
+        Some(serde_json::json!({"selector": "team=core"})),
+    );
+    let token = json_body(&mut response)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/reject"),
+        Some(serde_json::json!({"set_token": token})),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let results = json_body(&mut response);
+    assert_eq!(results["verb"], "reject");
+    assert_eq!(results["results"][0]["outcome"], "reject", "{results}");
+    // A route on a non-reroute set form is 400.
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/select"),
+        Some(serde_json::json!({"selector": "team=core"})),
+    );
+    let token = json_body(&mut response)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/hold"),
+        Some(serde_json::json!({"set_token": token, "route": "openai/x"})),
+    );
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // Unknown Run: 404.
+    let response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/run_NONE/hold"),
+        None,
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // A wire Run's pause and resume act on its calls (no instance).
+    let mut response = call(&client, "POST", &format!("{runs}/pause"), None);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        json_body(&mut response)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Story 22-5: the metering proxy beyond loopback — the start-time refusals
+// (before anything is created or opened), the owner-only TLS files, and a
+// wide bind's notices, GET /v0/proxy and control.json.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_proxy_beyond_loopback_needs_its_tls_pair_and_every_refusal_comes_before_anything_opens() {
+    let state = tempfile::tempdir().unwrap();
+    let base = state.path().join("state");
+    let pems = tempfile::tempdir().unwrap();
+    let (cert, key, _) = self_signed(pems.path());
+    let wide: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+    let refuse = |options: hekma_host::ServeOptions| {
+        hekma_host::serve_with_signal(options, |_sink| async { Ok("SIGTEST") })
+            .expect_err("refused")
+            .to_string()
+    };
+    let cases: Vec<(hekma_host::ServeOptions, &str)> = vec![
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                ..Default::default()
+            },
+            "without transport encryption",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(cert.clone()),
+                ..Default::default()
+            },
+            "--proxy-tls-cert and --proxy-tls-key go together",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                ..Default::default()
+            },
+            "require a --metering-listen address beyond loopback",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                proxy_public_host: Some("proxy.example".into()),
+                ..Default::default()
+            },
+            "--proxy-public-host requires",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                autostart: true,
+                ..Default::default()
+            },
+            "--autostart",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(pems.path().join("missing.pem")),
+                proxy_tls_key: Some(key.clone()),
+                ..Default::default()
+            },
+            "missing.pem",
+        ),
+    ];
+    for (options, expected) in cases {
+        let message = refuse(options);
+        assert!(message.contains(expected), "{expected}: {message}");
+        assert!(!base.exists(), "nothing was created or opened ({expected})");
+    }
+    // A key other users can read is refused on Unix, naming the path, for
+    // the proxy's pair and the Control API's alike; Windows relies on the
+    // profile's access control (documented), so the start proceeds there.
+    let loose = pems.path().join("loose-key.pem");
+    std::fs::write(&loose, std::fs::read(&key).unwrap()).unwrap();
+    if hekma_engine::OsId::current() != hekma_engine::OsId::Windows {
+        let message = refuse(hekma_host::ServeOptions {
+            state_base: Some(base.clone()),
+            metering_listen_addr: Some(wide),
+            proxy_tls_cert: Some(cert.clone()),
+            proxy_tls_key: Some(loose.clone()),
+            ..Default::default()
+        });
+        assert!(
+            message.contains("loose-key.pem") && message.contains("chmod 600"),
+            "{message}"
+        );
+        let message = refuse(hekma_host::ServeOptions {
+            state_base: Some(base.clone()),
+            control_listen: Some("0.0.0.0:0".parse().unwrap()),
+            bearer_secret: Some(BEARER_NAME.to_string()),
+            tls_cert: Some(cert.clone()),
+            tls_key: Some(loose.clone()),
+            ..Default::default()
+        });
+        assert!(message.contains("loose-key.pem"), "{message}");
+        assert!(!base.exists());
+    }
+}
+
+#[test]
+fn a_proxy_bound_beyond_loopback_says_where_and_what_it_needs() {
+    let state = tempfile::tempdir().unwrap();
+    let pems = tempfile::tempdir().unwrap();
+    let (cert, key, _) = self_signed(pems.path());
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    write_secrets_file(state.path());
+    let mut server = spawn_serve(hekma_host::ServeOptions {
+        state_base: Some(state.path().to_path_buf()),
+        control_listen: Some("127.0.0.1:0".parse().unwrap()),
+        bearer_secret: Some(BEARER_NAME.to_string()),
+        stop_window: Some(1),
+        diagnostics: Some(diagnostic_sink_of(&sink_handle)),
+        metering_listen_addr: Some("0.0.0.0".parse().unwrap()),
+        proxy_tls_cert: Some(cert),
+        proxy_tls_key: Some(key),
+        proxy_public_host: Some("proxy.example".into()),
+        ..Default::default()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = sink_handle.text();
+        if let Some(addr) = text
+            .lines()
+            .find_map(|line| line.split("control api listening on ").nth(1))
+            .map(|rest| rest.split(" (").next().unwrap().to_string())
+        {
+            server.addr = addr;
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = sink_handle.text();
+    assert!(
+        text.contains("the metering proxy is listening on https://proxy.example:")
+            && text.contains("Every call to it from another machine must carry a credential."),
+        "{text}"
+    );
+    assert!(
+        text.contains("no proxy-access credential is active yet"),
+        "{text}"
+    );
+    assert!(
+        text.contains("other user accounts")
+            || text.contains("no other user accounts")
+            || text.contains("cannot tell whether this machine has other interactive users"),
+        "the port-squatting line:\n{text}"
+    );
+    let client = client();
+    let mut response = get_ok(&client, &server.addr, "/v0/proxy");
+    let proxy = json_body(&mut response);
+    let port = proxy["port"].as_u64().unwrap();
+    assert_eq!(proxy["tls"], true, "{proxy}");
+    assert_eq!(proxy["bind"], "0.0.0.0");
+    assert_eq!(proxy["public_url"], format!("https://proxy.example:{port}"));
+    assert_eq!(proxy["url"], format!("http://127.0.0.1:{port}"));
+    let discovery = hekma_host::read_discovery(state.path()).unwrap();
+    assert_eq!(
+        discovery.metering_proxy_public_url.as_deref(),
+        Some(format!("https://proxy.example:{port}").as_str())
+    );
+    // The credential's note now says what accepts it.
+    let response = call(
+        &client,
+        "POST",
+        &format!("http://{}/v0/bindings", server.addr),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai", "upstream": "https://api.example.com/v1",
+        })),
+    );
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("http://{}/v0/bindings/openai/credentials", server.addr),
+        Some(serde_json::json!({"class": "proxy-access"})),
+    );
+    let issued = json_body(&mut response);
+    assert!(
+        issued["note"]
+            .as_str()
+            .unwrap()
+            .contains("metering proxy bound beyond loopback"),
+        "{issued}"
+    );
+    server.stop().unwrap();
+}
+
+#[test]
+fn the_metering_listen_value_is_a_port_or_an_ip_literal_and_port() {
+    use hekma_host::parse_metering_listen;
+    assert_eq!(parse_metering_listen("8400").unwrap(), (None, 8400));
+    assert_eq!(
+        parse_metering_listen("0.0.0.0:8400").unwrap(),
+        (Some("0.0.0.0".parse().unwrap()), 8400)
+    );
+    assert_eq!(
+        parse_metering_listen("[::]:8400").unwrap(),
+        (Some("::".parse().unwrap()), 8400)
+    );
+    assert_eq!(
+        parse_metering_listen("127.0.0.1:0").unwrap(),
+        (Some("127.0.0.1".parse().unwrap()), 0)
+    );
+    for bad in [
+        "proxy.example:8400",
+        "localhost:8400",
+        "70000",
+        "0.0.0.0",
+        "",
+    ] {
+        let message = parse_metering_listen(bad).unwrap_err();
+        assert!(message.contains("IP literal"), "{bad}: {message}");
+    }
+}
+
+/// Story 24-2: `GET /v0/host` names this host, its Handoff Mode and the
+/// service-manager check, settled at start.
+#[test]
+fn the_host_route_names_the_mode_and_the_service_manager_check() {
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle);
+    let client = client();
+    let mut response = get_ok(&client, &server.addr, "/v0/host");
+    let host = json_body(&mut response);
+    assert_eq!(host["pid"], std::process::id());
+    assert_eq!(host["handoff"], false);
+    assert_eq!(host["handoff_chosen"], false);
+    assert_eq!(host["shim"], false);
+    assert!(
+        ["verified", "unsafe", "unverified"].contains(&host["handoff_check"].as_str().unwrap()),
+        "{host}"
+    );
+    assert!(host["handoff_check_detail"]
+        .as_str()
+        .is_some_and(|d| !d.is_empty()));
+    assert!(
+        host["recovery"].is_null(),
+        "a fresh start reconciles nothing: {host}"
+    );
 }

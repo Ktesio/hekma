@@ -567,7 +567,7 @@ fn plan_follow(bytes: &[u8], cursor: u64) -> FollowPlan {
 /// lifetime alongside the handle, exactly like the handle map it replaced.
 struct Supervised {
     /// The backend-owned process handle (group/job control).
-    handle: backends::Handle,
+    handle: proc::ProcHandle,
     /// The current Run this instance is in (spine AD-7) — minted at `starting`.
     run_id: RunId,
     /// The declared Metering Source wire string (`self-reported` / `engine-observed`),
@@ -798,6 +798,97 @@ pub(crate) enum ServeOptionsRefused {
     AlreadyApplied,
 }
 
+/// AD-18 Step 4: the supervisor's shared, `&self`-shaped state — the
+/// process backend, the restart schedule, the event bus, the usage source,
+/// the proxy's evaluation inbox and the fixed windows. None of it is
+/// per-instance, so a later step can hand it out without the supervisor
+/// lock.
+pub(crate) struct SupervisorShared {
+    pub(crate) backend: proc::ProcBackend,
+    pub(crate) usage_source: SelfReportedUsageSource,
+    pub(crate) backoff: BackoffSchedule,
+    /// The event bus (story 7-2, FR-33): publishes at the three commit points
+    /// (transition append, breach append, usage-ingestion commit) so a
+    /// subscriber observes exactly the committed truth in commit order. The
+    /// engine holds its own clone ([`Supervisor::event_bus`]) so
+    /// `subscribe()` never takes the supervisor lock.
+    pub(crate) events: EventBus,
+    /// Story 23-1 — the proxy's evaluation inbox: committed proxied closes
+    /// wait here for the reaper tick to publish them and act.
+    pub(crate) inbox: Arc<crate::domain::pipeline::EvaluationInbox>,
+    /// Story 18-3 — the stable-run window the counter reset reads: a run
+    /// that held `running` continuously for ≥ this resets the
+    /// consecutive-failure counter BEFORE the crash charges. PRODUCTION is
+    /// exactly [`STABLE_RUN_WINDOW`] (30 s, restart.rs — production-pinned
+    /// by unit test); tests scale it through this field the way
+    /// [`BackoffSchedule`] scales its base (the constant itself is never
+    /// weakened). Set at construction and via
+    /// [`Supervisor::override_stable_run_window`] — the open-time seam
+    /// `EngineOptions` threads for the integration tests; NOT an operator
+    /// config surface (that is deferred with a trigger, per the spec).
+    pub(crate) stable_run_window: Duration,
+    /// Story 18-4 — the STANDALONE pause-command cap: the wall-clock bound a
+    /// `[lifecycle.pause]` command gets when it runs OUTSIDE a drain (the
+    /// plain `pause` verb). PRODUCTION is exactly [`PAUSE_COMMAND_CAP`]
+    /// (30 s, pinned by unit test); tests scale it through this field the
+    /// way `stable_run_window` scales the window (the constant itself is
+    /// never weakened). INSIDE a drain the command shares the drain's own
+    /// bound instead (the three-tier bound, `drain.rs`), so this cap never
+    /// applies there. Set at construction and via
+    /// [`Supervisor::override_pause_command_cap`] — the open-time seam
+    /// `EngineOptions` threads for the integration tests; NOT an operator
+    /// config surface.
+    pub(crate) pause_command_cap: Duration,
+}
+
+/// AD-18 Step 4b: the supervisor's per-instance state — the held
+/// processes and the per-instance streaks and error memories the poll keeps.
+/// Grouped so a later step can hand one instance's slice out on its own.
+#[derive(Default)]
+struct InstanceState {
+    running: HashMap<InstanceName, Supervised>,
+    /// AI-12: the per-instance CONSECUTIVE `backend.poll` error count, kept
+    /// across reaper passes so a PERSISTENT poll failure can trip
+    /// [`MAX_CONSECUTIVE_POLL_ERRORS`] and be treated as a crash signal instead
+    /// of being swallowed forever as "still-alive". A clean poll (or the
+    /// handle's removal) clears the entry; a singleton error streak restarts
+    /// from zero.
+    poll_error_streaks: HashMap<InstanceName, u32>,
+    /// Story 18-3 — the per-instance RESTART-REQUESTED streak: how many
+    /// restart-requested relaunches THIS supervisor has scheduled for the
+    /// instance since its last fresh start / adoption / clean exit. It
+    /// grows the restart-requested plan's backoff DELAY (delay index =
+    /// the UNCHARGED counter + this streak + 1) so a restart-requested loop
+    /// still backs off to its cap while the persisted counter stays
+    /// byte-unchanged (the charging write must never see a bigger number).
+    /// IN-MEMORY ONLY — an engine restart forgets it, honestly: the next
+    /// relaunch waits the base again (the crash counter, which PERSISTS,
+    /// is the operator's durable signal). Cleared at the fresh-start
+    /// insert, the adoption insert, a clean exit, an operator stop, a
+    /// dropped/terminal record, and EVERY charged crash (`plan_restart`
+    /// drops it for all its outcomes — a stable-window reset forgives the
+    /// pacing history along with the chain, 18-3 review); mirrors
+    /// `poll_error_streaks`' per-instance shape.
+    requested_restart_streaks: HashMap<InstanceName, u32>,
+    /// AI-12 (loop 1): the LAST poll error's text per handle (truncated at
+    /// [`POLL_ERROR_CAUSE_MAX_CHARS`]), so the persistent-poll-failure crash
+    /// cause can carry the actual why — not just the bare count. Updated on
+    /// every poll error (handle-specific OR environmental), read when a streak
+    /// trips, cleared wherever the streak clears.
+    poll_last_errors: HashMap<InstanceName, String>,
+    /// Liveness (story 18-2, review round 1 P2) — PER-EPISODE bookkeeping for
+    /// the phase-4 registry lookup: an instance whose `lookup` ERRORS once
+    /// gets its ONE diagnostic ("checks paused until reads recover"); every
+    /// further Err for the SAME name stays silent (no per-tick spam while the
+    /// store is down); a lookup that returns Ok clears the name (a RECOVERED
+    /// read resumes checks — and their diagnostics — silently). "Episode" =
+    /// this in-memory supervisor's lifetime (the same lifetime as the
+    /// in-memory handle map; a new engine re-arms the diagnostic, which is
+    /// correct — a new operator session deserves to hear about a degraded
+    /// read again).
+    liveness_lookup_err_names: std::collections::HashSet<InstanceName>,
+}
+
 /// The lifecycle supervisor: owns running process handles + drives transitions.
 ///
 /// Constructed empty by [`Engine::open`](crate::Engine::open). Holds ONE
@@ -807,16 +898,19 @@ pub(crate) enum ServeOptionsRefused {
 /// ingestion adapter, and the [`BackoffSchedule`] the restart executor uses
 /// (production 1s×2 cap 60s; tests inject a scaled one).
 pub struct Supervisor {
-    backend: backends::Backend,
-    running: HashMap<InstanceName, Supervised>,
-    usage_source: SelfReportedUsageSource,
-    backoff: BackoffSchedule,
-    /// The event bus (story 7-2, FR-33): publishes at the three commit points
-    /// (transition append, breach append, usage-ingestion commit) so a
-    /// subscriber observes exactly the committed truth in commit order. The
-    /// engine holds its own clone ([`Supervisor::event_bus`]) so
-    /// `subscribe()` never takes the supervisor lock.
-    events: EventBus,
+    /// AD-18 Step 4: the shared, `&self`-shaped state.
+    shared: SupervisorShared,
+    /// AD-18 Step 4b: the per-instance state.
+    instances: InstanceState,
+    /// Story 22-4: the provider-host list (set when Shim launches are on).
+    bypass_feed: Option<std::sync::Arc<crate::domain::bypass::BypassFeed>>,
+    /// Story 24-3: the instances the latest adoption pass took over.
+    adopted_names: Vec<InstanceName>,
+    /// Story 24-3: the instances whose recorded Shim was gone when the
+    /// latest adoption pass looked for it.
+    shims_lost: Vec<InstanceName>,
+    /// Story 24-3: the stop in progress cleans up after a crashed host.
+    crash_cleanup: bool,
     /// The host-provided diagnostic sink (story 10-2), when one is installed.
     /// `None` (every constructor's default) keeps the historical behavior: the
     /// two AD-12 diagnostics go to stderr. Both emission sites run while the
@@ -829,9 +923,6 @@ pub struct Supervisor {
     /// `<proxy url>/_hekma/runs/<run id>` as its base URL; with no proxy the
     /// start is refused naming the remediation.
     proxy_url: Option<String>,
-    /// Story 23-1 — the proxy's evaluation inbox: committed proxied closes
-    /// wait here for the reaper tick to publish them and act.
-    inbox: Arc<crate::domain::pipeline::EvaluationInbox>,
     /// Story 17-2 — the Host's `child_env_allowlist` (default `false`): when
     /// `true`, every spawn clears the inherited environment first and applies
     /// ONLY the manifest-declared mappings (via [`SpawnSpec::inherit_env`] —
@@ -871,58 +962,6 @@ pub struct Supervisor {
     /// application (or one after a start/adoption populated `running`) is a
     /// typed [`ServeOptionsRefused`] refusal, never a silent re-pin.
     serve_options_applied: bool,
-    /// AI-12: the per-instance CONSECUTIVE `backend.poll` error count, kept
-    /// across reaper passes so a PERSISTENT poll failure can trip
-    /// [`MAX_CONSECUTIVE_POLL_ERRORS`] and be treated as a crash signal instead
-    /// of being swallowed forever as "still-alive". A clean poll (or the
-    /// handle's removal) clears the entry; a singleton error streak restarts
-    /// from zero.
-    poll_error_streaks: HashMap<InstanceName, u32>,
-    /// Story 18-3 — the stable-run window the counter reset reads: a run
-    /// that held `running` continuously for ≥ this resets the
-    /// consecutive-failure counter BEFORE the crash charges. PRODUCTION is
-    /// exactly [`STABLE_RUN_WINDOW`] (30 s, restart.rs — production-pinned
-    /// by unit test); tests scale it through this field the way
-    /// [`BackoffSchedule`] scales its base (the constant itself is never
-    /// weakened). Set at construction and via
-    /// [`Supervisor::override_stable_run_window`] — the open-time seam
-    /// `EngineOptions` threads for the integration tests; NOT an operator
-    /// config surface (that is deferred with a trigger, per the spec).
-    stable_run_window: Duration,
-    /// Story 18-4 — the STANDALONE pause-command cap: the wall-clock bound a
-    /// `[lifecycle.pause]` command gets when it runs OUTSIDE a drain (the
-    /// plain `pause` verb). PRODUCTION is exactly [`PAUSE_COMMAND_CAP`]
-    /// (30 s, pinned by unit test); tests scale it through this field the
-    /// way `stable_run_window` scales the window (the constant itself is
-    /// never weakened). INSIDE a drain the command shares the drain's own
-    /// bound instead (the three-tier bound, `drain.rs`), so this cap never
-    /// applies there. Set at construction and via
-    /// [`Supervisor::override_pause_command_cap`] — the open-time seam
-    /// `EngineOptions` threads for the integration tests; NOT an operator
-    /// config surface.
-    pause_command_cap: Duration,
-    /// Story 18-3 — the per-instance RESTART-REQUESTED streak: how many
-    /// restart-requested relaunches THIS supervisor has scheduled for the
-    /// instance since its last fresh start / adoption / clean exit. It
-    /// grows the restart-requested plan's backoff DELAY (delay index =
-    /// the UNCHARGED counter + this streak + 1) so a restart-requested loop
-    /// still backs off to its cap while the persisted counter stays
-    /// byte-unchanged (the charging write must never see a bigger number).
-    /// IN-MEMORY ONLY — an engine restart forgets it, honestly: the next
-    /// relaunch waits the base again (the crash counter, which PERSISTS,
-    /// is the operator's durable signal). Cleared at the fresh-start
-    /// insert, the adoption insert, a clean exit, an operator stop, a
-    /// dropped/terminal record, and EVERY charged crash (`plan_restart`
-    /// drops it for all its outcomes — a stable-window reset forgives the
-    /// pacing history along with the chain, 18-3 review); mirrors
-    /// `poll_error_streaks`' per-instance shape.
-    requested_restart_streaks: HashMap<InstanceName, u32>,
-    /// AI-12 (loop 1): the LAST poll error's text per handle (truncated at
-    /// [`POLL_ERROR_CAUSE_MAX_CHARS`]), so the persistent-poll-failure crash
-    /// cause can carry the actual why — not just the bare count. Updated on
-    /// every poll error (handle-specific OR environmental), read when a streak
-    /// trips, cleared wherever the streak clears.
-    poll_last_errors: HashMap<InstanceName, String>,
     /// AI-12 (loop 2): how many CONSECUTIVE ticks the corroboration guard has
     /// classified as environmental. Every non-environmental tick resets it.
     /// Past [`MAX_CONSECUTIVE_ENVIRONMENTAL_TICKS`] the guard stops granting
@@ -963,17 +1002,6 @@ pub struct Supervisor {
     /// outside the lib's own test builds.
     #[cfg(test)]
     totals_read_fault_names: std::collections::HashSet<InstanceName>,
-    /// Liveness (story 18-2, review round 1 P2) — PER-EPISODE bookkeeping for
-    /// the phase-4 registry lookup: an instance whose `lookup` ERRORS once
-    /// gets its ONE diagnostic ("checks paused until reads recover"); every
-    /// further Err for the SAME name stays silent (no per-tick spam while the
-    /// store is down); a lookup that returns Ok clears the name (a RECOVERED
-    /// read resumes checks — and their diagnostics — silently). "Episode" =
-    /// this in-memory supervisor's lifetime (the same lifetime as the
-    /// in-memory handle map; a new engine re-arms the diagnostic, which is
-    /// correct — a new operator session deserves to hear about a degraded
-    /// read again).
-    liveness_lookup_err_names: std::collections::HashSet<InstanceName>,
     /// cfg(test) FAULT-INJECTION SEAM (review round 1 P2's test driver): an
     /// instance name listed here makes the phase-4 liveness lookup behave
     /// EXACTLY like a store-read failure (the ONE diagnostic + the silent
@@ -1084,6 +1112,189 @@ pub(crate) enum StopFault {
 }
 
 impl Supervisor {
+    /// Story 24-1: launch supervised processes through a Shim from now on
+    /// (`None`: directly). Open-time, like the serve options.
+    pub(crate) fn set_shim_launcher(&mut self, launcher: Option<proc::ShimLauncher>) {
+        self.shared.backend.set_shim(launcher);
+    }
+
+    /// Story 22-4: the provider-host list Shim launches start with, and the
+    /// list a report is checked against.
+    pub(crate) fn set_bypass_feed(
+        &mut self,
+        feed: Option<std::sync::Arc<crate::domain::bypass::BypassFeed>>,
+    ) {
+        self.bypass_feed = feed.clone();
+        self.shared.backend.set_bypass_feed(feed);
+    }
+
+    /// Story 24-3: what the recorded data-path owner was, as seen now —
+    /// none recorded, still alive (another engine, or this one), or gone
+    /// (crashed, or exited) with its Handoff Mode.
+    pub(crate) fn previous_host(&self, registry: &Registry) -> crate::PreviousHost {
+        let row = match registry.host_posture() {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(_) => return crate::PreviousHost::Unknown,
+        };
+        let owner = crate::ports::ProcessFingerprint::new(row.pid, row.start_time);
+        let is_self = self
+            .shared
+            .backend
+            .self_fingerprint()
+            .is_some_and(|me| me.matches(&owner));
+        if !is_self && self.shared.backend.probe_alive(&owner) == Some(true) {
+            return crate::PreviousHost::Live;
+        }
+        match row.handoff {
+            Some(handoff) => crate::PreviousHost::Gone { handoff },
+            // It ran the default without choosing: its wish is unknown.
+            None => crate::PreviousHost::Unknown,
+        }
+    }
+
+    /// Story 24-3: record this engine as the data-path owner with `handoff`
+    /// (`None`: the default, not chosen).
+    pub(crate) fn record_host_posture(&self, registry: &Registry, handoff: Option<bool>) {
+        let Some(me) = self.shared.backend.self_fingerprint() else {
+            self.emit_diagnostic(
+                "this engine's own process could not be identified, so its Handoff Mode is not \
+                 recorded; after a crash the next host adopts its agents",
+            );
+            return;
+        };
+        let row = crate::store::host_sqlite::HostPostureRow {
+            pid: me.pid,
+            start_time: me.start_time,
+            handoff,
+            started_at: crate::time::now_rfc3339(),
+        };
+        if let Err(err) = registry.record_host_posture(row) {
+            self.emit_diagnostic(&format!(
+                "this host's Handoff Mode could not be recorded ({err}); after a crash the next \
+                 host adopts its agents"
+            ));
+        }
+    }
+
+    /// Story 24-3: the instances the latest adoption pass took over, once.
+    pub(crate) fn take_adopted_names(&mut self) -> Vec<InstanceName> {
+        std::mem::take(&mut self.adopted_names)
+    }
+
+    /// Story 24-3: the instances whose Shim the latest adoption pass found
+    /// gone, once.
+    pub(crate) fn take_shims_lost(&mut self) -> Vec<InstanceName> {
+        std::mem::take(&mut self.shims_lost)
+    }
+
+    /// Story 24-3: stop an agent a crashed host left running (its mode was
+    /// off): the ordinary stop ladder, with `engine-crash` as its cause.
+    pub(crate) fn stop_after_crash(
+        &mut self,
+        registry: &Registry,
+        name: &str,
+        window: Option<Duration>,
+    ) -> Result<AgentInstance, EngineError> {
+        self.crash_cleanup = true;
+        let stopped = self.stop_inner(
+            registry,
+            name,
+            window,
+            Some(TransitionCause::EngineCrash),
+            None,
+        );
+        self.crash_cleanup = false;
+        stopped
+    }
+
+    /// Story 24-2 (Handoff Mode): let go of every process held through a
+    /// Shim WITHOUT stopping it — the handle is dropped (its connection
+    /// closes) and the Shim keeps the process for the next engine, which
+    /// reconnects through adoption. Returns the released instances, sorted.
+    /// Directly held processes are untouched.
+    pub(crate) fn release_shim_held(&mut self, registry: &Registry) -> Vec<InstanceName> {
+        let mut names: Vec<InstanceName> = self
+            .instances
+            .running
+            .iter()
+            .filter(|(_, supervised)| self.shared.backend.is_shim(&supervised.handle))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        for name in &names {
+            self.instances.running.remove(name);
+            // The record no longer names this engine as its supervisor, so
+            // the next engine adopts at once — even while this one is still
+            // alive (an in-place upgrade's successor opens before it exits).
+            if let Err(err) = registry.release_spawn_owner(name) {
+                self.emit_diagnostic(&format!(
+                    "{}: released, but its record still names this engine ({err}); the next \
+                     engine adopts it once this one exits",
+                    name.as_str()
+                ));
+            }
+        }
+        names
+    }
+
+    /// Story 22-4: hand a refreshed provider-host list to every live Shim.
+    pub(crate) fn push_bypass_hosts(&mut self, config: &crate::shim::proto::BypassConfig) {
+        for supervised in self.instances.running.values_mut() {
+            let _ = self
+                .shared
+                .backend
+                .push_bypass_hosts(&mut supervised.handle, config);
+        }
+    }
+
+    /// Story 22-4: record every Shim's new bypass report on its Run (one
+    /// writer job per changed report; nothing to do while none changed).
+    pub(crate) fn record_bypass_reports(&mut self, registry: &Registry) {
+        let Some(feed) = self.bypass_feed.clone() else {
+            return;
+        };
+        let mut reports = Vec::new();
+        for supervised in self.instances.running.values_mut() {
+            if let Some(report) = self
+                .shared
+                .backend
+                .take_bypass_report(&mut supervised.handle)
+            {
+                reports.push((supervised.run_id.clone(), report));
+            }
+        }
+        if reports.is_empty() {
+            return;
+        }
+        let listed = feed.listed();
+        for (run_id, report) in reports {
+            let listed = listed.clone();
+            let id = run_id.clone();
+            let result = registry.run_job(move |store| {
+                use crate::ports::RunRecords as _;
+                let mut changes = crate::domain::runs::ops::RunChanges::default();
+                if let Some(record) = store.run_record(&id)? {
+                    crate::domain::runs::ops::record_bypass(
+                        store,
+                        &mut changes,
+                        record,
+                        &report,
+                        &listed,
+                        &crate::time::now_rfc3339(),
+                    )?;
+                }
+                Ok(((), changes))
+            });
+            match result {
+                Ok(((), events)) => self.publish_run_events(events),
+                Err(err) => self.emit_diagnostic(&format!(
+                    "the bypass detection report for Run `{run_id}` could not be recorded \
+                     ({err}); the next change is recorded"
+                )),
+            }
+        }
+    }
+
     /// Construct an empty supervisor with the current OS's process backend and
     /// the PRODUCTION backoff schedule (1s base, ×2, 60s cap — spine AD-15).
     /// The engine's production constructor is [`Supervisor::with_runtime`];
@@ -1091,14 +1302,22 @@ impl Supervisor {
     /// exercise self-reported / lifecycle paths.
     pub fn new() -> Self {
         Self {
-            backend: backends::current(),
-            running: HashMap::new(),
-            usage_source: SelfReportedUsageSource::new(),
-            backoff: BackoffSchedule::production(),
-            events: EventBus::new(),
+            instances: InstanceState::default(),
+            shared: SupervisorShared {
+                backend: proc::ProcBackend::new(),
+                usage_source: SelfReportedUsageSource::new(),
+                backoff: BackoffSchedule::production(),
+                events: EventBus::new(),
+                inbox: Arc::default(),
+                stable_run_window: STABLE_RUN_WINDOW,
+                pause_command_cap: PAUSE_COMMAND_CAP,
+            },
+            bypass_feed: None,
+            adopted_names: Vec::new(),
+            shims_lost: Vec::new(),
+            crash_cleanup: false,
             diagnostics: None,
             proxy_url: None,
-            inbox: Arc::default(),
             child_env_allowlist: false,
             custody_cache: None,
             serve_options_applied: false,
@@ -1108,11 +1327,6 @@ impl Supervisor {
             agent_log_truncate_deferred: false,
             policies_degraded_noted: false,
             agent_stderr_truncate_deferred: false,
-            poll_error_streaks: HashMap::new(),
-            stable_run_window: STABLE_RUN_WINDOW,
-            pause_command_cap: PAUSE_COMMAND_CAP,
-            requested_restart_streaks: HashMap::new(),
-            poll_last_errors: HashMap::new(),
             consecutive_environmental_ticks: 0,
             #[cfg(test)]
             poll_fault_pids: std::collections::HashSet::new(),
@@ -1121,7 +1335,6 @@ impl Supervisor {
             #[cfg(test)]
             #[cfg(test)]
             totals_read_fault_names: std::collections::HashSet::new(),
-            liveness_lookup_err_names: std::collections::HashSet::new(),
             #[cfg(test)]
             liveness_lookup_fault_names: std::collections::HashSet::new(),
             #[cfg(test)]
@@ -1150,14 +1363,22 @@ impl Supervisor {
     /// unchanged.
     pub fn with_runtime(_runtime: tokio::runtime::Handle) -> Self {
         Self {
-            backend: backends::current(),
-            running: HashMap::new(),
-            usage_source: SelfReportedUsageSource::new(),
-            backoff: BackoffSchedule::production(),
-            events: EventBus::new(),
+            instances: InstanceState::default(),
+            shared: SupervisorShared {
+                backend: proc::ProcBackend::new(),
+                usage_source: SelfReportedUsageSource::new(),
+                backoff: BackoffSchedule::production(),
+                events: EventBus::new(),
+                inbox: Arc::default(),
+                stable_run_window: STABLE_RUN_WINDOW,
+                pause_command_cap: PAUSE_COMMAND_CAP,
+            },
+            bypass_feed: None,
+            adopted_names: Vec::new(),
+            shims_lost: Vec::new(),
+            crash_cleanup: false,
             diagnostics: None,
             proxy_url: None,
-            inbox: Arc::default(),
             child_env_allowlist: false,
             custody_cache: None,
             serve_options_applied: false,
@@ -1167,11 +1388,6 @@ impl Supervisor {
             agent_log_truncate_deferred: false,
             policies_degraded_noted: false,
             agent_stderr_truncate_deferred: false,
-            poll_error_streaks: HashMap::new(),
-            stable_run_window: STABLE_RUN_WINDOW,
-            pause_command_cap: PAUSE_COMMAND_CAP,
-            requested_restart_streaks: HashMap::new(),
-            poll_last_errors: HashMap::new(),
             consecutive_environmental_ticks: 0,
             #[cfg(test)]
             poll_fault_pids: std::collections::HashSet::new(),
@@ -1180,7 +1396,6 @@ impl Supervisor {
             #[cfg(test)]
             #[cfg(test)]
             totals_read_fault_names: std::collections::HashSet::new(),
-            liveness_lookup_err_names: std::collections::HashSet::new(),
             #[cfg(test)]
             liveness_lookup_fault_names: std::collections::HashSet::new(),
             #[cfg(test)]
@@ -1208,14 +1423,22 @@ impl Supervisor {
     #[cfg(test)]
     pub(crate) fn with_backoff(backoff: BackoffSchedule) -> Self {
         Self {
-            backend: backends::current(),
-            running: HashMap::new(),
-            usage_source: SelfReportedUsageSource::new(),
-            backoff,
-            events: EventBus::new(),
+            instances: InstanceState::default(),
+            shared: SupervisorShared {
+                backend: proc::ProcBackend::new(),
+                usage_source: SelfReportedUsageSource::new(),
+                backoff,
+                events: EventBus::new(),
+                inbox: Arc::default(),
+                stable_run_window: STABLE_RUN_WINDOW,
+                pause_command_cap: PAUSE_COMMAND_CAP,
+            },
+            bypass_feed: None,
+            adopted_names: Vec::new(),
+            shims_lost: Vec::new(),
+            crash_cleanup: false,
             diagnostics: None,
             proxy_url: None,
-            inbox: Arc::default(),
             child_env_allowlist: false,
             custody_cache: None,
             serve_options_applied: false,
@@ -1225,11 +1448,6 @@ impl Supervisor {
             agent_log_truncate_deferred: false,
             policies_degraded_noted: false,
             agent_stderr_truncate_deferred: false,
-            poll_error_streaks: HashMap::new(),
-            stable_run_window: STABLE_RUN_WINDOW,
-            pause_command_cap: PAUSE_COMMAND_CAP,
-            requested_restart_streaks: HashMap::new(),
-            poll_last_errors: HashMap::new(),
             consecutive_environmental_ticks: 0,
             #[cfg(test)]
             poll_fault_pids: std::collections::HashSet::new(),
@@ -1238,7 +1456,6 @@ impl Supervisor {
             #[cfg(test)]
             #[cfg(test)]
             totals_read_fault_names: std::collections::HashSet::new(),
-            liveness_lookup_err_names: std::collections::HashSet::new(),
             #[cfg(test)]
             liveness_lookup_fault_names: std::collections::HashSet::new(),
             #[cfg(test)]
@@ -1265,7 +1482,7 @@ impl Supervisor {
     /// the same channel, so publishes through either clone reach every
     /// receiver.
     pub(crate) fn event_bus(&self) -> EventBus {
-        self.events.clone()
+        self.shared.events.clone()
     }
 
     /// Publish one committed event — with its outbox `seq` — onto the bus
@@ -1281,7 +1498,7 @@ impl Supervisor {
     /// supervision: a send with no receivers (or any send error) is
     /// swallowed by the bus.
     pub(crate) fn publish(&self, seq: u64, event: EngineEvent) {
-        self.events.publish(seq, event);
+        self.shared.events.publish(seq, event);
     }
 
     /// Install the engine's custody cache (story 22-2, open-time only,
@@ -1342,7 +1559,7 @@ impl Supervisor {
     /// strand already-started listeners, so serve options are open-time only).
     /// The proxy's evaluation inbox (story 23-1).
     pub(crate) fn proxy_inbox(&self) -> Arc<crate::domain::pipeline::EvaluationInbox> {
-        Arc::clone(&self.inbox)
+        Arc::clone(&self.shared.inbox)
     }
 
     /// A thread-safe diagnostic emitter for the proxy (story 23-1): the
@@ -1367,9 +1584,9 @@ impl Supervisor {
         // inconsistent; a capture-mode flip would leave mixed-posture raw
         // files on disk. The `running` map is non-empty from the first
         // supervised process onward.
-        if !self.running.is_empty() {
+        if !self.instances.running.is_empty() {
             return Err(ServeOptionsRefused::LifecycleBegun {
-                held: self.running.len(),
+                held: self.instances.running.len(),
             });
         }
         if self.serve_options_applied {
@@ -1397,7 +1614,7 @@ impl Supervisor {
     /// silently breaking the arithmetic.
     pub(crate) fn override_stable_run_window(&mut self, window: Duration) {
         debug_assert!(
-            self.running.is_empty(),
+            self.instances.running.is_empty(),
             "the stable-run window is open-time only"
         );
         if window.is_zero() {
@@ -1410,7 +1627,7 @@ impl Supervisor {
             );
             return;
         }
-        self.stable_run_window = window;
+        self.shared.stable_run_window = window;
     }
 
     /// Override the STANDALONE pause-command cap (story 18-4's TEST SCALING
@@ -1428,7 +1645,7 @@ impl Supervisor {
     /// so a zero lands as the production cap, with a diagnostic saying why.
     pub(crate) fn override_pause_command_cap(&mut self, cap: Duration) {
         debug_assert!(
-            self.running.is_empty(),
+            self.instances.running.is_empty(),
             "the pause-command cap is open-time only"
         );
         if cap.is_zero() {
@@ -1439,7 +1656,7 @@ impl Supervisor {
             );
             return;
         }
-        self.pause_command_cap = cap;
+        self.shared.pause_command_cap = cap;
     }
 
     /// The engine's log-capture posture (story 17-4). `Copy` — a snapshot,
@@ -1538,6 +1755,7 @@ impl Supervisor {
     /// one) is a no-op.
     pub(super) fn drain_acp_notices_for(&mut self, name: &InstanceName) {
         let Some(notices) = self
+            .instances
             .running
             .get(name)
             .and_then(|supervised| supervised.acp.as_ref())
@@ -1557,7 +1775,7 @@ impl Supervisor {
     /// mirroring `drain_usage_all`/`drain_observed_all`). Called at the top
     /// of [`Supervisor::poll_once`].
     pub(super) fn drain_acp_notices_all(&mut self) {
-        let names: Vec<InstanceName> = self.running.keys().cloned().collect();
+        let names: Vec<InstanceName> = self.instances.running.keys().cloned().collect();
         for name in names {
             self.drain_acp_notices_for(&name);
         }
@@ -1574,7 +1792,8 @@ impl Supervisor {
         &self,
         name: &InstanceName,
     ) -> Option<crate::acp::AcpContextUsage> {
-        self.running
+        self.instances
+            .running
             .get(name)
             .and_then(|supervised| supervised.acp.as_ref())
             .and_then(|connection| connection.context_usage())
@@ -1586,7 +1805,8 @@ impl Supervisor {
     /// lifetime, or already torn down): the Fleet read then falls back to the
     /// ledger-derived truth (no committed usage ⇒ none seen).
     pub(crate) fn sentinel_lines_seen(&self, name: &InstanceName) -> bool {
-        self.running
+        self.instances
+            .running
             .get(name)
             .is_some_and(|supervised| supervised.sentinel_lines_seen)
     }
@@ -1600,6 +1820,7 @@ impl Supervisor {
     /// silent no-op (there is nothing to cancel — no diagnostic, no write).
     pub(super) fn cancel_in_flight_acp_turn(&mut self, name: &InstanceName) {
         let Some(connection) = self
+            .instances
             .running
             .get(name)
             .and_then(|supervised| supervised.acp.as_ref())
@@ -1652,7 +1873,7 @@ impl Supervisor {
     /// — a human-readable mirror of the SAME fact `instance.log` (above,
     /// unchanged, machine-authoritative) just recorded. The output-capture
     /// handle is looked up via [`Supervisor::log_capture_for`] (the
-    /// instance's CURRENT `self.running` entry, when one exists); fix pass
+    /// instance's CURRENT `self.instances.running` entry, when one exists); fix pass
     /// (review of #80): [`LogCapture::send_engine_line`] catches up any
     /// pending agent-out/agent-err content FIRST, so the engine line lands
     /// after whatever agent output already existed at this moment rather
@@ -1679,10 +1900,10 @@ impl Supervisor {
 
     /// Like [`Supervisor::transition`], but the `engine`-attributed
     /// [`LogCapture`] is supplied EXPLICITLY rather than looked up via
-    /// `self.running` — needed at the three call sites (`start_inner`'s
+    /// `self.instances.running` — needed at the three call sites (`start_inner`'s
     /// `starting → running`, `stop_inner`'s `stopping → stopped`, and
     /// `poll_once`'s crash `→ failed`) where the just-spawned/about-to-be-
-    /// torn-down handle is not (or no longer) present in `self.running` at
+    /// torn-down handle is not (or no longer) present in `self.instances.running` at
     /// the exact moment of the call, even though a live capture pipeline
     /// still exists (captured by the caller a few lines earlier, before the
     /// map mutation that would otherwise hide it).
@@ -1780,7 +2001,7 @@ impl Supervisor {
         )
         .map_err(transition_snapshot_to_engine)?;
         // The capture lookup mirrors `transition`'s (the instance has no
-        // `self.running` entry yet — the spawn comes after this transition).
+        // `self.instances.running` entry yet — the spawn comes after this transition).
         let log_capture = self.log_capture_for(name);
         self.after_transition_commit(registry, name, &event, &committed.append, log_capture);
         self.after_run_projection(name, committed.run_events, committed.projection_failed);
@@ -1794,7 +2015,7 @@ impl Supervisor {
     /// writer job, so the durable record can never lead a state that did not
     /// happen). The `engine`-attributed [`LogCapture`] is supplied EXPLICITLY
     /// (the same reason as [`Self::transition_with_log_capture`]: the liveness
-    /// expiry removes the handle from `self.running` BEFORE committing, so the
+    /// expiry removes the handle from `self.instances.running` BEFORE committing, so the
     /// lookup form would find nothing).
     ///
     /// The liveness expiry uses this instead of [`Self::transition`] to close
@@ -1899,12 +2120,13 @@ impl Supervisor {
     }
 
     /// `name`, if any (story 4-2, Task 4) — `None` when the instance has no
-    /// `self.running` entry (not started this session, already torn down, or
+    /// `self.instances.running` entry (not started this session, already torn down, or
     /// adopted with no recoverable capture pipeline).
     fn log_capture_for(&self, name: &InstanceName) -> Option<LogCapture> {
-        self.running
+        self.instances
+            .running
             .get(name)
-            .and_then(|s| self.backend.log_capture(&s.handle))
+            .and_then(|s| self.shared.backend.log_capture(&s.handle))
     }
 
     /// Land a spawn failure in `failed` with the backend diagnostic preserved
@@ -2163,6 +2385,10 @@ fn cause_suffix(cause: &TransitionCause) -> String {
         TransitionCause::AdapterReady => String::new(),
         TransitionCause::LaunchError { detail } => format!(" (launch error: {detail})"),
         TransitionCause::StopGraceful => String::new(),
+        TransitionCause::EngineCrash => " (cleanup after the previous host crashed)".to_string(),
+        TransitionCause::AdoptedUnconfirmed { detail } => {
+            format!(" (adopted without the readiness answer: {detail})")
+        }
         TransitionCause::StopForced { detail } => format!(" (forced: {detail})"),
         TransitionCause::PauseBestEffort { detail } => format!(" (best-effort: {detail})"),
         TransitionCause::ResumeBestEffort { detail } => format!(" (best-effort: {detail})"),
@@ -2446,6 +2672,7 @@ mod commit;
 mod drain;
 mod interaction;
 mod lifecycle;
+pub(crate) mod proc;
 
 pub use drain::DrainOutcome;
 mod reaper;

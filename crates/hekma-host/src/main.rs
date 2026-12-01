@@ -41,14 +41,23 @@ fn main() {
     let mut state_dir: Option<std::path::PathBuf> = None;
     let mut stop_window: Option<u64> = None;
     let mut metering_listen: u16 = 0;
+    let mut metering_listen_addr: Option<std::net::IpAddr> = None;
+    let mut proxy_tls_cert: Option<std::path::PathBuf> = None;
+    let mut proxy_tls_key: Option<std::path::PathBuf> = None;
+    let mut proxy_public_host: Option<String> = None;
     let mut control_listen: Option<std::net::SocketAddr> = None;
     let mut bearer_secret: Option<String> = None;
     let mut log_capture: Option<hekma_engine::LogCaptureMode> = None;
     let mut otlp_endpoint: Option<String> = None;
     let mut otlp_headers: Option<String> = None;
     let mut otlp_flush_interval: Option<u64> = None;
+    let mut otlp_exposition: Option<String> = None;
+    let mut otlp_label_keys: Option<String> = None;
+    let mut otlp_label_cardinality: Option<u64> = None;
+    let mut otlp_ca_file: Option<std::path::PathBuf> = None;
     let mut tls_cert: Option<std::path::PathBuf> = None;
     let mut tls_key: Option<std::path::PathBuf> = None;
+    let mut handoff_from: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -81,9 +90,31 @@ fn main() {
             }
             "--metering-listen" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<u16>().ok()) {
-                    Some(port) => metering_listen = port,
-                    None => usage_error("--metering-listen needs a port number (0-65535)"),
+                match args.get(i).map(|v| hekma_host::parse_metering_listen(v)) {
+                    Some(Ok((addr, port))) => {
+                        metering_listen = port;
+                        metering_listen_addr = addr;
+                    }
+                    Some(Err(message)) => usage_error(&message),
+                    None => usage_error(
+                        "--metering-listen needs a port (0-65535) or an IP:PORT address",
+                    ),
+                }
+            }
+            "--proxy-tls-cert" | "--proxy-tls-key" | "--proxy-public-host" => {
+                let flag = args[i].clone();
+                i += 1;
+                match args.get(i) {
+                    Some(value) if !value.starts_with('-') => match flag.as_str() {
+                        "--proxy-tls-cert" => {
+                            proxy_tls_cert = Some(std::path::PathBuf::from(value));
+                        }
+                        "--proxy-tls-key" => {
+                            proxy_tls_key = Some(std::path::PathBuf::from(value));
+                        }
+                        _ => proxy_public_host = Some(value.clone()),
+                    },
+                    _ => usage_error(&format!("{flag} needs a value")),
                 }
             }
             "--listen" => {
@@ -114,6 +145,15 @@ fn main() {
                          CONTROL_BEARER`",
                     ),
                     None => usage_error("--bearer-secret needs a secret NAME"),
+                }
+            }
+            // Story 24-2: internal — this host is an in-place upgrade's
+            // successor (the previous host launched it).
+            "--handoff-from" => {
+                i += 1;
+                match args.get(i) {
+                    Some(channel) => handoff_from = Some(std::path::PathBuf::from(channel)),
+                    None => usage_error("--handoff-from needs the handoff channel's path"),
                 }
             }
             "--log-capture" => {
@@ -172,6 +212,25 @@ fn main() {
                     None => usage_error("--otlp-flush-interval needs a whole number of seconds"),
                 }
             }
+            "--otlp-exposition" | "--otlp-label-keys" | "--otlp-ca-file" => {
+                let flag = args[i].clone();
+                i += 1;
+                match args.get(i) {
+                    Some(value) if !value.starts_with('-') => match flag.as_str() {
+                        "--otlp-exposition" => otlp_exposition = Some(value.clone()),
+                        "--otlp-label-keys" => otlp_label_keys = Some(value.clone()),
+                        _ => otlp_ca_file = Some(std::path::PathBuf::from(value)),
+                    },
+                    _ => usage_error(&format!("{flag} needs a value")),
+                }
+            }
+            "--otlp-label-cardinality" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(n) => otlp_label_cardinality = Some(n),
+                    None => usage_error("--otlp-label-cardinality needs a whole number"),
+                }
+            }
             "--tls-cert" => {
                 i += 1;
                 match args.get(i) {
@@ -201,7 +260,15 @@ fn main() {
         otlp_endpoint,
         otlp_headers.as_deref(),
         otlp_flush_interval,
-    ) {
+    )
+    .and_then(|options| {
+        options.with_exposition_flags(
+            otlp_exposition.as_deref(),
+            otlp_label_keys.as_deref(),
+            otlp_label_cardinality,
+            otlp_ca_file,
+        )
+    }) {
         Ok(options) => options,
         Err(message) => usage_error(&message),
     };
@@ -209,6 +276,10 @@ fn main() {
         state_base: state_dir,
         stop_window,
         metering_listen_port: metering_listen,
+        metering_listen_addr,
+        proxy_tls_cert,
+        proxy_tls_key,
+        proxy_public_host,
         control_listen,
         bearer_secret,
         // Story 17-4 (review finding 17): the parsed flag (absent = the
@@ -219,6 +290,13 @@ fn main() {
         otlp,
         tls_cert,
         tls_key,
+        handoff_token: handoff_from.as_ref().and_then(|_| {
+            let name = hekma_engine::handoff::HANDOFF_TOKEN_ENV;
+            let token = std::env::var(name).ok();
+            std::env::remove_var(name);
+            token
+        }),
+        handoff_from,
         ..hekma_host::ServeOptions::default()
     };
     match hekma_host::serve(options) {
@@ -259,8 +337,17 @@ fn usage_text() -> String {
          --stop-window <secs>     Graceful stop window for the shutdown drain, a\n    \
                                   whole number of seconds from 1 to 86400 (default:\n    \
                                   the engine's 30s)\n    \
-         --metering-listen <port> Fixed loopback port for observed metering\n    \
-                                  listeners (default: 0 = OS-ephemeral)\n    \
+         --metering-listen <port|ip:port>\n    \
+                                  The metering proxy's port (default: 0 = the\n    \
+                                  recorded port, else OS-picked), or an address\n    \
+                                  and port; beyond loopback it needs\n    \
+                                  --proxy-tls-cert and --proxy-tls-key\n    \
+         --proxy-tls-cert <pem>   The metering proxy's PEM certificate chain\n    \
+                                  (owner-only), for a bind beyond loopback\n    \
+         --proxy-tls-key <pem>    Its PEM private key (owner-only)\n    \
+         --proxy-public-host <name>\n    \
+                                  The host name clients on other machines use\n    \
+                                  (shown in the proxy's URLs)\n    \
          --listen <addr>          Expose the v0 Control API on this address\n    \
                                   (e.g. 127.0.0.1:8477). Default: off\n    \
          --bearer-secret <name>   The NAME of the bearer secret guarding the\n    \
@@ -276,9 +363,8 @@ fn usage_text() -> String {
                                   (nothing captured). Same flag and values\n    \
                                   as `hekma serve`\n    \
          --otlp-endpoint <url>    OPT-IN OTLP metrics export to this\n    \
-                                  collector (http:// in v1; https is\n    \
-                                  deferred). Default: off - no export\n    \
-                                  task, no dial\n    \
+                                  collector (http:// or https://).\n    \
+                                  Default: off - no export task, no dial\n    \
          --otlp-headers <k=v,...> Headers for every OTLP POST; a value may\n    \
                                   be a `secret:NAME` reference (resolved\n    \
                                   at startup, never logged). Requires\n    \
@@ -286,6 +372,16 @@ fn usage_text() -> String {
          --otlp-flush-interval <secs>\n    \
                                   The export flush interval, whole seconds\n    \
                                   1..=3600 (default: 10)\n    \
+         --otlp-exposition <v1|v2>\n    \
+                                  The exposition (default: v2; v1 is\n    \
+                                  deprecated)\n    \
+         --otlp-label-keys <k,...>\n    \
+                                  Label keys exported as attributes in v2\n    \
+                                  (at most 8; default: none)\n    \
+         --otlp-label-cardinality <n>\n    \
+                                  Each key's distinct-value cap, 2..=10000\n    \
+                                  (default: 200)\n    \
+         --otlp-ca-file <pem>     A root to trust for an https collector\n    \
          -h, --help               Print this help\n    \
          -V, --version            Print the version\n\
      \n\

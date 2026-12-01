@@ -1123,6 +1123,116 @@ fn exposed_tokens_are_revoked_and_unknown_ones_change_nothing() {
 }
 
 #[test]
+fn a_caller_closing_a_run_that_does_not_exist_is_answered_not_found_by_name() {
+    // Cites int-b9fve6#ac7.
+    // The close job checks the target exists BEFORE the Caller's scope
+    // check: a Run that is not there is its own not-found, named — never
+    // an out-of-scope refusal that would hint at a scope the Run never
+    // had — and the job writes no credential event for it.
+    let w = world();
+    let (_, credentials) = w.operator_child();
+    let caller = w.caller(credentials.run_key());
+    let events = w.credential_events().len();
+    let refused = w
+        .supervisor
+        .close_run_as(&w.registry, caller, &RunId::from_wire("run_missing"))
+        .unwrap_err();
+    assert!(
+        matches!(&refused, RunError::NotFound { run_id } if run_id == "run_missing"),
+        "a Run that does not exist is not found by name"
+    );
+    assert_eq!(
+        w.credential_events().len(),
+        events,
+        "no credential event is written for a Run that does not exist"
+    );
+}
+
+#[test]
+fn a_credential_revoked_before_the_exposure_job_changes_nothing_in_the_job() {
+    // Cites int-b9fve6#ac8.
+    // Both exposure routes re-resolve a presentation before they submit the
+    // job, but a credential can be revoked in between. The job decides on
+    // the row it reads: one already `revoked` is not a used refresh
+    // credential — it draws no reuse response, moves no row and notes no
+    // event, so a stale URL cannot disarm a Run's live pair. The revoked
+    // credential belongs to the SAME Run as the live pair: its Run Key,
+    // rotated away by the refresh that issued the fresh pair (review round 1
+    // — a sibling Run's pair proves nothing, since the job only ever moves
+    // tokens on the presented row's own Run).
+    let w = world();
+    let (_, rotated_away) = w.operator_child();
+    let fresh = w.refresh(rotated_away.refresh_credential()).unwrap();
+    assert_eq!(
+        w.token_state(rotated_away.run_key()),
+        TokenState::Revoked,
+        "the refresh revoked the Run Key it rotated away"
+    );
+    let events = w.credential_events().len();
+    let hash = hash_presented(rotated_away.run_key());
+    let changes = w
+        .registry
+        .run_job(move |store| Ok(((), super::keys::revoke_exposed(store, &[hash], "t")?)))
+        .unwrap();
+    assert!(
+        changes.1.is_empty(),
+        "an already revoked credential changes nothing"
+    );
+    assert_eq!(
+        w.credential_events().len(),
+        events,
+        "no event for a credential that was already revoked"
+    );
+    assert_eq!(
+        w.token_state(rotated_away.run_key()),
+        TokenState::Revoked,
+        "the revoked credential stays revoked"
+    );
+    // The same Run's live pair — the one the refresh issued — is untouched.
+    assert!(w.authenticate(fresh.run_key()).is_some());
+    assert_eq!(
+        w.token_state(fresh.refresh_credential()),
+        TokenState::Active
+    );
+}
+
+#[test]
+fn caller_check_answers_none_for_the_operator_and_a_host() {
+    // Cites int-b9fve6#ac9.
+    // `caller_check` is the Caller's gate; called with any other actor it
+    // answers `None` — no row, no refusal. Every route guards with
+    // `matches!(actor, Caller)` first, so the contract is its own.
+    let w = world();
+    let (child, credentials) = w.operator_child();
+    let child_original = child.clone();
+    for actor in [RunActor::Operator, RunActor::Host] {
+        let child = child.clone();
+        let (answer, _) = w
+            .registry
+            .run_job(move |store| {
+                super::keys::caller_check(store, &actor, &child)
+                    .map(|row| (row, super::ops::RunChanges::default()))
+            })
+            .unwrap();
+        assert!(
+            answer.is_none(),
+            "the Operator and a Host draw no row from the Caller's gate"
+        );
+    }
+    // A Caller's own key answers its row.
+    let caller = w.caller(credentials.run_key());
+    let child = child.clone();
+    let (answer, _) = w
+        .registry
+        .run_job(move |store| {
+            super::keys::caller_check(store, &caller, &child)
+                .map(|row| (row, super::ops::RunChanges::default()))
+        })
+        .unwrap();
+    assert_eq!(answer.map(|row| row.run_id), Some(child_original));
+}
+
+#[test]
 fn the_key_index_reloads_at_open_and_revocations_survive_a_reopen() {
     let w = world();
     let (child, live) = w.operator_child();
@@ -1204,6 +1314,27 @@ fn two_tokens_sharing_a_token_id_are_recorded_and_authenticated_independently() 
         .unwrap();
     assert!(w.authenticate(a.secret()).is_none());
     assert!(w.authenticate(b.secret()).is_some());
+}
+
+#[test]
+fn a_recovery_event_has_no_subject_run() {
+    let w = world();
+    let event = EngineEvent::Recovery(crate::domain::recovery::RecoveryEvent {
+        schema_version: crate::domain::recovery::RECOVERY_SCHEMA_VERSION,
+        change: crate::domain::recovery::RecoveryChange::Recovered,
+        posture: crate::domain::recovery::RecoveryPosture::Off,
+        runs_adopted: 0,
+        runs_cleaned: 1,
+        calls_closed_crash: 0,
+        calls_closed_recovered: 0,
+        shims_lost: 0,
+        at: "2026-11-14T00:00:00Z".into(),
+    });
+    assert_eq!(w.registry.event_subject_run(&event), None);
+    assert!(matches!(
+        super::snapshot::subject_labels(&w.registry.run_snapshot(), &event),
+        super::snapshot::SubjectLabels::NoSubject
+    ));
 }
 
 #[test]

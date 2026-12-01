@@ -327,6 +327,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-18-1-readiness-probes.md` (review round 1, 2026-10-24)
   summary: The readiness tests' `free_port()` helper binds port 0, reads the port, and drops the listener — a TOCTOU window where another process can claim the port between the drop and the fake_agent's re-bind. A flake would look like a probe timeout or a bind failure in the wrong test. The std-only fix is a passed prebound `TcpListener` (the fake_agent inherits or re-uses it), which needs a fixture-side seam.
   evidence: `crates/hekma-engine/tests/readiness.rs` `free_port()` (bind 0 → local_addr → drop); `crates/hekma-conformance/src/bin/fake_agent.rs` `serve_http_ready` re-binds by number. Trigger: an observed CI flake on the http-get readiness tests — fix the seam, do not retry-loop the port grab.
+  **Resolved 2026-11-14 by the 24-3 phase 3 build:** a `starting` row with a live process is settled at adoption: `running` with `adopted-unconfirmed` naming the probe, or `adapter-ready` when none was declared. Re-running the probe at adoption is the stricter alternative, not built.
 
 ## Deferred from: review round 1 of spec-18-2 (2026-10-24)
 
@@ -385,7 +386,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 
 - source_spec: `spec-20-1-otlp-telemetry-export.md` (pre-decided gate: https deferred)
   summary: The OTLP exporter accepts http:// endpoints ONLY in v1; an `https://` value is a typed startup refusal naming the deferral. Reopens when a user names an https collector as a real need — the work is a TLS connector on the host's POST client (the engine's metering listener already proves the hyper-rustls shape, vendored roots) plus a self-signed-root test seam, all inside `crates/hekma-host/src/otlp/client.rs`.
-  evidence: `crates/hekma-host/src/otlp/client.rs` `build_post_url` (the https arm returns the named-deferral refusal); `docs/telemetry.md` "The https deferral" section documents the local-collector bridge as the supported posture. Trigger: a user names an https collector as a real need.
+  evidence: `crates/hekma-host/src/otlp/client.rs` `build_post_url` (the https arm returns the named-deferral refusal); `docs/telemetry.md` "The https deferral" section documents the local-collector bridge as the supported posture. Trigger: a user names an https collector as a real need. **RESOLVED 2026-11-14 by 24-5 (`otlp-metrics v2`).**
 - source_spec: `spec-20-1-otlp-telemetry-export.md` (epic context: ledger-sourced re-derivation)
   summary: Ledger-sourced lossless re-derivation of the exported counters (closing the at-most-once crash/lag window) stays deferred — already recorded by the 2026-10-23 entry for the bus contract; the exporter inherits it unchanged and its restart-reset is documented in `docs/telemetry.md`.
   evidence: the 2026-10-23 deferred entry for the event bus's at-most-once window; `docs/telemetry.md` "Restart-reset semantics".
@@ -741,7 +742,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 
 - source_spec: `spec-22-3-scent-check-modes.md` (Ask First O7)
   summary: No OTLP counter for unscented calls yet; the count surfaces through the `unscented` Anomaly, the proxy's counters and its once-a-minute note.
-  evidence: `metering/proxy/forward.rs` `unscented_served` / `unscented_refused`. Trigger: `otlp-metrics v2` (24-5).
+  evidence: `metering/proxy/forward.rs` `unscented_served` / `unscented_refused`. Trigger: `otlp-metrics v2` (24-5). **RESOLVED 2026-11-14 by 24-5 (`otlp-metrics v2`).**
 
 - source_spec: `spec-22-3-scent-check-modes.md` (Design Notes: what 22-3 does not do)
   summary: Per-call records do not carry a `scented` field, and the Host read surface cannot filter unscented calls (only `disposition=enforce` refusals).
@@ -791,11 +792,214 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 
 - source_spec: `spec-23-3-inbound-otlp-and-observed-runs.md` (Design Notes: no new exported counter)
   summary: The intake's skips, bound-key labels and re-bases are host diagnostics and `partialSuccess` only; no exported OTLP counter yet.
-  evidence: `crates/hekma-host/src/control/auth.rs` (`AuthDiagnostics::intake`). Trigger: `otlp-metrics v2` (24-5).
+  evidence: `crates/hekma-host/src/control/auth.rs` (`AuthDiagnostics::intake`). Trigger: `otlp-metrics v2` (24-5). **RESOLVED 2026-11-14 by 24-5 (`otlp-metrics v2`).**
 
 - source_spec: `spec-23-3-inbound-otlp-and-observed-runs.md` (Design Notes: one job, and the diff is the idempotence)
   summary: The counter is per (Run, token type), summed over the batch's points; a client that reports several series per token type (one per model, say) must send all of them in every batch, as cumulative exporters do, or the sum goes down and re-bases. A batch with points for several models prices unpriced unless the Run's Policy sets a flat Rate.
   evidence: `domain/runs/telemetry.rs` (`ingest`). Trigger: a client that sends partial series, or a request for per-model pricing of telemetry.
+
+## From spec-23-4 (wire hold, release, reroute and reject) — build, 2026-11-14
+
+- source_spec: `spec-23-4-wire-hold-release-reroute-reject.md` (Tasks: hold.rs; AC: hold-full)
+  summary: The `hold-full` and `held-dropped` Anomalies are not raised; a full queue is a typed 503 and a counted refusal, and a dropped held call names its cause on the Run's `last_hold_end` and in its record.
+  evidence: `metering/proxy/forward.rs` (the hold block). Trigger: the next proxy story, or an Operator report that a full queue went unnoticed.
+
+- source_spec: `spec-23-4-wire-hold-release-reroute-reject.md` (Design Notes: what the proxy can see when a held call ends)
+  summary: A held call's end is recorded as `disconnect` for any dropped connection (an orderly close and a reset are not told apart, so `client-timeout` is never written); `process-exit` (the owning process exiting with calls parked) and `crash` (a hard kill, closed at the next open) are not written as hold ends — the crash closure records outcome `crash` with no `hold_end`.
+  evidence: `metering/proxy/forward.rs` (`CloseGuard`), `store/calls_sqlite.rs` (the crash closure). Trigger: Handoff Mode (24-2), which reworks the connection seam.
+
+- source_spec: `spec-23-4-wire-hold-release-reroute-reject.md` (Tasks: the FR-7 dispatch)
+  summary: A supervised Run whose adapter declares pause `unsupported` still fails fast on `pause`; the wire-hold fallback (qualified, never native) and the matching Breach Action path are not built. `hekma hold` on such a Run works as the explicit wire hold.
+  evidence: `domain/supervisor` (unchanged). Trigger: the follow-up FR-7 amendment story.
+
+- source_spec: `spec-23-4-wire-hold-release-reroute-reject.md` (Tasks: the held-byte budget)
+  summary: A held call is parked before its body is read, so held calls cost connections, not buffered bytes; the `max_held_bytes` budget is not needed and not built. The per-Run cap bounds held connections.
+  evidence: `metering/proxy/forward.rs`. Trigger: none (recorded for the spec's change log).
+
+- source_spec: `spec-23-4-wire-hold-release-reroute-reject.md` (Tasks: drain on a wire Run)
+  summary: `drain` on a wire Run rejects and closes at once; it does not hold, wait out a bounded drain, then reject.
+  evidence: `crates/hekma-host/src/control/routes.rs` (`act_one`). Trigger: a request for a bounded wire drain.
+
+- source_spec: `spec-23-4-wire-hold-release-reroute-reject.md` (Design Notes: a breach pause)
+  summary: A breach latched under `pause` holds a wire Run's calls but does not flip its status to `held` (a verb hold does); 23-2's sweeper may mark such a Run `silent` while its calls are parked.
+  evidence: `domain/runs/snapshot.rs` (`Disposition::of_latches`), `domain/runs/lease.rs`. Trigger: an Operator report of a breach-held Run shown silent.
+
+- source_spec: `spec-23-4-wire-hold-release-reroute-reject.md` (Tasks: the disposition event)
+  summary: The disposition event is a Run event (`disposition-changed`, the cause naming the reason and actor), not a separate `EngineEvent::Disposition` family; no wake notification from the writer — parked calls re-read the snapshot every 250 ms.
+  evidence: `domain/runs/mod.rs` (`RunEventKind::DispositionChanged`), `metering/proxy/hold.rs` (`RECHECK`). Trigger: a consumer needing the held count on the event.
+
+
+## From spec-21-8 (gateway complement — identity headers and recipes) — build, 2026-11-14
+
+- source_spec: `spec-21-8-gateway-complement.md` (Tasks 7, Ask First O4: the recipes)
+  summary: The LiteLLM and Portkey recipes in `docs/gateways.md` are examples: Hekma's half is tested against the OpenAI-compatible fake upstream, but neither gateway runs in CI (no network), and every gateway-side fact (base URL form, port, key header, whether it reads custom headers for attribution) is marked "to verify against the gateway's docs".
+  evidence: `docs/gateways.md`, the docs probe in `scripts/test_automation.py`. Trigger: a recorded manual pass against a real gateway (the `docs/agents.md` validation pattern), which promotes a recipe to validated.
+
+- source_spec: `spec-21-8-gateway-complement.md` (Ask First O2: labels all or by allow-list)
+  summary: Every label of the Run, bound and Caller, rides `x-hekma-labels`; an Operator allow-list of label keys is not built (the recommended option).
+  evidence: `metering/proxy/forward.rs`, `wire::labels_header_value`. Trigger: Islam ruling O2 (b), or an Operator asking to keep a Caller label off the wire while the headers stay on.
+
+- source_spec: `spec-21-8-gateway-complement.md` (Tasks 6: the CLI)
+  summary: `hekma binding create` takes no `--identity-headers`; a binding's own setting is set with `binding set` (the create body accepts `identity_headers` on the Control API). `hekma proxy show` learns `forced_by_flag` only from a running host, asked with a bounded call and never started; without one it reports the stored setting.
+  evidence: `crates/hekma/src/cli/{binding,proxy}.rs`. Trigger: an Operator asking to create and set in one command.
+
+## From spec-22-5 (the authenticated proxy beyond loopback) — build, 2026-11-14
+
+- source_spec: `spec-22-5-authenticated-proxy-beyond-loopback.md` (Deferrals)
+  summary: A `::1` bind of the proxy stays deferred (23-1's entry); the classification lands (a `::1` peer is loopback, `::` and `0.0.0.0` never are). Certificate provisioning and in-process rotation, mutual TLS, and the proxy-access OTLP counter are not built.
+  evidence: `metering/proxy/mod.rs` (`peer_is_loopback`), `docs/metering-proxy.md` (What is still planned). Trigger: an Operator asking for rotation or mTLS; 24-5 for the counter.
+
+- source_spec: `spec-22-5-authenticated-proxy-beyond-loopback.md` (Verification: the TLS floor and real remote peers)
+  summary: The TLS 1.2 floor comes from rustls's safe defaults and is not tested with a TLS 1.1 client (rustls has none). The remote-peer legs run over 127.0.0.1 through the `peers_as_remote` test seam; the leg with a real routable peer skips on a host that drops connections to its own address (the build machine does) and runs where the runner reaches itself.
+  evidence: `crates/hekma-engine/tests/beyond_loopback_proxy.rs`. Trigger: a CI lane with a second network namespace, or a TLS 1.1 client fixture.
+
+- source_spec: `spec-22-5-authenticated-proxy-beyond-loopback.md` (Tasks 5: the body bound, and the no-leak sweep)
+  summary: An unauthenticated remote call is answered without reading its body and its connection closes (`connection: close`); the spec's sentinel no-leak sweep across a `kill -9` and restart is covered by the reopen leg (revoked across a reopen) and the strip assertion, not by a byte scan of the state directory.
+  evidence: `metering/proxy/forward.rs`, the end-to-end test. Trigger: the independent security review.
+
+## From spec-24-5 (`otlp-metrics v2`) — build, 2026-11-14
+
+- source_spec: `spec-24-5-otlp-metrics-v2.md` (Tasks: the bypass feed)
+  summary: `hekma.bypass.detected` is not emitted: bypass detection (22-4) is not built yet (24-5 was built before 24-1 and 22-4). The family, its `hekma.provider.host` attribute and its exemplars join when 22-4 lands.
+  evidence: `crates/hekma-host/src/otlp/v2.rs` (module docs). Trigger: 22-4's build.
+  **Resolved 2026-11-14 by the 22-4 build:** `hekma.bypass.detected` is emitted (by `hekma.provider.host`, depth and allow-listed labels, the Run as exemplar), counting the `bypass` Anomaly only.
+
+- source_spec: `spec-24-5-otlp-metrics-v2.md` (Records: 23-4's counters)
+  summary: Held calls and wire dispositions have no OTLP counter; 23-4 excluded them without promising a shape here.
+  evidence: `crates/hekma-host/src/otlp/v2.rs`. Trigger: an Operator asking for held-call telemetry.
+
+- source_spec: `spec-24-5-otlp-metrics-v2.md` (Records: the v1 removal)
+  summary: `otlp-metrics v1` stays selectable (`--otlp-exposition v1`), deprecated; removal waits for a major release.
+  evidence: `docs/telemetry.md` (The deprecated exposition). Trigger: the major release that removes it.
+
+- source_spec: `spec-24-5-otlp-metrics-v2.md` (Design: run-keyed Anomaly tracking)
+  summary: `hekma.run.anomalies` counts a flag once when a Run gains it; the exporter keeps each open Run's current flags (only Runs with a flag) and forgets a Run when it ends, so memory grows with the number of open Runs carrying an Anomaly.
+  evidence: `crates/hekma-host/src/otlp/v2.rs` (`run_anomalies`). Trigger: the Run-scale benchmark (24-4) measuring exporter memory.
+
+## From spec-24-1 (one Shim per supervised process) — phase 1 build, 2026-11-14
+
+- source_spec: `spec-24-1-one-shim-per-supervised-process.md` (Phase 2 leftovers)
+  summary: Phase 2 wired the Shim in on Unix, opt-in (`ProcHandle`, Shim columns in schema 27, adoption by reconnect). Still to build:
+    - record-before-launch;
+    - the claim rename;
+    - `EngineEvent::Shim`;
+    - the Shim's own hardening (subreaper, non-dumpable);
+    - a `shim` command in `hekma-host`;
+    - turning the Shim on by default once O3 is ruled.
+  evidence: `crates/hekma-engine/src/domain/supervisor/proc.rs`. Trigger: Islam's O3 ruling (ledger question 32).
+
+- source_spec: `spec-24-1-one-shim-per-supervised-process.md` (Phase 2: the Windows transport)
+  summary: `backends::shim_listen`/`shim_connect` return `Unsupported` on Windows; the named pipe with an owner-only DACL lands with the wiring.
+  evidence: `crates/hekma-engine/src/backends/mod.rs`. Trigger: phase 2.
+
+- source_spec: `spec-24-1-one-shim-per-supervised-process.md` (Phase 2: ACP stdio across a restart)
+  summary: shim-rpc v1 has `write_stdin` but no `subscribe_stdout` push frames yet, so an ACP session's stdout cannot ride a Shim.
+  evidence: `crates/hekma-engine/src/shim/proto.rs`. Trigger: phase 2 (the ACP backend moving onto the Shim).
+
+## From spec-24-4 (scale substrate) — phase 1 build, 2026-11-14
+
+- source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (Phase 3 leftovers)
+  summary: The listing's selector arms still build the match set twice, listing reads still assemble under the registry mutex (no reader pool), and the ladder does not compose the proxy scenario (`run_scale_proxy_p99_le_10ms`). The ladder, the covering count index and the two scale fixes it found landed in phase 3.
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`listing_arms`), `crates/hekma-engine/src/domain/registry.rs` (`list_runs`). Trigger: phase 4, with AD-18 Steps 0–4.
+
+- source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (Phase 4)
+  summary: AD-18 Steps 2–4 (named scopes with the debt ratchet, the `StoreGate` splits, `SupervisorShared`/`InstanceState`) and Step 1's full 25-instance adversarial fixture are not built yet. Step 0 landed in phase 4a. Step 1's `TimedMutex` and the tightened 6 s isolation bound landed in phase 4b, where the instrument showed a stuck send holding both engine locks for its whole bound.
+  evidence: `crates/hekma-engine/src/engine.rs` (bare `.lock()` sites). Trigger: phase 4 of the story.
+
+- source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (O2: usage events at compaction)
+  summary: Compaction keeps a Run's `usage_events` rows until O2 is ruled; deleting them would also change what the event resync replays for an instance.
+  evidence: `crates/hekma-engine/src/store/retention_sqlite.rs` (`compact_one`). Trigger: Islam's O2 ruling.
+
+- source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (the compacted read over the API)
+  summary: `GET /v0/runs/{id}` answers 404 for a compacted Run; only `hekma run show` and `Engine::compacted_run` read the summary.
+  evidence: `crates/hekma-host/src/control/routes.rs`. Trigger: a Host asking for compacted Runs over the API.
+
+- source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (Design: new deferrals)
+  summary: Outbox and export retention at Run scale; a calls-file size cap (with names that sort after the day's first file); `ANALYZE`, which the engine never runs.
+  evidence: the spec's Design Notes. Trigger: a Host report of outbox growth or of a daily calls file above a stated size; the Run-scale ladder showing a planner miss.
+
+## From spec-19-5 (reconciliation ingestion) — build, 2026-11-14
+
+- source_spec: `spec-19-5-reconciliation-ingestion.md` (Telemetry)
+  summary: The OTLP exporter does not yet emit a reconciled figure as a new `estimate_state="reconciled"` point; the `reconciled` Run event it would read from exists.
+  evidence: `crates/hekma-host/src/otlp/v2.rs`. Trigger: a Host asking for reconciled figures in its dashboards.
+
+- source_spec: `spec-19-5-reconciliation-ingestion.md` (Authority)
+  summary: The Control API cannot tell a Host from the Operator (one bearer class), so API submissions record `operator`.
+  evidence: `crates/hekma-host/src/control/routes.rs` (`run_reconcile`). Trigger: a separate Host credential class (AD-20).
+
+## From spec-22-4 (bypass detection in the Shim) — build, 2026-11-14
+
+- source_spec: `spec-22-4-bypass-detection-in-the-shim.md` (T3: Windows)
+  summary: No Windows enumerator: Shims run on Unix only (24-1 phase 2), so Windows Runs stay `unreported`. The Job-list plus `GetExtendedTcpTable` enumerator lands with the Windows Shim.
+  evidence: `crates/hekma-engine/src/backends/mod.rs` (`tree_remote_addrs`). Trigger: the Windows Shim (24-1's named-pipe phase).
+
+- source_spec: `spec-22-4-bypass-detection-in-the-shim.md` (Verification: the cost gate)
+  summary: No `perf-budgets --bypass` scenario: the per-poll cost (≤ 5 ms at ≤ 64 tree processes) is not measured in CI.
+  evidence: `crates/hekma-engine/src/backends/unix/bypass.rs`. Trigger: a Host report of Shim CPU use, or the next perf-budgets pass.
+
+- source_spec: `spec-22-4-bypass-detection-in-the-shim.md` (T1: resolution failures)
+  summary: A failed provider-host resolution keeps the last good addresses silently; the spec's one rate-limited diagnostic is not emitted. A host never resolved is listed with no addresses and never matches.
+  evidence: `crates/hekma-engine/src/domain/bypass.rs` (`HostResolver`). Trigger: an Operator unable to tell why a host is never reported.
+
+- source_spec: `spec-22-4-bypass-detection-in-the-shim.md` (T5: the `no-shim` state)
+  summary: A Run launched directly (no Shim) stays `unreported` rather than storing `unavailable (no-shim)`.
+  evidence: `crates/hekma-engine/src/domain/supervisor/mod.rs` (`record_bypass_reports`). Trigger: Handoff Mode making the Shim the default, when a direct launch becomes the exception worth naming.
+
+## From spec-24-2 (Handoff Mode and in-place upgrades) — build, 2026-11-14
+
+- source_spec: `spec-24-2-handoff-mode-and-in-place-upgrades.md` (T5: rollback after the offer)
+  summary: Once the predecessor has sent its socket and lock, a successor failure is not rolled back. The predecessor exits non-zero, and the next `hekma` command starts a host that reconnects to the Shims. The metering proxy is unserved until then.
+  evidence: `crates/hekma-host/src/lib.rs` (`hand_over`). Trigger: a successor failure seen in the field, or the crash-recovery story (24-3).
+
+- source_spec: `spec-24-2-handoff-mode-and-in-place-upgrades.md` (T6: service-manager checks)
+  summary: No `KillMode` (systemd) or job breakaway (Windows) check, and no `handoff_check` on `control.json` or a `GET /v0/host`. A manager that kills the whole cgroup takes the Shims down with the host.
+  **Partly resolved 2026-11-14 (phase 3):** the systemd `KillMode` check and `GET /v0/host` are built. Still open: Windows job breakaway, launchd, and `control.json` carrying the check.
+  evidence: `crates/hekma-host/src/lib.rs`. Trigger: the next 24-2 phase, before the default flip.
+
+- source_spec: `spec-24-2-handoff-mode-and-in-place-upgrades.md` (T7: the hand-over report and events)
+  summary: No `EngineEvent::Handoff` family and no per-Run report of processes lost across the hand-over. The predecessor and successor note the released and reconnected counts instead.
+  evidence: `crates/hekma-host/src/lib.rs`. Trigger: the next 24-2 phase.
+
+- source_spec: `spec-24-2-handoff-mode-and-in-place-upgrades.md` (T8, T9, T10, T11)
+  summary: Not built yet:
+    - a test that a held call retried across the upgrade is held again on the successor;
+    - `hekma self-update` triggering the upgrade;
+    - direct-held agents released rather than stopped (O7);
+    - Windows (`WSADuplicateSocket` and the lock gap);
+    - the default flip.
+  evidence: the spec's phase logs. Trigger: the next 24-2 phases, in that order.
+
+## From spec-24-3 (crash recovery and registry completeness) — build, 2026-11-14
+
+- source_spec: `spec-24-3-crash-recovery-and-registry-completeness.md` (T3: the completeness reconcile)
+  summary: Not built yet:
+    - ~~the mid-probe-wait `starting`-row arm~~ (built in phase 3);
+    - the `Recovery` summary event;
+    - the estate-wide R1–R8 invariant check (open calls closed once, holds, Leases, latches and tokens intact, no claim naming a dead engine).
+
+  The existing open-time reconciles still run.
+  evidence: `crates/hekma-engine/src/domain/supervisor/reaper.rs`. Trigger: 24-3 phase 2.
+
+- source_spec: `spec-24-3-crash-recovery-and-registry-completeness.md` (T4: Shim death)
+  summary: A lost Shim's child is not probed and supervised directly (`supervised-degraded`), and no new Shim is started for its relaunch.
+  **Partly resolved 2026-11-14 (phase 2):** the child is probed and re-held directly, never relaunched beside itself, and the degradation is noted. Still open: the `supervised-degraded` Anomaly and a `shim lost` event, and updating the spawn record.
+  evidence: `crates/hekma-engine/src/domain/supervisor/proc.rs`. Trigger: 24-3 phase 2.
+
+- source_spec: `spec-24-3-crash-recovery-and-registry-completeness.md` (T5, T6, T7)
+  summary: Not built yet:
+    - the full `kill -9` drill matrix (a parked hold, in-flight calls, Leases and `wire`/`announced` Runs, both modes, the Windows `taskkill /F` leg);
+    - ~~SM-7's auditor~~ (built in phase 4, asserted in six scenarios; still missing: the socket-activated scenario and an SDK-shaped client harness);
+    - ~~the flush-bound measurement and its docs~~ (stated in phase 8: the writer's 250 ms / 512-record batch, pinned by a unit test; a measured kill-during-batch drill is still open).
+
+  Phases 5, 7 and 9 add the drills for committed governance, Leases (held and lapsed while no host runs) and the `recovery` event. Still open: the Windows leg, and CLI `--json` fields derived from the event.
+
+  Phase 1 tests the posture split with a real SIGKILL on Unix only.
+  evidence: `crates/hekma/tests/shim_cli.rs`. Trigger: 24-3 phase 2 and 3.
+
+- source_spec: `spec-24-3-crash-recovery-and-registry-completeness.md` (found while building phase 9)
+  summary: Some test runs leave `fake_agent` processes behind, SIGSTOPped (state `T`), so they never reach their `--linger-ms` exit. 19 were found on the build machine, up to three days old, all with `--emit-usage 1 --linger-ms 600000`. A paused agent whose test ends without a stop keeps running stopped forever.
+  evidence: `ps -eo pid,etime,stat,command | grep debug/fake_agent`. Trigger: the next test-harness pass; a `TestContext` drop that SIGCONTs and kills its agents, or `fake_agent` exiting when its parent dies.
 
 ## From the 2026-11-30 merge cascade (21-8 into 24-4)
 

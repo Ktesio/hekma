@@ -109,7 +109,19 @@ use crate::ports::{
 /// v21 (story 23-3): `telemetry_counters`, the last cumulative token count
 /// inbound telemetry reported per (Run, token type) — see
 /// [`super::runs_sqlite`].
-pub(crate) const SCHEMA_VERSION: i64 = 21;
+/// v22 (story 23-4): wire dispositions — `run_dispositions` (the verb
+/// hold/reject/reroute reasons) and the held-call columns on `runs` — see
+/// [`super::runs_sqlite`].
+/// v23 (story 21-8): the outbound identity-header switch —
+/// `proxy_state.identity_headers` (the root, on by default) and
+/// `run_bindings.identity_headers` (the per-binding override) — see
+/// [`super::runs_sqlite`].
+/// v28 (story 22-4): each Run's bypass detection slice —
+/// `runs.bypass_detection` (`unreported` for every existing row),
+/// `bypass_reason` and `bypass_hosts` (additive, no backfill).
+/// v29 (story 24-3): the host posture row — `host_state` (see
+/// [`super::host_sqlite`]).
+pub(crate) const SCHEMA_VERSION: i64 = 29;
 
 /// Schema v1 DDL: registry+lifecycle table and the append-only Usage Ledger.
 ///
@@ -392,6 +404,9 @@ pub(crate) const BUSY_TIMEOUT_MS: u64 = 5_000;
 /// the engine goes async and blocking DB calls move to a blocking pool.
 pub struct SqliteStore {
     conn: Connection,
+    /// Story 24-4: the calls segment this (writer) connection has attached,
+    /// so the writer can roll it on the UTC date boundary.
+    pub(super) calls_head: std::sync::Mutex<super::calls_sqlite::CallsHead>,
 }
 
 /// The import notes a v12 upgrade produced (story 21-1): legacy event-file
@@ -425,7 +440,13 @@ impl SqliteStore {
         // Fold any usage row another writer left unfolded (an older engine
         // still running against this database after the upgrade).
         in_immediate_txn(&conn, || super::run_store_sqlite::fold_unfolded_rows(&conn))?;
-        Ok((Self { conn }, notes))
+        Ok((
+            Self {
+                conn,
+                calls_head: Default::default(),
+            },
+            notes,
+        ))
     }
 
     /// Open the Registry's READ-ONLY connection (story 21-1, AD-27): the DB
@@ -437,7 +458,10 @@ impl SqliteStore {
         Self::configure(&conn)?;
         conn.pragma_update(None, "query_only", "ON")
             .map_err(backend)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            calls_head: Default::default(),
+        })
     }
 
     /// Open a database for a READ-ONLY engine (story 21-4,
@@ -471,7 +495,10 @@ impl SqliteStore {
                 current: SCHEMA_VERSION,
             });
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            calls_head: Default::default(),
+        })
     }
 
     /// The empty fleet a READ-ONLY engine reads when no state database exists
@@ -482,7 +509,10 @@ impl SqliteStore {
         migrate(&conn, &NoLegacy, &super::runs_sqlite::NoBreachDefault)?;
         conn.pragma_update(None, "query_only", "ON")
             .map_err(backend)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            calls_head: Default::default(),
+        })
     }
 
     /// The connection, for the sibling Run-scale implementation.
@@ -496,7 +526,10 @@ impl SqliteStore {
         let conn = Connection::open_in_memory().map_err(backend)?;
         Self::configure(&conn)?;
         migrate(&conn, &NoLegacy, &super::runs_sqlite::NoBreachDefault)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            calls_head: Default::default(),
+        })
     }
 
     /// Apply the AD-6 connection pragmas.
@@ -772,6 +805,51 @@ fn migrate(
     // crash-atomic step, one-way, no backfill).
     if version < 21 {
         super::runs_sqlite::migrate_v21(conn)?;
+    }
+    // Story 23-4: v22 adds the wire dispositions (one crash-atomic step,
+    // one-way, no backfill).
+    if version < 22 {
+        super::runs_sqlite::migrate_v22(conn)?;
+    }
+    // Story 21-8: v23 adds the identity-header switch (one crash-atomic
+    // step, one-way, no backfill: the root reads on, every binding inherits).
+    if version < 23 {
+        super::runs_sqlite::migrate_v23(conn)?;
+    }
+    // Story 24-4: v24 adds the retention windows, the compaction state and
+    // the compacted Runs (one crash-atomic step, one-way, no backfill: no
+    // row reads as the 7-day defaults).
+    if version < 24 {
+        super::retention_sqlite::migrate_v24(conn)?;
+    }
+    // Story 24-4: v25 adds the healthy-count covering index (one
+    // crash-atomic step, additive).
+    if version < 25 {
+        super::retention_sqlite::migrate_v25(conn)?;
+    }
+    // Story 19-5: v26 adds the reconciliation submissions (additive).
+    if version < 26 {
+        super::reconcile_sqlite::migrate_v26(conn)?;
+    }
+    // Story 24-1: v27 records the Shim a process was launched through
+    // (additive; NULL for every process held directly).
+    if version < 27 {
+        super::runs_sqlite::migrate_runs_step(
+            conn,
+            27,
+            "ALTER TABLE agent_runtime ADD COLUMN shim_socket TEXT;\n\
+             ALTER TABLE agent_runtime ADD COLUMN shim_launch_id TEXT;",
+        )?;
+    }
+    // Story 22-4: v28 adds each Run's bypass detection slice (additive; an
+    // existing Run honestly reads `unreported`).
+    if version < 28 {
+        super::runs_sqlite::migrate_runs_step(conn, 28, super::runs_sqlite::V28_DDL)?;
+    }
+    // Story 24-3: v29 adds the host posture row (additive; a directory
+    // without one reads "unknown", and the next open adopts).
+    if version < 29 {
+        super::runs_sqlite::migrate_runs_step(conn, 29, super::host_sqlite::V29_DDL)?;
     }
     Ok(notes)
 }
@@ -1205,8 +1283,8 @@ impl StateStore for SqliteStore {
                 "INSERT INTO agent_runtime \
                  (instance_id, pid, start_time, restart_policy, restart_count, last_known_cause, \
                   detached, acp_session_id, run_id, owner_pid, owner_start_time, \
-                  lease_pid, lease_start_time) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+                  lease_pid, lease_start_time, shim_socket, shim_launch_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
                  ON CONFLICT(instance_id) DO UPDATE SET \
                  pid = excluded.pid, start_time = excluded.start_time, \
                  restart_policy = excluded.restart_policy, \
@@ -1218,7 +1296,9 @@ impl StateStore for SqliteStore {
                  owner_pid = excluded.owner_pid, \
                  owner_start_time = excluded.owner_start_time, \
                  lease_pid = excluded.lease_pid, \
-                 lease_start_time = excluded.lease_start_time",
+                 lease_start_time = excluded.lease_start_time, \
+                 shim_socket = excluded.shim_socket, \
+                 shim_launch_id = excluded.shim_launch_id",
                 rusqlite::params![
                     id,
                     record.fingerprint.pid as i64,
@@ -1240,6 +1320,11 @@ impl StateStore for SqliteStore {
                     // through the compare-and-set below.
                     record.lease.map(|lease| lease.pid as i64),
                     record.lease.map(|lease| lease.start_time as i64),
+                    record
+                        .shim
+                        .as_ref()
+                        .map(|shim| shim.socket.to_string_lossy().into_owned()),
+                    record.shim.as_ref().map(|shim| shim.launch_id.clone()),
                 ],
             )
             .map_err(backend)?;
@@ -1454,7 +1539,7 @@ impl StateStore for SqliteStore {
             .query_row(
                 "SELECT pid, start_time, restart_policy, restart_count, last_known_cause, \
                  detached, acp_session_id, run_id, owner_pid, owner_start_time, \
-                 lease_pid, lease_start_time \
+                 lease_pid, lease_start_time, shim_socket, shim_launch_id \
                  FROM agent_runtime WHERE instance_id = ?1",
                 [id],
                 |row| Ok(row_to_spawn_record(name.clone(), row)),
@@ -1471,7 +1556,8 @@ impl StateStore for SqliteStore {
             .prepare(
                 "SELECT i.name, r.pid, r.start_time, r.restart_policy, r.restart_count, \
                  r.last_known_cause, r.detached, r.acp_session_id, r.run_id, \
-                 r.owner_pid, r.owner_start_time, r.lease_pid, r.lease_start_time \
+                 r.owner_pid, r.owner_start_time, r.lease_pid, r.lease_start_time, \
+                 r.shim_socket, r.shim_launch_id \
                  FROM agent_runtime r JOIN agent_instances i ON i.id = r.instance_id \
                  ORDER BY i.name",
             )
@@ -2035,6 +2121,16 @@ fn row_to_spawn_record(
         }
         _ => None,
     };
+    // Story 24-1 (schema v27): the Shim the process was launched through.
+    let shim_socket: Option<String> = row.get("shim_socket").map_err(backend)?;
+    let shim_launch_id: Option<String> = row.get("shim_launch_id").map_err(backend)?;
+    let shim = match (shim_socket, shim_launch_id) {
+        (Some(socket), Some(launch_id)) => Some(crate::ports::ShimRecord {
+            socket: std::path::PathBuf::from(socket),
+            launch_id,
+        }),
+        _ => None,
+    };
     let restart_policy =
         RestartPolicy::from_wire(&policy_raw).ok_or_else(|| StoreError::CorruptRow {
             name: name.as_str().to_string(),
@@ -2051,6 +2147,7 @@ fn row_to_spawn_record(
         run_id,
         owner,
         lease,
+        shim,
     })
 }
 
@@ -2411,6 +2508,7 @@ mod tests {
             run_id: None,
             owner: None,
             lease: None,
+            shim: None,
         }
     }
 

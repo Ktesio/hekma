@@ -145,12 +145,18 @@ KT_COMMANDS = {
     "policy",
     "budget",
     "binding",
+    "proxy",
     "calls",
     "ps",
     "serve",
+    # Story 23-4: the hold family is top-level.
+    "hold",
+    "release",
+    "reroute",
+    "reject",
 }
 # `hekma run` owns its own subcommand tree (crates/hekma/src/lib.rs `RunCommands`).
-RUN_COMMANDS = {"open", "close", "show", "keys", "revoke-keys"}
+RUN_COMMANDS = {"open", "close", "show", "keys", "revoke-keys", "retention", "reconcile"}
 # `hekma label` owns its own subcommand tree (crates/hekma/src/lib.rs `LabelCommands`).
 LABEL_COMMANDS = {"set", "remove"}
 # `hekma budget` owns its own subcommand tree (crates/hekma/src/lib.rs
