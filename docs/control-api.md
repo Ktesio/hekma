@@ -291,11 +291,19 @@ with `held` when on, or `no-held-key`, `opted-out` or `pre-custody` when off
 ([key custody](run-keys.md#key-custody-preview--not-yet-supported), a
 preview). The listing's rows (`GET /v0/runs`) carry the same `custody` field.
 
+A Run compacted past the [retention window](#retention) answers `GET /v0/runs/{id}`
+with its kept summary, the document `hekma run show --json` prints, instead of
+`404 run-not-found`:
+`{"schema_version": 1, "compacted_run": {"run_id", "input_tokens", "output_tokens", "cached_tokens", "cost_micros", "labels", "end_cause", "control_depth", "created_at", "ended_at", "compacted_at"}}`.
+The `compacted_run` key (in place of `run`) marks it; the totals include the
+Run's descendants. Only this read answers a compacted Run: every other route
+on its id (labels, limits, the verbs, reconciliation) is `404 run-not-found`.
+
 Run refusals carry a stable `error.code` beside the `kind`:
 
 | `code` | Status | When |
 |--------|--------|------|
-| `run-not-found` | 404 | No Run has the id |
+| `run-not-found` | 404 | No Run has the id (a compacted Run answers `GET /v0/runs/{id}` only) |
 | `no-open-run` | 409 | `parent_instance` has no open Run (start it first) |
 | `parent-ended` | 409 | The parent Run has ended |
 | `owns-process` | 409 | `close` on a Run that owns an agent's process |
@@ -598,10 +606,18 @@ done; `PUT /v0/retention` changes either window. Operator bearer only.
 
 The `PUT` body names `run_retention_days`, `calls_retention_days` or both
 (unknown fields are refused). A window outside 1 to 3650 days, or a body
-that names neither, is `400` with code `invalid-retention`; a wrong type is
-`422`. `updated_at` is absent until a window is first set, and
+that names neither, is `400` with code `invalid-retention`. A body the JSON
+extractor refuses (a negative or non-integer window, a wrong type, an
+unknown field) keeps the extractor's status, `422` (`400` for malformed
+JSON, `415` for a missing content type), and carries the same code
+`invalid-retention` with `kind` `invalid_body`, so one code names every
+refused change. `updated_at` is absent until a window is first set, and
 `last_pass_at` until the first pass. The Run window is the listing's
 ended-Run window and the compaction cutoff (see [Runs](runs.md#retention)).
+A changed Run window moves the listing at once; compaction and the deletion
+of calls files act on a changed window at the next pass, which runs when the
+host starts and then once a day, so a Run past a narrowed window stays whole
+until then.
 
 ### Lifecycle verbs on a Run
 
@@ -759,8 +775,9 @@ class:
 { "schema_version": 1, "error": { "kind": "not_found", "message": "…" } }
 ```
 
-The Run routes add a finer `"code"` inside `error` (see [Runs](#runs)); every
-other route omits it.
+The Run routes add a finer `"code"` inside `error` (see [Runs](#runs)), and so do
+the binding routes and `PUT /v0/retention` (`invalid-retention`); the other routes
+omit it.
 
 When the failure is an engine error, the `error` object also carries the
 engine's **typed** error — the additive `engine_error` field — so a client

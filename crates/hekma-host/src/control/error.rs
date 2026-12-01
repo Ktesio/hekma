@@ -166,6 +166,13 @@ impl ApiError {
         self
     }
 
+    /// Carry `code` as `error.code` (a route naming its own refusal: the
+    /// retention route's `invalid-retention`).
+    pub(crate) fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
+    }
+
     /// Replace the message, keeping the kind and code (story 23-2: a
     /// route that names its own remediation).
     pub(crate) fn with_message(mut self, message: impl Into<String>) -> Self {
