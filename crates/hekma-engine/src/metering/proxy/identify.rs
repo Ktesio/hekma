@@ -62,6 +62,9 @@ pub(crate) enum Refusal {
     CustodyUnavailable,
     UnknownCredential,
     CredentialRevoked,
+    /// A revoked proxy-access credential (the same `credential_revoked` row;
+    /// its message names the class).
+    ProxyAccessRevoked,
     RunOutOfScope,
     NoRoute,
     /// Story 22-5: beyond loopback, a call from a non-loopback peer with
@@ -248,7 +251,7 @@ pub(crate) fn identify(snapshot: &RunSnapshot, facts: &CallFacts<'_>) -> Identif
             Ok((binding, token_id)) => {
                 proxy_access = Some((binding.to_string(), token_id.to_string()));
             }
-            Err(true) => return Identified::Refused(Refusal::CredentialRevoked),
+            Err(true) => return Identified::Refused(Refusal::ProxyAccessRevoked),
             Err(false) => return Identified::Refused(Refusal::UnknownCredential),
         }
         None

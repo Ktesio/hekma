@@ -25,6 +25,17 @@ fn word(on: bool) -> &'static str {
     }
 }
 
+/// The proxy's local base URL: the address a running host reports when it
+/// serves the recorded `port`, else the recorded port on `127.0.0.1` (the
+/// default bind), else none (no port was ever recorded).
+pub(crate) fn local_url(port: Option<u16>, reported: Option<&str>) -> Option<String> {
+    let port = port?;
+    match reported {
+        Some(url) if url.ends_with(&format!(":{port}")) => Some(url.to_string()),
+        _ => Some(format!("http://127.0.0.1:{port}")),
+    }
+}
+
 /// `hekma proxy show [--json]`.
 pub fn show(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let engine = open_read_only_engine()?;
@@ -53,7 +64,9 @@ pub fn show(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .and_then(|doc| doc["identity_headers"].as_bool())
         .unwrap_or(stored);
-    let url = port.map(|port| format!("http://127.0.0.1:{port}"));
+    // A running host knows the address it is bound to (an IPv6 loopback bind
+    // is `http://[::1]:<port>`); otherwise the recorded port on 127.0.0.1.
+    let url = local_url(port, live.as_ref().and_then(|doc| doc["url"].as_str()));
     if json {
         let document = json!({
             "schema_version": PROXY_DOCUMENT_SCHEMA_VERSION,
@@ -122,12 +135,18 @@ pub fn set(on: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
 /// The `set --json` document: the shape `show --json` prints, so a script
 /// reads one shape from both. `url` and `port` ride along from the host's
 /// answer; when the proxy is not running they fall back to the recorded port
-/// (what `show` prints), and are `null` only when none was ever recorded.
+/// through [`local_url`] (what `show` prints), and are `null` only when none
+/// was ever recorded.
 fn set_document(answer: &Value, recorded_port: Option<u16>) -> Value {
-    let (url, port) = match (answer["port"].as_u64(), recorded_port) {
-        (Some(_), _) => (answer["url"].clone(), answer["port"].clone()),
-        (None, Some(port)) => (json!(format!("http://127.0.0.1:{port}")), json!(port)),
-        (None, None) => (Value::Null, Value::Null),
+    // The address logic `show` uses: the host's own address for the port it
+    // reports (an IPv6 loopback bind is `http://[::1]:<port>`), else the
+    // recorded port on 127.0.0.1.
+    let reported = answer["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+    let port = reported.or(recorded_port);
+    let url = local_url(port, answer["url"].as_str());
+    let (url, port) = match (url, port) {
+        (Some(url), Some(port)) => (json!(url), json!(port)),
+        _ => (Value::Null, Value::Null),
     };
     json!({
         "schema_version": PROXY_DOCUMENT_SCHEMA_VERSION,
@@ -239,5 +258,41 @@ mod tests {
         // ... and only an address never recorded is `null`.
         let never = set_document(&json!({"identity_headers": true}), None);
         assert!(never["url"].is_null() && never["port"].is_null());
+        // A running proxy bound to an IPv6 loopback address keeps its own
+        // address, as `show` prints it (not a hard-coded 127.0.0.1).
+        let v6 = set_document(
+            &json!({"url": "http://[::1]:4693", "port": 4693, "identity_headers": true}),
+            Some(4693),
+        );
+        assert_eq!(v6["url"], "http://[::1]:4693");
+        assert_eq!(v6["port"], 4693);
+        // A report for another port than the answer's own is not trusted.
+        let stale = set_document(
+            &json!({"url": "http://[::1]:9", "port": 4693, "identity_headers": true}),
+            None,
+        );
+        assert_eq!(stale["url"], "http://127.0.0.1:4693");
+    }
+
+    #[test]
+    fn the_local_url_is_the_hosts_own_address_for_the_recorded_port() {
+        // No port was ever recorded: nothing to show, whatever a host says.
+        assert_eq!(local_url(None, Some("http://[::1]:4693")), None);
+        assert_eq!(local_url(None, None), None);
+        // A running host's address (an IPv6 loopback bind) wins...
+        assert_eq!(
+            local_url(Some(4693), Some("http://[::1]:4693")).as_deref(),
+            Some("http://[::1]:4693")
+        );
+        // ...the default bind is 127.0.0.1...
+        assert_eq!(
+            local_url(Some(4693), None).as_deref(),
+            Some("http://127.0.0.1:4693")
+        );
+        // ...and a report for another port (a stale file) is not trusted.
+        assert_eq!(
+            local_url(Some(4693), Some("http://[::1]:9")).as_deref(),
+            Some("http://127.0.0.1:4693")
+        );
     }
 }

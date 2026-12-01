@@ -1396,7 +1396,7 @@ fn beyond_loopback_every_remote_call_authenticates_and_a_proxy_access_credential
     }
     // Revoked and unknown.
     for (presented, expected) in [
-        (&revoked_pxy, Refusal::CredentialRevoked),
+        (&revoked_pxy, Refusal::ProxyAccessRevoked),
         (&unknown_pxy, Refusal::UnknownCredential),
     ] {
         let auth = bearer(presented);
