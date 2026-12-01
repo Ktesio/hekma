@@ -979,17 +979,12 @@ impl Engine {
                 }
                 (Some(proxy), None)
             }
-            Err(err) => {
-                let port = chosen.port;
-                (
-                    None,
-                    Some(format!(
-                        "Port {port} is in use or not available ({err}), so the metering proxy \
-                         is not running. Agents that meter through it cannot start until the \
-                         port is free or you pass --metering-listen."
-                    )),
-                )
-            }
+            Err(err) => (
+                // The note names the address it tried (`could not listen on
+                // [::1]:4693`) and what to do about the failure.
+                None,
+                Some(crate::metering::proxy::start_failure_note(&err)),
+            ),
         }
     }
 
@@ -1288,7 +1283,8 @@ impl Engine {
     }
 
     /// Add (or replace) one of a binding's reroute routes (story 23-1):
-    /// stored and validated now, used by reroute when it ships. One event.
+    /// stored and validated, and used when a Run's calls are rerouted to it.
+    /// One event.
     pub async fn put_binding_route(
         &self,
         name: &str,

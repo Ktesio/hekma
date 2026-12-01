@@ -232,6 +232,13 @@ fn refusals_land_on_their_exit_classes() {
         (&["calls", "list", "--cursor", "not-a-cursor"][..], ""),
         (&["calls", "list", "--run", "nope"][..], "nope"),
         (&["calls", "show", "call_short"][..], "call_short"),
+        // A token id is 12 lowercase hex characters; anything else could
+        // never match and is refused, without being repeated.
+        (&["calls", "list", "--token-id", "abc"][..], "token_id"),
+        (
+            &["calls", "list", "--token-id", "ABCDEF012345"][..],
+            "12 lowercase hex",
+        ),
     ] {
         let run = run_hekma_agent(args, &ctx.project_dir, dir);
         assert_eq!(run.code, Some(2), "{args:?}: {}", run.stderr);
@@ -247,4 +254,74 @@ fn refusals_land_on_their_exit_classes() {
     let run = run_hekma_agent(&["calls", "list", "--limit", "5000"], &ctx.project_dir, dir);
     assert!(run.success, "{}", run.stderr);
     assert!(run.stderr.contains("above the page cap"), "{}", run.stderr);
+}
+
+#[test]
+fn the_table_prints_whole_ids_and_whole_second_times_and_windows_take_offsets() {
+    let ctx = TestContext::new();
+    let state = state();
+    let dir = state.project_dir.as_path();
+    let ids = seed(
+        dir,
+        &[
+            ("completed", Some(200), "2xx"),
+            ("refused", Some(402), "refused"),
+            ("completed", Some(200), "2xx"),
+        ],
+    );
+    // The human table never cuts an id or a start time, even on a narrow
+    // terminal (a row wraps rather than clip an id).
+    for columns in ["200", "100", "60"] {
+        let run = run_hekma_agent_with_env(
+            &["calls", "list"],
+            &ctx.project_dir,
+            dir,
+            &[("COLUMNS", columns)],
+        );
+        assert!(run.success, "{}", run.stderr);
+        for id in &ids {
+            assert!(
+                run.stdout.contains(id.as_str()),
+                "{columns}: {}",
+                run.stdout
+            );
+        }
+        assert!(run.stdout.contains(RUN), "{columns}: {}", run.stdout);
+        assert!(
+            run.stdout.contains("2026-01-02T00:00:03Z"),
+            "{columns}: {}",
+            run.stdout
+        );
+        // Only a wide terminal keeps the other columns' headers whole.
+        assert_eq!(
+            run.stdout.contains("TOKENS in/out"),
+            columns == "200",
+            "{columns}: {}",
+            run.stdout
+        );
+    }
+    // A window written with numeric offsets is the same instant range:
+    // [00:00:02Z, 00:00:04Z) holds the second and third rows.
+    let run = run_hekma_agent(
+        &[
+            "calls",
+            "list",
+            "--from",
+            "2026-01-02T01:00:02+01:00",
+            "--to",
+            "2026-01-01T19:00:04-05:00",
+            "--json",
+        ],
+        &ctx.project_dir,
+        dir,
+    );
+    assert!(run.success, "{}", run.stderr);
+    let windowed: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let got: Vec<&str> = windowed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(got, vec![ids[2].as_str(), ids[1].as_str()]);
 }

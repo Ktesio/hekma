@@ -75,6 +75,12 @@ pub(crate) fn load_server_config(
         )
     })?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // The key is parsed on its own first: a key this build cannot use is
+    // named as that, and only a key that parses can then be blamed on the
+    // pairing with the certificate.
+    if let Err(err) = provider.key_provider.load_private_key(key.clone_key()) {
+        return Err(unusable_key_message(key_path, &key, &err));
+    }
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| format!("could not configure TLS: {err}"))?
@@ -88,6 +94,90 @@ pub(crate) fn load_server_config(
             )
         })?;
     Ok(Arc::new(config))
+}
+
+/// Why a private key that parsed as PEM cannot be used for TLS. An EC key
+/// written with explicit curve parameters (LibreSSL's `openssl`, as shipped
+/// with macOS, does this by default) gets its own remedy; any other key the
+/// TLS stack cannot read names the key forms it does take.
+fn unusable_key_message(key_path: &Path, key: &PrivateKeyDer<'_>, err: &rustls::Error) -> String {
+    if ec_key_has_explicit_parameters(key) {
+        return format!(
+            "the TLS key {} is an EC key written with explicit curve parameters, which TLS \
+             stacks do not take (LibreSSL's openssl, as shipped with macOS, writes EC keys \
+             this way by default). Generate the key with a named curve instead (for example \
+             `openssl ecparam -name prime256v1 -genkey -noout -out key.pem`, then a new \
+             certificate for it) or with OpenSSL 3",
+            key_path.display()
+        );
+    }
+    format!(
+        "the TLS key {} is not a private key this build can use ({err}): pass an RSA, \
+         ECDSA (P-256 or P-384) or Ed25519 key as PEM, in PKCS#8 (`PRIVATE KEY`), SEC1 \
+         (`EC PRIVATE KEY`) or PKCS#1 (`RSA PRIVATE KEY`) form",
+        key_path.display()
+    )
+}
+
+/// One DER element: its tag, its content and what follows it.
+fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (length, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let length = rest[..count]
+            .iter()
+            .fold(0usize, |acc, byte| (acc << 8) | usize::from(*byte));
+        (length, &rest[count..])
+    };
+    (rest.len() >= length).then(|| (tag, &rest[..length], &rest[length..]))
+}
+
+/// Whether an EC private key (PKCS#8 or SEC1) carries its curve as explicit
+/// parameters — a SEQUENCE where a named curve has an OID. Anything that
+/// does not parse as one of the two shapes is `false`.
+fn ec_key_has_explicit_parameters(key: &PrivateKeyDer<'_>) -> bool {
+    const SEQUENCE: u8 = 0x30;
+    const OID: u8 = 0x06;
+    const EXPLICIT_PARAMETERS_TAG: u8 = 0xa0;
+    // id-ecPublicKey, 1.2.840.10045.2.1.
+    const ID_EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    let (outer, fields) = match key {
+        PrivateKeyDer::Pkcs8(der) => (der.secret_pkcs8_der(), true),
+        PrivateKeyDer::Sec1(der) => (der.secret_sec1_der(), false),
+        _ => return false,
+    };
+    let Some((SEQUENCE, body, _)) = der_element(outer) else {
+        return false;
+    };
+    // Both shapes open with the INTEGER version.
+    let Some((_, _, after_version)) = der_element(body) else {
+        return false;
+    };
+    if fields {
+        // PKCS#8: version, AlgorithmIdentifier { id-ecPublicKey, parameters }.
+        let Some((SEQUENCE, algorithm, _)) = der_element(after_version) else {
+            return false;
+        };
+        let Some((OID, oid, parameters)) = der_element(algorithm) else {
+            return false;
+        };
+        oid == ID_EC_PUBLIC_KEY && matches!(der_element(parameters), Some((SEQUENCE, _, _)))
+    } else {
+        // SEC1: version, privateKey OCTET STRING, [0] parameters.
+        let Some((_, _, after_key)) = der_element(after_version) else {
+            return false;
+        };
+        let Some((EXPLICIT_PARAMETERS_TAG, parameters, _)) = der_element(after_key) else {
+            return false;
+        };
+        matches!(der_element(parameters), Some((SEQUENCE, _, _)))
+    }
 }
 
 /// A TLS listener for axum: completed handshakes only.
@@ -246,6 +336,144 @@ mod tests {
             err.contains("could not read a PEM private key from"),
             "a certificate in the key slot has no key to read"
         );
+    }
+
+    /// The openssl-made fixtures (`tests/fixtures/tls`): the same pair of
+    /// files an operator passes, copied owner-only into `dir`.
+    fn fixture_pair(dir: &Path, cert: &str, key: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+        let (cert_path, key_path) = (dir.join(cert), dir.join(key));
+        std::fs::copy(base.join(cert), &cert_path).unwrap();
+        std::fs::copy(base.join(key), &key_path).unwrap();
+        hekma_engine::restrict_to_owner(&cert_path).unwrap();
+        hekma_engine::restrict_to_owner(&key_path).unwrap();
+        (cert_path, key_path)
+    }
+
+    #[test]
+    fn an_openssl_ec_p256_key_loads_as_pkcs8_and_as_sec1() {
+        // `openssl ecparam -name prime256v1 -genkey -noout` writes SEC1
+        // (`EC PRIVATE KEY`); `openssl pkcs8 -topk8 -nocrypt` of it writes
+        // PKCS#8 (`PRIVATE KEY`). Both fit their certificate.
+        for key in ["ec-p256-pkcs8.key", "ec-p256-sec1.key"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cert, key_path) = fixture_pair(dir.path(), "ec-p256.crt", key);
+            let pem = std::fs::read_to_string(&key_path).unwrap();
+            let marker = if key.contains("sec1") {
+                "BEGIN EC PRIVATE KEY"
+            } else {
+                "BEGIN PRIVATE KEY"
+            };
+            assert!(pem.contains(marker), "the fixture's own form");
+            assert!(
+                load_server_config(&cert, &key_path).is_ok(),
+                "an EC P-256 key in this form loads"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ec_p384_pkcs8_key_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let (cert_path, key_path) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        hekma_engine::restrict_to_owner(&cert_path).unwrap();
+        hekma_engine::restrict_to_owner(&key_path).unwrap();
+        assert!(load_server_config(&cert_path, &key_path).is_ok());
+    }
+
+    #[test]
+    fn an_ec_key_with_explicit_curve_parameters_is_named_not_blamed_on_the_pairing() {
+        // What LibreSSL's `openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256
+        // -nodes` (macOS /usr/bin/openssl) writes: PKCS#8 whose curve is
+        // spelled out, not named. ring cannot take it.
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = fixture_pair(
+            dir.path(),
+            "ec-p256-explicit.crt",
+            "ec-p256-explicit-pkcs8.key",
+        );
+        let err = load_server_config(&cert, &key).unwrap_err();
+        assert!(
+            err.contains("explicit curve parameters") && err.contains("prime256v1"),
+            "the refusal names the cause and the remedy"
+        );
+        assert!(
+            err.contains("ec-p256-explicit-pkcs8.key"),
+            "the refusal names the key file"
+        );
+        assert!(
+            !err.contains("does not fit"),
+            "a key that cannot be read is not blamed on the certificate"
+        );
+    }
+
+    #[test]
+    fn a_key_that_parses_as_pem_but_not_as_a_key_is_not_blamed_on_the_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, _key) = write_pair(dir.path());
+        let junk = dir.path().join("junk.pem");
+        std::fs::write(
+            &junk,
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        hekma_engine::restrict_to_owner(&junk).unwrap();
+        let err = load_server_config(&cert, &junk).unwrap_err();
+        assert!(
+            err.contains("is not a private key this build can use")
+                && err.contains("PKCS#8")
+                && err.contains("SEC1")
+                && err.contains("junk.pem"),
+            "the refusal names the file and the forms taken"
+        );
+        assert!(!err.contains("does not fit"));
+    }
+
+    #[test]
+    fn explicit_parameter_detection_reads_both_encodings_and_nothing_else() {
+        use rustls_pki_types::{PrivatePkcs8KeyDer, PrivateSec1KeyDer};
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+        let read = |name: &str| PrivateKeyDer::from_pem_file(base.join(name)).unwrap();
+        assert!(ec_key_has_explicit_parameters(&read(
+            "ec-p256-explicit-pkcs8.key"
+        )));
+        assert!(!ec_key_has_explicit_parameters(&read("ec-p256-pkcs8.key")));
+        assert!(!ec_key_has_explicit_parameters(&read("ec-p256-sec1.key")));
+        // The SEC1 form of the explicit key (`openssl ec` of it).
+        let explicit_sec1 = PrivateKeyDer::from_pem_file(base.join("ec-p256-explicit-sec1.key"))
+            .expect("the explicit SEC1 fixture");
+        assert!(matches!(explicit_sec1, PrivateKeyDer::Sec1(_)));
+        assert!(ec_key_has_explicit_parameters(&explicit_sec1));
+        // Garbage, truncated and long-form-length inputs are never explicit.
+        for bytes in [
+            vec![],
+            vec![0x30],
+            vec![0x30, 0x80],
+            vec![0x30, 0x05, 0x02],
+            vec![0x30, 0x84, 0xff, 0xff, 0xff, 0xff, 0x00],
+            vec![0x30, 0x03, 0x02, 0x01, 0x00],
+            vec![0x30, 0x06, 0x02, 0x01, 0x00, 0x30, 0x01, 0x00],
+            vec![0x30, 0x07, 0x02, 0x01, 0x00, 0x04, 0x00, 0xa0, 0x00],
+        ] {
+            assert!(!ec_key_has_explicit_parameters(&PrivateKeyDer::Pkcs8(
+                PrivatePkcs8KeyDer::from(bytes.clone())
+            )));
+            assert!(!ec_key_has_explicit_parameters(&PrivateKeyDer::Sec1(
+                PrivateSec1KeyDer::from(bytes)
+            )));
+        }
+        // A named-curve key written by another tool (rcgen) is not explicit.
+        let dir = tempfile::tempdir().unwrap();
+        let (_cert, other) = write_pair(dir.path());
+        let named = PrivateKeyDer::from_pem_file(&other).unwrap();
+        assert!(!ec_key_has_explicit_parameters(&named));
     }
 
     #[tokio::test]

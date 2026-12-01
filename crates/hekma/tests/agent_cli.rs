@@ -9940,3 +9940,44 @@ fn revealing_a_custodied_key_notes_the_recorded_event_before_printing_it() {
         run.stderr
     );
 }
+
+#[test]
+fn a_pasted_provider_key_is_refused_naming_what_was_typed_without_echoing_it() {
+    // `config set NAME provider.api_key <raw key>` names the problem (a raw
+    // key, not a reference), points to `secret:NAME`, never echoes the key
+    // and never names the `secret:****` mask the operator did not type.
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    let run = run_hekma_agent(
+        &["agent", "register", "pasted", "--kind", "mock"],
+        &ctx.project_dir,
+        state_dir,
+    );
+    assert!(run.success, "stderr={}", run.stderr);
+    let run = run_hekma_agent(
+        &[
+            "agent",
+            "config",
+            "set",
+            "pasted",
+            "provider.api_key",
+            "sk-pasted-sentinel-123",
+        ],
+        &ctx.project_dir,
+        state_dir,
+    );
+    assert!(!run.success, "stdout={}", run.stdout);
+    assert!(run.stderr.contains("a raw key"), "stderr={}", run.stderr);
+    assert!(run.stderr.contains("secret:NAME"), "stderr={}", run.stderr);
+    assert!(
+        !run.stderr.contains("secret:****"),
+        "the mask was never typed; stderr={}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("sk-pasted-sentinel-123") && !run.stdout.contains("sk-pasted"),
+        "the key must not be echoed; stderr={}",
+        run.stderr
+    );
+}

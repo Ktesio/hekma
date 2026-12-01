@@ -680,6 +680,11 @@ fn a_child_runs_key_charges_its_own_run_and_is_refused_once_revoked() {
     };
     assert_eq!(answer.status, 401, "{}", answer.body);
     assert_eq!(answer.error_type(), "hekma_credential_revoked");
+    assert!(
+        answer.body.contains("This Run Key was revoked"),
+        "{}",
+        answer.body
+    );
     assert!(!answer.body.contains(&key));
     let served_after = upstream.served().len();
     assert!(

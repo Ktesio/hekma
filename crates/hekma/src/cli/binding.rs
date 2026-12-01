@@ -151,12 +151,21 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     // a recorded port (no host ever served this directory) the honest line
     // names the remediation instead of guessing.
     let port = engine.recorded_metering_port();
-    let base = port.map(|port| format!("http://127.0.0.1:{port}{}", binding.prefix));
+    let discovery = super::agent::state_root()
+        .ok()
+        .and_then(|root| hekma_host::read_discovery(&root).ok());
+    // A running host records the address it is bound to (`http://[::1]:4693`
+    // for an IPv6 loopback bind); without one, the recorded port on 127.0.0.1.
+    let base = super::proxy::local_url(
+        port,
+        discovery
+            .as_ref()
+            .and_then(|discovery| discovery.metering_proxy_url.as_deref()),
+    )
+    .map(|url| format!("{url}{}", binding.prefix));
     // Story 22-5: a running host bound beyond loopback records the address
     // clients on other machines use (`https://`, its public host).
-    let remote = super::agent::state_root()
-        .ok()
-        .and_then(|root| hekma_host::read_discovery(&root).ok())
+    let remote = discovery
         .and_then(|discovery| discovery.metering_proxy_public_url)
         .map(|url| format!("{url}{}", binding.prefix));
     let value = serde_json::to_value(&binding).unwrap();
@@ -273,7 +282,11 @@ pub fn route_add(args: RouteArgs) -> Result<(), Box<dyn std::error::Error>> {
         print_document("binding", &binding);
     } else {
         print_summary(&binding, None);
-        println!("route {} set (used when reroute ships)", args.route);
+        println!(
+            "route {route} set (send a Run's calls to it with `hekma reroute RUN_ID --via {name}/{route}`)",
+            route = args.route,
+            name = args.name
+        );
     }
     Ok(())
 }

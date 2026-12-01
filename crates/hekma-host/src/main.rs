@@ -112,7 +112,10 @@ fn main() {
                         "--proxy-tls-key" => {
                             proxy_tls_key = Some(std::path::PathBuf::from(value));
                         }
-                        _ => proxy_public_host = Some(value.clone()),
+                        _ => match hekma_host::normalize_proxy_public_host(value) {
+                            Ok(host) => proxy_public_host = Some(host),
+                            Err(message) => usage_error(&message),
+                        },
                     },
                     _ => usage_error(&format!("{flag} needs a value")),
                 }
@@ -339,14 +342,16 @@ fn usage_text() -> String {
          --metering-listen <port|ip:port>\n    \
                                   The metering proxy's port (default: 0 = the\n    \
                                   recorded port, else OS-picked), or an address\n    \
-                                  and port; beyond loopback it needs\n    \
-                                  --proxy-tls-cert and --proxy-tls-key\n    \
+                                  and port. A loopback address binds it alone;\n    \
+                                  beyond loopback only 0.0.0.0 or [::] is accepted,\n    \
+                                  with --proxy-tls-cert and --proxy-tls-key\n    \
          --proxy-tls-cert <pem>   The metering proxy's PEM certificate chain\n    \
                                   (owner-only), for a bind beyond loopback\n    \
          --proxy-tls-key <pem>    Its PEM private key (owner-only)\n    \
          --proxy-public-host <name>\n    \
                                   The host name clients on other machines use\n    \
-                                  (shown in the proxy's URLs)\n    \
+                                  (a bare name or IP, no port). Without it no\n    \
+                                  remote address is shown\n    \
          --listen <addr>          Expose the v0 Control API on this address\n    \
                                   (e.g. 127.0.0.1:8477). Default: off\n    \
          --bearer-secret <name>   The NAME of the bearer secret guarding the\n    \
