@@ -273,6 +273,14 @@ fn the_proxy_flags_parse_and_reach_the_hosts_checks() {
             "--proxy-public-host needs a value",
         ),
         (
+            vec!["--proxy-public-host", "proxy.example:8400"],
+            "has a port",
+        ),
+        (
+            vec!["--proxy-public-host", "proxy.example/v1"],
+            "has a path",
+        ),
+        (
             vec!["--metering-listen", "0.0.0.0:0"],
             "without transport encryption",
         ),

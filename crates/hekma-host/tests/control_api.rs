@@ -7383,6 +7383,51 @@ fn a_proxy_beyond_loopback_needs_its_tls_pair_and_every_refusal_comes_before_any
             },
             "--proxy-public-host requires",
         ),
+        // A specific interface address does not answer on 127.0.0.1, where
+        // a supervised agent's base URL points: only a wildcard is accepted.
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some("192.0.2.7".parse().unwrap()),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                ..Default::default()
+            },
+            "takes only a wildcard address (0.0.0.0 or [::])",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some("2001:db8::7".parse().unwrap()),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                ..Default::default()
+            },
+            "--metering-listen [2001:db8::7]: beyond loopback",
+        ),
+        // A public host is a bare name or IP: a port is refused (exit 2).
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                proxy_public_host: Some("proxy.example:8400".into()),
+                ..Default::default()
+            },
+            "has a port",
+        ),
+        (
+            hekma_host::ServeOptions {
+                state_base: Some(base.clone()),
+                metering_listen_addr: Some(wide),
+                proxy_tls_cert: Some(cert.clone()),
+                proxy_tls_key: Some(key.clone()),
+                proxy_public_host: Some("https://proxy.example".into()),
+                ..Default::default()
+            },
+            "has a scheme",
+        ),
         (
             hekma_host::ServeOptions {
                 state_base: Some(base.clone()),
@@ -7525,6 +7570,72 @@ fn a_proxy_bound_beyond_loopback_says_where_and_what_it_needs() {
             .unwrap()
             .contains("metering proxy bound beyond loopback"),
         "{issued}"
+    );
+    server.stop().unwrap();
+}
+
+#[test]
+fn a_wildcard_proxy_without_a_public_host_says_it_has_no_address_to_show() {
+    let state = tempfile::tempdir().unwrap();
+    let pems = tempfile::tempdir().unwrap();
+    let (cert, key, _) = self_signed(pems.path());
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    write_secrets_file(state.path());
+    let mut server = spawn_serve(hekma_host::ServeOptions {
+        state_base: Some(state.path().to_path_buf()),
+        control_listen: Some("127.0.0.1:0".parse().unwrap()),
+        bearer_secret: Some(BEARER_NAME.to_string()),
+        stop_window: Some(1),
+        diagnostics: Some(diagnostic_sink_of(&sink_handle)),
+        metering_listen_addr: Some("0.0.0.0".parse().unwrap()),
+        proxy_tls_cert: Some(cert),
+        proxy_tls_key: Some(key),
+        ..Default::default()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = sink_handle.text();
+        if let Some(addr) = text
+            .lines()
+            .find_map(|line| line.split("control api listening on ").nth(1))
+            .map(|rest| rest.split(" (").next().unwrap().to_string())
+        {
+            server.addr = addr;
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = sink_handle.text();
+    // The notice is honest about the missing address and names the remedy;
+    // it never prints an address nobody can dial.
+    assert!(
+        text.contains("the metering proxy is listening on every address of this machine")
+            && text.contains("No --proxy-public-host was given")
+            && text.contains("pass --proxy-public-host <name>"),
+        "{text}"
+    );
+    assert!(!text.contains("https://0.0.0.0"), "{text}");
+    assert!(
+        text.contains("no proxy-access credential is active yet"),
+        "{text}"
+    );
+    let client = client();
+    let mut response = get_ok(&client, &server.addr, "/v0/proxy");
+    let proxy = json_body(&mut response);
+    let port = proxy["port"].as_u64().unwrap();
+    assert_eq!(proxy["tls"], true, "{proxy}");
+    assert_eq!(proxy["bind"], "0.0.0.0");
+    assert_eq!(proxy["url"], format!("http://127.0.0.1:{port}"));
+    assert!(
+        proxy.get("public_url").is_none(),
+        "no public_url without a public host: {proxy}"
+    );
+    let discovery = hekma_host::read_discovery(state.path()).unwrap();
+    assert_eq!(discovery.metering_proxy_public_url, None);
+    assert_eq!(
+        discovery.metering_proxy_url.as_deref(),
+        Some(format!("http://127.0.0.1:{port}").as_str())
     );
     server.stop().unwrap();
 }

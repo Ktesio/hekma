@@ -465,10 +465,12 @@ enum Commands {
         /// The shared metering proxy's port (default 0 = the port recorded
         /// for this state directory, else an OS pick that is then recorded —
         /// one stable address across restarts), or an IP:PORT address. A
-        /// bare port binds 127.0.0.1; an address beyond loopback (such as
-        /// 0.0.0.0:8400) needs --proxy-tls-cert and --proxy-tls-key, and every
-        /// call from another machine must carry a credential. A port already
-        /// in use is surfaced, never a silent hop.
+        /// bare port binds 127.0.0.1, and a loopback address binds that
+        /// address alone. Beyond loopback only 0.0.0.0 or [::] (such as
+        /// 0.0.0.0:8400) is accepted: it needs --proxy-tls-cert and
+        /// --proxy-tls-key, and every call from another machine must carry
+        /// a credential. A port already in use is surfaced, never a silent
+        /// hop.
         #[arg(
             long,
             value_name = "PORT|IP:PORT",
@@ -485,8 +487,13 @@ enum Commands {
         #[arg(long, value_name = "PEM", requires = "proxy_tls_cert")]
         proxy_tls_key: Option<String>,
         /// The host name clients on other machines use for the metering
-        /// proxy, shown in its URLs (display only)
-        #[arg(long, value_name = "NAME")]
+        /// proxy, shown in its https:// URL (display only; a bare name or IP,
+        /// no port). Without it no remote address is shown
+        #[arg(
+            long,
+            value_name = "NAME",
+            value_parser = hekma_host::normalize_proxy_public_host
+        )]
         proxy_public_host: Option<String>,
         /// Send neither x-hekma-run-id nor x-hekma-labels to the model
         /// provider for this run only, whatever `hekma proxy set

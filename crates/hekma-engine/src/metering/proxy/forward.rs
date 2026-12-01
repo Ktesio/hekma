@@ -150,7 +150,9 @@ impl ProxyShared {
             Refusal::CredentialInUrl => &self.counters.credential_in_url,
             Refusal::CustodyUnavailable => &self.counters.custody_unavailable,
             Refusal::UnknownCredential => &self.counters.unknown_credential,
-            Refusal::CredentialRevoked => &self.counters.credential_revoked,
+            Refusal::CredentialRevoked | Refusal::ProxyAccessRevoked => {
+                &self.counters.credential_revoked
+            }
             Refusal::RunOutOfScope => &self.counters.out_of_scope,
             Refusal::NoRoute => &self.counters.no_route,
             Refusal::AuthenticationRequired => &self.counters.authentication_required,
@@ -247,6 +249,7 @@ fn refusal_error(refusal: Refusal) -> WireError {
         Refusal::CustodyUnavailable => WireError::CustodyUnavailable,
         Refusal::UnknownCredential => WireError::UnknownCredential,
         Refusal::CredentialRevoked => WireError::CredentialRevoked,
+        Refusal::ProxyAccessRevoked => WireError::ProxyAccessRevoked,
         Refusal::RunOutOfScope => WireError::RunOutOfScope,
         Refusal::NoRoute => WireError::NoRoute,
         Refusal::AuthenticationRequired => WireError::AuthenticationRequired,

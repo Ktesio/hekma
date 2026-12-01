@@ -52,6 +52,10 @@ pub(crate) enum WireError {
     UnscentedCall,
     UnknownCredential,
     CredentialRevoked,
+    /// A revoked proxy-access credential: the same row as
+    /// [`WireError::CredentialRevoked`] (`401 hekma_credential_revoked`) with a
+    /// message that names the credential class instead of blaming a Run Key.
+    ProxyAccessRevoked,
     RunOutOfScope,
     NoRoute,
     BodyTooLarge,
@@ -74,7 +78,7 @@ pub(crate) enum WireError {
 impl WireError {
     /// Every row (the table tests walk it).
     #[cfg(test)]
-    pub(crate) const ALL: [WireError; 20] = [
+    pub(crate) const ALL: [WireError; 21] = [
         WireError::CredentialInUrl,
         WireError::CustodyUnavailable,
         WireError::BadTarget,
@@ -83,6 +87,7 @@ impl WireError {
         WireError::UnscentedCall,
         WireError::UnknownCredential,
         WireError::CredentialRevoked,
+        WireError::ProxyAccessRevoked,
         WireError::RunOutOfScope,
         WireError::NoRoute,
         WireError::BodyTooLarge,
@@ -153,7 +158,8 @@ impl WireError {
                 401,
                 "hekma_unknown_credential",
                 "unknown_credential",
-                "This credential is not one Hekma honours. Check the Run Key you were given.",
+                "This credential is not one Hekma honours. Check the Run Key or proxy-access \
+                 credential you were given.",
                 Some(false),
             ),
             WireError::CredentialRevoked => (
@@ -161,6 +167,14 @@ impl WireError {
                 "hekma_credential_revoked",
                 "credential_revoked",
                 "This Run Key was revoked. Stop using it; ask for a new one.",
+                Some(false),
+            ),
+            WireError::ProxyAccessRevoked => (
+                401,
+                "hekma_credential_revoked",
+                "credential_revoked",
+                "This proxy-access credential was revoked. Stop using it; ask your operator for \
+                 a new one.",
                 Some(false),
             ),
             WireError::RunOutOfScope => (
@@ -430,7 +444,11 @@ mod tests {
         let mut codes = std::collections::HashSet::new();
         for error in WireError::ALL {
             let (status, error_type, code, message, retry) = error.row();
-            assert!(codes.insert(code), "{code} appears twice");
+            // The revoked proxy-access credential shares the revoked row's
+            // type and code (one wire row); only its message differs.
+            if error != WireError::ProxyAccessRevoked {
+                assert!(codes.insert(code), "{code} appears twice");
+            }
             assert_eq!(error_type, format!("hekma_{code}"), "{error:?}");
             assert!((400..600).contains(&status), "{error:?}");
             // Only a 503 asks for a retry; the upstream's 502 leaves the
@@ -465,6 +483,39 @@ mod tests {
                 "{error:?}"
             );
         }
-        assert_eq!(codes.len(), WireError::ALL.len());
+        assert_eq!(codes.len(), WireError::ALL.len() - 1);
+    }
+
+    #[test]
+    fn a_revoked_credential_names_its_class_on_one_wire_row() {
+        let run_key = WireError::CredentialRevoked.row();
+        let proxy_access = WireError::ProxyAccessRevoked.row();
+        // One `proxy-wire v1` row: the same status, type, code and retry
+        // hint, so an SDK's handling does not depend on the class...
+        assert_eq!(
+            (run_key.0, run_key.1, run_key.2, run_key.4),
+            (
+                proxy_access.0,
+                proxy_access.1,
+                proxy_access.2,
+                proxy_access.4
+            )
+        );
+        assert_eq!((run_key.0, run_key.1), (401, "hekma_credential_revoked"));
+        // ...and a message that tells the client which credential to replace.
+        assert!(run_key.3.contains("Run Key was revoked"), "{}", run_key.3);
+        assert!(!run_key.3.contains("proxy-access"), "{}", run_key.3);
+        assert!(
+            proxy_access
+                .3
+                .contains("proxy-access credential was revoked"),
+            "{}",
+            proxy_access.3
+        );
+        assert!(!proxy_access.3.contains("Run Key"), "{}", proxy_access.3);
+        let body: serde_json::Value =
+            serde_json::from_str(&WireError::ProxyAccessRevoked.body()).unwrap();
+        assert_eq!(body["error"]["type"], "hekma_credential_revoked");
+        assert_eq!(body["error"]["code"], "credential_revoked");
     }
 }
