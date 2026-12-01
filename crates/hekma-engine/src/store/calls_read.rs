@@ -78,6 +78,16 @@ pub(crate) struct ResolvedCallsQuery {
     pub(crate) limit: usize,
 }
 
+/// Whether `raw` has the shape of a token id: exactly
+/// [`TOKEN_ID_LEN`](crate::domain::credential::TOKEN_ID_LEN) lowercase hex
+/// characters.
+fn is_token_id(raw: &str) -> bool {
+    raw.len() == crate::domain::credential::TOKEN_ID_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Validate a [`CallsQuery`] into its resolved form. This is the ONE
 /// validation site: the Control API, the CLI and embedders all pass
 /// through it, so a refusal is the same refusal everywhere.
@@ -158,15 +168,33 @@ pub(crate) fn resolve_calls_query(query: &CallsQuery) -> Result<ResolvedCallsQue
         ),
         None => None,
     };
+    // A Run Key's token id is the 12-hex label of its hash. The filter is an
+    // equality on that label, so a value of any other shape could never
+    // match: it is refused (never echoed — a pasted key must not come back
+    // in an error), not answered with a silently empty page.
+    if let Some(raw) = &query.token_id {
+        if !is_token_id(raw) {
+            return Err(CallError::InvalidFilter {
+                param: "token_id",
+                detail: format!(
+                    "a token id is {} lowercase hex characters (the label `hekma run keys \
+                     RUN_ID` lists beside each Run Key) — the value given is not one, and is \
+                     not repeated here in case it is a key",
+                    crate::domain::credential::TOKEN_ID_LEN
+                ),
+            });
+        }
+    }
     let parse_instant =
         |raw: &Option<String>, which: &str| -> Result<Option<(u64, u32)>, CallError> {
             match raw.as_deref() {
                 Some(text) => Ok(Some(crate::time::parse_rfc3339(text).ok_or_else(|| {
                     CallError::InvalidTime {
                         detail: format!(
-                        "{which} must be an RFC 3339 UTC instant (e.g. 2026-11-12T09:30:00Z) — \
-                         {text} could not be read"
-                    ),
+                            "{which} must be an RFC 3339 time with a Z or ±HH:MM zone (e.g. \
+                         2026-11-12T09:30:00Z or 2026-11-12T10:30:00+01:00) — {text} could not \
+                         be read"
+                        ),
                     }
                 })?)),
                 None => Ok(None),
@@ -940,6 +968,23 @@ mod tests {
         // error.
         query.token_id = Some("000000000000".to_string());
         assert!(listing(&dir, &query).items.is_empty());
+        // A value that is not a token id's shape is refused (it could never
+        // match), and a pasted key is not echoed back.
+        for bad in [
+            "abcdef01234",
+            "abcdef0123456",
+            "ABCDEF012345",
+            "abcdef01234g",
+            "",
+            "hk_run_NOTAREALKEYNOTAREALKEYNOTAREALKEYNOTAREALKEY0000",
+        ] {
+            query.token_id = Some(bad.to_string());
+            let err = read_page(&dir, &query).unwrap_err();
+            assert_eq!(err.code(), "invalid-filter", "{bad:?}");
+            let text = err.to_string();
+            assert!(text.contains("token_id") && text.contains("12 lowercase hex"));
+            assert!(bad.is_empty() || !text.contains(bad), "{text}");
+        }
     }
 
     #[test]
@@ -1184,6 +1229,19 @@ mod tests {
         assert!(ids.contains(&call_id_at(BASE_MS, 22).as_str()));
         assert!(ids.contains(&call_id_at(BASE_MS, 23).as_str()));
         assert!(!ids.contains(&call_id_at(BASE_MS, 21).as_str()), "{ids:?}");
+        // A numeric offset names the same instant as its UTC form: this
+        // window is the first one, written in two other zones.
+        query.from = Some("2026-11-12T01:00:00+01:00".to_string());
+        query.to = Some("2026-11-11T20:00:01-04:00".to_string());
+        let offset_page = listing(&dir, &query);
+        let offset_ids: Vec<&str> = offset_page
+            .items
+            .iter()
+            .map(|r| r.call_id.as_str())
+            .collect();
+        assert!(offset_ids.contains(&call_id_at(BASE_MS, 21).as_str()));
+        assert!(offset_ids.contains(&call_id_at(BASE_MS, 23).as_str()));
+        assert!(!offset_ids.contains(&call_id_at(BASE_MS + 1_000, 24).as_str()));
         // An unparseable bound, and `to` at or before `from`, refuse.
         for (from, to) in [
             ("not-a-time", "2026-11-12T00:00:01Z"),
