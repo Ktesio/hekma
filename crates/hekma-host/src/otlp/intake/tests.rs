@@ -324,8 +324,23 @@ fn a_total_that_is_not_a_whole_token_count_is_skipped() {
         ],
         json!(2),
     )]);
-    assert_eq!(values(&batch), vec![(TelemetryTokenType::Input, 0)]);
-    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&4));
+    // proto3 JSON omits a zero `count`, so a point with neither `sum` nor
+    // `count` is a total of 0 too.
+    assert_eq!(
+        values(&batch),
+        vec![
+            (TelemetryTokenType::Input, 0),
+            (TelemetryTokenType::Input, 0)
+        ]
+    );
+    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&3));
+    // A `count` that is not a number is not an absent one.
+    let batch = one_run(vec![token_histogram(
+        vec![no_sum(json!("many")), no_sum(json!(true))],
+        json!(2),
+    )]);
+    assert!(batch.identities.is_empty());
+    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&2));
 }
 
 #[test]
@@ -334,4 +349,72 @@ fn the_shape_message_names_both_forms_and_delta() {
     for word in ["cumulative", "sums", "histograms", "delta"] {
         assert!(message.contains(word), "{message}");
     }
+}
+
+#[test]
+fn one_form_is_read_per_token_type_and_the_sum_wins() {
+    // The same tokens exported as a sum and as a histogram are one count:
+    // where a sum of a type is present, that type's histogram points are
+    // skipped (named, as a shape skip), never added to it.
+    let cumulative_sum = |token_type: &str, value: &str| {
+        token_usage(vec![usage_point(token_type, json!(value))], json!(2))
+    };
+    let cumulative_histogram = |token_type: &str, sum: f64| {
+        token_histogram(vec![histogram_point(token_type, json!(sum))], json!(2))
+    };
+    // Two metrics in one resource.
+    let batch = one_run(vec![
+        cumulative_sum("input", "1200"),
+        cumulative_histogram("input", 1200.0),
+        // A type only the histogram carries is still read.
+        cumulative_histogram("output", 40.0),
+    ]);
+    assert_eq!(
+        values(&batch),
+        vec![
+            (TelemetryTokenType::Input, 1200),
+            (TelemetryTokenType::Output, 40)
+        ]
+    );
+    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&1));
+    // The histogram first, the sum second: the sum still wins.
+    let batch = one_run(vec![
+        cumulative_histogram("input", 1200.0),
+        cumulative_sum("input", "1200"),
+    ]);
+    assert_eq!(values(&batch), vec![(TelemetryTokenType::Input, 1200)]);
+    // One Metric carrying both keys (not valid OTLP, but it parses).
+    let both = json!({
+        "name": "gen_ai.client.token_usage",
+        "sum": {"dataPoints": [usage_point("input", json!("1200"))], "aggregationTemporality": 2},
+        "histogram": {"dataPoints": [histogram_point("input", json!(1200.0))], "aggregationTemporality": 2},
+    });
+    let batch = one_run(vec![both]);
+    assert_eq!(values(&batch), vec![(TelemetryTokenType::Input, 1200)]);
+    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&1));
+    // Across two resources naming the same identity.
+    let batch = read(json!({"resourceMetrics": [
+        resource(
+            vec![kv("hekma.run.external_id", "job-7")],
+            vec![cumulative_sum("input", "1200")],
+        ),
+        resource(
+            vec![kv("hekma.run.external_id", "job-7")],
+            vec![cumulative_histogram("input", 1200.0)],
+        ),
+    ]}));
+    assert_eq!(values(&batch), vec![(TelemetryTokenType::Input, 1200)]);
+    assert_eq!(batch.skipped.get(&SkipReason::Shape), Some(&1));
+    // A sum that cannot be read does not shadow the histogram.
+    let batch = one_run(vec![
+        token_usage(vec![usage_point("input", json!("x"))], json!(2)),
+        cumulative_histogram("input", 1200.0),
+    ]);
+    assert_eq!(values(&batch), vec![(TelemetryTokenType::Input, 1200)]);
+    // Two different identities do not shadow each other.
+    let batch = read(json!({"resourceMetrics": [
+        resource(vec![kv("hekma.run.external_id", "a")], vec![cumulative_sum("input", "5")]),
+        resource(vec![kv("hekma.run.external_id", "b")], vec![cumulative_histogram("input", 6.0)]),
+    ]}));
+    assert_eq!(batch.identities.len(), 2);
 }

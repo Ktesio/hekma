@@ -78,7 +78,8 @@ impl SkipReason {
             SkipReason::Shape => {
                 "only cumulative gen_ai.client.token_usage sums and histograms with \
                  gen_ai.token.type input, output or cached and a whole-number total are read; \
-                 other points, delta temporality included, were skipped"
+                 other points, delta temporality included, were skipped; where a sum and a \
+                 histogram carry the same token type, only the sum is read"
             }
             SkipReason::Bounds => {
                 "points past the batch bounds (8 resources, 64 points per metric, 16 labels) \
@@ -98,6 +99,26 @@ pub(crate) struct IntakeIdentity {
     pub external_id: String,
     pub labels: Vec<(String, String)>,
     pub points: Vec<TelemetryPoint>,
+}
+
+/// Which form of `gen_ai.client.token_usage` a point came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    Sum,
+    Histogram,
+}
+
+/// A point and the form it was read from.
+struct FormPoint {
+    form: Form,
+    point: TelemetryPoint,
+}
+
+/// One identity's points before the one-form rule is applied.
+struct PendingIdentity {
+    external_id: String,
+    labels: Vec<(String, String)>,
+    points: Vec<FormPoint>,
 }
 
 /// What [`read_batch`] kept, and what it skipped.
@@ -272,14 +293,15 @@ fn sum_value(point: &NumberDataPoint) -> Option<u64> {
     }
 }
 
-/// A histogram point's total: its `sum`. A point with no `sum` and a `count`
-/// of zero has observed nothing, so its total is 0; with no `sum` and any
-/// other `count` there is no total to read.
+/// A histogram point's total: its `sum`. proto3 JSON omits a field that is
+/// zero, so a point with no `sum` and no `count` (or a `count` of `0`) has
+/// observed nothing and its total is 0; with no `sum` and any other `count`
+/// there is no total to read.
 fn histogram_value(point: &HistogramDataPoint) -> Option<u64> {
-    match point.sum {
-        Some(_) => whole_u64(point.sum.as_ref()),
-        None if as_u64(point.count.as_ref()) == Some(0) => Some(0),
-        None => None,
+    match (&point.sum, &point.count) {
+        (Some(_), _) => whole_u64(point.sum.as_ref()),
+        (None, None) => Some(0),
+        (None, Some(count)) => (as_u64(Some(count)) == Some(0)).then_some(0),
     }
 }
 
@@ -314,6 +336,7 @@ pub(crate) fn read_batch(body: &[u8]) -> Result<IntakeBatch, ()> {
     let request: ExportRequest = serde_json::from_slice(body).map_err(|_| ())?;
     let mut batch = IntakeBatch::default();
     let mut token_points = 0usize;
+    let mut pending: Vec<PendingIdentity> = Vec::new();
     for (index, resource) in request.resource_metrics.iter().enumerate() {
         let metrics = resource.scope_metrics.iter().flat_map(|s| s.metrics.iter());
         if index >= MAX_RESOURCES {
@@ -351,7 +374,7 @@ pub(crate) fn read_batch(body: &[u8]) -> Result<IntakeBatch, ()> {
             // The two readable forms of the one metric, each only when its
             // temporality is cumulative; everything else about it (a delta
             // series, a gauge, an exponential histogram) is skipped.
-            let mut readable: Vec<(&[KeyValue], Option<u64>)> = Vec::new();
+            let mut readable: Vec<(Form, &[KeyValue], Option<u64>)> = Vec::new();
             if let Some(sum) = metric
                 .sum
                 .as_ref()
@@ -360,7 +383,7 @@ pub(crate) fn read_batch(body: &[u8]) -> Result<IntakeBatch, ()> {
                 readable.extend(
                     sum.data_points
                         .iter()
-                        .map(|point| (point.attributes.as_slice(), sum_value(point))),
+                        .map(|point| (Form::Sum, point.attributes.as_slice(), sum_value(point))),
                 );
             }
             if let Some(histogram) = metric
@@ -368,30 +391,30 @@ pub(crate) fn read_batch(body: &[u8]) -> Result<IntakeBatch, ()> {
                 .as_ref()
                 .filter(|histogram| cumulative(histogram.aggregation_temporality.as_ref()))
             {
-                readable.extend(
-                    histogram
-                        .data_points
-                        .iter()
-                        .map(|point| (point.attributes.as_slice(), histogram_value(point))),
-                );
+                readable.extend(histogram.data_points.iter().map(|point| {
+                    (
+                        Form::Histogram,
+                        point.attributes.as_slice(),
+                        histogram_value(point),
+                    )
+                }));
             }
             batch.skip(SkipReason::Shape, total - readable.len());
-            for (attributes, value) in readable {
+            for (form, attributes, value) in readable {
                 let token_type = string_attribute(attributes, "gen_ai.token.type")
                     .and_then(TelemetryTokenType::from_wire);
                 let (Some(token_type), Some(value)) = (token_type, value) else {
                     batch.skip(SkipReason::Shape, 1);
                     continue;
                 };
-                if token_points >= MAX_POINTS_PER_FAMILY {
-                    batch.skip(SkipReason::Bounds, 1);
-                    continue;
-                }
-                token_points += 1;
-                points.push(TelemetryPoint {
-                    token_type,
-                    value,
-                    model: string_attribute(attributes, "gen_ai.request.model").map(str::to_string),
+                points.push(FormPoint {
+                    form,
+                    point: TelemetryPoint {
+                        token_type,
+                        value,
+                        model: string_attribute(attributes, "gen_ai.request.model")
+                            .map(str::to_string),
+                    },
                 });
             }
         }
@@ -406,13 +429,47 @@ pub(crate) fn read_batch(body: &[u8]) -> Result<IntakeBatch, ()> {
         if points.is_empty() {
             continue;
         }
-        match batch.identities.iter_mut().find(|i| i.external_id == id) {
+        match pending.iter_mut().find(|p| p.external_id == id) {
             Some(existing) => existing.points.extend(points),
-            None => batch.identities.push(IntakeIdentity {
+            None => pending.push(PendingIdentity {
                 external_id: id.to_string(),
                 labels,
                 points,
             }),
+        }
+    }
+    for PendingIdentity {
+        external_id,
+        labels,
+        points: found,
+    } in pending
+    {
+        // One form per token type: the same tokens exported as a sum and as
+        // a histogram are one count, not two, so where a sum of a type is
+        // present its histogram points are skipped (and named). The rule is
+        // per identity, which covers one resource and several alike.
+        let summed: Vec<TelemetryTokenType> = found
+            .iter()
+            .filter(|found| found.form == Form::Sum)
+            .map(|found| found.point.token_type)
+            .collect();
+        let mut points = Vec::new();
+        for FormPoint { form, point } in found {
+            if form == Form::Histogram && summed.contains(&point.token_type) {
+                batch.skip(SkipReason::Shape, 1);
+            } else if token_points >= MAX_POINTS_PER_FAMILY {
+                batch.skip(SkipReason::Bounds, 1);
+            } else {
+                token_points += 1;
+                points.push(point);
+            }
+        }
+        if !points.is_empty() {
+            batch.identities.push(IntakeIdentity {
+                external_id,
+                labels,
+                points,
+            });
         }
     }
     Ok(batch)
