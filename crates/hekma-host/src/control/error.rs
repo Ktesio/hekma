@@ -170,6 +170,12 @@ impl ApiError {
         self
     }
 
+    /// Give the error its own machine code.
+    pub(crate) fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
+    }
+
     /// Replace the message, keeping the kind and code (story 23-2: a
     /// route that names its own remediation).
     pub(crate) fn with_message(mut self, message: impl Into<String>) -> Self {
@@ -581,6 +587,19 @@ impl From<hekma_engine::RetentionError> for ApiError {
             }
             hekma_engine::RetentionError::Store(_) => Self::new(ApiErrorKind::Internal, message),
         }
+    }
+}
+
+impl From<hekma_engine::LeaseSettingsError> for ApiError {
+    fn from(err: hekma_engine::LeaseSettingsError) -> Self {
+        let message = err.to_string();
+        let kind = match err {
+            hekma_engine::LeaseSettingsError::Invalid { .. } => ApiErrorKind::InvalidBody,
+            hekma_engine::LeaseSettingsError::Store(_) => ApiErrorKind::Internal,
+        };
+        let mut error = Self::new(kind, message);
+        error.code = Some(err.code());
+        error
     }
 }
 

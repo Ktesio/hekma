@@ -1419,6 +1419,28 @@ pub(crate) struct RetentionRequest {
     pub calls_retention_days: Option<u32>,
 }
 
+/// `GET`/`PATCH /v0/sweep`: the sweep settings the next tick uses.
+#[derive(Serialize)]
+pub(crate) struct SweepDocument {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub settings: hekma_engine::LeaseSettings,
+}
+
+/// The `PATCH /v0/sweep` body: any of the three settings. Unknown fields are
+/// refused, so a typo never reads as a no-op.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SweepRequest {
+    #[serde(default)]
+    pub wire_inactivity_secs: Option<u64>,
+    #[serde(default)]
+    pub silent_window_secs: Option<u64>,
+    /// `wire` or `wire-and-children`.
+    #[serde(default)]
+    pub sweep_scope: Option<String>,
+}
+
 /// The `POST /v0/bindings/{name}/credentials` body: the class to issue
 /// (`announce` or `proxy-access`).
 #[derive(Deserialize, Default)]

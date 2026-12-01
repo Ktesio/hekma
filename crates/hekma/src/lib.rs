@@ -177,13 +177,27 @@ Details:
   whole. A change goes through the local Service Host, which compacts once a
   day and when it starts.";
 
+const SWEEP_AFTER_HELP: &str = "\
+Details:
+  With no option, prints the sweep settings; it reads the state directory and
+  starts nothing. The Service Host's sweeper marks a Run `silent` (with the
+  going-silent Anomaly, naming when it will end) when its Lease lapsed, or when
+  it holds none, is in scope and saw no traffic for the idle window, and ends a
+  Run that stayed silent for the silent window. The scope `wire` (the default)
+  reads wire Runs only; `wire-and-children` also reads the Runs opened with
+  `hekma run open`. A process-owning Run is never swept. A change goes
+  through the local Service Host and applies at the next sweep tick (within 5
+  seconds); each window must be between the sweep interval (5 seconds) and 30
+  days.";
+
 const SET_VERB_AFTER_HELP: &str = "\
 Details:
   The target is an agent, a run id, or --selector key=value[,key=value...],
   which matches every open Run carrying all those labels. On the Run that
-  owns an agent's process the verb is the agent's own; a child Run is
-  refused, naming its depth (its lifecycle acts on its model calls, which is
-  not available yet). When a Selector matches more than one Run, the set is
+  owns an agent's process the verb is the agent's own; on a child Run with a
+  wire path it acts on its model calls, and a child with no wire path is
+  refused, naming its depth. A child held only because its parent is paused
+  cannot be resumed: the refusal names the parent. When a Selector matches more than one Run, the set is
   listed and you are asked to confirm (--yes skips the question; without a
   terminal the command is refused unless --yes is given); --dry-run shows
   each Run's outcome and changes nothing. Each Run reports its own result;
@@ -722,6 +736,22 @@ enum RunCommands {
         /// Keep per-call records for this many days, then delete their file (1-3650)
         #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
         calls: Option<u32>,
+        /// Print the settings as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or change when quiet Runs go silent and end, and which Runs the sweep reads
+    #[command(after_help = SWEEP_AFTER_HELP)]
+    Sweep {
+        /// Which Runs the inactivity pass reads
+        #[arg(long, value_name = "SCOPE", value_parser = ["wire", "wire-and-children"])]
+        scope: Option<String>,
+        /// Mark a Run silent after this many idle seconds (5-2592000)
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=2_592_000))]
+        idle_secs: Option<u64>,
+        /// End a silent Run after this many seconds (5-2592000)
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=2_592_000))]
+        silent_secs: Option<u64>,
         /// Print the settings as JSON
         #[arg(long)]
         json: bool,
@@ -1675,6 +1705,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 json,
             }),
             RunCommands::Retention { runs, calls, json } => cli::run::retention(runs, calls, json),
+            RunCommands::Sweep {
+                scope,
+                idle_secs,
+                silent_secs,
+                json,
+            } => cli::run::sweep(scope, idle_secs, silent_secs, json),
             RunCommands::Keys { run_id, json } => cli::run::keys(&run_id, json),
             RunCommands::RevokeKeys {
                 run_id,

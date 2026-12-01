@@ -15,8 +15,10 @@
 //! Every time column here is second-precision RFC 3339 (the `updated_at`
 //! format), so string order is time order.
 
+use serde::{Deserialize, Serialize};
+
 use super::ops::{move_to, RunChanges};
-use super::{RunId, RunStatus};
+use super::{Anomaly, RunId, RunRecord, RunStatus};
 use crate::ports::{RunRecords, StoreError};
 
 /// The Lease and window knobs (`EngineOptions::leases`).
@@ -44,6 +46,230 @@ pub const SWEEP_INTERVAL_SECS: u64 = 5;
 
 /// The most Runs one sweep pass changes (the rest wait for the next tick).
 pub(crate) const SWEEP_BATCH: usize = 500;
+
+/// The smallest value the sweep's idle-to-silent or silent-to-end window
+/// may be set to is the sweep interval itself (a shorter window could not
+/// be told from the next tick); this is the largest, 30 days.
+pub const SWEEP_WINDOW_MAX_SECS: u64 = 30 * 86_400;
+
+/// Which Runs the inactivity pass reads (an Operator setting, `hekma run
+/// sweep --scope`). A Run holding a Lease is always read by the Lease
+/// pass, and a process-owning Run is never swept, under either scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SweepScope {
+    /// Only wire Runs (depth `wire`) with no Lease: a binding's Run, a
+    /// split, a hint child, the unattributed Run. The default.
+    #[default]
+    Wire,
+    /// Also the child Runs opened over the Control API that hold no Lease
+    /// (depth `announced` or `observed`).
+    WireAndChildren,
+}
+
+impl SweepScope {
+    /// Every scope.
+    pub const ALL: [SweepScope; 2] = [SweepScope::Wire, SweepScope::WireAndChildren];
+
+    /// The stable wire form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SweepScope::Wire => "wire",
+            SweepScope::WireAndChildren => "wire-and-children",
+        }
+    }
+
+    /// Parse the wire form.
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scope| scope.as_str() == raw)
+    }
+}
+
+/// The sweep settings an Operator stored (one row; no row means the
+/// engine's own [`LeaseOptions`] and the default scope).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredLeaseSettings {
+    pub wire_inactivity_secs: u64,
+    pub silent_window_secs: u64,
+    pub sweep_scope: SweepScope,
+    pub updated_at: String,
+}
+
+/// The sweep settings as the read surfaces show them (`hekma run sweep`,
+/// `GET /v0/sweep`): what the NEXT sweep tick uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseSettings {
+    /// Seconds a Run with no Lease may go without traffic before it is
+    /// marked `silent`.
+    pub wire_inactivity_secs: u64,
+    /// Seconds a Run may stay `silent` before it ends (`silent-window`).
+    pub silent_window_secs: u64,
+    /// Which Runs the inactivity pass reads.
+    pub sweep_scope: SweepScope,
+    /// How often the sweeper runs, in seconds (not settable: the smallest
+    /// a window may be).
+    pub sweep_interval_secs: u64,
+    /// When an Operator last changed them; absent while they are the
+    /// defaults, never set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+impl LeaseSettings {
+    /// The settings in force: the stored row over the engine's options.
+    pub(crate) fn of(options: &LeaseOptions, stored: Option<&StoredLeaseSettings>) -> Self {
+        let (effective, scope) = effective(options, stored);
+        LeaseSettings {
+            wire_inactivity_secs: effective.wire_inactivity_secs,
+            silent_window_secs: effective.silent_window_secs,
+            sweep_scope: scope,
+            sweep_interval_secs: effective.sweep_interval_secs,
+            updated_at: stored.map(|row| row.updated_at.clone()),
+        }
+    }
+}
+
+/// A change to the sweep settings: `None` leaves a setting as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseSettingsChange {
+    /// The new idle-to-silent window, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_inactivity_secs: Option<u64>,
+    /// The new silent-to-end window, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_window_secs: Option<u64>,
+    /// The new scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_scope: Option<SweepScope>,
+}
+
+/// Why a sweep-settings read or change failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LeaseSettingsError {
+    /// A window that makes no sense, or a change that sets nothing.
+    #[error("{detail}")]
+    Invalid {
+        /// What was wrong.
+        detail: String,
+    },
+    /// The store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl LeaseSettingsError {
+    /// The stable machine code (`invalid-sweep`, `store`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            LeaseSettingsError::Invalid { .. } => "invalid-sweep",
+            LeaseSettingsError::Store(_) => "store",
+        }
+    }
+}
+
+impl LeaseSettingsChange {
+    /// Refuse a change that names nothing, or a window outside
+    /// `sweep_interval_secs..=`[`SWEEP_WINDOW_MAX_SECS`] (0, below the
+    /// sweep interval, or absurdly large).
+    pub fn validate(&self, sweep_interval_secs: u64) -> Result<(), LeaseSettingsError> {
+        let invalid = |detail: String| Err(LeaseSettingsError::Invalid { detail });
+        if self.wire_inactivity_secs.is_none()
+            && self.silent_window_secs.is_none()
+            && self.sweep_scope.is_none()
+        {
+            return invalid(
+                "name a setting to change (the idle window, the silent window, the scope, or \
+                 several)"
+                    .to_string(),
+            );
+        }
+        let floor = sweep_interval_secs.max(1);
+        for (name, value) in [
+            ("idle window", self.wire_inactivity_secs),
+            ("silent window", self.silent_window_secs),
+        ] {
+            if let Some(secs) = value {
+                if !(floor..=SWEEP_WINDOW_MAX_SECS).contains(&secs) {
+                    return invalid(format!(
+                        "the {name} must be between {floor} seconds (the sweep interval) and \
+                         {SWEEP_WINDOW_MAX_SECS} seconds (30 days); got {secs}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The row this change writes over what is in force now.
+    pub(crate) fn applied(
+        &self,
+        options: &LeaseOptions,
+        stored: Option<&StoredLeaseSettings>,
+        at: &str,
+    ) -> StoredLeaseSettings {
+        let (current, scope) = effective(options, stored);
+        StoredLeaseSettings {
+            wire_inactivity_secs: self
+                .wire_inactivity_secs
+                .unwrap_or(current.wire_inactivity_secs),
+            silent_window_secs: self
+                .silent_window_secs
+                .unwrap_or(current.silent_window_secs),
+            sweep_scope: self.sweep_scope.unwrap_or(scope),
+            updated_at: at.to_string(),
+        }
+    }
+}
+
+/// The options and scope the NEXT sweep tick uses: the stored settings
+/// over the engine's own options (the Lease length and the sweep interval
+/// are never stored).
+pub(crate) fn effective(
+    options: &LeaseOptions,
+    stored: Option<&StoredLeaseSettings>,
+) -> (LeaseOptions, SweepScope) {
+    match stored {
+        Some(row) => (
+            LeaseOptions {
+                wire_inactivity_secs: row.wire_inactivity_secs,
+                silent_window_secs: row.silent_window_secs,
+                ..*options
+            },
+            row.sweep_scope,
+        ),
+        None => (*options, SweepScope::default()),
+    }
+}
+
+/// The silent window a read surface shows: the stored setting, else the
+/// library default (a read has no engine options; an embedder's own
+/// `LeaseOptions` window reaches the sweeper, not these read-side times
+/// until an Operator stores a setting).
+pub(crate) fn silent_window_in_force<S: RunRecords + ?Sized>(store: &S) -> Result<u64, StoreError> {
+    Ok(store
+        .lease_settings()?
+        .map_or(SILENT_WINDOW_SECS, |row| row.silent_window_secs))
+}
+
+/// When a `silent` Run will end (RFC 3339): the later of its silent
+/// marking (`updated_at`) and its last activity, plus the silent window —
+/// the same two times the end pass compares. `None` for a Run that is not
+/// `silent`.
+pub(crate) fn silent_ends_at(
+    record: &RunRecord,
+    last_activity_at: Option<&str>,
+    silent_window_secs: u64,
+) -> Option<String> {
+    if record.status != RunStatus::Silent {
+        return None;
+    }
+    let base = [Some(record.updated_at.as_str()), last_activity_at]
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| crate::time::parse_rfc3339(raw).map(|(secs, _)| secs))
+        .max()?;
+    Some(plus(base, silent_window_secs))
+}
 
 impl Default for LeaseOptions {
     fn default() -> Self {
@@ -167,13 +393,16 @@ pub(crate) fn note_wire_call<S: RunRecords + ?Sized>(
     Ok(())
 }
 
-/// One sweep (story 23-2): Runs whose Lease expired, or that hold none and
-/// were idle past the inactivity window, go `silent`; Runs `silent` past
+/// One sweep (story 23-2): Runs whose Lease expired, or that hold none, are
+/// in `scope` and were idle past the inactivity window, go `silent` with the
+/// `going-silent` Anomaly (naming when they will end); Runs `silent` past
 /// the silent window end (`silent-window`). Process-owning Runs are never
-/// read (the predicates exclude them).
+/// read (the predicates exclude them), and under [`SweepScope::Wire`] neither
+/// are child Runs opened over the Control API.
 pub(crate) fn sweep<S: RunRecords + ?Sized>(
     store: &S,
     options: &LeaseOptions,
+    scope: SweepScope,
     now_unix: u64,
 ) -> Result<RunChanges, StoreError> {
     let mut changes = RunChanges::default();
@@ -199,14 +428,16 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
         store.set_run_lease(&run_id, None, None)?;
     }
     let inactive_before = minus(now_unix, options.wire_inactivity_secs);
-    for run_id in store.runs_going_silent(&at, &inactive_before, SWEEP_BATCH)? {
+    for run_id in store.runs_going_silent(&at, &inactive_before, scope, SWEEP_BATCH)? {
         // Re-read: skip a Run that changed since the index read.
         let current = store.run_record(&run_id)?;
         let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Active)
         else {
             continue;
         };
-        let anomalies = record.anomalies.clone();
+        let mut anomalies = record.anomalies.clone();
+        anomalies.push(Anomaly::GoingSilent);
+        let first_event = changes.events.len();
         move_to(
             store,
             &mut changes,
@@ -216,6 +447,136 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
             Some("lease-expired".to_string()),
             &at,
         )?;
+        // The marking's own event names when the Run will end.
+        if let Some(event) = changes.events.get_mut(first_event) {
+            event.silent_ends_at = Some(plus(now_unix, options.silent_window_secs));
+        }
     }
     Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_change_must_name_something_and_keep_windows_sensible() {
+        let none = LeaseSettingsChange::default();
+        assert_eq!(none.validate(5).unwrap_err().code(), "invalid-sweep");
+        // Only the scope is a complete change.
+        let scope = LeaseSettingsChange {
+            sweep_scope: Some(SweepScope::WireAndChildren),
+            ..Default::default()
+        };
+        scope.validate(5).unwrap();
+        for bad in [0, 1, 4, SWEEP_WINDOW_MAX_SECS + 1, u64::MAX] {
+            for change in [
+                LeaseSettingsChange {
+                    wire_inactivity_secs: Some(bad),
+                    ..Default::default()
+                },
+                LeaseSettingsChange {
+                    silent_window_secs: Some(bad),
+                    ..Default::default()
+                },
+            ] {
+                let err = change.validate(5).unwrap_err().to_string();
+                assert!(err.contains("between 5 seconds"), "{bad}: {err}");
+            }
+        }
+        for good in [5, 900, 3_600, SWEEP_WINDOW_MAX_SECS] {
+            LeaseSettingsChange {
+                wire_inactivity_secs: Some(good),
+                silent_window_secs: Some(good),
+                sweep_scope: None,
+            }
+            .validate(5)
+            .unwrap();
+        }
+        // A zero sweep interval still floors a window at one second.
+        assert!(LeaseSettingsChange {
+            silent_window_secs: Some(0),
+            ..Default::default()
+        }
+        .validate(0)
+        .is_err());
+    }
+
+    #[test]
+    fn the_stored_row_overlays_the_options_and_a_change_merges_over_what_is_in_force() {
+        let options = LeaseOptions::default();
+        let view = LeaseSettings::of(&options, None);
+        assert_eq!(
+            (
+                view.wire_inactivity_secs,
+                view.silent_window_secs,
+                view.sweep_scope,
+                view.updated_at
+            ),
+            (900, 3_600, SweepScope::Wire, None)
+        );
+        let change = LeaseSettingsChange {
+            silent_window_secs: Some(120),
+            ..Default::default()
+        };
+        let row = change.applied(&options, None, "2026-12-01T00:00:00Z");
+        // The unchanged window freezes at what was in force.
+        assert_eq!(
+            (row.wire_inactivity_secs, row.silent_window_secs),
+            (900, 120)
+        );
+        assert_eq!(row.sweep_scope, SweepScope::Wire);
+        let view = LeaseSettings::of(&options, Some(&row));
+        assert_eq!(view.silent_window_secs, 120);
+        assert_eq!(view.updated_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        let next = LeaseSettingsChange {
+            sweep_scope: Some(SweepScope::WireAndChildren),
+            ..Default::default()
+        }
+        .applied(&options, Some(&row), "2026-12-01T00:01:00Z");
+        assert_eq!(next.silent_window_secs, 120);
+        assert_eq!(next.sweep_scope, SweepScope::WireAndChildren);
+        // The Lease length and sweep interval are never stored.
+        let (effective, _) = effective(&options, Some(&next));
+        assert_eq!(effective.lease_secs, LEASE_SECS);
+        assert_eq!(effective.sweep_interval_secs, SWEEP_INTERVAL_SECS);
+        for scope in SweepScope::ALL {
+            assert_eq!(SweepScope::from_wire(scope.as_str()), Some(scope));
+        }
+        assert_eq!(SweepScope::from_wire("children"), None);
+    }
+
+    #[test]
+    fn a_silent_run_ends_at_the_later_of_its_marking_and_its_last_activity_plus_the_window() {
+        let mut record = RunRecord {
+            run_id: RunId::from_wire("run_X"),
+            control_depth: super::super::ControlDepth::Wire,
+            wire_path: true,
+            status: RunStatus::Silent,
+            anomalies: vec![Anomaly::GoingSilent],
+            parent_run_id: None,
+            instance: None,
+            process_owner: false,
+            end_cause: None,
+            created_at: "2026-12-01T09:00:00Z".to_string(),
+            updated_at: "2026-12-01T10:00:00Z".to_string(),
+            ended_at: None,
+        };
+        let ends =
+            |record: &RunRecord, activity: Option<&str>| silent_ends_at(record, activity, 3_600);
+        assert_eq!(
+            ends(&record, Some("2026-12-01T09:45:00Z")).as_deref(),
+            Some("2026-12-01T11:00:00Z")
+        );
+        assert_eq!(
+            ends(&record, Some("2026-12-01T10:30:00Z")).as_deref(),
+            Some("2026-12-01T11:30:00Z")
+        );
+        assert_eq!(ends(&record, None).as_deref(), Some("2026-12-01T11:00:00Z"));
+        record.updated_at = "t".to_string();
+        assert_eq!(ends(&record, None), None, "an unreadable time names no end");
+        record.updated_at = "2026-12-01T10:00:00Z".to_string();
+        record.status = RunStatus::Active;
+        assert_eq!(ends(&record, None), None, "only a silent Run ends");
+    }
 }

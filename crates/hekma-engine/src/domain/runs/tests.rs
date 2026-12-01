@@ -557,6 +557,20 @@ fn the_wire_vocabulary_is_stable() {
         vec![Anomaly::Breach, Anomaly::Failed]
     );
     assert_eq!(Anomaly::decode(""), Vec::<Anomaly>::new());
+    // The sweep's flag round-trips its wire form and sorts last.
+    assert_eq!(Anomaly::GoingSilent.as_str(), "going-silent");
+    assert_eq!(
+        Anomaly::from_wire("going-silent"),
+        Some(Anomaly::GoingSilent)
+    );
+    assert_eq!(
+        Anomaly::encode(&[Anomaly::GoingSilent, Anomaly::Breach]),
+        "breach,going-silent"
+    );
+    assert_eq!(
+        serde_json::to_value(Anomaly::GoingSilent).unwrap(),
+        serde_json::json!("going-silent")
+    );
     assert_eq!(
         Anomaly::from_wire("depth-fallback"),
         Some(Anomaly::DepthFallback)
@@ -1507,4 +1521,36 @@ fn a_run_keeps_at_most_eight_hosts_and_an_ended_run_is_left_alone() {
     ops::record_bypass(&store, &mut changes, ended, &late, &listed, AT).unwrap();
     assert!(changes.events.is_empty());
     assert_eq!(store.run_bypass(&id).unwrap().unwrap().detection, "active");
+}
+
+#[test]
+fn a_silent_marking_event_carries_the_flag_and_its_end_time_on_the_wire() {
+    // `/v0/events` and the export outbox frame the engine's own JSON: the
+    // marking event names the flag and when the Run ends; an event without
+    // an end time leaves the field out.
+    let event: RunEvent = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "change": "status-changed",
+        "run_id": "run_Q",
+        "control_depth": "wire",
+        "wire_path": true,
+        "status": "silent",
+        "prior_status": "active",
+        "anomalies": ["going-silent"],
+        "labels": [],
+        "cause": "lease-expired",
+        "silent_ends_at": "2026-12-01T11:00:00Z",
+        "at": "2026-12-01T10:00:00Z",
+    }))
+    .unwrap();
+    assert_eq!(event.anomalies, vec![Anomaly::GoingSilent]);
+    let wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(wire["silent_ends_at"], "2026-12-01T11:00:00Z");
+    assert_eq!(wire["anomalies"][0], "going-silent");
+    let mut later = event;
+    later.silent_ends_at = None;
+    assert!(serde_json::to_value(&later)
+        .unwrap()
+        .get("silent_ends_at")
+        .is_none());
 }

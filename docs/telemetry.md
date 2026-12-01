@@ -144,7 +144,7 @@ there are:
 | `hekma.budget.breaches` | sum | `{breach}` | `hekma.instance`?, `hekma.control_depth`, `hekma.policy`, `hekma.budget.dimension`, `hekma.budget.scope`, `hekma.budget.action`, `hekma.label.*` | +1 per recorded breach, with exemplars. |
 | `hekma.usage.cost` | sum | `USD` | `hekma.instance`?, `hekma.control_depth`, **`hekma.estimate_state`**, `hekma.label.*` | As in v1. |
 | `hekma.agent.state` | gauge | `{state}` | `hekma.instance`, `hekma.state` | As in v1. |
-| `hekma.run.anomalies` | sum | `{anomaly}` | `hekma.anomaly`, `hekma.control_depth` | +1 each time a Run gains an Anomaly flag. |
+| `hekma.run.anomalies` | sum | `{anomaly}` | `hekma.anomaly`, `hekma.control_depth` | +1 each time a Run gains an Anomaly flag. `hekma.anomaly=going-silent` counts each time the sweep marks a Run `silent` (it counts again if the Run returns to `active` and goes silent again). |
 | `hekma.calls.unscented` | sum | `{call}` | `outcome` (`served`/`refused`) | Calls no Hekma credential identified, under Scent-Check `shadow` (served) or `enforce` (refused). Always two series, whatever the calls sent. |
 | `hekma.telemetry.received` | sum | `{point}` | `outcome` (`accepted`/`skipped`) | Inbound telemetry points on `/v1/metrics`. |
 | `hekma.bypass.detected` | sum | `{detection}` | `hekma.provider.host`, `hekma.control_depth`, `hekma.label.*` | +1 per provider host a Run with key custody on reached directly ([bypass detection](run-keys.md#bypass-detection-preview)), with exemplars. Informational findings are not counted. |

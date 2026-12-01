@@ -726,6 +726,36 @@ impl Registry {
         self.retention_view()
     }
 
+    /// The sweep settings in force (the stored row over `options`), read
+    /// on the read-only connection.
+    pub(crate) fn lease_settings_view(
+        &self,
+        options: &crate::domain::runs::lease::LeaseOptions,
+    ) -> Result<crate::domain::runs::lease::LeaseSettings, StoreError> {
+        let stored = self.store.snapshot(|store| store.stored_lease_settings())?;
+        Ok(crate::domain::runs::lease::LeaseSettings::of(
+            options,
+            stored.as_ref(),
+        ))
+    }
+
+    /// Change the sweep settings: one writer job reads the row in force,
+    /// merges the change over it and writes it, so two changes never lose
+    /// each other. The sweeper reads the row on its next tick.
+    pub(crate) fn set_lease_settings(
+        &self,
+        change: crate::domain::runs::lease::LeaseSettingsChange,
+        options: crate::domain::runs::lease::LeaseOptions,
+    ) -> Result<crate::domain::runs::lease::LeaseSettings, StoreError> {
+        let at = crate::time::now_rfc3339();
+        self.writer().call(move |ctx| {
+            let stored = ctx.store().stored_lease_settings()?;
+            let next = change.applied(&options, stored.as_ref(), &at);
+            ctx.store().put_lease_settings(&next)
+        })?;
+        self.lease_settings_view(&options)
+    }
+
     /// A compacted Run's summary (story 24-4), read on the read-only
     /// connection; `None` when the id was never compacted.
     pub(crate) fn compacted_run(
@@ -733,6 +763,17 @@ impl Registry {
         run_id: &str,
     ) -> Result<Option<crate::domain::runs::retention::CompactedRun>, StoreError> {
         self.store.snapshot(|store| store.compacted_run(run_id))
+    }
+
+    /// A Run's wire disposition reasons (`hold`, `reject`, `reroute …`),
+    /// read on the read-only connection.
+    pub(crate) fn run_disposition_reasons(
+        &self,
+        run_id: &crate::domain::RunId,
+    ) -> Result<Vec<String>, StoreError> {
+        use crate::ports::RunRecords;
+        self.store
+            .snapshot(|store| store.run_disposition_reasons(run_id))
     }
 
     /// One Run's row, read on the read-only connection (story 21-9).

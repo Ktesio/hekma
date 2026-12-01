@@ -156,6 +156,7 @@ fn the_subject_run_resolution_covers_every_event_family() {
         limits_layer: None,
         cause: None,
         policies: Vec::new(),
+        silent_ends_at: None,
         at: "t".to_string(),
     });
     let labels = facade
@@ -260,6 +261,7 @@ fn the_subject_run_resolution_covers_every_event_family() {
         limits_layer: None,
         cause: None,
         policies: Vec::new(),
+        silent_ends_at: None,
         at: "t".to_string(),
     });
     assert!(facade.event_subject_labels(&ghost).unwrap().is_none());

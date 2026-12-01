@@ -2226,6 +2226,92 @@ fn the_sweeper_silences_renews_and_ends_an_announced_run() {
     assert_ne!(fresh.record.run_id, gone.record.run_id);
 }
 
+/// The Operator's stored sweep settings reach a live sweeper at its next
+/// tick: with the engine's own windows at ten minutes nothing is swept; after
+/// a stored change the unattributed (wire) Run goes `silent` with the
+/// `going-silent` Anomaly naming when it ends, a call clears it, and past the
+/// silent window it ends.
+#[test]
+fn the_sweeper_follows_the_stored_windows_at_its_next_tick() {
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            metering_proxy: MeteringProxyOptions {
+                leases: hekma_engine::LeaseOptions {
+                    lease_secs: 60,
+                    wire_inactivity_secs: 600,
+                    silent_window_secs: 600,
+                    sweep_interval_secs: 1,
+                },
+                ..MeteringProxyOptions::default()
+            },
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let port = engine.metering_proxy().unwrap().port;
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let unattributed = ("proxy", "unattributed");
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let run = wait_for_status(&engine, unattributed, "active");
+    let facade = engine.blocking();
+    // Before any change: the engine's own windows, the `wire` scope, never set.
+    let view = facade.lease_settings().unwrap();
+    assert_eq!(
+        (view.wire_inactivity_secs, view.silent_window_secs),
+        (600, 600)
+    );
+    assert_eq!(view.sweep_scope, hekma_engine::SweepScope::Wire);
+    assert_eq!(view.updated_at, None);
+    // Refused: a window of 0, one past 30 days, an empty change.
+    for change in [
+        hekma_engine::LeaseSettingsChange {
+            wire_inactivity_secs: Some(0),
+            ..Default::default()
+        },
+        hekma_engine::LeaseSettingsChange {
+            silent_window_secs: Some(hekma_engine::SWEEP_WINDOW_MAX_SECS + 1),
+            ..Default::default()
+        },
+        hekma_engine::LeaseSettingsChange::default(),
+    ] {
+        assert_eq!(
+            facade.set_lease_settings(change).unwrap_err().code(),
+            "invalid-sweep"
+        );
+    }
+    assert_eq!(facade.lease_settings().unwrap(), view, "nothing changed");
+    let set = facade
+        .set_lease_settings(hekma_engine::LeaseSettingsChange {
+            wire_inactivity_secs: Some(1),
+            silent_window_secs: Some(5),
+            sweep_scope: None,
+        })
+        .unwrap();
+    assert_eq!((set.wire_inactivity_secs, set.silent_window_secs), (1, 5));
+    assert!(set.updated_at.is_some());
+    // The next tick reads it: silent, flagged, naming its end.
+    let silent = wait_for_status(&engine, unattributed, "silent");
+    assert_eq!(silent.record.run_id, run.record.run_id);
+    assert_eq!(
+        silent.record.anomalies,
+        vec![hekma_engine::Anomaly::GoingSilent]
+    );
+    let shown = facade.run(silent.record.run_id.as_str()).unwrap();
+    assert!(shown.silent_ends_at.is_some(), "{shown:?}");
+    assert_eq!(silent.silent_ends_at, shown.silent_ends_at);
+    // A call lifts it, and the flag with it.
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let active = wait_for_status(&engine, unattributed, "active");
+    assert!(active.record.anomalies.is_empty(), "{:?}", active.record);
+    // Left alone again: it ends, carrying no live flag.
+    let ended = wait_for_status(&engine, unattributed, "ended");
+    assert_eq!(ended.record.end_cause.as_deref(), Some("silent-window"));
+    assert!(ended.record.anomalies.is_empty(), "{:?}", ended.record);
+}
+
 /// Story 24-3: a Lease that lapses while no host runs is swept by the next
 /// one from the stored Lease: the Run goes `silent` once (one status
 /// change, never re-issued on later sweeps), and the restart itself renews

@@ -104,15 +104,17 @@ Runs that hold no Lease (a binding's Run, a split or hint child, the unattribute
 | Window | Default | What happens |
 |---|---|---|
 | Lease | 60 seconds | Extended by every attributed call and every heartbeat |
-| Inactivity (Runs with no Lease) | 15 minutes | No traffic for this long: the Run is marked `silent` |
+| Inactivity (wire Runs with no Lease) | 15 minutes | No traffic for this long: the Run is marked `silent` |
 | Silent window | 60 minutes | `silent` for this long: the Run ends with cause `silent-window` |
 | Sweep | every 5 seconds | How often the Service Host checks |
 
 **Silence never stops a Run.** A `silent` Run's next call is served as usual, and its budgets, labels and keys are untouched. Its next call or heartbeat brings it back to `active`. A Run that stays silent through the silent window ends: its keys are revoked at once, and its identity's next announce or call creates a new Run. The unattributed Run and a binding's Run end this way too, and come back with the next call.
 
-**A supervised agent is never marked silent.** Its process is its heartbeat: its Run ends when the process does.
+<a id="going-silent"></a>**A silent Run says when it will end.** The sweep marks a Run `silent` together with the `going-silent` Anomaly, and the `status-changed` event carries `silent_ends_at`: the time it ends if nothing renews it (the marking plus the silent window). `hekma ps` lists the Anomaly and prints a note with that time, `hekma run show` prints it as ENDS, Run documents carry `silent_ends_at`, and `hekma.run.anomalies` counts the flag under `hekma.anomaly=going-silent` ([telemetry](telemetry.md)). A call, a heartbeat or a renewal brings the Run back to `active` and clears the Anomaly. There is no warning before the Run goes silent. An ended Run keeps no `going-silent` flag, and neither does a silent Run that is put on hold.
 
-The windows are settings of the Service Host, not of a Policy. A Host embedding the engine sets them in `MeteringProxyOptions.leases` (see [Running Hekma as a Host](hosting.md#leases-and-the-sweeper)).
+**Only some Runs are swept.** A process-owning Run (a supervised agent) is never swept: its process is its heartbeat, and its Run ends when the process does. Of the Runs that hold no Lease, only **wire Runs** (depth `wire`: a binding's Run, a split, a hint child, the unattributed Run) are marked silent for inactivity by default. A child Run opened with `hekma run open` or `POST /v0/runs` has no Lease, is never swept by default, and ends when it is closed or when its parent ends. A Run that holds a Lease is marked silent when the Lease lapses, whatever its depth.
+
+<a id="sweep-settings"></a>**The sweep is an Operator setting**, not a Policy limit. `hekma run sweep` shows it and changes it ([commands](commands.md#hekma-run-sweep---scope-scope---idle-secs-seconds---silent-secs-seconds---json)): the idle window (default 900 seconds), the silent window (default 3,600 seconds) and the scope, `wire` (the default) or `wire-and-children`, which also sweeps the opened child Runs that hold no Lease. A window must be between the sweep interval (5 seconds) and 30 days. A change is stored in the state directory and the sweeper reads it at its next tick, within 5 seconds: Runs already `silent` end by the new silent window from then on. A silent Run that falls outside a narrowed scope still ends: only the inactivity pass is scoped. A Host embedding the engine sets the starting values in `MeteringProxyOptions.leases` (see [Running Hekma as a Host](hosting.md#leases-and-the-sweeper)); a stored setting wins over them.
 
 ## Closing an announced Run
 

@@ -568,6 +568,109 @@ fn render_retention_text(view: &hekma_engine::RetentionView) -> String {
     out
 }
 
+/// The `--json` document for the sweep settings.
+#[derive(Serialize)]
+struct SweepDocument<'a> {
+    schema_version: u32,
+    #[serde(flatten)]
+    settings: &'a hekma_engine::LeaseSettings,
+}
+
+/// `hekma run sweep [--scope S] [--idle-secs N] [--silent-secs N] [--json]`:
+/// with no option, read the state directory (nothing starts); with one, a
+/// `PATCH /v0/sweep` routed to the local Service Host, whose sweeper reads
+/// the stored settings at its next tick.
+pub fn sweep(
+    scope: Option<String>,
+    idle_secs: Option<u64>,
+    silent_secs: Option<u64>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let changing = scope.is_some() || idle_secs.is_some() || silent_secs.is_some();
+    let settings = if !changing {
+        let engine = open_read_only_engine()?;
+        engine.blocking().lease_settings().map_err(|err| {
+            Box::new(AgentStore {
+                message: format!("the sweep settings could not be read: {err}"),
+            }) as Box<dyn std::error::Error>
+        })?
+    } else {
+        let routed = route(
+            "PATCH",
+            "/v0/sweep",
+            Some(json!({
+                "sweep_scope": scope,
+                "wire_inactivity_secs": idle_secs,
+                "silent_window_secs": silent_secs,
+            })),
+        )
+        .map_err(|err| match err {
+            RoutedError::Call(CallError::Coded { code, message }) => map_run_code(&code, message),
+            other => other.into_diagnostic(),
+        })?;
+        serde_json::from_value(routed.value.unwrap_or(Value::Null))?
+    };
+    if json {
+        let document = SweepDocument {
+            schema_version: RUN_DOCUMENT_SCHEMA_VERSION,
+            settings: &settings,
+        };
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+    print!("{}", render_sweep_text(&settings));
+    if changing {
+        println!(
+            "applies at the next sweep tick (within {} seconds)",
+            settings.sweep_interval_secs
+        );
+    }
+    Ok(())
+}
+
+/// A window as seconds with its natural unit beside it.
+fn window_text(secs: u64) -> String {
+    let (unit, size) = if secs.is_multiple_of(86_400) {
+        ("day", 86_400)
+    } else if secs.is_multiple_of(3_600) {
+        ("hour", 3_600)
+    } else if secs.is_multiple_of(60) {
+        ("minute", 60)
+    } else {
+        return format!("{secs} s");
+    };
+    let count = secs / size;
+    format!(
+        "{secs} s ({count} {unit}{})",
+        if count == 1 { "" } else { "s" }
+    )
+}
+
+fn render_sweep_text(settings: &hekma_engine::LeaseSettings) -> String {
+    let scope = match settings.sweep_scope {
+        hekma_engine::SweepScope::Wire => {
+            "wire (wire Runs only; Runs opened with `hekma run open` are never swept)"
+        }
+        hekma_engine::SweepScope::WireAndChildren => {
+            "wire-and-children (wire Runs, and opened Runs that hold no Lease)"
+        }
+    };
+    let mut out = format!(
+        "idle window     {}: a Run with no Lease and no traffic for this long is marked silent\n\
+         silent window   {}: a Run silent for this long ends (cause silent-window)\n\
+         scope           {scope}\n\
+         sweep interval  {} s (the Service Host checks this often)\n",
+        window_text(settings.wire_inactivity_secs),
+        window_text(settings.silent_window_secs),
+        settings.sweep_interval_secs,
+    );
+    match &settings.updated_at {
+        Some(at) => out.push_str(&format!("last changed    {at}\n")),
+        None => out.push_str("last changed    never (these are the defaults)\n"),
+    }
+    out
+}
+
 /// The Run in a routed write's answer (`{"run": …}`), or the refusal mapped
 /// onto the documented exit classes.
 fn routed_run(
@@ -630,6 +733,8 @@ pub(crate) fn map_run_code(code: &str, message: String) -> Box<dyn std::error::E
         | "run-out-of-scope" | "credential-revoked" | "unauthorized" | "too-many-children" => {
             RunInvalid { message }.into()
         }
+        // The sweep settings (a window out of range, an empty change).
+        "invalid-sweep" => RunInvalid { message }.into(),
         "no-open-run" | "parent-ended" | "owns-process" | "run-ended" | "label-from-config"
         | "label-not-bound" | "label-bound"
         // Story 21-6.
@@ -823,6 +928,11 @@ fn render_text(view: &RunView, verb: &str) -> String {
     if let Some(activity) = &view.last_activity_at {
         row("LAST SEEN", activity.clone());
     }
+    // The `going-silent` Anomaly's time: when a silent Run ends unless it
+    // shows activity first.
+    if let Some(ends) = &view.silent_ends_at {
+        row("ENDS", format!("{ends} unless it shows activity first"));
+    }
     row(
         "ANOMALIES",
         if record.anomalies.is_empty() {
@@ -1009,6 +1119,7 @@ mod tests {
             open_children: 0,
             custody: None,
             last_activity_at: None,
+            silent_ends_at: None,
             lease_expires_at: None,
             reconciled: None,
             bypass: None,
@@ -1017,6 +1128,44 @@ mod tests {
             oldest_held_at: None,
             last_hold_end: None,
         }
+    }
+
+    #[test]
+    fn a_silent_run_shows_when_it_ends() {
+        let mut view = sample_view();
+        view.record.status = hekma_engine::RunStatus::Silent;
+        view.record.anomalies = vec![hekma_engine::Anomaly::GoingSilent];
+        assert!(!render_text(&view, "").contains("ENDS"));
+        view.silent_ends_at = Some("2026-12-01T11:00:00Z".to_string());
+        let text = render_text(&view, "");
+        assert!(
+            text.contains("ENDS         2026-12-01T11:00:00Z unless it shows activity first"),
+            "{text}"
+        );
+        assert!(text.contains("ANOMALIES    going-silent"), "{text}");
+    }
+
+    #[test]
+    fn the_sweep_settings_render_their_windows_in_natural_units() {
+        assert_eq!(window_text(900), "900 s (15 minutes)");
+        assert_eq!(window_text(3_600), "3600 s (1 hour)");
+        assert_eq!(window_text(172_800), "172800 s (2 days)");
+        assert_eq!(window_text(61), "61 s");
+        let mut settings = hekma_engine::LeaseSettings {
+            wire_inactivity_secs: 900,
+            silent_window_secs: 3_600,
+            sweep_scope: hekma_engine::SweepScope::WireAndChildren,
+            sweep_interval_secs: 5,
+            updated_at: Some("2026-12-01T09:00:00Z".to_string()),
+        };
+        let text = render_sweep_text(&settings);
+        assert!(text.contains("scope           wire-and-children (wire Runs, and opened Runs"));
+        assert!(
+            text.contains("last changed    2026-12-01T09:00:00Z"),
+            "{text}"
+        );
+        settings.updated_at = None;
+        assert!(render_sweep_text(&settings).contains("never (these are the defaults)"));
     }
 
     #[test]

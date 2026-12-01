@@ -342,6 +342,12 @@ fn router(state: ApiState) -> Router {
             "/v0/retention",
             get(routes::retention_show).put(routes::retention_update),
         )
+        // The Operator's sweep settings: the idle and silent windows and
+        // the scope the Lease sweeper reads.
+        .route(
+            "/v0/sweep",
+            get(routes::sweep_show).patch(routes::sweep_update),
+        )
         // Live events (SSE).
         .route("/v0/events", get(sse::live_events))
         // The ephemeral-host export surface (story 17-4): the global outbox

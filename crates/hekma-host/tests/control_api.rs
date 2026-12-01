@@ -228,6 +228,9 @@ fn every_route(addr: &str) -> Vec<(&'static str, String)> {
         // Story 24-4: the retention windows.
         ("GET", format!("http://{addr}/v0/retention")),
         ("PUT", format!("http://{addr}/v0/retention")),
+        // The sweep settings.
+        ("GET", format!("http://{addr}/v0/sweep")),
+        ("PATCH", format!("http://{addr}/v0/sweep")),
         ("GET", format!("http://{addr}/v0/fleet")),
         ("GET", format!("http://{addr}/v0/events")),
         ("POST", format!("http://{addr}/v0/instances")),
@@ -413,7 +416,9 @@ fn every_route_401s_without_a_bearer_and_a_wrong_bearer_and_reaches_its_handler_
         // Story 21-8: the proxy's settings read answers 200.
         || (method == "GET" && url.ends_with("/v0/proxy"))
         // Story 24-4: the retention read answers 200.
-        || (method == "GET" && url.ends_with("/v0/retention"));
+        || (method == "GET" && url.ends_with("/v0/retention"))
+        // The sweep settings read answers 200.
+        || (method == "GET" && url.ends_with("/v0/sweep"));
         let register = method == "POST" && url.ends_with("/v0/instances");
         // The ack POST reached its handler but this loop's register-shaped
         // body carries no `seq` — the Json extractor's 422 is the
@@ -432,7 +437,9 @@ fn every_route_401s_without_a_bearer_and_a_wrong_bearer_and_reaches_its_handler_
             // Story 21-8: the proxy PATCH denies unknown fields too.
             || (method == "PATCH" && url.ends_with("/v0/proxy"))
             // Story 24-4: the retention PUT denies unknown fields too.
-            || (method == "PUT" && url.ends_with("/v0/retention"));
+            || (method == "PUT" && url.ends_with("/v0/retention"))
+            // The sweep PATCH denies unknown fields too.
+            || (method == "PATCH" && url.ends_with("/v0/sweep"));
         let ack_wrong_body = ack_wrong_body || set_wrong_body;
         // The Run open POST reached its handler: the register-shaped body
         // names no parent, so the exactly-one-parent rule answers 400.
@@ -6526,6 +6533,197 @@ fn the_retention_route_is_operator_only_and_moves_either_window() {
     assert_eq!(
         json_body(&mut response)["settings"]["run_retention_days"],
         30,
+        "nothing a Run Key sent was stored"
+    );
+    server.stop().unwrap();
+}
+
+#[test]
+fn resuming_or_releasing_a_wire_child_held_by_its_paused_parent_is_refused_naming_the_parent() {
+    // A child WITH a wire path held because its parent is paused has no
+    // `hold` of its own: `resume` and `release` answered success while it
+    // stayed held. They are the same `409 verb-unavailable` a child with no
+    // wire path gets, naming the parent. An Operator's own hold on a child
+    // still releases.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('run_ROOT', 'announced', 0, 'held', '', 0, 't', 't'); \
+             INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             parent_run_id, process_owner, created_at, updated_at) \
+             VALUES ('run_KID', 'announced', 1, 'held', '', 'run_ROOT', 0, 't', 't');",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    for verb in ["resume", "release"] {
+        let mut response = call(
+            &client,
+            "POST",
+            &format!("http://{}/v0/runs/run_KID/{verb}", server.addr),
+            Some(serde_json::json!({})),
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{verb}");
+        let refused = json_body(&mut response);
+        assert_eq!(refused["error"]["code"], "verb-unavailable", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("parent Run `run_ROOT`") && message.contains("parent-paused"),
+            "{message}"
+        );
+    }
+    let mut response = get_ok(&client, &server.addr, "/v0/runs/run_KID");
+    assert_eq!(json_body(&mut response)["run"]["status"], "held");
+    // Its own hold (the Operator's) releases it.
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("http://{}/v0/runs/run_KID/hold", server.addr),
+        Some(serde_json::json!({})),
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        json_body(&mut response)
+    );
+    let response = call(
+        &client,
+        "POST",
+        &format!("http://{}/v0/runs/run_KID/resume", server.addr),
+        Some(serde_json::json!({})),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut response = get_ok(&client, &server.addr, "/v0/runs/run_KID");
+    assert_eq!(json_body(&mut response)["run"]["status"], "active");
+    server.stop().unwrap();
+}
+
+#[test]
+fn the_sweep_route_is_operator_only_and_changes_windows_and_scope_with_typed_refusals() {
+    // GET /v0/sweep reads the idle window (15 minutes), the silent window
+    // (60 minutes), the scope (`wire`) and the sweep interval; PATCH changes
+    // any of them, refusing a window of 0, below the 5-second sweep
+    // interval or past 30 days, an unknown scope and an empty change
+    // (400 invalid-sweep), and a wrong shape (422); a Run Key is refused.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('run_ROOT', 'announced', 0, 'active', '', 0, 't', 't');",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let url = format!("http://{}/v0/sweep", server.addr);
+
+    let mut response = get_ok(&client, &server.addr, "/v0/sweep");
+    let shown = json_body(&mut response);
+    assert_eq!(shown["wire_inactivity_secs"], 900, "{shown}");
+    assert_eq!(shown["silent_window_secs"], 3_600, "{shown}");
+    assert_eq!(shown["sweep_scope"], "wire", "{shown}");
+    assert_eq!(shown["sweep_interval_secs"], 5, "{shown}");
+    assert!(shown.get("updated_at").is_none(), "never set: {shown}");
+
+    let mut response = call(
+        &client,
+        "PATCH",
+        &url,
+        Some(serde_json::json!({"silent_window_secs": 7200})),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let set = json_body(&mut response);
+    assert_eq!(set["silent_window_secs"], 7_200, "{set}");
+    assert_eq!(set["wire_inactivity_secs"], 900, "{set}");
+    assert!(set["updated_at"].is_string(), "{set}");
+    let mut response = call(
+        &client,
+        "PATCH",
+        &url,
+        Some(serde_json::json!({"sweep_scope": "wire-and-children", "wire_inactivity_secs": 60})),
+    );
+    let set = json_body(&mut response);
+    assert_eq!(set["sweep_scope"], "wire-and-children", "{set}");
+    assert_eq!(set["wire_inactivity_secs"], 60, "{set}");
+    assert_eq!(set["silent_window_secs"], 7_200, "{set}");
+
+    for body in [
+        serde_json::json!({"wire_inactivity_secs": 0}),
+        serde_json::json!({"silent_window_secs": 4}),
+        serde_json::json!({"silent_window_secs": 2_592_001}),
+        serde_json::json!({}),
+    ] {
+        let mut response = call(&client, "PATCH", &url, Some(body.clone()));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let refused = json_body(&mut response);
+        assert_eq!(refused["error"]["code"], "invalid-sweep", "{refused}");
+    }
+    let mut response = call(
+        &client,
+        "PATCH",
+        &url,
+        Some(serde_json::json!({"sweep_scope": "everything"})),
+    );
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let refused = json_body(&mut response);
+    assert_eq!(refused["error"]["code"], "invalid-sweep", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("wire-and-children"),
+        "{refused}"
+    );
+    for body in [
+        serde_json::json!({"wire_inactivity_secs": -1}),
+        serde_json::json!({"silent_window_secs": "an hour"}),
+        serde_json::json!({"windows": 7}),
+    ] {
+        let response = call(&client, "PATCH", &url, Some(body.clone()));
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+    }
+
+    // A Run Key is not an Operator.
+    let mut response = client
+        .post(format!("http://{}/v0/runs", server.addr))
+        .header("Authorization", format!("Bearer {BEARER_VALUE}"))
+        .send_json(serde_json::json!({"parent_run_id": "run_ROOT"}))
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let key = json_body(&mut response)["credentials"]["run_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for method in ["GET", "PATCH"] {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(&url)
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"silent_window_secs":10}"#.to_string())
+            .unwrap();
+        let response = client.run(request).unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+    }
+    let mut response = get_ok(&client, &server.addr, "/v0/sweep");
+    assert_eq!(
+        json_body(&mut response)["silent_window_secs"],
+        7_200,
         "nothing a Run Key sent was stored"
     );
     server.stop().unwrap();

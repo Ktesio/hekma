@@ -169,7 +169,7 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/runs/{id}/keys` | A Run's credentials by token id, class, state and launch generation, never a value (Operator only, below) | 200 |
 | `GET` | `/v0/runs/{id}/labels` | One Run's labels, bound and caller, each with its `source` and (bound) `origin` | 200 |
 | `PATCH` | `/v0/runs/{id}/labels` | Bind and unbind labels as the Operator (below): `{"set": {…}, "remove": […], "dry_run": bool}` | 200 + the labels after |
-| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run; any other Run is a 409 naming its depth | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
+| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
 | `GET` | `/v0/runs/{id}/limits` | One Run's budget read: the limits set on it, the resolved limits with their sources, usage, headroom and latches | 200 |
 | `PATCH` | `/v0/runs/{id}/limits` | Set or clear limits on one Run (below): `{"tokens_per_run"?, "tokens_cumulative"?, "dollars_per_run"?, "dollars_cumulative"?, "breach_action"?, "scent_check"?, "clear": […], "dry_run": bool}` (`scent_check` is the Run's own Caller's, to tighten its [Scent-Check Mode](run-keys.md#scent-check-modes); a lower value is `403 raise-forbidden`, and the Operator gets `400 invalid-request` naming the Policy surface; `scent_check` alone in the body is a complete change, and a mode cannot be cleared) | 200 + the outcome |
 | `POST` | `/v0/runs/select` | Resolve a Selector into a set to act on: `{"selector": "team=core"}` (below) | 200 + `{"schema_version", "token", "runs", "matched", "expires_at"}` |
@@ -583,6 +583,34 @@ first. Operator bearer only (a Run Key is `403`).
 - **The Run document.** `GET /v0/runs/{id}` carries `reconciled: {current, submissions, drift}` beside `usage` (labelled `estimated`), where `drift` is reconciled − estimated per dimension. `cached_tokens` and `cost_micros` appear only when both figures know them.
 - **Events and budgets.** Each accepted submission is one `reconciled` Run event. Budgets act on estimated figures only.
 
+### Sweep settings
+
+`GET /v0/sweep` reads the Lease sweeper's settings in force; `PATCH /v0/sweep`
+changes any of them. Operator bearer only. See
+[announce](announce.md#sweep-settings).
+
+```json
+{
+  "schema_version": 1,
+  "wire_inactivity_secs": 900,
+  "silent_window_secs": 3600,
+  "sweep_scope": "wire",
+  "sweep_interval_secs": 5,
+  "updated_at": "2026-12-01T09:00:00Z"
+}
+```
+
+The `PATCH` body names `wire_inactivity_secs`, `silent_window_secs`,
+`sweep_scope` (`wire` or `wire-and-children`) or any of them, and answers the
+document above; unknown fields are refused. A window of 0, below the sweep
+interval or past 2,592,000 seconds (30 days), an unknown scope, or a body
+that names nothing is `400` with code `invalid-sweep`; a wrong type is `422`.
+The settings are stored and the sweeper reads them at its next tick, within
+`sweep_interval_secs`. `updated_at` is absent until a setting is first
+changed. A Run the sweep marks `silent` carries the `going-silent` Anomaly,
+and its `status-changed` event and Run documents carry `silent_ends_at`, the
+time it ends if nothing renews it.
+
 ### Retention
 
 `GET /v0/retention` reads the two retention windows and what compaction has
@@ -612,7 +640,10 @@ instance's read-back. On a Run that owns no process and has a wire path,
 they act on its model calls at the metering proxy: `pause` holds them,
 `resume` releases them, `stop` and `drain` reject them and close the Run;
 the answer carries no instance. Any other depth is a `409 verb-unavailable`
-naming it. An ended Run is a `409 run-ended`.
+naming it. A child of either kind that is `held` only because its parent is
+paused (`parent-paused`) has no hold of its own: `resume` (and `release`) on
+it is a `409 verb-unavailable` naming the parent, never a success. An ended
+Run is a `409 run-ended`.
 
 ### Hold, release, reroute and reject
 

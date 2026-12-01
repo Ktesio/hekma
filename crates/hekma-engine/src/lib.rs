@@ -256,7 +256,8 @@ pub use domain::{
 // Story 23-1: the shared Metering Proxy's options and address (the type of
 // `EngineOptions::metering_proxy` and `Engine::metering_proxy`).
 pub use domain::runs::lease::{
-    LeaseOptions, LEASE_SECS, SILENT_WINDOW_SECS, SWEEP_INTERVAL_SECS, WIRE_INACTIVITY_SECS,
+    LeaseOptions, LeaseSettings, LeaseSettingsChange, LeaseSettingsError, SweepScope, LEASE_SECS,
+    SILENT_WINDOW_SECS, SWEEP_INTERVAL_SECS, SWEEP_WINDOW_MAX_SECS, WIRE_INACTIVITY_SECS,
 };
 /// Story 22-1: the reserved credential config keys and the variable every
 /// supervised agent receives its Run Key in.
