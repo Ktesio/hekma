@@ -359,7 +359,7 @@ credential class is allowed on some families only:
 | Refresh credential | `403 forbidden` | `403 forbidden` | `403 forbidden` | `403 forbidden` | yes | `403 forbidden` | `403 forbidden` | `403 forbidden` |
 | Announce credential | `403 forbidden` | `403 forbidden` | the Runs it created | `403 forbidden` | `403 forbidden` | beneath its binding | the Runs it created | yes |
 
-A binding's proxy-access credential (`hk_pxy_`) is in no row: no Control API route accepts it, so every one answers `401 unauthorized`. The same `401` answers a revoked credential of any class (`credential-revoked`), a Run Key whose Run ended, and a refresh credential that was already traded in, on every route but the refresh route, where a traded-in one is reuse.
+A binding's proxy-access credential (`hk_pxy_`) is in no row: no Control API route accepts it, so every one answers `401 unauthorized`, revoked or not. The same `401` answers a revoked announce credential, Run Key or refresh credential (`credential-revoked`), a Run Key whose Run ended, and a refresh credential that was already traded in, on every route but the refresh route, where a traded-in one is reuse. A supervised Run's key presented beyond loopback is `401 unauthorized` whatever the route's family allows.
 
 "Operator routes" is everything else: the fleet, instances, configuration,
 labels, Policies, the listing, `GET /v0/runs/{id}`, events, export, the
@@ -468,8 +468,10 @@ are revoked.
 `POST /v1/metrics` takes an OTLP/HTTP+JSON metrics export request under a
 binding's announce credential, the only class allowed there. An active
 operator bearer, Run Key or refresh credential is `403 forbidden`; no
-credential, a value never issued, a revoked or used one and a binding's
-proxy-access credential (which no Control API route accepts) are `401`.
+credential, a value never issued, a binding's proxy-access credential
+(revoked or not: no Control API route accepts it), a revoked announce
+credential, a Run Key or refresh credential, a refresh credential already
+traded in, and a supervised Run's key presented beyond loopback are `401`.
 It reads `hekma.run.external_id`, `hekma.label.*` and cumulative
 `gen_ai.client.token_usage` sums or histograms (a histogram's `sum`; delta
 series are skipped), claims the identity beneath the

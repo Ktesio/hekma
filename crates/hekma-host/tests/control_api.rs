@@ -7276,6 +7276,31 @@ fn the_otlp_intake_reads_the_histogram_form_and_skips_delta_series() {
         "2"
     );
     assert_eq!(usage(&run_id), (1700, 50));
+    // The same tokens as a sum and as a histogram are one count, not two.
+    let mut both = otlp_histogram_batch("h-2", 500.0, 7.0, 2);
+    let sums = otlp_batch("h-2", 500, 7);
+    both["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        .as_array_mut()
+        .unwrap()
+        .push(sums["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0].clone());
+    let mut response = as_bearer(&client, "POST", &url, &announce, Some(both));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(&mut response)["partialSuccess"]["rejectedDataPoints"],
+        "2"
+    );
+    let mut listing = get_ok(&client, &server.addr, "/v0/runs?view=all");
+    let listing = json_body(&mut listing);
+    let both_id = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["identity"][1] == "h-2")
+        .unwrap_or_else(|| panic!("{listing}"))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(usage(&both_id), (500, 7), "counted once, from the sum");
     // A delta histogram is skipped whole, and says why.
     let mut response = as_bearer(
         &client,
@@ -7510,6 +7535,21 @@ fn the_otlp_intake_refuses_by_credential_class_and_by_the_content_type_header() 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{presented}");
         assert_eq!(code(&mut response), "unauthorized");
     }
+    // A revoked proxy-access credential is still `unauthorized`: the class
+    // is not a Control API credential, so there is no revoked state to name.
+    let response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings/openai/credentials/revoke"),
+        Some(serde_json::json!({"class": "proxy-access"})),
+    );
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let mut response = as_bearer(&client, "POST", &url, &proxy_access, Some(batch.clone()));
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&mut response), "unauthorized");
+    // (A supervised Run's key presented beyond loopback is `401` too; that
+    // cell needs a TLS listener and is pinned by `gate`'s unit test in
+    // `control/auth.rs`.)
     // 401 `credential-revoked`: a refresh credential already traded in, and
     // the Run Key of a Run that ended.
     let mut response = as_bearer(
