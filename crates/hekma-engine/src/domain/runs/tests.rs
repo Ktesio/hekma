@@ -1508,3 +1508,33 @@ fn a_run_keeps_at_most_eight_hosts_and_an_ended_run_is_left_alone() {
     assert!(changes.events.is_empty());
     assert_eq!(store.run_bypass(&id).unwrap().unwrap().detection, "active");
 }
+
+#[test]
+fn every_anomaly_has_one_spelling_in_events_and_in_storage() {
+    // An event's `anomalies` array, the stored comma list, `hekma ps`, the
+    // OTLP `hekma.anomaly` value and the docs all spell the flag the same
+    // way. `UnscentedCall` serialized as its kebab-cased variant name
+    // (`unscented-call`) while `as_str()` said `unscented`.
+    for anomaly in Anomaly::ALL {
+        let json = serde_json::to_string(&anomaly).unwrap();
+        assert_eq!(json, format!("\"{}\"", anomaly.as_str()), "{anomaly:?}");
+        assert_eq!(
+            serde_json::from_str::<Anomaly>(&json).unwrap(),
+            anomaly,
+            "{anomaly:?}"
+        );
+        assert_eq!(Anomaly::decode(&Anomaly::encode(&[anomaly])), vec![anomaly]);
+    }
+    // Events an earlier build of main committed carry the old spelling in the
+    // outbox, and still read.
+    assert_eq!(
+        serde_json::from_str::<Anomaly>("\"unscented-call\"").unwrap(),
+        Anomaly::UnscentedCall
+    );
+    let old: Vec<Anomaly> =
+        serde_json::from_str("[\"breach\",\"unscented-call\",\"bypass\"]").unwrap();
+    assert_eq!(
+        old,
+        vec![Anomaly::Breach, Anomaly::UnscentedCall, Anomaly::Bypass]
+    );
+}
