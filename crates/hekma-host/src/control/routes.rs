@@ -820,30 +820,26 @@ pub(crate) async fn run_open(
 }
 
 /// `GET /v0/runs/{id}` — one Run: its row, labels, limits, subtree usage
-/// and open children. A Run compacted past the retention window answers the
-/// summary `hekma run show` prints (`compacted_run`, in place of `run`)
-/// rather than `404 run-not-found`; an id never stored stays a `404`.
+/// and open children. A `200` always carries a `run` document. A Run
+/// compacted past the retention window answers `410 run-compacted` with the
+/// kept summary under `compacted_run` in the error body (the summary
+/// `hekma run show` prints); an id never stored is `404 run-not-found`, and
+/// a store failure reading the summary is the API's usual store error, never
+/// a `404`.
 pub(crate) async fn run_show(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<dto::RunShown>> {
+) -> ApiResult<Json<dto::RunDocument>> {
     match state.engine.run(&run_id).await {
-        Ok(view) => Ok(Json(dto::RunShown::Live(Box::new(dto::RunDocument {
+        Ok(view) => Ok(Json(dto::RunDocument {
             schema_version: dto::CONTROL_API_SCHEMA_VERSION,
             run: view,
-        })))),
+        })),
         Err(not_found @ hekma_engine::RunError::NotFound { .. }) => {
             match state.engine.compacted_run(&run_id).await {
-                Ok(Some(compacted)) => {
-                    Ok(Json(dto::RunShown::Compacted(dto::CompactedRunDocument {
-                        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
-                        compacted_run: compacted,
-                    })))
-                }
-                // Never compacted, or the summary could not be read: the
-                // original not-found stands (a store failure is not a reason
-                // to turn a 404 into a 500 here).
-                Ok(None) | Err(_) => Err(not_found.into()),
+                Ok(Some(compacted)) => Err(ApiError::run_compacted(&run_id, &compacted)),
+                Ok(None) => Err(not_found.into()),
+                Err(err) => Err(hekma_engine::RunError::Store(err).into()),
             }
         }
         Err(err) => Err(err.into()),

@@ -715,27 +715,6 @@ pub(crate) struct RunDocument {
     pub run: hekma_engine::RunView,
 }
 
-/// `GET /v0/runs/{id}` for a Run compacted past the retention window: the
-/// summary `hekma run show --json` prints, under the Control API schema
-/// version. The `compacted_run` key (instead of `run`) is the marker.
-#[derive(Serialize)]
-pub(crate) struct CompactedRunDocument {
-    /// [`CONTROL_API_SCHEMA_VERSION`].
-    pub schema_version: u32,
-    /// What the compacted Run keeps.
-    pub compacted_run: hekma_engine::CompactedRun,
-}
-
-/// The two answers of `GET /v0/runs/{id}`.
-#[derive(Serialize)]
-#[serde(untagged)]
-pub(crate) enum RunShown {
-    /// A Run the store still holds in full.
-    Live(Box<RunDocument>),
-    /// A Run reduced to its summary by compaction.
-    Compacted(CompactedRunDocument),
-}
-
 /// `GET /v0/calls/{call_id}`: one per-call record under the Control API
 /// schema version. The item itself is the engine's own record shape, so
 /// `hekma calls show --json` is byte-equal to this document's `call`.

@@ -6438,10 +6438,10 @@ fn the_reconciliation_route_stores_beside_the_estimate_replays_and_refuses() {
 }
 
 #[test]
-fn a_compacted_run_answers_its_summary_over_the_api_as_the_cli_shows_it() {
-    // `GET /v0/runs/{id}` answers the summary `hekma run show` prints for a
-    // Run compacted past the Run window (`compacted_run` in place of `run`),
-    // a Run still held in full keeps the `run` document, and an id never
+fn a_compacted_run_answers_410_with_its_summary_where_the_cli_shows_it() {
+    // `GET /v0/runs/{id}` for a Run compacted past the Run window is `410`
+    // `run-compacted` carrying the summary `hekma run show` prints under
+    // `compacted_run`; a `200` is always a `run` document, and an id never
     // stored stays `404 run-not-found`.
     let state = tempfile::tempdir().unwrap();
     drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
@@ -6480,9 +6480,10 @@ fn a_compacted_run_answers_its_summary_over_the_api_as_the_cli_shows_it() {
         let status = response.status();
         let body = json_body(&mut response);
         if body.get("compacted_run").is_some() {
-            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(status, StatusCode::GONE, "{body}");
             break body;
         }
+        assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
             std::time::Instant::now() < deadline,
             "never compacted: {body}"
@@ -6491,6 +6492,15 @@ fn a_compacted_run_answers_its_summary_over_the_api_as_the_cli_shows_it() {
     };
     assert_eq!(shown["schema_version"], 1, "{shown}");
     assert!(shown.get("run").is_none(), "{shown}");
+    assert_eq!(shown["error"]["code"], "run-compacted", "{shown}");
+    assert_eq!(shown["error"]["kind"], "not_found", "{shown}");
+    assert!(
+        shown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("compacted"),
+        "{shown}"
+    );
     let summary = &shown["compacted_run"];
     assert_eq!(summary["run_id"], "run_OLD", "{shown}");
     assert_eq!(summary["input_tokens"], 100, "{shown}");
