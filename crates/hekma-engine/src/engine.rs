@@ -223,6 +223,11 @@ pub struct Engine {
     /// [`Engine::drop`] so the background poll stops with the engine. `None`
     /// for a read-only engine (story 21-4), which runs no reaper.
     reaper: Option<tokio::task::AbortHandle>,
+    /// The retention task's abort handle: the pass that compacts ended Runs
+    /// and deletes old calls files at start and then daily, whether or not
+    /// a Metering Proxy is serving. Aborted on [`Engine::drop`]. `None` for
+    /// a read-only engine, which owns no writer.
+    retention: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for Engine {
@@ -231,6 +236,9 @@ impl Drop for Engine {
         // handles drop with the supervisor, killing spawned processes).
         if let Some(reaper) = &self.reaper {
             reaper.abort();
+        }
+        if let Some(retention) = &self.retention {
+            retention.abort();
         }
         // Story 15-2 (Fibery 178): before the supervised handles drop with the
         // supervisor, release every DETACHED PAUSED one — SIGCONT the child
@@ -683,6 +691,17 @@ impl Engine {
             &metering_proxy,
             &custody_cache,
         );
+        // The retention pass belongs to the engine, not to the proxy: it runs
+        // once now and then daily wherever this engine owns the writer, with
+        // the proxy on, off or failed to bind.
+        let retention = registry.writer().handle().map(|writer| {
+            crate::store::retention_task::spawn(
+                rt.handle(),
+                writer,
+                Some(registry.calls_dir()),
+                supervisor.diagnostic_fn(),
+            )
+        });
         let proxy_url = proxy.as_ref().map(|proxy| proxy.info().url.clone());
         if let Some(error) = &proxy_error {
             supervisor.emit_open_note(error);
@@ -823,6 +842,7 @@ impl Engine {
             rt: Arc::new(rt),
             inner,
             reaper: Some(reaper),
+            retention,
         })
     }
 
@@ -891,6 +911,7 @@ impl Engine {
             rt: Arc::new(rt),
             inner,
             reaper: None,
+            retention: None,
         })
     }
 
@@ -961,7 +982,6 @@ impl Engine {
             inbox: supervisor.proxy_inbox(),
             diagnostics,
             custody: Arc::clone(custody),
-            calls_dir: Some(registry.calls_dir()),
         };
         match crate::metering::proxy::MeteringProxy::start(rt.handle(), &chosen, deps) {
             Ok(proxy) => {

@@ -452,12 +452,16 @@ pub(crate) fn is_healthy_open(status: &str, anomalies: &str) -> bool {
     status == "active" && anomalies.is_empty()
 }
 
-/// The ended-Run window's cutoff: `ENDED_RUN_RETENTION_DAYS` before
+/// The ended-Run window's cutoff: `run_retention_days` before
 /// `now_unix_secs`, in the RFC 3339 shape the rows store (whole seconds,
 /// `Z`), so SQLite's TEXT comparison is the instant comparison.
-pub fn ended_run_cutoff(now_unix_secs: u64) -> String {
-    let cutoff = now_unix_secs.saturating_sub(ENDED_RUN_RETENTION_DAYS * 86_400);
-    crate::time::format_rfc3339(cutoff)
+///
+/// Pass the STORED Run window (`Engine::retention`'s
+/// `settings.run_retention_days`), the one the listing and the compaction
+/// pass read; [`ENDED_RUN_RETENTION_DAYS`] is only the default of an unset
+/// window.
+pub fn ended_run_cutoff(now_unix_secs: u64, run_retention_days: u32) -> String {
+    super::retention::cutoff_for(now_unix_secs, run_retention_days)
 }
 
 // ---------------------------------------------------------------------------
@@ -940,11 +944,17 @@ mod tests {
     }
 
     #[test]
-    fn the_cutoff_is_seven_days_before_the_instant() {
-        // 2026-11-11T00:00:00Z minus seven days.
-        assert_eq!(ended_run_cutoff(1_794_355_200), "2026-11-04T00:00:00Z");
-        // Before the epoch plus seven days: clamps, never underflows.
-        assert_eq!(ended_run_cutoff(0), "1970-01-01T00:00:00Z");
+    fn the_cutoff_is_the_stored_window_before_the_instant() {
+        // 2026-11-11T00:00:00Z minus seven days (the default window).
+        assert_eq!(
+            ended_run_cutoff(1_794_355_200, ENDED_RUN_RETENTION_DAYS as u32),
+            "2026-11-04T00:00:00Z"
+        );
+        // A changed window moves the cutoff with it: 30 and 1 days.
+        assert_eq!(ended_run_cutoff(1_794_355_200, 30), "2026-10-12T00:00:00Z");
+        assert_eq!(ended_run_cutoff(1_794_355_200, 1), "2026-11-10T00:00:00Z");
+        // Before the epoch plus the window: clamps, never underflows.
+        assert_eq!(ended_run_cutoff(0, 7), "1970-01-01T00:00:00Z");
         assert_eq!(LISTING_MAX_LIMIT, crate::ports::PAGE_MAX);
     }
 

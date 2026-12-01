@@ -271,8 +271,12 @@ impl super::SqliteStore {
     }
 
     /// One compaction job: read candidates after `from` (ended before
-    /// `cutoff`), skip any with an open descendant or that is the
-    /// unattributed Run, and compact up to `limit` of them. Scans at most
+    /// `cutoff`), skip any with an open descendant or that is the legacy
+    /// Run (the one `proxy_state.legacy_run` names, which the legacy root
+    /// route still serves), and compact up to `limit` of them. The
+    /// unattributed Run is NOT exempt: it ends through the silent window
+    /// and a fresh one replaces it, so an ended one is an ordinary ended
+    /// Run (its identity row is released at its end and cascades with it). Scans at most
     /// `4 × limit` candidates, so a long run of blocked Runs cannot make a
     /// job unbounded; the returned key resumes the pass.
     pub(crate) fn compact_ended_runs(
@@ -554,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_descendant_a_recent_end_and_the_unattributed_run_keep_a_run_whole() {
+    fn an_open_descendant_a_recent_end_and_the_legacy_run_keep_a_run_whole() {
         let (_dir, store) = store();
         run(&store, "run_A", None, Some("2026-11-01T00:00:00Z"));
         run(&store, "run_B", Some("run_A"), Some("2026-11-02T00:00:00Z"));
@@ -599,6 +603,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(parent, None);
+    }
+
+    #[test]
+    fn an_ended_unattributed_run_is_compacted_like_any_ended_run() {
+        // Ruling: only the legacy Run is exempt. The unattributed Run ends
+        // through the silent window and the next call opens a fresh one, so
+        // keeping every ended one would grow without bound.
+        let (_dir, store) = store();
+        run(&store, "run_UNATT_OLD", None, Some("2026-11-01T00:00:00Z"));
+        run(&store, "run_UNATT_NOW", None, None);
+        detail(&store, "run_UNATT_OLD", 10);
+        // The old one still carries its identity (a row the end normally
+        // releases); the open one holds it now.
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO run_identities (binding, external_id, run_id, created_at) \
+                     VALUES ('proxy', 'unattributed', 'run_UNATT_NOW', 't');
+                 INSERT INTO run_identities (binding, external_id, run_id, created_at) \
+                     VALUES ('proxy', 'unattributed-old', 'run_UNATT_OLD', 't');",
+            )
+            .unwrap();
+        assert_eq!(compact_all(&store, 500), 1);
+        let kept = store
+            .compacted_run("run_UNATT_OLD")
+            .unwrap()
+            .expect("compacted");
+        assert_eq!(kept.input_tokens, 10);
+        let runs = |id: &str| {
+            count(
+                &store,
+                &format!("SELECT COUNT(*) FROM runs WHERE run_id = '{id}'"),
+            )
+        };
+        assert_eq!(runs("run_UNATT_OLD"), 0);
+        assert_eq!(runs("run_UNATT_NOW"), 1, "the open unattributed Run stays");
+        let identities = count(&store, "SELECT COUNT(*) FROM run_identities");
+        assert_eq!(identities, 1, "the compacted Run's identity cascaded away");
     }
 
     #[test]

@@ -21,14 +21,13 @@ use helpers::{run_hekma_agent, run_hekma_agent_with_env, TestContext};
 
 /// `days` ago as the RFC 3339 shape the rows store (`YYYY-MM-DDTHH:MM:SSZ`,
 /// whole seconds, `Z`) — computed through the engine's own public window
-/// helper: `ended_run_cutoff(now + (7 − days) days)` lands exactly `days`
-/// ago (the cutoff subtracts seven days).
+/// helper: `ended_run_cutoff(now, days)` is exactly `days` ago.
 fn days_ago(days: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    hekma_engine::ended_run_cutoff(now + 7 * 86_400 - days * 86_400)
+    hekma_engine::ended_run_cutoff(now, days as u32)
 }
 
 /// The seeded fixture (the story's acceptance shape):
