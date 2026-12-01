@@ -829,6 +829,25 @@ engine's own kind-tagged JSON (`{"kind":"transition",…}`,
 naming the instance and the secret, never its value, and one
 `{"kind":"recovery",…}` when a host start reconciled what the previous host
 left; see [hosting](hosting.md)) — never re-shaped.
+
+**Run context on `usage_update` and `budget_breach`.** These two kinds carry
+the context their Run had when the event committed, beside their usual
+fields. Each field is left out when it is empty or unknown, and an event an
+older build committed has none of them:
+
+| Field | On | Value |
+|---|---|---|
+| `control_depth` | both | The Run's Control Depth: `observed`, `wire`, `announced` or `supervised`. |
+| `policies` | `usage_update` | The names of the Policies that supplied the Run's limits (`default` counts), sorted. |
+| `policy` | `budget_breach` | What supplied the breached limit: the Policy's name, `default`, or `explicit` for a limit set on the Run, its agent or its Caller. |
+| `labels` | both | The Run's labels as `[key, value]` pairs sorted by key: **bound and Caller labels both**. |
+
+The same fields are in the `GET /v0/export` outbox rows, which sit in the
+state database until acknowledged, and the OTLP exporter reads them as its
+attributes ([telemetry](telemetry.md#the-exposition-otlp-metrics-v2)). Caller
+labels are values a client sets, and these two kinds carry them; the `run`
+event's `labels` carry bound labels only.
+
 Every event frame also carries `id: <seq>` — the event's position in the
 global outbox, the same `seq` `GET /v0/export` serves. A client that falls
 behind the bus gets an in-stream `{"kind":"lagged","skipped":N}` frame

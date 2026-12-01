@@ -124,7 +124,7 @@ The same flags exist on the `hekma-host` container binary. Every flag but
 
 ## The exposition: `otlp-metrics v2`
 
-> **On main, not yet released.** v2 is the default from the next release; Hekma 0.11.0 emits v1.
+> **On main, not yet released.** Hekma 0.11.0 has no OTLP export at all. The exporter ships in the next release with v2 as its default exposition, and v1 beside it, deprecated.
 
 The metric surface is **versioned**; the version rides the payload's
 instrumentation scope (`otlp-metrics v2`). v2 groups series by what you
@@ -150,6 +150,14 @@ there are:
   most recently observed instances** keep their series; an older one leaves
   the payload, and a note names the count once per flush. That is a
   window, not a drop: `hekma.otlp.dropped` does not grow from it.
+
+The exporter takes these attributes from the events themselves: a
+`usage_update` and a `budget_breach` carry their Run's depth, Policy names
+and labels. The same fields are on the `/v0/events` stream and in the
+`GET /v0/export` outbox, **Caller labels included** (the allow-list
+chooses which label keys become metric attributes; it does not limit what
+the events carry). See [Run context on usage and breach
+events](control-api.md#events).
 
 | Name | Type | Unit | Attributes | Notes |
 |------|------|------|------------|-------|
@@ -314,7 +322,7 @@ The exporter never delays supervision or enforcement:
 
 ## https collectors
 
-> **On main, not yet released.** Hekma 0.11.0 accepts `http://` collectors only.
+> **On main, not yet released.** The next release takes `http://` and `https://` collectors; Hekma 0.11.0 has no exporter.
 
 `--otlp-endpoint` takes `https://` as well as `http://`. The exporter trusts
 the built-in public root certificates (never the system store) and, with

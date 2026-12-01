@@ -87,7 +87,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **`hekma.run.anomalies` counts gains, not state.** A Run already open when the exporter starts (every open Run, after a host restart) is counted only for the flags it gains afterwards, never the ones it already had.
 > - **Cumulative on the wire.** Every sum and histogram, in v1 and v2, carries `aggregationTemporality: 2` (CUMULATIVE). The export wrote `1`, which OTLP defines as DELTA, on sums and nothing on histograms, so a collector that honours the field would have read running totals as deltas.
 > - **Deprecation:** `otlp-metrics v1` stays selectable with `--otlp-exposition v1` for at least one minor release and is removed only in a major release. Dashboards grouping by `hekma.run_id` move to depth, allow-listed labels and exemplars; see the migration notes in `docs/telemetry.md`.
-> - **Engine surface (additive):** `UsageUpdateEvent` gains `control_depth`, `policies` and `labels`; `BudgetBreachEvent` gains `control_depth`, `policy` and `labels` (absent on older events); new `Engine::export_counters`, `Engine::note_telemetry_points` and `ExportCounters`.
+> - **Engine surface (additive):** `UsageUpdateEvent` gains `control_depth`, `policies` and `labels`; `BudgetBreachEvent` gains `control_depth`, `policy` and `labels` (absent on older events; they are on `/v0/events` and in the export outbox too, and `labels` holds Caller labels as well as bound ones); new `Engine::export_counters`, `Engine::note_telemetry_points` and `ExportCounters`.
 
 > **Unreleased — the metering proxy beyond loopback (hekma-engine 0.12.0).**
 > Announced ahead of the release that ships it:
