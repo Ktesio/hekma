@@ -1992,6 +1992,66 @@ fn a_caller_may_tighten_its_runs_scent_check_mode_and_nobody_lowers_it_here() {
 }
 
 #[test]
+fn a_scent_check_only_change_is_a_change_and_shows_in_the_callers_layer() {
+    // Docs-port finding 13: `is_set` counts the money half only, so
+    // `validate` once saw `{"scent_check": "enforce"}` as an empty change
+    // and refused it ("name at least one limit to set or clear").
+    use crate::domain::runs::policy::ScentCheckMode;
+    let only_scent = RunLimits {
+        scent_check: Some(ScentCheckMode::Enforce),
+        ..RunLimits::default()
+    };
+    assert!(!only_scent.is_set(), "`is_set` stays the money half");
+    assert!(only_scent.is_any_set());
+    assert!(!RunLimits::default().is_any_set());
+    // Accepted alone, and with a clear of some other field.
+    limits(only_scent).validate().unwrap();
+    RunLimitChange {
+        set: only_scent,
+        clear: vec![RunLimitField::TokensPerRun],
+    }
+    .validate()
+    .unwrap();
+    // A set scent mode is a set, not a pure clear (the direction a plan
+    // reports), while a clear alone still is one.
+    assert!(!RunLimitChange {
+        set: only_scent,
+        clear: vec![RunLimitField::TokensPerRun],
+    }
+    .only_clears());
+    assert!(RunLimitChange {
+        set: RunLimits::default(),
+        clear: vec![RunLimitField::TokensPerRun],
+    }
+    .only_clears());
+    // Still refused: nothing named at all.
+    assert_eq!(
+        RunLimitChange::default().validate().unwrap_err().code(),
+        "invalid-request"
+    );
+
+    // A Caller's scent-only change reaches the Caller layer, and the
+    // budget read shows that layer (it once serialized as unset).
+    let seeded = seed_with(50, 50, true);
+    let outcome = set(
+        &seeded.registry,
+        &seeded.run,
+        limits(only_scent),
+        LimitActor::Caller,
+        context(false, PolicyLimits::default()),
+    )
+    .unwrap();
+    assert_eq!(outcome.resolution.scent_check, ScentCheckMode::Enforce);
+    let view = seeded.registry.run_limits_view(&seeded.run).unwrap();
+    assert_eq!(
+        view.caller_limits.scent_check,
+        Some(ScentCheckMode::Enforce)
+    );
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["caller_limits"]["scent_check"], "enforce", "{json}");
+}
+
+#[test]
 fn a_guarded_limit_write_names_a_ghost_run_not_found() {
     let seeded = seed();
     let ghost = RunId::mint();

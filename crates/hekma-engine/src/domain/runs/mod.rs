@@ -508,14 +508,23 @@ impl RunLimits {
         self.token_per_run.is_some() || self.dollar_per_run_micros.is_some()
     }
 
-    /// Whether any field at all is set (a ceiling of either scope, or the
-    /// Breach Action).
+    /// Whether any money field is set (a ceiling of either scope, or the
+    /// Breach Action). The Scent-Check Mode is NOT counted: this decides
+    /// whether the layer carries an action row and arms the money half; a
+    /// layer holding only a mode is [`Self::is_any_set`].
     pub fn is_set(&self) -> bool {
         self.token_per_run.is_some()
             || self.dollar_per_run_micros.is_some()
             || self.token_cumulative.is_some()
             || self.dollar_cumulative_micros.is_some()
             || self.breach_action.is_some()
+    }
+
+    /// Whether any field at all is set: a money field ([`Self::is_set`]) or
+    /// a Scent-Check Mode. What "the change names nothing" and "the layer
+    /// is empty" mean.
+    pub fn is_any_set(&self) -> bool {
+        self.is_set() || self.scent_check.is_some()
     }
 
     /// The Breach Action these ceilings execute (`warn` when unset).
