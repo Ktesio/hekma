@@ -316,21 +316,13 @@ pub fn reconcile(args: ReconcileArgs) -> Result<(), Box<dyn std::error::Error>> 
         ),
         None => None,
     };
-    // Without --ref the figures themselves name the submission, so an
-    // identical retry is a replay and a corrected one is a new submission.
-    let reference = args.reference.clone().unwrap_or_else(|| {
-        format!(
-            "cli-{}-{}-{}-{}",
-            args.input,
-            args.output,
-            args.cached
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "x".into()),
-            cost_micros
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "x".into())
-        )
-    });
+    // Without --ref the submission names itself from every field a replay
+    // compares, so an identical retry is a replay and a corrected one (other
+    // figures, source or note) is a new submission.
+    let reference = args
+        .reference
+        .clone()
+        .unwrap_or_else(|| automatic_reference(&args, cost_micros));
     let routed = route(
         "POST",
         &format!("/v0/runs/{}/reconciliation", segment(&args.run_id)),
@@ -380,6 +372,41 @@ pub fn reconcile(args: ReconcileArgs) -> Result<(), Box<dyn std::error::Error>> 
         println!("  Show the drift with: hekma run show {}", args.run_id);
     }
     Ok(())
+}
+
+/// The reference `hekma run reconcile` builds without `--ref`: the four
+/// figures, plus a short digest of the source and note whenever either is
+/// not the default (`host`, no note). Reconciliation is unreleased, so no
+/// shipped release built the unsuffixed form; keeping it for the default
+/// case only spares `state.db` files written by pre-release builds.
+fn automatic_reference(args: &ReconcileArgs, cost_micros: Option<i64>) -> String {
+    use sha2::{Digest, Sha256};
+    let figure = |value: Option<String>| value.unwrap_or_else(|| "x".into());
+    let mut reference = format!(
+        "cli-{}-{}-{}-{}",
+        args.input,
+        args.output,
+        figure(args.cached.map(|c| c.to_string())),
+        figure(cost_micros.map(|c| c.to_string()))
+    );
+    let note = args.note.as_deref();
+    if args.source != "host" || note.is_some() {
+        let mut digest = Sha256::new();
+        digest.update(args.source.as_bytes());
+        digest.update([0]);
+        digest.update(note.unwrap_or_default().as_bytes());
+        // A note of "" differs from no note: tell them apart.
+        digest.update([u8::from(note.is_some())]);
+        let hex: String = digest
+            .finalize()
+            .iter()
+            .take(6)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        reference.push('-');
+        reference.push_str(&hex);
+    }
+    reference
 }
 
 /// The RECONCILED line of `hekma run show` (story 19-5).
@@ -635,7 +662,7 @@ pub(crate) fn map_run_code(code: &str, message: String) -> Box<dyn std::error::E
         // Story 21-6.
         | "verb-unavailable" | "raise-forbidden"
         // Story 19-5.
-        | "reconciliation-conflict" => RunInvalidState { message }.into(),
+        | "reconciliation-conflict" | "run-compacted" => RunInvalidState { message }.into(),
         _ => AgentStore { message }.into(),
     }
 }
@@ -759,7 +786,9 @@ pub(crate) fn run_error_class(err: &RunError, message: String) -> Box<dyn std::e
         | RunError::VerbUnavailable { .. }
         | RunError::RaiseForbidden { .. }
         // Story 19-5: the reference is already stored with other figures.
-        | RunError::ReconciliationConflict { .. } => RunInvalidState { message }.into(),
+        | RunError::ReconciliationConflict { .. }
+        // A compacted Run can no longer be reconciled.
+        | RunError::RunCompacted { .. } => RunInvalidState { message }.into(),
         // Story 21-6: a limit scope the Run cannot carry (the request).
         RunError::ScopeUnavailable { .. } => RunInvalid { message }.into(),
         // Story 22-1: a credential refusal or the Caller breadth cap is a
@@ -969,6 +998,7 @@ mod tests {
                 "{code}"
             );
         }
+        assert!(map_run_code("run-compacted", "x".into()).is::<RunInvalidState>());
         assert!(map_run_code("store", "x".into()).is::<AgentStore>());
         let missing = routed_run(Ok(super::super::agent::Routed {
             value: Some(json!({"schema_version": 1})),
@@ -1224,5 +1254,52 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("ANOMALIES    bypass"), "{text}");
+    }
+
+    fn reconcile_args(source: &str, note: Option<&str>) -> ReconcileArgs {
+        ReconcileArgs {
+            run_id: "run_R".to_string(),
+            input: 1000,
+            output: 200,
+            cached: None,
+            dollars: None,
+            source: source.to_string(),
+            reference: None,
+            note: note.map(str::to_string),
+            json: false,
+        }
+    }
+
+    #[test]
+    fn the_automatic_reference_covers_every_field_a_replay_compares() {
+        // The default source and no note keep the form earlier releases built.
+        assert_eq!(
+            automatic_reference(&reconcile_args("host", None), Some(10_000)),
+            "cli-1000-200-x-10000"
+        );
+        let base = automatic_reference(&reconcile_args("provider", None), Some(10_000));
+        let noted = automatic_reference(&reconcile_args("provider", Some("Nov")), Some(10_000));
+        let other_note =
+            automatic_reference(&reconcile_args("provider", Some("Dec")), Some(10_000));
+        let empty_note = automatic_reference(&reconcile_args("provider", Some("")), Some(10_000));
+        let host_noted = automatic_reference(&reconcile_args("host", Some("Nov")), Some(10_000));
+        let all = [&base, &noted, &other_note, &empty_note, &host_noted];
+        for (i, a) in all.iter().enumerate() {
+            assert!(a.starts_with("cli-1000-200-x-10000-"), "{a}");
+            assert!(a.len() <= hekma_engine::RECONCILE_REFERENCE_MAX, "{a}");
+            for b in &all[i + 1..] {
+                assert_ne!(a, b, "two different submissions share a reference");
+            }
+        }
+        // The same fields always name the same submission.
+        assert_eq!(
+            noted,
+            automatic_reference(&reconcile_args("provider", Some("Nov")), Some(10_000))
+        );
+        // A source with a note ending the way another begins cannot collide.
+        assert_ne!(
+            automatic_reference(&reconcile_args("provider", Some("a")), None),
+            automatic_reference(&reconcile_args("provide", Some("ra")), None)
+        );
     }
 }

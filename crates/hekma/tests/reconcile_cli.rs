@@ -139,6 +139,69 @@ fn a_reconciliation_routes_through_the_host_and_shows_beside_the_estimate() {
     let stored: serde_json::Value = serde_json::from_str(&unnamed.stdout).unwrap();
     assert_eq!(stored["replayed"], true);
 
+    // The automatic reference covers the source and the note too: a note
+    // or source changed on its own is a new submission (not a conflict), and
+    // an identical re-run of it is a replay.
+    let submit = |source: &str, note: &str| {
+        let run = hekma(&[
+            "run",
+            "reconcile",
+            run,
+            "--input",
+            "950",
+            "--output",
+            "250",
+            "--source",
+            source,
+            "--note",
+            note,
+            "--json",
+        ]);
+        assert!(run.success, "{}", both(&run));
+        serde_json::from_str::<serde_json::Value>(&run.stdout).unwrap()
+    };
+    let noted = submit("host", "November");
+    assert_eq!(noted["replayed"], false, "{noted}");
+    assert_eq!(noted["reconciliation"]["note"], "November");
+    assert_eq!(submit("host", "November")["replayed"], true);
+    let renoted = submit("host", "December");
+    assert_eq!(renoted["replayed"], false, "{renoted}");
+    assert_ne!(
+        renoted["reconciliation"]["reference"],
+        noted["reconciliation"]["reference"]
+    );
+    let resourced = submit("provider", "December");
+    assert_eq!(resourced["replayed"], false, "{resourced}");
+    assert_eq!(submit("provider", "December")["replayed"], true);
+
+    // A compacted Run (its row deleted, its summary kept) can no longer be
+    // reconciled: exit 4 naming compaction, not exit 3 "no such Run".
+    {
+        let conn = rusqlite::Connection::open(state_dir.join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO compacted_runs (run_id, input_tokens, output_tokens, cached_tokens, \
+             cost_micros, labels, end_cause, control_depth, created_at, ended_at, compacted_at) \
+             VALUES ('run_01JZ6Q9G3S8V2X7K4M1N5P0R2Y', 9, 9, 0, 0, '[]', 'closed', 'announced', \
+             't', 't', 't');",
+        )
+        .unwrap();
+    }
+    let compacted = hekma(&[
+        "run",
+        "reconcile",
+        "run_01JZ6Q9G3S8V2X7K4M1N5P0R2Y",
+        "--input",
+        "1",
+        "--output",
+        "1",
+    ]);
+    assert_eq!(compacted.code, Some(4), "{}", both(&compacted));
+    assert!(
+        both(&compacted).contains("compacted"),
+        "{}",
+        both(&compacted)
+    );
+
     let missing = hekma(&[
         "run",
         "reconcile",

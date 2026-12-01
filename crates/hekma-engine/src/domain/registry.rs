@@ -637,12 +637,7 @@ impl Registry {
         let id = run_id.clone();
         self.run_job(move |store| {
             let mut changes = crate::domain::runs::ops::RunChanges::default();
-            let record =
-                store
-                    .run_record(&id)?
-                    .ok_or_else(|| crate::domain::RunError::NotFound {
-                        run_id: id.as_str().to_string(),
-                    })?;
+            let record = store.run_record(&id)?;
             if let Some(stored) = store.reconciliation(&id, &request.reference)? {
                 if stored.figures == request {
                     return Ok((
@@ -658,6 +653,19 @@ impl Registry {
                     reference: request.reference.clone(),
                 });
             }
+            let Some(record) = record else {
+                // A NEW reference on a Run retention deleted the detail of
+                // (summary kept): say so, rather than "no such Run".
+                return Err(if store.compacted_run(id.as_str())?.is_some() {
+                    crate::domain::RunError::RunCompacted {
+                        run_id: id.as_str().to_string(),
+                    }
+                } else {
+                    crate::domain::RunError::NotFound {
+                        run_id: id.as_str().to_string(),
+                    }
+                });
+            };
             let row = Reconciliation {
                 run_id: id.clone(),
                 figures: request,
@@ -683,14 +691,17 @@ impl Registry {
     }
 
     /// Every submission for a Run, newest first (story 19-5). An unknown
-    /// Run is `NotFound`.
+    /// Run is `NotFound`; a compacted Run's submissions are kept, so they
+    /// are still listed.
     pub(crate) fn run_reconciliations(
         &self,
         run_id: &crate::domain::RunId,
     ) -> Result<Vec<crate::domain::runs::reconcile::Reconciliation>, crate::domain::RunError> {
         use crate::ports::RunRecords as _;
         let found = self.store.snapshot(|store| {
-            if store.run_record(run_id)?.is_none() {
+            if store.run_record(run_id)?.is_none()
+                && store.compacted_run(run_id.as_str())?.is_none()
+            {
                 return Ok(None);
             }
             store.reconciliations(run_id).map(Some)

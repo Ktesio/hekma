@@ -165,7 +165,11 @@ Details:
   prints both, each labelled, with the drift between them. The newest
   submission is the current one. Resubmitting the same --ref with the same
   figures changes nothing; with different figures it is refused (exit 4).
-  Budgets keep acting on the estimated figures.";
+  Without --ref the reference is built from the figures, --source and --note,
+  so an identical re-run is a replay and a changed note or source is a new
+  submission. The submission is recorded as submitted by the Operator. A Run
+  that retention compacted can no longer be reconciled (exit 4). Budgets keep
+  acting on the estimated figures.";
 
 const RETENTION_AFTER_HELP: &str = "\
 Details:
@@ -714,7 +718,7 @@ enum RunCommands {
         #[arg(long, value_name = "SOURCE", default_value = "host")]
         source: String,
         /// A reference that makes a retry safe (an invoice id); defaults to
-        /// one built from the figures
+        /// one built from the figures, source and note
         #[arg(long = "ref", value_name = "ID")]
         reference: Option<String>,
         /// A note kept with the submission
