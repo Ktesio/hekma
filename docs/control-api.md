@@ -24,9 +24,15 @@ OS-chosen port, plain HTTP — and records it in `<state-dir>/control.json`:
   "addr": "127.0.0.1:53113",
   "token": "<64 hex digits>",
   "hekma_version": "0.11.0",
-  "autostarted": false
+  "autostarted": false,
+  "metering_proxy_url": "http://127.0.0.1:8400"
 }
 ```
+
+`metering_proxy_url` is where the shared [metering proxy](metering-proxy.md)
+listens; it is left out when the proxy could not bind. A host that binds the
+proxy beyond loopback adds `metering_proxy_public_url`, the address clients on
+other machines use.
 
 The `token` is a fresh 256-bit operator token minted from the OS random source
 for each serve. The file is written owner-only (`0600` on Unix; on Windows it
@@ -163,7 +169,7 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/runs/{id}/keys` | A Run's credentials by token id, class, state and launch generation, never a value (Operator only, below) | 200 |
 | `GET` | `/v0/runs/{id}/labels` | One Run's labels, bound and caller, each with its `source` and (bound) `origin` | 200 |
 | `PATCH` | `/v0/runs/{id}/labels` | Bind and unbind labels as the Operator (below): `{"set": {…}, "remove": […], "dry_run": bool}` | 200 + the labels after |
-| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); any other Run is a 409 naming its depth | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
+| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run; any other Run is a 409 naming its depth | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
 | `GET` | `/v0/runs/{id}/limits` | One Run's budget read: the limits set on it, the resolved limits with their sources, usage, headroom and latches | 200 |
 | `PATCH` | `/v0/runs/{id}/limits` | Set or clear limits on one Run (below): `{"tokens_per_run"?, "tokens_cumulative"?, "dollars_per_run"?, "dollars_cumulative"?, "breach_action"?, "scent_check"?, "clear": […], "dry_run": bool}` (`scent_check` is the Run's own Caller's, to tighten its [Scent-Check Mode](run-keys.md#scent-check-modes); a lower value is `403 raise-forbidden`, and the Operator gets `400 invalid-request` naming the Policy surface) | 200 + the outcome |
 | `POST` | `/v0/runs/select` | Resolve a Selector into a set to act on: `{"selector": "team=core"}` (below) | 200 + `{"schema_version", "token", "runs", "matched", "expires_at"}` |
@@ -180,13 +186,13 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/bindings/{name}` | One binding: its prefix, upstream, labels, custodied-key reference and routes | 200 |
 | `PATCH` | `/v0/bindings/{name}` | Change a binding: `{"prefix"?, "upstream"?, "labels"?, "custodied_key"?}` (`labels` replaces the set; `"custodied_key": null` removes the reference) | 200 + the binding |
 | `DELETE` | `/v0/bindings/{name}` | Delete a binding; its Run and split Runs end with cause `binding-removed` | 204 |
-| `PUT` | `/v0/bindings/{name}/routes/{route}` | Add or replace a reroute route: `{"name", "upstream", "custodied_key"?}` (stored now, used when reroute ships) | 200 + the binding |
+| `PUT` | `/v0/bindings/{name}/routes/{route}` | Add or replace a reroute route: `{"name", "upstream", "custodied_key"?}` (the route a Run's calls take under `hekma reroute --via <binding>/<route>`) | 200 + the binding |
 | `DELETE` | `/v0/bindings/{name}/routes/{route}` | Remove a reroute route | 200 + the binding |
 | `POST` | `/v0/bindings/{name}/credentials` | Issue the binding's `{"class": "announce"\|"proxy-access"}` credential, revoking the previous one of that class. The token is in this answer only | 200 + `{"class", "token_id", "token", "note"}` |
 | `POST` | `/v0/bindings/{name}/credentials/revoke` | Revoke the binding's active credential of `{"class"}` | 204 |
 | `GET` | `/v0/bindings/{name}/credentials` | The binding's credentials: token ids, classes and states, never a value | 200 |
 | `GET` | `/v0/proxy` | Where the metering proxy listens (`running`, `url`, `port`, `bind`, `tls`, and `public_url` when it binds beyond loopback), or why it is not running (`error`); and whether forwarded calls carry the identity headers (`identity_headers`, `stored_identity_headers`, `forced_by_flag`) | 200 |
-| `PATCH` | `/v0/proxy` | Turn the outbound identity headers on or off: `{"identity_headers": false}`. Stored, and applied to the very next forwarded call; one `proxy_setting` event. Answers the `GET` document | 200 |
+| `PATCH` | `/v0/proxy` | Turn the outbound identity headers on or off: `{"identity_headers": false}`. Stored, and applied to the very next forwarded call unless this host was started with an identity-header flag (then from the next start without it); one `proxy_setting` event. Answers the `GET` document | 200 (`400` a body that is not JSON, `415` no JSON `Content-Type`, `422` a bad value) |
 | `GET` | `/v0/host` | This Service Host: `pid`, `hekma_version`, its Handoff Mode (`handoff`, and `handoff_chosen` when a flag or the environment set it), whether agents run in their own Shim (`shim`), whether the service manager keeps them running when the host stops (`handoff_check`: `verified`, `unsafe` or `unverified`, with `handoff_check_detail`), and `recovery`: the `recovery` event this start recorded after acting on what the previous host left, or `null` when it found nothing to reconcile ([hosting](hosting.md)). Operator only | 200 |
 | `POST` | `/v0/host/upgrade` | Hand this host over in place to a fresh copy of its binary (the one now installed): `{"upgrading": true}` once the request is taken. The new host's pid replaces this one in `control.json` once it serves. Operator only; `409 upgrade-unsupported` on an OS without the hand-over (Windows today). `hekma serve --upgrade` calls it | 202 |
 | `GET` | `/v0/calls?run=&token_id=&outcome=&disposition=&status_class=&model=&depth=&binding=&from=&to=&view=all\|problems&limit=&cursor=` | The metering proxy's per-call records, newest first (see [Per-call records](#per-call-records)) | 200 |
@@ -206,7 +212,7 @@ request wrote; `GET`s stay unsynchronized snapshots.
 
 ## Endpoint bindings and the metering proxy
 
-The `/v0/bindings` family and `/v0/proxy` are for the Operator bearer only; every other credential class gets `403 forbidden` there. An endpoint binding routes a client Hekma did not start through the [metering proxy](metering-proxy.md): calls on its path prefix forward to its upstream and are charged to Runs carrying its labels. Each change is one `binding` event (`created`, `changed`, `deleted`, `route-added`, `route-removed`, `credential-issued` or `credential-revoked`), committed with its outbox row and published on `GET /v0/events`.
+The `/v0/bindings` family and `/v0/proxy` are for the Operator bearer only; a Run Key, a refresh credential or an announce credential gets `403 forbidden` there, and a proxy-access credential, which the Control API does not accept at all, gets `401 unauthorized`. An endpoint binding routes a client Hekma did not start through the [metering proxy](metering-proxy.md): calls on its path prefix forward to its upstream and are charged to Runs carrying its labels. Each change is one `binding` event (`created`, `changed`, `deleted`, `route-added`, `route-removed`, `credential-issued` or `credential-revoked`), committed with its outbox row and published on `GET /v0/events`.
 
 A refusal carries an `error.code`:
 
@@ -222,17 +228,17 @@ A refusal carries an `error.code`:
 
 The binding credentials are issued and listed now. The announce credential is accepted on the [announce, heartbeat and close](#announce-and-heartbeat) routes; a proxy-access credential authenticates calls from other machines to a [metering proxy bound beyond loopback](metering-proxy.md#beyond-loopback), on its binding's prefix only. The answer's `note` says which.
 
-**The identity-header switch.** `PATCH /v0/proxy` with `{"identity_headers": true|false}` stores the setting in the state directory and publishes it before it answers, so the very next forwarded call follows it; an auto-started host reads it at start. A body that is not JSON is `400`; a value that is not a boolean, a missing value, or any other field is `422`. The answer, like `GET /v0/proxy`, carries:
+**The identity-header switch.** `PATCH /v0/proxy` with `{"identity_headers": true|false}` stores the setting in the state directory and publishes it before it answers, so the very next forwarded call follows it; an auto-started host reads it at start. A body that is not JSON is `400`; a request without a JSON `Content-Type` is `415`; a value that is not a boolean, a missing value, or any other field is `422`. The answer, like `GET /v0/proxy`, carries:
 
 - `identity_headers`: what this host run uses (a binding's own setting aside);
 - `stored_identity_headers`: the stored setting;
 - `forced_by_flag`: `true` when this run was started with `--identity-headers` or `--no-identity-headers`, which override the stored setting until the host stops.
 
-Each change is one `proxy_setting` event (`setting: "identity-headers"`, `value: "on"|"off"`), committed with its outbox row and published on `GET /v0/events`. A binding's own setting is its `identity_headers` field (`true`, `false`, or `null` to follow the proxy setting) on `POST` and `PATCH /v0/bindings`, and a change carries the new value in the `binding` event's `identity_headers` (`on`, `off` or `inherit`). See [Hekma in front of a gateway](gateways.md#turning-the-identity-headers-off).
+Each change is one `proxy_setting` event (`setting: "identity-headers"`, `value: "on"|"off"`), committed with its outbox row and published on `GET /v0/events`. A binding's own setting is its `identity_headers` field (`true`, `false`, or `null` to follow the proxy setting) on `POST` and `PATCH /v0/bindings`, and a change carries the new value in the `binding` event's `identity_headers` (`on`, `off` or `inherit`). A binding that inherits the proxy setting leaves `identity_headers` out of its document. See [Hekma in front of a gateway](gateways.md#turning-the-identity-headers-off).
 
 ## Per-call records
 
-`GET /v0/calls` and `GET /v0/calls/{call_id}` read the [metering proxy's](metering-proxy.md#reading-the-records) per-call records. They are for the Operator bearer only; every other credential class, a Run Key for its own Run included, gets `403 forbidden`. Neither adds an event or an SSE frame.
+`GET /v0/calls` and `GET /v0/calls/{call_id}` read the [metering proxy's](metering-proxy.md#reading-the-records) per-call records. They are for the Operator bearer only. A Run Key (a Run's own included), a refresh credential and a binding's announce credential get `403 forbidden`; a binding's proxy-access credential, which the Control API does not accept, gets `401 unauthorized`. Neither adds an event or an SSE frame.
 
 The listing's query parameters are all optional: `run` (one Run's calls, never its child Runs'), `token_id`, `outcome`, `disposition`, `status_class`, `model`, `depth`, `binding`, `from` and `to` (an RFC 3339 window on the call's start, `from` inclusive and `to` exclusive), `view` (`all` or `problems`), `limit` (default 50; `0` means the maximum of 1,000, and a larger value clamps to it) and `cursor`. The answer is `{"schema_version": 1, "filters", "skipped_segments", "items", "next_cursor", "scan_limited", "searched_back_to"}`, the same document `hekma calls list --json` prints. When a calls file was skipped, `skipped_files` is added: each skipped file's name and why it could not be read.
 
@@ -270,7 +276,7 @@ POST /v0/runs
 `parent_run_id` names any open Run instead of an instance. `labels` are caller
 labels. `token_budget` and `dollar_cap` (a dollar string) are per-run ceilings
 over the child and its own children; they take `breach_action` `warn` (the
-default) — `pause`, `stop` and `block` are refused for a child Run today.
+default), `pause`, `stop` or `block`. `pause` holds the child's calls and `stop` refuses them, and `block` fences them, so all three are refused (`action-unavailable`) for a child Run whose calls do not pass through the metering proxy.
 A retried request with the same `external_id` answers `201` with the same
 Run. External ids are scoped by who opens: the operator bearer and Hosts
 share one namespace, and each Run's keys have their own, so a Run Key can
@@ -297,7 +303,7 @@ Run refusals carry a stable `error.code` beside the `kind`:
 | `action-unavailable` | 400 | The Breach Action cannot execute at the child's depth; the message names the depth and the Metering Source |
 | `invalid-request` | 400 | A malformed label or field |
 | `run-ended` | 409 | The Run has ended, so it cannot change |
-| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve yet (a child Run's verbs act on its calls); the message names the depth, or the parent that holds a held child |
+| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (a Run with no process acts on its calls otherwise); the message names the depth, or, for a child with no wire path, the parent that holds it |
 | `scope-unavailable` | 400 | A cumulative ceiling on a child Run (the cumulative scope is the agent's lifetime usage) |
 | `raise-forbidden` | 403 | A Caller loosening a limit (a Caller may only tighten) |
 | `too-many-runs` | 400 | A Selector matches more than 1000 Runs |
@@ -449,7 +455,9 @@ A heartbeat renews the Run's Lease, granting one to a Run that held none, and
 brings a `silent` Run back to `active`. It answers `204`; a Run outside the
 Run Key's subtree, or one the announce credential did not create, is `403
 run-out-of-scope`, and an ended Run is `409 run-ended`, naming the announce
-path. The announce credential closes only the Runs it created (`403
+path, unless the request carries the ended Run's own Run Key: ending a Run
+revokes its keys first, so that heartbeat is `401 credential-revoked`. The
+operator bearer is refused on announce and heartbeat (`403 forbidden`). The announce credential closes only the Runs it created (`403
 run-out-of-scope` otherwise); the Run ends with cause `closed` and its keys
 are revoked.
 
@@ -472,10 +480,12 @@ contract and a Collector recipe.
 
 ### Never in a URL
 
-A request whose path or query carries an `hk_run_`, `hk_ref_` or `hk_ann_`
-token, raw or percent-encoded, answers `400 credential-in-url` with a static
-body before it is authenticated, and a complete active token so exposed is
-revoked (cause `exposed-in-url`). A used refresh credential so exposed is
+A request whose path or query carries an `hk_run_`, `hk_ref_`, `hk_ann_` or
+`hk_pxy_` token, raw or percent-encoded, answers `400 credential-in-url` with a static
+body before it is authenticated, and a complete active Run Key or refresh
+credential so exposed is revoked (cause `exposed-in-url`). A binding's announce
+or proxy-access credential so exposed is refused the same way but is not
+revoked: revoke it with `hekma binding credential revoke`. A used refresh credential so exposed is
 reuse evidence — only a holder of the value can put it there — so it takes
 the same response as presenting it on the refresh route: the current pair of
 its own launch is revoked, every used refresh credential of the Run is
@@ -789,7 +799,7 @@ layer: without a valid bearer, any path answers `401` first.
 | `kind` | Status | When |
 |--------|--------|------|
 | `unauthorized` | 401 | Missing or wrong bearer (with the `WWW-Authenticate: Bearer` challenge) — including an ambiguous request carrying MULTIPLE `Authorization` headers (refused, never first-wins; the scheme itself is case-insensitive per RFC 9110) |
-| `forbidden` | 403 | A valid credential whose class the route's family does not allow (a Run Key or refresh credential on an Operator route, the operator bearer on `POST /v0/runs/refresh`), or a Run Key outside its subtree (`run-out-of-scope`) |
+| `forbidden` | 403 | A valid credential whose class the route's family does not allow (for example a Run Key, refresh credential or announce credential on an Operator route; an announce credential on run open, limits or refresh; or the operator bearer on `POST /v0/runs/refresh`, `POST /v0/runs/announce`, `POST /v0/runs/{id}/heartbeat` or `POST /v1/metrics`), or a Run Key outside its subtree (`run-out-of-scope`) |
 | `unavailable` | 503 | No credential could be issued: the operating system's random source failed (`credential-unavailable`) |
 | `invalid_body` | 400 | A body/query failed validation: malformed JSON, a non-object body on start/stop/drain, `kind`+`manifest` together, `window_secs` out of bounds, malformed cursor, a RELATIVE `manifest` path, an unknown memory kind or restart policy, a `disposition`/`force` value outside its set |
 | `invalid_body` | 415 / 422 | A body the extractors reject: no usable content-type (415), or JSON that does not fit the route's type (422) |

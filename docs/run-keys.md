@@ -22,7 +22,7 @@ With [key custody](#key-custody-preview--not-yet-supported) (a preview), a Run K
 | A pair per announced Run | An [announce](announce.md) that creates its Run returns the Run's Run Key and refresh credential once: in the `201` of `POST /v0/runs/announce`, or in the `x-hekma-run-key` and `x-hekma-refresh` response headers of the announcing call. Announcing an open identity again issues nothing. A Run that [inbound telemetry](telemetry.md#inbound-telemetry-v1metrics) created holds no Run Key, ever. |
 | Hash-only storage | Hekma stores the SHA-256 of each credential, never the value. A short **token id** (12 hex characters) labels it in records and reports. |
 | Revocation | A key is revoked when its process exits, when its Run ends, after a refresh, when it shows up in a URL, and on demand with `hekma run revoke-keys`. The next request presenting it is refused. |
-| Refresh with reuse detection | A refresh credential trades itself once for a new pair. Presenting a used one again — or seeing one in a URL — revokes the Run's current pair and raises the `credential-reuse` Anomaly. |
+| Refresh with reuse detection | A refresh credential trades itself once for a new pair. Presenting a used one again — or seeing one in a URL — revokes the current pair of its own launch and raises the `credential-reuse` Anomaly. |
 | Secret references | `secret:NAME` keeps a provider key out of Hekma's config and output, but the agent receives the real key. See [Secrets](https://hekma.ktesio.dev/docs/config-secrets-memory/#secrets). |
 
 ### The format
@@ -30,7 +30,7 @@ With [key custody](#key-custody-preview--not-yet-supported) (a preview), a Run K
 ```text
 hk_run_<52 characters>   a Run Key
 hk_ref_<52 characters>   a refresh credential
-hk_ann_<52 characters>   an announce credential (format only; nothing issues one yet)
+hk_ann_<52 characters>   an announce credential (a binding's, issued by `hekma binding credential issue`)
 ```
 
 Each is 32 bytes from the operating system's random source, written in Crockford base32. If the random source fails, nothing is issued and nothing changes: a start is refused before the agent is spawned, an open or refresh before anything is written. There is no fallback.
@@ -89,7 +89,7 @@ A Run that ends revokes its own keys; its child Runs that outlive it keep theirs
 
 ### Never in a URL
 
-Credentials go in the `Authorization` header. A request whose path or query carries one, raw or percent-encoded, is refused with `400 credential-in-url` before it is authenticated, and the exposed credential is revoked: it has reached someone's access log. An active credential Hekma still honours is revoked. A used refresh credential is reuse evidence — only a holder of the value can put it in a URL — so it takes the same response as presenting it: the current pair of its own launch is revoked, every used refresh credential of the Run is revoked, and the `credential-reuse` Anomaly is raised. A value that was never issued, or is already revoked, is just refused. The scan keeps at most 16 distinct tokens per URL; a request carrying more is refused all the same, and a rate-limited diagnostic says how many could not be revoked. The [metering proxy](metering-proxy.md) refuses a credential in a URL too, with a typed `400 hekma_credential_in_url`, and forwards nothing. It does not revoke the credential, because anyone on loopback could have sent that request, and revoking would let any local process cancel any Run's key.
+Credentials go in the `Authorization` header. A request whose path or query carries one, raw or percent-encoded, is refused with `400 credential-in-url` before it is authenticated, and the exposed credential is revoked: it has reached someone's access log. An active Run Key or refresh credential Hekma still honours is revoked. A binding's announce or proxy-access credential (`hk_ann_`, `hk_pxy_`) is refused the same way but not revoked: revoke it with `hekma binding credential revoke`. A used refresh credential is reuse evidence — only a holder of the value can put it in a URL — so it takes the same response as presenting it: the current pair of its own launch is revoked, every used refresh credential of the Run is revoked, and the `credential-reuse` Anomaly is raised. A value that was never issued, or is already revoked, is just refused. The scan keeps at most 16 distinct tokens per URL; a request carrying more is refused all the same, and a rate-limited diagnostic says how many could not be revoked. The [metering proxy](metering-proxy.md) refuses a credential in a URL too, with a typed `400 hekma_credential_in_url`, and forwards nothing. It does not revoke the credential, because anyone on loopback could have sent that request, and revoking would let any local process cancel any Run's key.
 
 ### On the wire
 
@@ -99,7 +99,7 @@ The [metering proxy](metering-proxy.md) reads a Run Key sent in `x-hekma-run-key
 - On a supervised agent's Run route, the key's Run must be that Run or beneath it, else the call gets `403 hekma_run_out_of_scope`. This is how a helper inside an agent charges its own child Run.
 - A key never chooses where a call goes: the upstream is the route's or the binding's.
 
-A Run Key in the API-key slot (`authorization`, `x-api-key`, `x-goog-api-key` or `api-key`) asks for the custodied key. If its Run holds none, or the key was not issued to a supervised agent or a credentialed open, the call is refused with `400 hekma_custody_unavailable` rather than forwarded to the provider. Without custody, send the provider key in `authorization` and the Run Key in `x-hekma-run-key`. Every `x-hekma-*` header is removed before the call is forwarded.
+A Run Key in the API-key slot (`authorization`, `x-api-key`, `x-goog-api-key` or `api-key`) asks for the custodied key. If its Run holds none, or the key was not issued to a supervised agent or a credentialed open, the call is refused with `400 hekma_custody_unavailable` rather than forwarded to the provider. A Run Key in `x-hekma-run-key` draws on the held key too, when its Run holds one: the proxy replaces whatever key the client sent, so a provider key in `authorization` is not forwarded. Only a Run with no held key forwards the client's own key, so send your provider key in `authorization` and the Run Key in `x-hekma-run-key` only when Hekma holds none for that Run. Every `x-hekma-*` header is removed before the call is forwarded.
 
 ### Heartbeat and close
 
@@ -127,7 +127,7 @@ Custody is then on by default. The adapter must map `provider.api_key` to an env
 
 - **`provider.api_key`**, `secret:NAME` only: the provider key Hekma holds. Any other value is refused.
 - **`provider.custody`**, `on` (the default) or `off`: `off` delivers the real key to the agent as before, while Hekma still holds the reference.
-- **`provider.isolate_home`**, `off` (the default) or `on`: points the agent's home-directory variables at a directory inside its Agent Home (see the limits below).
+- **`provider.isolate_home`**, `off` (the default) or `on`: points the agent's home-directory variables at a directory inside its Agent Home (see the limits below). It acts only while custody is on: an agent with no held key, or with `provider.custody` `off`, keeps its own home directory whatever this says.
 
 At start, under custody, Hekma:
 
@@ -150,9 +150,9 @@ origins = ["https://api.openai.com"]
 paths = ["/v1/chat/completions", "/v1/responses"]
 ```
 
-Without a `[custody.NAME]` table, Hekma uses its built-in table for well-known providers: OpenAI, Anthropic, Google's Gemini API, Mistral, Groq, DeepSeek, OpenRouter, xAI, Hugging Face's router and Azure OpenAI. Each comes with its inference paths and its own key header. An agent whose upstream matches neither is refused at start, and the error says to declare the origin beside the key.
+Without a `[custody.NAME]` table, Hekma uses its built-in table for well-known providers: OpenAI, Anthropic, Google's Gemini API, Mistral, Groq, DeepSeek, OpenRouter, xAI, Hugging Face's router and Azure OpenAI. Each comes with its inference paths and its own key header. An agent whose upstream matches neither is refused at start, and the error says to declare the origin beside the key. An origin outside the built-in table also needs `paths` beside the key: with none declared, or an empty list, every call is refused with `400 hekma_path_not_allowed`, because an empty list allows nothing.
 
-The origin is fixed on the Run when custody starts. A relaunch after the agent's configuration changes still sends the key to the same origin. A call to a path outside the list is refused with `400 hekma_path_not_allowed` and nothing is forwarded, so a Run Key cannot start batch or file jobs, or reach key-management endpoints.
+The origin is fixed on the Run when custody starts. A relaunch after the agent's configuration changes keeps that origin, and the key never goes anywhere else: if the new upstream differs, the relaunched agent's calls are refused with `400 hekma_bad_target` and nothing is forwarded. To move the key to a new origin, stop the agent and start it again, which opens a new Run. A call to a path outside the list is refused with `400 hekma_path_not_allowed` and nothing is forwarded, so a Run Key cannot start batch or file jobs, or reach key-management endpoints.
 
 Give Hekma a key scoped to inference on the projects and models your agents use. A key that can manage other keys is more than any agent needs.
 
@@ -164,7 +164,7 @@ Any other call is forwarded with whatever key it carries, or none. A Run Key iss
 
 Under the swap, the proxy removes every credential the client sent and inserts the custodied key once, in the provider's own header. If the provider echoes the key in a response, the proxy replaces it with `hekma_redacted_key` before the agent sees it. It asks the provider for an uncompressed response so the check can see the bytes.
 
-When you change a key in the secrets file, the proxy picks up the new value within 30 seconds. The value lives only in the memory of `hekma serve`.
+When you change a key in the secrets file, the proxy picks up the new value within 30 seconds. A key that can no longer be resolved, because you removed it from the secrets file, keeps its last value until the host restarts, so a live Run's calls fail at the provider rather than vanish; a rate-limited diagnostic says so. The value lives only in the memory of `hekma serve`.
 
 ### Seeing it
 
@@ -176,9 +176,11 @@ When you change a key in the secrets file, the proxy picks up the new value with
 | `opted-out` | `provider.custody` is `off`. |
 | `pre-custody` | The Run started before this version; its next launch picks custody up. |
 
-`hekma agent config get my-agent provider.api_key --reveal` still prints the key, but for a custodied key it first records a `secret_revealed` event naming the secret (never the value). If the event cannot be recorded, nothing is printed.
+`hekma agent config get my-agent provider.api_key --reveal` still prints the key, but for a custodied key it first calls the Service Host, which records a `secret_revealed` event naming the secret (never the value). That makes it a read that starts a host when none runs, and it records the event whichever key you asked for, `provider.api_key` or any other. If the event cannot be recorded, nothing is printed.
 
 An agent whose provider key Hekma does not hold sends its own key. A self-reported one shows `supervised (no wire)`. An engine-observed one is refused at start: set `provider.api_key`, or switch the adapter to self-reported.
+
+A self-reported agent that does hold a key under custody gets a Run Key in its API-key slot but no proxy base URL, because Hekma injects the proxy's address only for an engine-observed agent. Unless you point that agent at the proxy yourself, its calls go straight to the provider with a Run Key, which the provider refuses. Custody is meant for engine-observed agents.
 
 ### Threat model
 
@@ -221,12 +223,13 @@ A call is **scented** when a valid Run Key identifies it: sent in `x-hekma-run-k
 | Mode | An unscented call is |
 |---|---|
 | `off` | Served, unchecked. |
-| `shadow` | Served. The Run it lands on gets the `unscented` **Anomaly** on the first such call (one event; `hekma ps` lists the Run), and the proxy counts it (the `hekma.calls.unscented` OTLP counter, `outcome=served`). |
+| `shadow` | Served. The Run it lands on gets the `unscented` **Anomaly** on the first such call (one event; `hekma ps` lists the Run), and the proxy counts it. The count lives only in memory: it is the `hekma.calls.unscented` OTLP counter (`outcome=served`) when export is on, and part of the host's refusals diagnostic when one is written (a `shadow` call itself writes none), and a host restart resets it. |
 | `enforce` | Refused with `401 hekma_unscented_call`, before anything is forwarded. The per-call record says `enforce`, and `hekma.calls.unscented` counts it under `outcome=refused`. |
 
 - **The default is `off`, everywhere.** The default Policy is seeded `off`, and Hekma never changes it on upgrade, so a default Policy you edited stays as you left it. There is no per-environment default: to check identities, write a Policy, for example `hekma policy create prod --selector env=prod --scent-check shadow`.
 - **The strictest mode up the chain applies.** A call is checked under the strictest mode of its Run and every Run above it, so a child Run under an `enforce` parent is `enforce`, whatever Policies its own labels select.
-- **Only tighter.** A Run's own Caller (its Run Key) may raise its Run's mode with `scent_check` on `PATCH /v0/runs/{id}/limits`, never lower it. The Operator sets modes on Policies.
+- **Only tighter.** A Run's own Caller (its Run Key) may raise its Run's mode with `scent_check` on `PATCH /v0/runs/{id}/limits`, never lower it, and it cannot take the mode back: `clear` does not name `scent_check`, so a mode a Caller set stays until the Run ends. The Operator sets modes on Policies.
+- **The `unscented` Anomaly follows the Run's own mode.** It is kept only while the Run itself resolves `shadow`. A re-resolution to `off` or `enforce` clears it, and so does one that no longer reaches `shadow`: a child that is `shadow` only because its parent is loses the Anomaly at its next re-resolution (a label change or a Policy edit), until its next unscented call raises it again.
 - **An unknown or revoked Run Key is refused under every mode** (`401 hekma_unknown_credential`, `401 hekma_credential_revoked`): a key that fails is a failed authentication, not a missing identity.
 - **Breach Actions do not change.** A latched `block` still refuses first with its `402`, under every mode, and `warn`, `pause` and `stop` behave the same under every mode. Unlike `block`, `enforce` has no exemption for `GET`, `HEAD` or `OPTIONS`.
 - **Announcing is served under every mode.** A call that [announces](announce.md) is served under `enforce` too: announcing is how a client obtains the identity the mode asks for. Under `shadow` the announced Run gets the `unscented` Anomaly; its later calls that present its Run Key are scented.

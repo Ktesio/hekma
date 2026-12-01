@@ -30,7 +30,7 @@ An announce beneath a binding with no labels still claims its own Run. Unlike a 
 
 ### Shown once, issued once
 
-A Run Key and refresh credential are issued **only when an announce creates the Run**. Announcing an identity whose Run is open again renews its Lease and updates its Caller labels, and issues nothing. A key revoked with `hekma run revoke-keys` therefore stays revoked: announcing again does not bring it back. A client that lost its pair trades its refresh credential for a new one (`POST /v0/runs/refresh`), or closes the Run and announces again.
+A Run Key and refresh credential are issued **only when an announce creates the Run**. Announcing an identity whose Run is open again renews its Lease and replaces its Caller labels with the ones sent (an announce with none clears them), and issues nothing. A key revoked with `hekma run revoke-keys` therefore stays revoked: announcing again does not bring it back. A client that lost its pair trades its refresh credential for a new one (`POST /v0/runs/refresh`), or closes the Run and announces again.
 
 The credentials are shown once, are not stored, and appear in no read route, event, log or `--json` document. A response that carries them is marked `cache-control: no-store`. Keep them somewhere safe.
 
@@ -97,7 +97,7 @@ curl -sS -X POST http://127.0.0.1:8477/v0/runs/<run id>/heartbeat \
   -H "authorization: Bearer $HEKMA_RUN_KEY"
 ```
 
-A heartbeat answers `204`. The Run's own Run Key (or an ancestor's) and the announce credential that created it may heartbeat it. A heartbeat on a Run that has ended answers `409 run-ended`: announce again to start a new Run.
+A heartbeat answers `204`. The Run's own Run Key (or an ancestor's) and the announce credential that created it may heartbeat it. A heartbeat on a Run that has ended answers `409 run-ended`: announce again to start a new Run. With the ended Run's own Run Key it answers `401 credential-revoked` instead, because ending a Run revokes its keys first. The operator bearer may not announce or heartbeat (`403 forbidden`).
 
 Runs that hold no Lease (a binding's Run, a split or hint child, the unattributed Run) follow their traffic instead.
 
@@ -123,11 +123,11 @@ curl -sS -X POST http://127.0.0.1:8477/v0/runs/<run id>/close \
   -H "authorization: Bearer $HEKMA_RUN_KEY"
 ```
 
-The Run ends with cause `closed`, its Lease is gone and its keys are revoked.
+The Run ends with cause `closed` and its keys are revoked. `lease_expires_at` stays on its record, and `hekma run show` still prints it.
 
 ## Limits
 
-- An external id is 1 to 128 visible ASCII characters. An announce carries at most 16 Caller labels. A Caller label on a key the binding sets is refused (`label-bound`).
+- An external id is 1 to 128 visible ASCII characters. An announce carries at most 16 Caller labels. A Caller label on a key the binding sets is refused (`label-bound`). These limits are the endpoint's. The header channel is more lenient: it ignores an announce id that is not valid, drops the whole `x-hekma-labels` set when any item is malformed, repeated or past the 16-label limit, and, when the claim cannot be made (a Caller label on a bound key, or a full binding), leaves the call on its parent or binding Run instead of refusing it.
 - A binding holds at most 1,000 open announced or split Runs. A Run's whole subtree holds at most 1,000 open Runs that Callers opened or announced. Past either cap the endpoint answers `409 too-many-children`. The header channel keeps the call on the parent or binding Run, notes it once a minute, and issues nothing. The Operator and a Host are not capped.
 - Anyone on this machine can announce any identity that is not open, and announcing an open identity updates its Caller labels. Treat Caller labels as the client's word, not yours: only bound labels select Policies.
 

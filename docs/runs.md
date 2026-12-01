@@ -1,11 +1,11 @@
 ---
 title: "Runs, Control Depth, ps and top"
-description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget are on main; hekma top is in development."
+description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget are on main; hekma top is planned."
 ---
 
 # Runs, Control Depth, ps and top
 
-> **Partly on main.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` are on main and ship in the next release. Runs Hekma did not start, at depth `wire` and through [announce](announce.md), are on main too. `hekma top` is still being built, and their names, commands and defaults may change before they ship. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **Partly on main.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` are on main and ship in the next release. Runs Hekma did not start, at depth `wire` and through [announce](announce.md), are on main too. `hekma top` is planned, not yet built. Names, commands and defaults may change before these ship. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/runs/](https://hekma.ktesio.dev/docs/runs/), where it is kept current.
 
@@ -68,7 +68,7 @@ hekma run close run_01JZ6Q9G3S8V2X7K4M1N5P0R2T
 
 Usage reaches a child Run from Hosts embedding the engine, and through the [metering proxy](metering-proxy.md) from any call that presents the child's Run Key or names the child in `x-hekma-run`.
 
-**`hekma ps` — the Runs that need you, newest first.** One exception-first listing over every Run in the state directory ([the command reference](commands.md#hekma-ps---selector-sel--all---limit-n---cursor-c---json)):
+**`hekma ps` — the Runs that need you, newest first.** One exception-first listing over every Run in the state directory ([the command reference](commands.md#hekma-ps---selector-sel---all---limit-n---cursor-c---json)):
 
 ```bash
 hekma ps
@@ -118,7 +118,7 @@ A limit set on a Run outranks the agent's `budget.*` configuration and every Pol
 - **Budgets keep acting on the estimated figures.**
 - **Events.** Each accepted submission is one `reconciled` Run event.
 
-<a id="retention"></a>**Retention and compaction.** An ended Run keeps its full detail for the **Run retention window**, seven days unless you change it. Past the window it is **compacted**: Hekma keeps its run id, usage totals (input, output and cached tokens and the estimated cost, its descendants included), labels with their sources, end cause, Control Depth and when it was created, ended and compacted, and deletes the rest of its detail (limits, latches, dispositions, credentials and its own usage rollup). A compacted Run no longer appears in `hekma ps`; `hekma run show <run-id>` answers its summary. Its usage still counts on every ancestor, its usage records and events stay, and a Run with an open descendant waits until the last one ends. The Service Host compacts when it starts and then once a day, in batches of at most 250 Runs. The calls store has its own window (also seven days): Hekma starts a new per-call record file each UTC day and deletes a file whole once it is past the window, never one that still holds a call in flight. Read or change both windows with [`hekma run retention`](commands.md#hekma-run-retention) or [`GET`/`PUT /v0/retention`](control-api.md#retention).
+<a id="retention"></a>**Retention and compaction.** An ended Run keeps its full detail for the **Run retention window**, seven days unless you change it. Past the window it is **compacted**: Hekma keeps its run id, usage totals (input, output and cached tokens and the estimated cost, its descendants included), labels with their sources, end cause, Control Depth and when it was created, ended and compacted, and deletes the rest of its detail (limits, latches, dispositions, credentials and its own usage rollup). A compacted Run no longer appears in `hekma ps`; `hekma run show <run-id>` answers its summary. Its usage still counts on every ancestor, its usage records and events stay, and a Run with an open descendant waits until the last one ends. The Service Host compacts when it starts and then once a day, in batches of at most 250 Runs. The calls store has its own window (also seven days): Hekma starts a new per-call record file each UTC day and deletes a file whole once it is past the window, never one that still holds a call in flight. Read or change both windows with [`hekma run retention`](commands.md#hekma-run-retention---runs-days---calls-days---json) or [`GET`/`PUT /v0/retention`](control-api.md#retention).
 
 ## What is coming
 

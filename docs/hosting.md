@@ -177,6 +177,8 @@ Under [key custody](run-keys.md#key-custody-preview--not-yet-supported) (a previ
 | macOS | Nothing. | Leave full crash reports off for `hekma`. |
 | Windows | Nothing. | Leave full crash dumps off for `hekma`. |
 
+A custodied start also clears the environment of the agent it starts, under any host, `hekma serve` or `hekma-host`, auto-started or explicit: only the variables the adapter declares and the OS basics reach the agent, so a provider key in the host's own environment never does.
+
 The secrets file lives in the state directory, so backups, snapshots and sync tools copy it with the volume. Exclude it, or give `hekma serve` its keys through its own environment instead, which the resolver reads first.
 
 ## Held calls across a stop
@@ -506,7 +508,10 @@ needs no system TLS library. Publishing the port on the operator machine's
 loopback (`-p 127.0.0.1:8477:8477`) keeps it local as well. Every serve also
 binds its own loopback local endpoint inside the container (recorded in
 `/data/control.json`) — that is how a `hekma agent` command run inside the
-container (`docker exec hekma /hekma agent list`) reaches the host. There
+container (`docker exec hekma /hekma agent list`) reaches the host. When the
+metering proxy is running, the same file carries its address as
+`metering_proxy_url`, and the host's startup output on stderr names it:
+`the metering proxy is listening on <url>.` There
 is no built-in health-probe surface yet — and the Control API is not one:
 every route, `/v0/version` included, sits behind the bearer layer (an
 unauthenticated probe gets `401`, not a health answer). The honest liveness
@@ -545,8 +550,11 @@ note for shared machines.
 The outbound identity headers (`x-hekma-run-id` and `x-hekma-labels`) are on
 by default. `hekma proxy set identity-headers off` stores the setting in the
 state directory, so it reaches the volume too: every container that mounts it
-follows the setting without a flag in the ENTRYPOINT. `--no-identity-headers`
-in the ENTRYPOINT overrides it for that container's run only. See
+follows the setting without a flag in the ENTRYPOINT. The
+`hekma-host` ENTRYPOINT takes neither `--identity-headers` nor
+`--no-identity-headers` (they are `hekma serve` flags; `hekma-host` refuses
+them as an unknown argument), so a container always follows the stored
+setting. See
 [Hekma in front of a gateway](gateways.md#turning-the-identity-headers-off).
 
 If the grace is cut short instead, the metadata-mode crash window above is the
