@@ -352,3 +352,135 @@ fn every_v2_sum_and_histogram_says_cumulative_two_on_the_wire() {
     }
     assert!(sums >= 4 && histograms == 1, "{wire}");
 }
+
+/// A Run event of `change` for `run`, carrying `anomalies` after the change.
+///
+/// An Anomaly serializes in an event as its kebab-case variant name
+/// (`unscented-call`); the exporter's `hekma.anomaly` attribute is the
+/// flag's own wire form (`unscented`).
+fn run_event(change: &str, run: &str, anomalies: &[&str]) -> EngineEvent {
+    EngineEvent::Run(
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "change": change,
+            "run_id": run,
+            "control_depth": "wire",
+            "wire_path": true,
+            "status": "active",
+            "anomalies": anomalies,
+            "labels": [],
+            "at": "t",
+        }))
+        .unwrap(),
+    )
+}
+
+/// The `hekma.run.anomalies` counts, `(anomaly, depth) -> count`.
+fn anomaly_counts(state: &MetricStateV2) -> BTreeMap<(String, String), u64> {
+    let doc = json(state);
+    let Some(family) = metric(&doc, "hekma.run.anomalies") else {
+        return BTreeMap::new();
+    };
+    family["sum"]["dataPoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            let found = attrs(point);
+            let get = |key: &str| {
+                found
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.clone())
+                    .unwrap()
+            };
+            (
+                (get("hekma.anomaly"), get("hekma.control_depth")),
+                point["asInt"].as_str().unwrap().parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_run_first_seen_after_a_restart_does_not_count_the_flags_it_already_had() {
+    // The exporter starts with an empty memory, and a Run that was open
+    // before the restart already carries flags the exporter never saw it
+    // gain. Its first event seeds that memory and counts nothing; only a
+    // flag gained after it is `+1`.
+    let mut state = MetricStateV2::new(1, "svc".into(), Vec::new(), 200);
+    state.observe_at(
+        &run_event("status-changed", "run_old", &["breach", "unscented-call"]),
+        2,
+    );
+    assert!(
+        anomaly_counts(&state).is_empty(),
+        "flags the Run had before the exporter saw it are not gains: {:?}",
+        anomaly_counts(&state)
+    );
+    // The same flags again, then one more: only the new one counts.
+    state.observe_at(
+        &run_event("labels-changed", "run_old", &["breach", "unscented-call"]),
+        3,
+    );
+    state.observe_at(
+        &run_event(
+            "anomalies-changed",
+            "run_old",
+            &["breach", "unscented-call", "bypass"],
+        ),
+        4,
+    );
+    let expected = |pairs: &[(&str, u64)]| -> BTreeMap<(String, String), u64> {
+        pairs
+            .iter()
+            .map(|(anomaly, count)| ((anomaly.to_string(), "wire".to_string()), *count))
+            .collect()
+    };
+    assert_eq!(anomaly_counts(&state), expected(&[("bypass", 1)]));
+    // A flag that clears and returns is gained again.
+    state.observe_at(
+        &run_event(
+            "anomalies-changed",
+            "run_old",
+            &["breach", "unscented-call"],
+        ),
+        5,
+    );
+    state.observe_at(
+        &run_event(
+            "anomalies-changed",
+            "run_old",
+            &["breach", "unscented-call", "bypass"],
+        ),
+        6,
+    );
+    assert_eq!(anomaly_counts(&state), expected(&[("bypass", 2)]));
+}
+
+#[test]
+fn a_run_the_exporter_watched_from_its_creation_counts_every_flag_it_gains() {
+    let mut state = MetricStateV2::new(1, "svc".into(), Vec::new(), 200);
+    // Created with a flag: that is a gain the exporter saw happen.
+    state.observe_at(&run_event("created", "run_new", &["unscented-call"]), 2);
+    // Created clean, then flagged: the second event is a gain, not a seed.
+    state.observe_at(&run_event("created", "run_clean", &[]), 3);
+    state.observe_at(&run_event("anomalies-changed", "run_clean", &["breach"]), 4);
+    let counts = anomaly_counts(&state);
+    assert_eq!(
+        counts.get(&("unscented".to_string(), "wire".to_string())),
+        Some(&1)
+    );
+    assert_eq!(
+        counts.get(&("breach".to_string(), "wire".to_string())),
+        Some(&1)
+    );
+    // An ended Run is forgotten: nothing is counted when it ends, and the
+    // same id seen again (not as `created`) is seeded, not counted.
+    state.observe_at(&run_event("ended", "run_clean", &["breach"]), 5);
+    state.observe_at(&run_event("status-changed", "run_clean", &["breach"]), 6);
+    assert_eq!(
+        anomaly_counts(&state).get(&("breach".to_string(), "wire".to_string())),
+        Some(&1)
+    );
+}

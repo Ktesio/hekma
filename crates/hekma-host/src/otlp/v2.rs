@@ -83,8 +83,10 @@ pub struct MetricStateV2 {
     cost: BTreeMap<Attrs, f64>,
     agent_state: BTreeMap<(String, String), i64>,
     anomalies: BTreeMap<Attrs, u64>,
-    /// Each open Run's Anomaly flags, to count a flag once when gained.
-    /// A Run leaves when it ends.
+    /// Each open Run's Anomaly flags as the exporter last saw them (empty
+    /// for a Run with none), to count a flag once when gained. A Run the
+    /// exporter has no entry for is one it has not seen. A Run leaves when
+    /// it ends.
     run_anomalies: HashMap<String, BTreeSet<String>>,
     counters: ExportCounters,
     dropped: u64,
@@ -277,7 +279,17 @@ impl MetricStateV2 {
                     .iter()
                     .map(|anomaly| anomaly.as_str().to_string())
                     .collect();
-                let before = self.run_anomalies.get(&id).cloned().unwrap_or_default();
+                // What the exporter already knew of this Run. A Run first seen
+                // in its `created` event had no flags before it. Any other
+                // first sight (the exporter starts with an empty memory, so
+                // after a restart every open Run is one) already had its
+                // flags when the exporter first looked: they seed the memory
+                // and are never counted as gains.
+                let before = match self.run_anomalies.get(&id) {
+                    Some(known) => known.clone(),
+                    None if run.change == hekma_engine::RunEventKind::Created => BTreeSet::new(),
+                    None => now.clone(),
+                };
                 for gained in now.difference(&before) {
                     let attrs = vec![
                         ("hekma.anomaly".to_string(), gained.clone()),
@@ -289,7 +301,10 @@ impl MetricStateV2 {
                     let count = self.anomalies.entry(attrs).or_insert(0);
                     *count = count.saturating_add(1);
                 }
-                if run.change == hekma_engine::RunEventKind::Ended || now.is_empty() {
+                // Every open Run is remembered with its flags, none included:
+                // a Run with no entry is one the exporter has not seen yet.
+                // It leaves when it ends.
+                if run.change == hekma_engine::RunEventKind::Ended {
                     self.run_anomalies.remove(&id);
                 } else {
                     self.run_anomalies.insert(id, now);
