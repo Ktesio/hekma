@@ -4,6 +4,18 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — fixes to the metering proxy beyond loopback (hekma-engine 0.12.0).**
+> Announced ahead of the release that ships it:
+>
+> - **The proxy's address is the one it is bound to.** `--metering-listen [::1]:4693` names `http://[::1]:4693` in the started notice, `control.json`, `GET /v0/proxy`, `hekma binding show`, `hekma proxy show` and a supervised agent's base URL (it named `127.0.0.1`, which that bind refuses).
+> - **Behaviour change: beyond loopback only `0.0.0.0` and `[::]` are accepted.** Supervised agents reach the one listener on `127.0.0.1`, so a single interface's address is refused at start (exit `2`); `[::]` is refused where it does not answer on IPv4.
+> - **No invented public address.** Without `--proxy-public-host` the started notice says it has no address to show, and `public_url`, `metering_proxy_public_url` and `hekma binding show`'s remote line are left out (they read `https://0.0.0.0:<port>`).
+> - **A taken port names the address asked for** (`could not listen on [::1]:4693`), not always `127.0.0.1`. The port-squatting note no longer recommends socket activation, which Hekma does not support.
+> - **`401 hekma_credential_revoked` names the credential** (a Run Key, or a proxy-access credential). Its type, code and status are unchanged.
+> - **TLS keys.** A key Hekma cannot use is named as such, not blamed on the certificate. An EC key with explicit curve parameters (macOS's LibreSSL `openssl`) is refused with the command that makes a usable one; EC P-256 and P-384 keys in PKCS#8 and SEC1 form load.
+> - **Docs.** The proxy-access credential reads all four API-key slots (as a Run Key does) and draws its own binding's custodied key; the custody pages now say so.
+> - **Engine surface (breaking within the unreleased 0.12.0):** `ProxyStartError::Bind` carries `addr` instead of `port`; `ProxyStartError` gains `BindMissesLoopback`.
+
 > **Unreleased — after a crash, the next host does what the dead one asked (hekma-engine 0.12.0).**
 > Announced ahead of the release that ships it:
 >

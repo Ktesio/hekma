@@ -980,13 +980,19 @@ impl Engine {
                 (Some(proxy), None)
             }
             Err(err) => {
-                let port = chosen.port;
+                // The error names the address it tried (`could not listen on
+                // [::1]:4693`); the remedy depends on what failed.
+                let remedy = match &err {
+                    crate::metering::proxy::ProxyStartError::Bind { .. } => {
+                        "the address is free or you pass another port with --metering-listen"
+                    }
+                    _ => "the --metering-listen address and the proxy TLS flags are fixed",
+                };
                 (
                     None,
                     Some(format!(
-                        "Port {port} is in use or not available ({err}), so the metering proxy \
-                         is not running. Agents that meter through it cannot start until the \
-                         port is free or you pass --metering-listen."
+                        "The metering proxy is not running: {err}. Agents that meter through it \
+                         cannot start until {remedy}."
                     )),
                 )
             }

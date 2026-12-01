@@ -107,3 +107,74 @@ fn binding_show_prints_the_remote_address_a_wide_host_records() {
         run.stdout
     );
 }
+
+#[test]
+fn binding_show_names_the_address_a_loopback_v6_host_is_bound_to() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    let port = {
+        // A host records its proxy port in the state directory (sticky).
+        let engine = hekma_engine::Engine::open_with_options(
+            Some(state_dir.to_path_buf()),
+            hekma_engine::EngineOptions {
+                metering_proxy: hekma_engine::MeteringProxyOptions {
+                    sticky: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        engine
+            .blocking()
+            .create_binding(hekma_engine::BindingSpec {
+                name: "openai".into(),
+                prefix: "/openai".into(),
+                upstream: "https://api.example.com/v1".into(),
+                labels: Vec::new(),
+                custodied_key: None,
+                identity_headers: None,
+            })
+            .unwrap();
+        engine.metering_proxy().expect("the proxy runs").port
+    };
+    let discovery = |url: String| hekma_host::Discovery {
+        schema_version: hekma_host::DISCOVERY_SCHEMA_VERSION,
+        pid: std::process::id(),
+        addr: "127.0.0.1:9".parse().unwrap(),
+        token: "0".repeat(64),
+        hekma_version: "test".into(),
+        autostarted: false,
+        metering_proxy_url: Some(url),
+        metering_proxy_public_url: None,
+    };
+    // A host bound to ::1 recorded that address: `binding show` names it,
+    // never 127.0.0.1 (which that host does not answer on).
+    hekma_host::write_discovery(state_dir, &discovery(format!("http://[::1]:{port}"))).unwrap();
+    let run = run_hekma_agent(
+        &["binding", "show", "openai", "--json"],
+        &ctx.project_dir,
+        state_dir,
+    );
+    assert!(run.success, "{}", run.stderr);
+    let json: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(
+        json["client_base_url"],
+        format!("http://[::1]:{port}/openai")
+    );
+    assert!(json.get("remote_base_url").is_none(), "{json}");
+    // A discovery file for another port (left by an earlier host) is not
+    // trusted: the recorded port on 127.0.0.1.
+    hekma_host::write_discovery(state_dir, &discovery("http://[::1]:9".into())).unwrap();
+    let run = run_hekma_agent(
+        &["binding", "show", "openai", "--json"],
+        &ctx.project_dir,
+        state_dir,
+    );
+    let json: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(
+        json["client_base_url"],
+        format!("http://127.0.0.1:{port}/openai")
+    );
+}

@@ -379,6 +379,13 @@ fn a_remote_peer_must_authenticate_and_a_proxy_access_credential_is_scoped_strip
     .unwrap();
     assert_eq!(status, 401);
     assert!(answer.contains("hekma_credential_revoked"), "{answer}");
+    // It names the credential class: a revoked proxy-access credential is
+    // not "a Run Key".
+    assert!(
+        answer.contains("This proxy-access credential was revoked"),
+        "{answer}"
+    );
+    assert!(!answer.contains("Run Key was revoked"), "{answer}");
     let first = facade
         .issue_binding_credential("openai", BindingCredentialClass::ProxyAccess)
         .unwrap();
@@ -476,4 +483,346 @@ fn a_real_routable_peer_is_remote_without_the_seam() {
     assert_eq!(status, 401, "{answer}");
     assert!(answer.contains("hekma_authentication_required"), "{answer}");
     assert!(upstream.served().is_empty());
+}
+
+// ---- Where the proxy says it listens: the advertised address is the bound one ----
+
+/// A self-signed TLS server configuration (no client is attached).
+fn server_config() -> ProxyTls {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into()),
+        )
+        .unwrap();
+    ProxyTls(Arc::new(server))
+}
+
+fn open_with(state: &TempDir, proxy: MeteringProxyOptions) -> Engine {
+    Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            metering_proxy: proxy,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("the engine opens")
+}
+
+fn ipv6_loopback_available() -> bool {
+    TcpListener::bind("[::1]:0").is_ok()
+}
+
+#[test]
+fn an_ipv6_loopback_bind_names_itself_in_every_address_it_hands_out() {
+    if !ipv6_loopback_available() {
+        eprintln!("skipped: this host has no IPv6 loopback");
+        return;
+    }
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let engine = open_with(
+        &state,
+        MeteringProxyOptions {
+            bind: Some("::1".parse().unwrap()),
+            ..MeteringProxyOptions::default()
+        },
+    );
+    let info = engine.metering_proxy().expect("the proxy runs on ::1");
+    // The URL (the injected Run route's base, `control.json`, the started
+    // notice, `hekma binding show`) is the bracketed IPv6 literal...
+    assert_eq!(info.url, format!("http://[::1]:{}", info.port));
+    assert!(!info.beyond_loopback() && !info.tls && info.public_url.is_none());
+    // ...and it is the address that answers: the IPv4 loopback is not bound.
+    let v6 = SocketAddr::new("::1".parse().unwrap(), info.port);
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.port);
+    assert!(
+        TcpStream::connect_timeout(&v4, Duration::from_secs(2)).is_err(),
+        "an ::1 bind does not answer on 127.0.0.1"
+    );
+    engine
+        .blocking()
+        .create_binding(BindingSpec {
+            name: "openai".into(),
+            prefix: "/openai".into(),
+            upstream: upstream.base(),
+            labels: Vec::new(),
+            custodied_key: None,
+            identity_headers: None,
+        })
+        .unwrap();
+    let (status, answer) = exchange(plain(v6), &request("/openai/chat", &[], CHAT)).unwrap();
+    assert_eq!(status, 200, "{answer}");
+    // An absolute-form target naming the advertised authority is the proxy
+    // itself, not another host.
+    let absolute = format!(
+        "POST http://[::1]:{}/openai/chat HTTP/1.1\r\nHost: [::1]:{}\r\nconnection: close\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{CHAT}",
+        info.port,
+        info.port,
+        CHAT.len()
+    );
+    let (status, answer) = exchange(plain(v6), &absolute).unwrap();
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[test]
+fn the_default_and_a_v4_loopback_bind_keep_their_127_urls() {
+    let state = TempDir::new().unwrap();
+    let engine = open_with(&state, MeteringProxyOptions::default());
+    let info = engine.metering_proxy().unwrap();
+    assert_eq!(info.url, format!("http://127.0.0.1:{}", info.port));
+    drop(engine);
+    let state = TempDir::new().unwrap();
+    let engine = open_with(
+        &state,
+        MeteringProxyOptions {
+            bind: Some("127.0.0.2".parse().unwrap()),
+            ..MeteringProxyOptions::default()
+        },
+    );
+    // A different loopback address binds that address alone and says so.
+    // (Some hosts only alias 127.0.0.1: then the bind failed and says so.)
+    match engine.metering_proxy() {
+        Some(info) => assert_eq!(info.url, format!("http://127.0.0.2:{}", info.port)),
+        None => {
+            let why = engine.metering_proxy_error().expect("says why");
+            assert!(why.contains("127.0.0.2:"), "{why}");
+        }
+    }
+}
+
+#[test]
+fn a_specific_address_beyond_loopback_is_refused_because_agents_could_not_reach_it() {
+    for address in ["192.0.2.7", "2001:db8::7"] {
+        let state = TempDir::new().unwrap();
+        let engine = open_with(
+            &state,
+            MeteringProxyOptions {
+                bind: Some(address.parse().unwrap()),
+                tls: Some(server_config()),
+                ..MeteringProxyOptions::default()
+            },
+        );
+        assert!(engine.metering_proxy().is_none(), "{address}");
+        let why = engine.metering_proxy_error().expect("says why");
+        assert!(
+            why.contains(address)
+                && why.contains("wildcard")
+                && why.contains("127.0.0.1")
+                && why.contains("0.0.0.0"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_bind_without_a_public_host_advertises_no_public_url() {
+    let state = TempDir::new().unwrap();
+    let engine = open_with(
+        &state,
+        MeteringProxyOptions {
+            bind: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            tls: Some(server_config()),
+            ..MeteringProxyOptions::default()
+        },
+    );
+    let info = engine.metering_proxy().expect("the proxy runs");
+    assert!(info.beyond_loopback() && info.tls);
+    // Never `https://0.0.0.0:<port>`: no client can dial it.
+    assert_eq!(info.public_url, None);
+    assert_eq!(info.url, format!("http://127.0.0.1:{}", info.port));
+    drop(engine);
+
+    // A public host names the address, and an IPv6 literal is bracketed.
+    for (host, shown) in [
+        ("proxy.example", "proxy.example"),
+        ("2001:db8::1", "[2001:db8::1]"),
+    ] {
+        let state = TempDir::new().unwrap();
+        let engine = open_with(
+            &state,
+            MeteringProxyOptions {
+                bind: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                tls: Some(server_config()),
+                public_host: Some(host.into()),
+                ..MeteringProxyOptions::default()
+            },
+        );
+        let info = engine.metering_proxy().unwrap();
+        assert_eq!(
+            info.public_url.as_deref(),
+            Some(format!("https://{shown}:{}", info.port).as_str())
+        );
+    }
+}
+
+#[test]
+fn an_ipv6_wildcard_bind_starts_exactly_where_it_also_answers_on_ipv4() {
+    // Whether `[::]` takes IPv4 is the platform's: ask a plain socket, then
+    // expect the proxy to agree (it starts, or says it cannot answer on
+    // 127.0.0.1).
+    let Ok(probe) = TcpListener::bind("[::]:0") else {
+        eprintln!("skipped: this host has no IPv6");
+        return;
+    };
+    let v4 = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        probe.local_addr().unwrap().port(),
+    );
+    let dual_stack = TcpStream::connect_timeout(&v4, Duration::from_secs(2)).is_ok();
+    drop(probe);
+    let state = TempDir::new().unwrap();
+    let engine = open_with(
+        &state,
+        MeteringProxyOptions {
+            bind: Some("::".parse().unwrap()),
+            tls: Some(server_config()),
+            ..MeteringProxyOptions::default()
+        },
+    );
+    match (dual_stack, engine.metering_proxy()) {
+        (true, Some(info)) => {
+            assert_eq!(info.url, format!("http://127.0.0.1:{}", info.port));
+            assert!(info.beyond_loopback() && info.public_url.is_none());
+        }
+        (false, None) => {
+            let why = engine.metering_proxy_error().expect("says why");
+            assert!(why.contains("wildcard") && why.contains("0.0.0.0"), "{why}");
+        }
+        (dual_stack, running) => panic!(
+            "dual-stack {dual_stack} but the proxy {}",
+            if running.is_some() {
+                "runs"
+            } else {
+                "does not"
+            }
+        ),
+    }
+}
+
+#[test]
+fn a_taken_port_is_reported_on_the_address_that_was_asked_for() {
+    // The default bind.
+    let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = squatter.local_addr().unwrap().port();
+    let state = TempDir::new().unwrap();
+    let engine = open_with(
+        &state,
+        MeteringProxyOptions {
+            port: taken,
+            ..MeteringProxyOptions::default()
+        },
+    );
+    let why = engine.metering_proxy_error().expect("says why");
+    assert!(
+        why.contains(&format!("could not listen on 127.0.0.1:{taken}")),
+        "{why}"
+    );
+    // An IPv6 loopback bind names that address, not 127.0.0.1.
+    if let Ok(v6_squatter) = TcpListener::bind("[::1]:0") {
+        let taken = v6_squatter.local_addr().unwrap().port();
+        let state = TempDir::new().unwrap();
+        let engine = open_with(
+            &state,
+            MeteringProxyOptions {
+                port: taken,
+                bind: Some("::1".parse().unwrap()),
+                ..MeteringProxyOptions::default()
+            },
+        );
+        let why = engine.metering_proxy_error().expect("says why");
+        assert!(
+            why.contains(&format!("could not listen on [::1]:{taken}"))
+                && !why.contains("127.0.0.1"),
+            "{why}"
+        );
+    }
+    // A wildcard bind names the wildcard.
+    let wide_squatter = TcpListener::bind("0.0.0.0:0").unwrap();
+    let taken = wide_squatter.local_addr().unwrap().port();
+    let state = TempDir::new().unwrap();
+    let engine = open_with(
+        &state,
+        MeteringProxyOptions {
+            port: taken,
+            bind: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            tls: Some(server_config()),
+            ..MeteringProxyOptions::default()
+        },
+    );
+    let why = engine.metering_proxy_error().expect("says why");
+    assert!(
+        why.contains(&format!("could not listen on 0.0.0.0:{taken}")),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_proxy_access_credential_is_read_from_all_four_api_key_slots_and_never_forwarded() {
+    // The credential rides the same API-key slots a Run Key does under key
+    // custody (`authorization: Bearer`, `x-api-key`, `x-goog-api-key`,
+    // `api-key`); the docs name all four.
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port, tls) = open_as(&state, &upstream, true);
+    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let issued = engine
+        .blocking()
+        .issue_binding_credential("openai", BindingCredentialClass::ProxyAccess)
+        .unwrap();
+    let token = issued.token.expose_secret().to_string();
+    let bearer = format!("Bearer {token}");
+    let slots = [
+        ("authorization", bearer.as_str()),
+        ("x-api-key", token.as_str()),
+        ("x-goog-api-key", token.as_str()),
+        ("api-key", token.as_str()),
+    ];
+    for (slot, value) in slots {
+        let (status, answer) = exchange(
+            tls.connect(remote),
+            &request("/openai/chat", &[(slot, value)], CHAT),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{slot}: {answer}");
+    }
+    let served = upstream.served();
+    assert_eq!(served.len(), 4);
+    for head in &served {
+        assert!(
+            !head.contains("hk_"),
+            "an hk_ token reached the upstream:\n{head}"
+        );
+    }
+    // The same credential in x-hekma-run-key is not accepted (that header
+    // names Run Keys), and a 401/403 pair stays what the docs say.
+    let (status, answer) = exchange(
+        tls.connect(remote),
+        &request("/openai/chat", &[("x-hekma-run-key", token.as_str())], CHAT),
+    )
+    .unwrap();
+    assert_eq!(status, 401, "{answer}");
+    assert!(answer.contains("hekma_unknown_credential"), "{answer}");
+    let (status, answer) = exchange(
+        tls.connect(remote),
+        &request("/other/chat", &[("api-key", token.as_str())], CHAT),
+    )
+    .unwrap();
+    assert_eq!(status, 403, "{answer}");
+    assert!(answer.contains("hekma_credential_out_of_scope"), "{answer}");
+    let (status, answer) =
+        exchange(tls.connect(remote), &request("/openai/chat", &[], CHAT)).unwrap();
+    assert_eq!(status, 401, "{answer}");
+    assert!(answer.contains("hekma_authentication_required"), "{answer}");
+    assert_eq!(
+        upstream.served().len(),
+        4,
+        "the refusals reached no upstream"
+    );
 }

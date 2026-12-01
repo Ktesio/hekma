@@ -322,7 +322,8 @@ The same host keeps the state directory from growing without bound. An ended Run
 ## The meter is cooperative — the container is not a fence
 
 Engine-observed metering works inside the container as it does on a machine.
-The host's [metering proxy](metering-proxy.md) is loopback-only, and the agent
+The host's [metering proxy](metering-proxy.md) listens on loopback unless you
+widen it, and the agent
 and the host share the container's network namespace, so the injected
 `base_url` (`<proxy url>/_hekma/runs/<run id>`) resolves. The proxy's port is
 recorded in the state directory, so it stays the same across host restarts
@@ -541,8 +542,9 @@ start, reaching the proxy through an endpoint binding, needs a fixed address.
 By default the proxy listens on `127.0.0.1`, so a sidecar or a published
 container port cannot reach it. To serve clients outside the container, add
 `--metering-listen 0.0.0.0:8400 --proxy-tls-cert /certs/proxy-cert.pem
---proxy-tls-key /certs/proxy-key.pem` (owner-only PEM files from a read-only
-mount) and publish the port: every call from outside then needs a
+--proxy-tls-key /certs/proxy-key.pem --proxy-public-host <name>` (owner-only PEM
+files from a read-only mount; the name is the one clients dial, so the started
+notice and `hekma binding show` can show it) and publish the port: every call from outside then needs a
 proxy-access credential or a Run Key. See
 [Beyond loopback](metering-proxy.md#beyond-loopback), and its port-squatting
 note for shared machines.

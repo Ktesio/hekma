@@ -612,6 +612,20 @@ where
             }));
         }
     }
+    // Beyond loopback the proxy is one listener, and a supervised agent
+    // reaches it on 127.0.0.1: only a wildcard address answers there.
+    if let Some(addr) =
+        metering_listen_addr.filter(|addr| proxy_beyond_loopback && !addr.is_unspecified())
+    {
+        return Err(refuse(ServeError::InvalidOptions {
+            message: format!(
+                "--metering-listen {addr}: beyond loopback the metering proxy takes only a \
+                 wildcard address (0.0.0.0 or [::]), because it is one listener and supervised \
+                 agents reach it on 127.0.0.1; bind 0.0.0.0 and restrict the interface with a \
+                 firewall, or bind a loopback address"
+            ),
+        }));
+    }
     if proxy_public_host.is_some() && !proxy_beyond_loopback {
         return Err(refuse(ServeError::InvalidOptions {
             message: "--proxy-public-host requires a --metering-listen address beyond \
@@ -954,24 +968,39 @@ where
     // Story 22-5: beyond loopback, the address other machines use (the
     // public host when given, else the bind address).
     let proxy_public_url = proxy_info.as_ref().and_then(|info| info.public_url.clone());
+    let beyond_loopback = proxy_info
+        .as_ref()
+        .is_some_and(|info| info.beyond_loopback());
     match (&proxy_url, &proxy_public_url) {
         (Some(_), Some(public)) => {
             notifier.note(&format!(
                 "the metering proxy is listening on {public}. Every call to it from another \
                  machine must carry a credential."
             ));
-            if !engine.proxy_access_active() {
-                notifier.note(
-                    "no proxy-access credential is active yet, so every call from other \
-                     machines will be refused until you issue one (hekma binding credential \
-                     issue <name> --class proxy-access).",
-                );
-            }
+        }
+        // Beyond loopback with no public host: Hekma has no address a client
+        // could dial to show, so it says so instead of inventing one.
+        (Some(url), None) if beyond_loopback => {
+            let port = proxy_info.as_ref().map_or(0, |info| info.port);
+            notifier.note(&format!(
+                "the metering proxy is listening on every address of this machine, port {port}, \
+                 over TLS (supervised agents use {url}). Every call to it from another machine \
+                 must carry a credential. No --proxy-public-host was given, so Hekma cannot \
+                 name the address other machines should use: pass --proxy-public-host <name> \
+                 and this notice, `hekma binding show` and GET /v0/proxy will show it."
+            ));
         }
         (Some(url), None) => {
             notifier.note(&format!("the metering proxy is listening on {url}."));
         }
         _ => {}
+    }
+    if beyond_loopback && !engine.proxy_access_active() {
+        notifier.note(
+            "no proxy-access credential is active yet, so every call from other \
+             machines will be refused until you issue one (hekma binding credential \
+             issue <name> --class proxy-access).",
+        );
     }
     if proxy_url.is_some() {
         notifier.note(&port_squatting_note(hekma_engine::interactive_users_hint()));
@@ -1653,9 +1682,9 @@ pub(crate) fn port_squatting_note(other_users: Option<usize>) -> String {
             .to_string(),
         Some(_) => "this machine has other user accounts that can log in. While Hekma is not \
                     running, another user could listen on the metering proxy's port and \
-                    collect what is sent to it. Use socket activation (systemd or launchd), run \
-                    Hekma on a machine you do not share, or bind a privileged port where the \
-                    operating system allows one."
+                    collect what is sent to it. Run Hekma on a machine you do not share, or \
+                    bind a privileged port where the operating system allows one. Hekma does \
+                    not take sockets from systemd or launchd socket activation."
             .to_string(),
         None => "Hekma cannot tell whether this machine has other interactive users. If it \
                  does, another user could listen on the metering proxy's port while Hekma is \
@@ -1712,7 +1741,14 @@ mod identity_headers_note_tests {
             others.contains("other user accounts that can log in"),
             "{others}"
         );
-        assert!(others.contains("socket activation"), "{others}");
+        // Hekma reads no inherited socket from systemd or launchd, so the
+        // note never recommends socket activation; it says it is unsupported.
+        assert!(!others.contains("Use socket activation"), "{others}");
+        assert!(
+            others.contains("does not take sockets from systemd or launchd"),
+            "{others}"
+        );
+        assert!(others.contains("machine you do not share"), "{others}");
         assert!(super::port_squatting_note(Some(0)).contains("no other user accounts"));
         assert!(super::port_squatting_note(None).contains("cannot tell"));
     }
