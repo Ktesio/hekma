@@ -942,6 +942,136 @@ fn an_undecodable_pending_name_closes_unwritten_instead_of_wedging_every_open() 
     );
 }
 
+/// A pending kept-on-pause upgrade whose instance config is malformed is
+/// closed UNWRITTEN with the parse failure in its open note, and the marker
+/// keeps the instance on pause — `upgrade_write_pause`'s
+/// `ConfigLayer::parse` refusal arm.
+#[test]
+fn an_upgrade_of_a_pending_instance_with_a_malformed_config_closes_unwritten_with_the_parse_failure(
+) {
+    // Cites int-ykv4k5#ac8.
+    let (state, home) = mid_upgrade_state();
+    let malformed = "this is not = [valid toml\n";
+    std::fs::write(home.join("config.toml"), malformed).unwrap();
+
+    let mut registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+
+    let notes = registry.take_open_notes();
+    let note = notes
+        .iter()
+        .find(|note| note.contains("the kept-on-pause upgrade could not write its config"))
+        .unwrap_or_else(|| panic!("the parse refusal is an open note: {notes:?}"));
+    assert!(
+        note.starts_with("kept: the kept-on-pause upgrade could not write its config ("),
+        "{note}"
+    );
+    assert!(
+        note.contains("config.toml") && !note.contains("config lock"),
+        "the note carries the parse failure naming the config file, not a lock failure: {note}"
+    );
+    assert!(
+        note.ends_with("; the instance stays on pause through its upgrade marker"),
+        "{note}"
+    );
+
+    // Closed unwritten: the event says so, and the marker keeps pause.
+    let events = registry.take_open_events();
+    let upgraded = events
+        .iter()
+        .filter_map(|(seq, event)| {
+            let _ = seq;
+            match event {
+                EngineEvent::BreachDefaultUpgraded(event) => Some(event),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(upgraded.len(), 1, "{upgraded:?}");
+    assert_eq!(upgraded[0].instances.len(), 1);
+    assert_eq!(upgraded[0].instances[0].name, "kept");
+    assert!(!upgraded[0].instances[0].config_written);
+    let kept = InstanceName::new("kept").unwrap();
+    assert_eq!(
+        registry.resolved_limits(&kept, None).action,
+        BreachAction::Pause
+    );
+    // The malformed file is left exactly as found (no write happened).
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        malformed
+    );
+}
+
+/// The config write lock held by another holder through the whole wait
+/// window — `upgrade_write_pause`'s lock-acquire refusal arm: the open
+/// WAITS the busy-timeout budget, then closes the pending instance
+/// unwritten with the lock failure in its note, and the marker keeps it on
+/// pause.
+#[test]
+fn an_upgrade_refused_by_a_held_config_lock_closes_unwritten_after_the_wait_window() {
+    // Cites int-ykv4k5#ac9.
+    let (state, home) = mid_upgrade_state();
+    assert!(!home.join("config.toml").exists());
+    let name = InstanceName::new("kept").unwrap();
+    let lock_path = home.join(crate::paths::INSTANCE_CONFIG_LOCK_FILE);
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    holder.try_lock().unwrap();
+
+    // Pin the TIMEOUT arm exactly (engine-written wording, identical on
+    // every OS — no errno reaches it) and that the open WAITED on the
+    // holder instead of failing fast: the WouldBlock retry loop must run
+    // out its BUSY_TIMEOUT_MS deadline. Lower bound only: a slow runner
+    // stretches the wait, never shrinks it below half the budget.
+    let started = std::time::Instant::now();
+    let mut registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(crate::store::BUSY_TIMEOUT_MS / 2),
+        "the held lock must be waited on, not failed fast (waited {waited:?})"
+    );
+
+    let notes = registry.take_open_notes();
+    let note = notes
+        .iter()
+        .find(|note| note.contains("the kept-on-pause upgrade could not write its config"))
+        .unwrap_or_else(|| panic!("the lock refusal is an open note: {notes:?}"));
+    assert!(
+        note.contains(
+            "kept: the kept-on-pause upgrade could not write its config (the config lock could \
+             not be taken: timed out waiting for the config write lock at "
+        ) && note.ends_with("; the instance stays on pause through its upgrade marker"),
+        "{note}"
+    );
+
+    let events = registry.take_open_events();
+    let upgraded = events
+        .iter()
+        .filter_map(|(seq, event)| {
+            let _ = seq;
+            match event {
+                EngineEvent::BreachDefaultUpgraded(event) => Some(event),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(upgraded.len(), 1, "{upgraded:?}");
+    assert!(!upgraded[0].instances[0].config_written);
+    assert_eq!(
+        registry.resolved_limits(&name, None).action,
+        BreachAction::Pause
+    );
+    // No config was written under the refused lock.
+    assert!(!home.join("config.toml").exists());
+    drop(registry);
+    drop(holder);
+}
+
 #[test]
 fn the_pending_row_alone_fail_closes_resolution_to_pause() {
     // The crash window itself: a pending row and NO finished upgrade (the
@@ -2910,5 +3040,238 @@ fn an_open_runs_read_failure_defers_the_initial_policy_sweep() {
             .iter()
             .any(|note| note.contains("the open Runs could not be resolved against the Policies")),
         "{notes:?}"
+    );
+}
+
+/// The seven limit fields a change can clear, by their `--clear` name.
+const CLEAR_FIELDS: [&str; 7] = [
+    "tokens-per-run",
+    "tokens-cumulative",
+    "dollars-per-run",
+    "dollars-cumulative",
+    "breach-action",
+    "scent-check",
+    "rate",
+];
+
+/// Whether `field`'s limit is set on `limits` (the clear arms' own names).
+fn limit_is_set(limits: &PolicyLimits, field: &str) -> bool {
+    match field {
+        "tokens-per-run" => limits.tokens_per_run.is_some(),
+        "tokens-cumulative" => limits.tokens_cumulative.is_some(),
+        "dollars-per-run" => limits.dollars_per_run_micros.is_some(),
+        "dollars-cumulative" => limits.dollars_cumulative_micros.is_some(),
+        "breach-action" => limits.breach_action.is_some(),
+        "scent-check" => limits.scent_check.is_some(),
+        "rate" => limits.rate.is_some(),
+        other => panic!("not a limit field a change can clear: {other}"),
+    }
+}
+
+#[test]
+fn every_clear_field_clears_its_own_limit_and_leaves_the_others_set() {
+    // Cites int-ykv4k5#ac1.
+    // `--clear <field>` reaches ONE arm per limit: the named limit is UNSET
+    // on the stored row and the other six stay exactly as they were. An arm
+    // that missed its field (or hit a sibling's) would report success while
+    // leaving the ceiling armed — or disarming one nobody asked about.
+    let seeded = seed(1_000);
+    let full = PolicyLimits {
+        tokens_per_run: Some(9_000_000),
+        tokens_cumulative: Some(9_000_000),
+        dollars_per_run_micros: Some(9_000_000),
+        dollars_cumulative_micros: Some(9_000_000),
+        breach_action: Some(BreachAction::Block),
+        scent_check: Some(crate::domain::runs::policy::ScentCheckMode::Off),
+        rate: Some(Rate::new(1_000_000, 1_000_000)),
+    };
+    let apply = |set: PolicyLimits, clear: Vec<String>| {
+        let existing = seeded.registry.policy("cap").unwrap();
+        seeded
+            .registry
+            .apply_policy_change(
+                existing,
+                PolicyChange {
+                    name: "cap".to_string(),
+                    selector: Some("team=core".parse().unwrap()),
+                    set,
+                    clear,
+                    rates: BTreeMap::new(),
+                },
+                contexts(),
+            )
+            .unwrap();
+    };
+    apply(full.clone(), Vec::new());
+    let stored = || seeded.registry.policy("cap").unwrap().unwrap();
+    for field in CLEAR_FIELDS {
+        // Every round starts from the fully-set row, so one clear's effect
+        // is read on its own.
+        apply(full.clone(), Vec::new());
+        apply(PolicyLimits::default(), vec![field.to_string()]);
+        assert!(
+            !limit_is_set(&stored().limits, field),
+            "`{field}` is cleared: {:?}",
+            stored().limits
+        );
+        for other in CLEAR_FIELDS.into_iter().filter(|other| *other != field) {
+            assert!(
+                limit_is_set(&stored().limits, other),
+                "`{other}` stays set through clearing `{field}`: {:?}",
+                stored().limits
+            );
+        }
+    }
+    // All seven cleared in ONE change: the stored row carries no limit.
+    apply(
+        PolicyLimits::default(),
+        CLEAR_FIELDS.iter().map(|f| f.to_string()).collect(),
+    );
+    assert_eq!(stored().limits, PolicyLimits::default());
+}
+
+#[test]
+fn the_delete_dry_run_counts_the_fallbacks_under_the_set_without_the_policy() {
+    // Cites int-ykv4k5#ac2.
+    // `plan_policy_delete` resolves the deleted Selector's Runs against the
+    // set WITH the Policy removed — the dry run answers what the delete
+    // LEAVES: a child only THAT Policy held on a depth-downgraded `pause`
+    // stops falling back (0), a sibling Policy that still pauses it keeps
+    // the count (1), and the real delete agrees with the dry run.
+    // The child is announced with NO wire path (a self-reported agent's
+    // child): since 23-4 an announced Run WITH a wire path holds its calls
+    // under `pause` and never falls back, so only the pathless child still
+    // exercises the depth fallback here.
+    let seeded = seed(1_000);
+    let child = RunId::mint();
+    let child_record = RunRecord {
+        run_id: child,
+        control_depth: ControlDepth::Announced,
+        wire_path: false,
+        status: crate::domain::runs::RunStatus::Active,
+        anomalies: Vec::new(),
+        parent_run_id: Some(seeded.run.clone()),
+        instance: Some("money".to_string()),
+        process_owner: false,
+        end_cause: None,
+        created_at: "t".to_string(),
+        updated_at: "t".to_string(),
+        ended_at: None,
+    };
+    seeded
+        .registry
+        .writer
+        .call(move |ctx| {
+            use crate::ports::{NewRun, RunRecords as _};
+            ctx.store().insert_run(&NewRun {
+                record: child_record,
+                labels: vec![crate::domain::runs::Label::bound("team", "core")],
+                limits: Default::default(),
+                identity: None,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let pause = PolicyLimits {
+        breach_action: Some(BreachAction::Pause),
+        ..PolicyLimits::default()
+    };
+    let created = change(&seeded.registry, "kid", "team=core", pause.clone());
+    assert_eq!(
+        (created.matched, created.fallbacks),
+        (2, 1),
+        "the create: the announced child falls back to warn"
+    );
+    let kid = seeded.registry.policy("kid").unwrap().unwrap();
+    let alone = seeded.registry.plan_policy_delete(&kid).unwrap();
+    assert_eq!(
+        (alone.matched, alone.fallbacks),
+        (2, 0),
+        "with `kid` gone nothing remains to pause the child: {alone:?}"
+    );
+    change(&seeded.registry, "kid2", "team=core", pause);
+    let with_sibling = seeded.registry.plan_policy_delete(&kid).unwrap();
+    assert_eq!(
+        (with_sibling.matched, with_sibling.fallbacks),
+        (2, 1),
+        "`kid2` still pauses the child after the delete: {with_sibling:?}"
+    );
+    let applied = seeded
+        .registry
+        .apply_policy_delete("kid", Some(kid), None, contexts())
+        .unwrap();
+    assert_eq!(
+        (applied.outcome.matched, applied.outcome.fallbacks),
+        (2, 1),
+        "the real delete agrees with the dry run"
+    );
+}
+
+#[test]
+fn deleting_the_default_policy_is_refused_before_any_write() {
+    // Cites int-ykv4k5#ac3.
+    // The engine's own guard (whatever the caller checked first): the
+    // fallback every Run resolves through cannot be deleted, the refusal
+    // says to change it instead, and the row is untouched.
+    let seeded = seed(1_000);
+    let prior = seeded.registry.policy("default").unwrap();
+    assert!(prior.is_some(), "the seeded set carries its default row");
+    let err = match seeded
+        .registry
+        .apply_policy_delete("default", prior, None, contexts())
+    {
+        Err(err) => err,
+        Ok(_) => panic!("the default Policy is never deleted"),
+    };
+    assert!(
+        matches!(
+            &err,
+            RunError::PolicyDefault { what } if *what == "cannot be deleted — change it instead"
+        ),
+        "{err}"
+    );
+    assert!(
+        seeded.registry.policy("default").unwrap().is_some(),
+        "the default row is untouched"
+    );
+}
+
+#[test]
+fn both_opens_surface_a_defaultless_policy_set_as_an_open_note() {
+    // Cites int-ykv4k5#ac4.
+    // The load's degrade note reaches the OPEN surface on both opens — the
+    // writer open and the read-only one — so an operator sees WHY every
+    // limit resolves to pause instead of discovering it at the first breach.
+    let Seeded {
+        state,
+        registry,
+        run: _,
+    } = seed(1_000);
+    registry
+        .writer
+        .call(|ctx| {
+            ctx.store()
+                .execute_batch_for_test("DELETE FROM policies WHERE name = 'default'");
+            Ok(())
+        })
+        .unwrap();
+    drop(registry);
+    let base = state.path().to_path_buf();
+    let reopened = Registry::open(Some(base.clone())).unwrap();
+    let notes = reopened.take_open_notes();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("the stored Policies carry no `default` row")),
+        "the writer open carries the degrade note: {notes:?}"
+    );
+    drop(reopened);
+    let read_only = Registry::open_read_only(Some(base)).unwrap();
+    let notes = read_only.take_open_notes();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("the stored Policies carry no `default` row")),
+        "the read-only open carries the degrade note: {notes:?}"
     );
 }
