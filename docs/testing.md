@@ -453,7 +453,7 @@ The coverage gate is a workspace-aggregate **line coverage `>= 95%`**, measured 
 ```bash
 cargo install cargo-llvm-cov cargo-nextest --locked
 rustup component add llvm-tools-preview
-RUSTFLAGS="--cfg tarpaulin_include" cargo llvm-cov nextest --workspace --all-targets \
+cargo llvm-cov nextest --workspace --all-targets \
   --ignore-filename-regex 'crates/hekma-conformance/src/bin/|crates/hekma-engine/examples/|(^|/)tests(/|\.rs$)' \
   --fail-under-lines 95
 ```
@@ -462,8 +462,8 @@ Add `--html` (and `--open`) for a browsable report.
 
 What counts toward the denominator:
 
-- **Excluded:** test code (`tests/` directories and `tests.rs` modules), the conformance test-support binaries (`crates/hekma-conformance/src/bin/`), the engine's `examples/` targets, and items marked `#[cfg(not(tarpaulin_include))]` — the process entry points, the self-update network calls and the helper locator's on-demand build, code no test can honestly run. The cfg keeps its historical name (the coverage tool used to be tarpaulin); the coverage job sets `--cfg tarpaulin_include` so those items stay out exactly as before.
-- **Counted:** everything else in the workspace crates, measured as lines.
+- **Excluded:** test code (`tests/` directories and `tests.rs` modules), the conformance test-support binaries (`crates/hekma-conformance/src/bin/`) and the engine's `examples/` targets.
+- **Counted:** everything else in the workspace crates, measured as lines — including the items marked `#[cfg(not(tarpaulin_include))]` (the process entry points, the self-update network calls, the helper locator's on-demand build). That attribute is a marker only tarpaulin's source analysis honours; it is never a real cfg (setting it would compile `main` out of the binaries), and `cargo-llvm-cov` on stable Rust has no per-item exclusion, so those lines now sit in the denominator.
 
 How the CI job runs, and why each step is there:
 
