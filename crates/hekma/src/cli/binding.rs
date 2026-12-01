@@ -282,7 +282,11 @@ pub fn route_add(args: RouteArgs) -> Result<(), Box<dyn std::error::Error>> {
         print_document("binding", &binding);
     } else {
         print_summary(&binding, None);
-        println!("route {} set (used when reroute ships)", args.route);
+        println!(
+            "route {route} set (send a Run's calls to it with `hekma reroute RUN_ID --via {name}/{route}`)",
+            route = args.route,
+            name = args.name
+        );
     }
     Ok(())
 }

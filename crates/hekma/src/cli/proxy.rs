@@ -110,32 +110,169 @@ pub fn set(on: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let document = routed.value.unwrap_or(Value::Null);
     if json {
-        let document = json!({
-            "schema_version": PROXY_DOCUMENT_SCHEMA_VERSION,
-            "identity_headers": document["identity_headers"],
-            "stored_identity_headers": document["stored_identity_headers"],
-            "forced_by_flag": document["forced_by_flag"],
-        });
-        println!("{}", serde_json::to_string_pretty(&document).unwrap());
+        // A proxy that is not running answers no address; fall back to the
+        // recorded port, as `show` does.
+        let recorded = if document["port"].is_u64() {
+            None
+        } else {
+            open_read_only_engine()
+                .ok()
+                .and_then(|engine| engine.recorded_metering_port())
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&set_document(&document, recorded)).unwrap()
+        );
         return Ok(());
     }
-    println!(
-        "identity-headers {}: applies to the next forwarded call",
-        word(on)
-    );
-    if document["forced_by_flag"].as_bool() == Some(true) {
-        crate::ui::note(format!(
-            "this host run was started with a serve flag that keeps identity headers {}; the \
-             stored setting applies from the next start without it",
-            word(document["identity_headers"].as_bool().unwrap_or(on))
-        ));
+    println!("{}", set_line(on, &document));
+    if let Some(note) = forced_note(on, &document) {
+        crate::ui::note(note);
     }
     Ok(())
 }
 
+/// The `set --json` document: the shape `show --json` prints, so a script
+/// reads one shape from both. `url` and `port` ride along from the host's
+/// answer; when the proxy is not running they fall back to the recorded port
+/// through [`local_url`] (what `show` prints), and are `null` only when none
+/// was ever recorded.
+fn set_document(answer: &Value, recorded_port: Option<u16>) -> Value {
+    // The address logic `show` uses: the host's own address for the port it
+    // reports (an IPv6 loopback bind is `http://[::1]:<port>`), else the
+    // recorded port on 127.0.0.1.
+    let reported = answer["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+    let port = reported.or(recorded_port);
+    let url = local_url(port, answer["url"].as_str());
+    let (url, port) = match (url, port) {
+        (Some(url), Some(port)) => (json!(url), json!(port)),
+        _ => (Value::Null, Value::Null),
+    };
+    json!({
+        "schema_version": PROXY_DOCUMENT_SCHEMA_VERSION,
+        "url": url,
+        "port": port,
+        "identity_headers": answer["identity_headers"],
+        "stored_identity_headers": answer["stored_identity_headers"],
+        "forced_by_flag": answer["forced_by_flag"],
+    })
+}
+
+/// The first line of `set`: when to expect the stored change. Under a host
+/// run started with a serve flag the flag keeps the setting, so the change
+/// applies from the next start without it, not to the next forwarded call.
+fn set_line(on: bool, answer: &Value) -> String {
+    if answer["forced_by_flag"].as_bool() == Some(true) {
+        format!(
+            "identity-headers {}: stored; applies from the next start without the serve flag",
+            word(on)
+        )
+    } else {
+        format!(
+            "identity-headers {}: applies to the next forwarded call",
+            word(on)
+        )
+    }
+}
+
+/// The note under `set` when a serve flag keeps the setting.
+fn forced_note(on: bool, answer: &Value) -> Option<String> {
+    (answer["forced_by_flag"].as_bool() == Some(true)).then(|| {
+        format!(
+            "this host run was started with a serve flag that keeps identity headers {}; the \
+             stored setting applies from the next start without it",
+            word(answer["identity_headers"].as_bool().unwrap_or(on))
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::local_url;
+    use super::*;
+
+    #[test]
+    fn set_says_when_the_stored_change_applies() {
+        let free = json!({"identity_headers": false, "stored_identity_headers": false,
+                          "forced_by_flag": false});
+        assert_eq!(
+            set_line(false, &free),
+            "identity-headers off: applies to the next forwarded call"
+        );
+        assert!(forced_note(false, &free).is_none());
+        // Under a serve flag the first line no longer contradicts the note.
+        let forced = json!({"identity_headers": true, "stored_identity_headers": false,
+                            "forced_by_flag": true});
+        let line = set_line(false, &forced);
+        assert!(!line.contains("next forwarded call"), "{line}");
+        assert!(
+            line.contains("from the next start without the serve flag"),
+            "{line}"
+        );
+        let note = forced_note(false, &forced).unwrap();
+        assert!(note.contains("keeps identity headers on"), "{note}");
+        assert!(note.contains("from the next start without it"), "{note}");
+    }
+
+    #[test]
+    fn set_json_carries_the_same_shape_as_show_json() {
+        let answer = json!({
+            "schema_version": 1,
+            "running": true,
+            "url": "http://127.0.0.1:4693",
+            "port": 4693,
+            "tls": false,
+            "identity_headers": true,
+            "stored_identity_headers": false,
+            "forced_by_flag": true,
+        });
+        let set = set_document(&answer, Some(9999));
+        assert_eq!(set["url"], "http://127.0.0.1:4693");
+        assert_eq!(set["port"], 4693);
+        assert_eq!(set["identity_headers"], true);
+        assert_eq!(set["stored_identity_headers"], false);
+        assert_eq!(set["forced_by_flag"], true);
+        // The same keys `show --json` prints (and nothing else).
+        let keys: Vec<&str> = set
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut expected = vec![
+            "forced_by_flag",
+            "identity_headers",
+            "port",
+            "schema_version",
+            "stored_identity_headers",
+            "url",
+        ];
+        let mut keys = keys;
+        keys.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        // A proxy that is not running answers no url or port: the recorded
+        // port stands in, as `show --json` prints it ...
+        let down = set_document(&json!({"identity_headers": true}), Some(4693));
+        assert_eq!(down["url"], "http://127.0.0.1:4693");
+        assert_eq!(down["port"], 4693);
+        // ... and only an address never recorded is `null`.
+        let never = set_document(&json!({"identity_headers": true}), None);
+        assert!(never["url"].is_null() && never["port"].is_null());
+        // A running proxy bound to an IPv6 loopback address keeps its own
+        // address, as `show` prints it (not a hard-coded 127.0.0.1).
+        let v6 = set_document(
+            &json!({"url": "http://[::1]:4693", "port": 4693, "identity_headers": true}),
+            Some(4693),
+        );
+        assert_eq!(v6["url"], "http://[::1]:4693");
+        assert_eq!(v6["port"], 4693);
+        // A report for another port than the answer's own is not trusted.
+        let stale = set_document(
+            &json!({"url": "http://[::1]:9", "port": 4693, "identity_headers": true}),
+            None,
+        );
+        assert_eq!(stale["url"], "http://127.0.0.1:4693");
+    }
 
     #[test]
     fn the_local_url_is_the_hosts_own_address_for_the_recorded_port() {

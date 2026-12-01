@@ -65,7 +65,7 @@ pub struct BindingSpec {
     /// The labels its Runs carry.
     #[serde(default)]
     pub labels: Vec<(String, String)>,
-    /// A `secret:NAME` reference, stored only (inert until key custody).
+    /// A `secret:NAME` reference, stored only (resolved under key custody).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custodied_key: Option<String>,
     /// Story 21-8: the outbound identity-header override for this
@@ -726,8 +726,9 @@ pub(crate) fn create(
 
 /// The note a stored custodied-key reference carries.
 pub(crate) fn custody_note() -> String {
-    "A custodied key is stored as a reference only; Hekma does not use it until key custody \
-     ships."
+    "The custodied key stays a secret:NAME reference: Hekma resolves it only when a call on this \
+     binding presents a Run Key or the binding's proxy-access credential, and sends it over \
+     https to the origin pinned beside it."
         .to_string()
 }
 

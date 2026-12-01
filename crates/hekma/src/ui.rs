@@ -134,6 +134,20 @@ impl TableCell {
     }
 }
 
+/// How a column holds on to its widest cell when the table must shrink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whole {
+    /// An ordinary column: it grows in column order and shrinks widest first.
+    No,
+    /// Sized first, at its widest cell (up to its cap), and shrunk only after
+    /// every other column is down to its floor: a narrow terminal still gets a
+    /// table that fits.
+    Preferred,
+    /// Sized first and never shrunk: for cells an operator copies out (ids),
+    /// where a `…` is a lie. A table too wide for the terminal overflows it.
+    Always,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TableColumn {
     header: &'static str,
@@ -141,6 +155,8 @@ pub(crate) struct TableColumn {
     max_width: usize,
     /// Grows only after every capped column reaches its desired width.
     flexible: bool,
+    /// How firmly the column keeps its cells whole; see [`Whole`].
+    whole: Whole,
     align: Alignment,
 }
 
@@ -155,8 +171,24 @@ impl TableColumn {
             min_width,
             max_width: max_width.max(measure_text_width(header)),
             flexible: false,
+            whole: Whole::No,
             align: Alignment::Left,
         }
+    }
+
+    /// Never truncate this column's cells: it takes its widest cell (up to its
+    /// cap) before any other column is sized, and a table too wide for the
+    /// terminal overflows it (a row wraps) rather than clip one.
+    pub(crate) fn keep_whole(mut self) -> Self {
+        self.whole = Whole::Always;
+        self
+    }
+
+    /// Size this column first, at its widest cell (up to its cap), and shrink
+    /// it only after every other column is down to its floor.
+    pub(crate) fn prefer_whole(mut self) -> Self {
+        self.whole = Whole::Preferred;
+        self
     }
 
     /// A column that grows with the terminal: it takes the width the capped
@@ -171,12 +203,23 @@ impl TableColumn {
 }
 
 pub(crate) fn print_table(title: &str, columns: &[TableColumn], rows: &[Vec<TableCell>]) {
-    for line in render_table(title, columns, rows, table_display_width()) {
+    print_table_up_to(title, columns, rows, MAX_TABLE_WIDTH);
+}
+
+/// [`print_table`] on terminals up to `max_width` columns wide (the default
+/// stops at 132): for a table whose cells are long by nature.
+pub(crate) fn print_table_up_to(
+    title: &str,
+    columns: &[TableColumn],
+    rows: &[Vec<TableCell>],
+    max_width: usize,
+) {
+    for line in render_table(title, columns, rows, table_display_width(max_width)) {
         println!("{line}");
     }
 }
 
-fn render_table(
+pub(crate) fn render_table(
     title: &str,
     columns: &[TableColumn],
     rows: &[Vec<TableCell>],
@@ -251,20 +294,28 @@ fn table_widths(
     let available = display_width
         .saturating_sub(gap_width)
         .max(columns.len() * 4);
+    let desired = desired_widths(columns, rows);
     let mut widths = columns
         .iter()
-        .map(|column| {
+        .enumerate()
+        .map(|(index, column)| {
             let header_width = measure_text_width(column.header);
-            column
+            let start = column
                 .min_width
                 .max(header_width)
-                .min(column.max_width.max(4))
+                .min(column.max_width.max(4));
+            // A whole column starts at the width it needs and is never
+            // shrunk below it.
+            if column.whole != Whole::No {
+                start.max(desired[index])
+            } else {
+                start
+            }
         })
         .collect::<Vec<_>>();
-    let desired = desired_widths(columns, rows);
 
     while widths.iter().sum::<usize>() > available {
-        let Some(index) = widest_shrinkable_column(&widths) else {
+        let Some(index) = widest_shrinkable_column(columns, &widths) else {
             break;
         };
         widths[index] -= 1;
@@ -315,21 +366,24 @@ fn desired_widths(columns: &[TableColumn], rows: &[Vec<TableCell>]) -> Vec<usize
         .collect()
 }
 
-fn widest_shrinkable_column(widths: &[usize]) -> Option<usize> {
-    widths
-        .iter()
-        .enumerate()
-        .filter(|(_, width)| **width > 4)
-        .max_by_key(|(_, width)| **width)
-        .map(|(index, _)| index)
+fn widest_shrinkable_column(columns: &[TableColumn], widths: &[usize]) -> Option<usize> {
+    let widest = |allowed: Whole| {
+        widths
+            .iter()
+            .enumerate()
+            .filter(|(index, width)| **width > 4 && columns[*index].whole == allowed)
+            .max_by_key(|(_, width)| **width)
+            .map(|(index, _)| index)
+    };
+    widest(Whole::No).or_else(|| widest(Whole::Preferred))
 }
 
-fn table_display_width() -> usize {
+fn table_display_width(max_width: usize) -> usize {
     std::env::var("COLUMNS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or_else(|| usize::from(Term::stdout().size().1))
-        .clamp(MIN_TABLE_WIDTH, MAX_TABLE_WIDTH)
+        .clamp(MIN_TABLE_WIDTH, max_width.max(MIN_TABLE_WIDTH))
 }
 
 fn row_count(count: usize) -> String {
@@ -425,13 +479,12 @@ mod tests {
     #[test]
     fn test_table_width_helpers_handle_empty_and_constrained_tables() {
         assert!(table_widths(&[], &[], 80).is_empty());
-        assert_eq!(widest_shrinkable_column(&[4, 4, 4]), None);
-
         let columns = [
             TableColumn::new("A", 10, 30),
             TableColumn::new("B", 10, 30),
             TableColumn::new("C", 10, 30),
         ];
+        assert_eq!(widest_shrinkable_column(&columns, &[4, 4, 4]), None);
         let rows = vec![vec![
             TableCell::plain("a very long first value"),
             TableCell::plain("a very long second value"),
@@ -441,6 +494,67 @@ mod tests {
 
         assert_eq!(widths.len(), columns.len());
         assert!(widths.iter().sum::<usize>() <= 20);
+    }
+
+    #[test]
+    fn a_whole_column_keeps_its_widest_cell_while_the_others_give_way() {
+        let id = "run_01JZ6Q9G3S8V2X7K4M1N5P0R2T";
+        let columns = [
+            TableColumn::new("ID", 6, 30).keep_whole(),
+            TableColumn::new("MODEL", 5, 28),
+            TableColumn::new("NOTE", 5, 28),
+        ];
+        let rows = vec![vec![
+            TableCell::plain(id),
+            TableCell::plain("a-model-name-of-some-length"),
+            TableCell::plain("a note of some length too"),
+        ]];
+        // Wide enough for everything: nothing is cut.
+        let wide = render_table("T", &columns, &rows, 120);
+        assert!(
+            wide[3].contains(id) && !wide[3].contains('…'),
+            "{}",
+            wide[3]
+        );
+        // A squeeze takes from the other columns, never from the id.
+        for width in [60, 48, 40] {
+            let lines = render_table("T", &columns, &rows, width);
+            assert!(lines[3].contains(id), "{width}: {}", lines[3]);
+            assert!(lines[3].contains('…'), "{width}: {}", lines[3]);
+        }
+        // An id column shorter than its cap takes only what it needs.
+        let short = [vec![
+            TableCell::plain("run_X"),
+            TableCell::plain("m"),
+            TableCell::plain("n"),
+        ]];
+        assert_eq!(table_widths(&columns, &short, 120)[0], 6);
+    }
+
+    #[test]
+    fn a_preferred_column_is_sized_first_and_shrunk_last() {
+        let columns = [
+            TableColumn::new("A", 6, 30),
+            TableColumn::new("STATUS", 6, 30).prefer_whole(),
+            TableColumn::new("B", 6, 30),
+        ];
+        let rows = vec![vec![
+            TableCell::plain("aaaaaaaaaaaaaaaaaaaa"),
+            TableCell::plain("held (3 calls, oldest 12s)"),
+            TableCell::plain("bbbbbbbbbbbbbbbbbbbb"),
+        ]];
+        // Room for its cell after the others take their floor: whole.
+        let widths = table_widths(&columns, &rows, 60);
+        assert_eq!(widths[1], 26, "{widths:?}");
+        // Squeezed past that, the others give way first.
+        let widths = table_widths(&columns, &rows, 48);
+        assert_eq!(widths[1], 26, "{widths:?}");
+        // At the floor it shrinks too, so the table still fits.
+        let widths = table_widths(&columns, &rows, 16);
+        assert!(
+            widths.iter().sum::<usize>() + 2 * (columns.len() - 1) <= 16,
+            "{widths:?}"
+        );
     }
 
     #[test]

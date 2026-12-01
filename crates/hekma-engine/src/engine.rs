@@ -1283,7 +1283,8 @@ impl Engine {
     }
 
     /// Add (or replace) one of a binding's reroute routes (story 23-1):
-    /// stored and validated now, used by reroute when it ships. One event.
+    /// stored and validated, and used when a Run's calls are rerouted to it.
+    /// One event.
     pub async fn put_binding_route(
         &self,
         name: &str,

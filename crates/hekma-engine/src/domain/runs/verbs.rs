@@ -323,6 +323,15 @@ pub fn disposition_for(
     })
 }
 
+/// `a` or `an` for the word that follows (`an observed`, `a wire`).
+fn article_for(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
 pub(crate) fn run_verb_target(
     verb: RunLifecycleVerb,
     record: &super::RunRecord,
@@ -372,9 +381,21 @@ pub(crate) fn run_verb_target(
                 .unwrap_or_else(|| "its parent".to_string())
         )
     } else {
+        // Why the verb cannot act on this Run's calls. A Run whose calls do
+        // not pass through the metering proxy (an observed Run reports from
+        // its own telemetry) has nothing to hold or refuse; any other Run
+        // that reaches here shares its hosting agent's process.
+        let why = if record.wire_path {
+            "this Run shares the process of the agent that hosts it, so the verb acts on \
+             that agent"
+        } else {
+            "none of its model calls pass through Hekma's metering proxy, so there is \
+             nothing to hold or refuse"
+        };
         format!(
-            "on a {depth} Run, {} acts on its model calls ({}), which is not available until \
-             wire hold lands — {} {host}, or end the Run with `hekma run close {run_id}`",
+            "on {} {depth} Run, {} acts on its model calls ({}), but {why} — {} {host}, or end \
+             the Run with `hekma run close {run_id}`",
+            article_for(&depth),
             verb.as_str(),
             cell.note,
             match verb {
@@ -486,9 +507,10 @@ mod tests {
             assert_eq!(err.code(), "verb-unavailable");
             let text = err.to_string();
             assert!(
-                text.contains("announced") && text.contains("model calls"),
+                text.contains("an announced Run") && text.contains("model calls"),
                 "{text}"
             );
+            assert!(!text.contains("until wire hold"), "{text}");
             assert!(text.contains("hekma run close run_X"), "{text}");
         }
         assert_eq!(RunLifecycleVerb::from_wire("start"), None);
@@ -526,6 +548,28 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("the agent that hosts it"));
+    }
+
+    #[test]
+    fn a_verb_on_an_observed_run_is_refused_with_a_reason_that_is_true_now() {
+        let mut observed = record(false, super::super::RunStatus::Active);
+        observed.control_depth = ControlDepth::Observed;
+        observed.wire_path = false;
+        for verb in RunLifecycleVerb::ALL {
+            let text = run_verb_target(verb, &observed).unwrap_err().to_string();
+            assert!(text.contains("on an observed Run"), "{text}");
+            assert!(!text.contains("a observed"), "{text}");
+            assert!(
+                !text.contains("until wire hold") && !text.contains("lands"),
+                "{text}"
+            );
+            assert!(text.contains("nothing to hold or refuse"), "{text}");
+            assert!(text.contains("hekma run close run_X"), "{text}");
+        }
+        assert_eq!(article_for("observed"), "an");
+        assert_eq!(article_for("announced"), "an");
+        assert_eq!(article_for("wire"), "a");
+        assert_eq!(article_for("supervised"), "a");
     }
 
     #[test]

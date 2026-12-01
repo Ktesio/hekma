@@ -228,7 +228,7 @@ A refusal carries an `error.code`:
 
 The binding credentials are issued and listed now. The announce credential is accepted on the [announce, heartbeat and close](#announce-and-heartbeat) routes; a proxy-access credential authenticates calls from other machines to a [metering proxy bound beyond loopback](metering-proxy.md#beyond-loopback), on its binding's prefix only. The answer's `note` says which.
 
-**The identity-header switch.** `PATCH /v0/proxy` with `{"identity_headers": true|false}` stores the setting in the state directory and publishes it before it answers, so the very next forwarded call follows it; an auto-started host reads it at start. A body that is not JSON is `400`; a request without a JSON `Content-Type` is `415`; a value that is not a boolean, a missing value, or any other field is `422`. The answer, like `GET /v0/proxy`, carries:
+**The identity-header switch.** `PATCH /v0/proxy` with `{"identity_headers": true|false}` stores the setting in the state directory and publishes it before it answers, so the very next forwarded call follows it, unless this host was started with an identity-header flag (the flag keeps winning, and the stored value applies from the next start without it); an auto-started host reads it at start. A body that is not JSON is `400`; a request without a JSON `Content-Type` is `415`; a value that is not a boolean, a missing value, or any other field is `422`. The answer, like `GET /v0/proxy`, carries:
 
 - `identity_headers`: what this host run uses (a binding's own setting aside);
 - `stored_identity_headers`: the stored setting;
@@ -240,7 +240,7 @@ Each change is one `proxy_setting` event (`setting: "identity-headers"`, `value:
 
 `GET /v0/calls` and `GET /v0/calls/{call_id}` read the [metering proxy's](metering-proxy.md#reading-the-records) per-call records. They are for the Operator bearer only. A Run Key (a Run's own included), a refresh credential and a binding's announce credential get `403 forbidden`; a binding's proxy-access credential, which the Control API does not accept, gets `401 unauthorized`. Neither adds an event or an SSE frame.
 
-The listing's query parameters are all optional: `run` (one Run's calls, never its child Runs'), `token_id`, `outcome`, `disposition`, `status_class`, `model`, `depth`, `binding`, `from` and `to` (an RFC 3339 window on the call's start, `from` inclusive and `to` exclusive), `view` (`all` or `problems`), `limit` (default 50; `0` means the maximum of 1,000, and a larger value clamps to it) and `cursor`. The answer is `{"schema_version": 1, "filters", "skipped_segments", "items", "next_cursor", "scan_limited", "searched_back_to"}`, the same document `hekma calls list --json` prints. When a calls file was skipped, `skipped_files` is added: each skipped file's name and why it could not be read.
+The listing's query parameters are all optional: `run` (one Run's calls, never its child Runs'), `token_id`, `outcome`, `disposition`, `status_class`, `model`, `depth`, `binding`, `from` and `to` (an RFC 3339 window on the call's start, `from` inclusive and `to` exclusive; a `Z`, `z` or numeric offset such as `+01:00` is read as the same instant in UTC, and the echoed filter is that UTC instant, `2026-11-30T08:00:00.000000Z`, in the records' own shape. Percent-encode an offset's `+` as `%2B`, the safe form; a bare `+` ending a `from` or `to` value as `+HH:MM` is accepted too, though a query string decodes it to a space), `view` (`all` or `problems`), `limit` (default 50; `0` means the maximum of 1,000, and a larger value clamps to it) and `cursor`. The answer is `{"schema_version": 1, "filters", "skipped_segments", "items", "next_cursor", "scan_limited", "searched_back_to"}`, the same document `hekma calls list --json` prints. When a calls file was skipped, `skipped_files` is added: each skipped file's name and why it could not be read.
 
 A refusal carries an `error.code`:
 
@@ -249,9 +249,9 @@ A refusal carries an `error.code`:
 | `invalid-cursor` | 400 | The cursor is not one this listing printed (a Run listing's cursor included; the Run listing refuses a calls cursor the same way) |
 | `invalid-limit` | 400 | `limit` is not a whole number |
 | `invalid-run` | 400 | `run` is not a run id |
-| `invalid-time` | 400 | `from` or `to` is not RFC 3339, or `to` is not after `from` |
+| `invalid-time` | 400 | `from` or `to` is not RFC 3339 with a `Z` or `±HH:MM` zone, is past `9999-12-31T23:59:59Z` once read in UTC, or `to` is not after `from` |
 | `invalid-view` | 400 | `view` is neither `all` nor `problems` |
-| `invalid-filter` | 400 | `outcome`, `disposition`, `status_class` or `depth` has a value this build does not know; the message names the parameter |
+| `invalid-filter` | 400 | `outcome`, `disposition`, `status_class` or `depth` has a value this build does not know, or `token_id` is not 12 lowercase hex characters; the message names the parameter (and never repeats a `token_id` value) |
 | `invalid-call-id` | 400 | The path's id is not a call id |
 | `call-not-found` | 404 | No record has the call id |
 | `calls-unavailable` | 503 | The calls store could not be read, or a lookup by id met a calls file it could not read (the record might be in it); retry |

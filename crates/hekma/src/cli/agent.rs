@@ -3387,6 +3387,12 @@ fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
     }
 }
 
+/// `detail` without its final full stop, for a message that continues with
+/// its own sentence (a diagnostic that already ends in one would print `..`).
+fn without_final_stop(detail: &str) -> &str {
+    detail.trim_end().trim_end_matches('.')
+}
+
 /// Translate an [`EngineError`] (lifecycle: start / stop) into a `miette`
 /// diagnostic with a remediation hint (NFR-1). The invalid-transition class
 /// (AC4) and the launch-failed diagnostic (AC2) get their own codes; the shared
@@ -3494,8 +3500,9 @@ pub(crate) fn map_engine_error(err: EngineError) -> Box<dyn std::error::Error> {
         // value (NFR-6).
         EngineError::Secret { name, detail } => AgentConfig {
             message: format!(
-                "Agent Instance '{name}' could not start: {detail}. Nothing was changed; set the \
-                 secret and start it again."
+                "Agent Instance '{name}' could not start: {}. Nothing was changed; set the \
+                 secret and start it again.",
+                without_final_stop(&detail)
             ),
         }
         .into(),
@@ -3505,8 +3512,9 @@ pub(crate) fn map_engine_error(err: EngineError) -> Box<dyn std::error::Error> {
         // prior state; the detail is traffic-free (never a body/header/key — NFR-6).
         EngineError::ObservedMetering { name, detail } => AgentConfig {
             message: format!(
-                "Agent Instance '{name}' could not start engine-observed metering: {detail}. \
-                 Nothing was changed; fix the metering configuration and start it again."
+                "Agent Instance '{name}' could not start engine-observed metering: {}. \
+                 Nothing was changed; fix the metering configuration and start it again.",
+                without_final_stop(&detail)
             ),
         }
         .into(),
@@ -3517,15 +3525,17 @@ pub(crate) fn map_engine_error(err: EngineError) -> Box<dyn std::error::Error> {
         // state); the detail carries the why + the remediation.
         EngineError::Custody { name, detail } => AgentConfig {
             message: format!(
-                "Agent Instance '{name}' cannot start under key custody: {detail}. Nothing was \
-                 changed."
+                "Agent Instance '{name}' cannot start under key custody: {}. Nothing was \
+                 changed.",
+                without_final_stop(&detail)
             ),
         }
         .into(),
         EngineError::DetachRefused { name, detail } => AgentDetachRefused {
             message: format!(
-                "Agent Instance '{name}' cannot be started with --detach: {detail}. Nothing \
-                 was changed."
+                "Agent Instance '{name}' cannot be started with --detach: {}. Nothing \
+                 was changed.",
+                without_final_stop(&detail)
             ),
         }
         .into(),
@@ -5708,6 +5718,28 @@ mod tests {
             "{metering}"
         );
         assert!(metering.to_string().contains("Nothing was changed"));
+
+        // A refusal whose detail already ends in a full stop (the could-not-pin
+        // one does) must not print two before "Nothing was changed".
+        let custody = map_engine_error(EngineError::Custody {
+            name: "demo".to_string(),
+            detail: "Hekma could not pin where this provider key may be sent. Declare its \
+                     origins beside the key in the secrets file, for example [custody.OPENAI] \
+                     with origins = [\"https://api.example-vendor.com\"]."
+                .to_string(),
+        });
+        let text = custody.to_string();
+        assert!(
+            text.contains("could not pin where this provider key"),
+            "{text}"
+        );
+        assert!(!text.contains(".."), "{text}");
+        assert!(
+            text.contains("origins = [\"https://api.example-vendor.com\"]. Nothing was changed."),
+            "{text}"
+        );
+        assert_eq!(without_final_stop("a detail."), "a detail");
+        assert_eq!(without_final_stop("a detail"), "a detail");
 
         let backend = map_engine_error(EngineError::Backend {
             name: "demo".to_string(),
