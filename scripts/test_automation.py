@@ -1783,6 +1783,94 @@ class CiChangesTests(unittest.TestCase):
         self.assertEqual(set(jobs), set(self.GATED) | {"fmt", "docs", "changes"})
 
 
+class CiFetchVerifiedTests(unittest.TestCase):
+    """scripts/ci_fetch_verified.sh: the cached, sha256-verified, retried
+    download the test and coverage jobs install cargo-nextest and
+    cargo-llvm-cov with. A fake `curl` on PATH stands in for GitHub."""
+
+    SCRIPT = release_docs.ROOT / "scripts" / "ci_fetch_verified.sh"
+
+    def _run(self, tmp: Path, *, fail_first: int, payload: bytes, want: str):
+        import hashlib  # noqa: F401  (want is computed by the caller)
+
+        bindir = tmp / "bin"
+        bindir.mkdir(exist_ok=True)
+        (tmp / "payload").write_bytes(payload)
+        counter = tmp / "calls"
+        counter.write_text("0", encoding="utf-8")
+        curl = bindir / "curl"
+        curl.write_text(
+            "#!/usr/bin/env bash\n"
+            f'n=$(( $(cat "{counter}") + 1 )); echo "$n" > "{counter}"\n'
+            f'if [ "$n" -le {fail_first} ]; then echo "curl: (56) error: 618" >&2; exit 56; fi\n'
+            'out=""; while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done\n'
+            f'cp "{tmp / "payload"}" "$out"\n',
+            encoding="utf-8",
+        )
+        curl.chmod(0o755)
+        dest = tmp / "cache" / "tool.tar.gz"
+        env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
+                   CI_FETCH_BASE_DELAY="0", CI_FETCH_ATTEMPTS="3")
+        proc = subprocess.run(
+            ["bash", str(self.SCRIPT), "https://example.invalid/tool.tar.gz", want, str(dest)],
+            env=env, capture_output=True, text=True,
+        )
+        return proc, dest, int(counter.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _sha(data: bytes) -> str:
+        import hashlib
+
+        return hashlib.sha256(data).hexdigest()
+
+    def test_downloads_verifies_and_retries_with_visible_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            proc, dest, calls = self._run(tmp, fail_first=2, payload=b"ok", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, 3)
+            self.assertEqual(dest.read_bytes(), b"ok")
+            self.assertEqual(proc.stdout.count("::warning::download attempt"), 2)
+
+    def test_a_verified_cached_copy_downloads_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            (tmp / "cache").mkdir()
+            (tmp / "cache" / "tool.tar.gz").write_bytes(b"ok")
+            proc, _dest, calls = self._run(tmp, fail_first=99, payload=b"x", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, 0)
+
+    def test_a_bad_cached_copy_is_fetched_again(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            (tmp / "cache").mkdir()
+            (tmp / "cache" / "tool.tar.gz").write_bytes(b"poisoned")
+            proc, dest, calls = self._run(tmp, fail_first=0, payload=b"ok", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, 1)
+            self.assertEqual(dest.read_bytes(), b"ok")
+            self.assertIn("::warning::cached tool.tar.gz has sha256", proc.stdout)
+
+    def test_a_mismatched_download_fails_and_leaves_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            proc, dest, _calls = self._run(tmp, fail_first=0, payload=b"evil", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("sha256 mismatch", proc.stderr)
+            self.assertFalse(dest.exists())
+            self.assertFalse(Path(str(dest) + ".part").exists())
+
+    def test_exhausted_retries_fail_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            proc, dest, calls = self._run(tmp, fail_first=99, payload=b"ok", want=self._sha(b"ok"))
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(calls, 3)
+            self.assertIn("::error::download failed after 3 attempts", proc.stderr)
+            self.assertFalse(dest.exists())
+
+
 class InstallerScriptTests(unittest.TestCase):
     def run_install_sh(
         self,

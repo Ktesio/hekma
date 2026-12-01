@@ -2074,7 +2074,7 @@ jobs:
           tar -xzf "$nextest" -C "$HOME/.cargo/bin"
           tar -xzf "$llvmcov" -C "$HOME/.cargo/bin"
           cargo-nextest --version
-          cargo-llvm-cov --version
+          cargo llvm-cov --version
       - name: Save the coverage tool tarballs to the cache
         if: needs.changes.outputs.rust != 'false' && (steps.covtools_cache.outputs.cache-hit != 'true')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
