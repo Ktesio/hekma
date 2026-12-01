@@ -97,9 +97,18 @@ pub fn set(on: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let document = routed.value.unwrap_or(Value::Null);
     if json {
+        // A proxy that is not running answers no address; fall back to the
+        // recorded port, as `show` does.
+        let recorded = if document["port"].is_u64() {
+            None
+        } else {
+            open_read_only_engine()
+                .ok()
+                .and_then(|engine| engine.recorded_metering_port())
+        };
         println!(
             "{}",
-            serde_json::to_string_pretty(&set_document(&document)).unwrap()
+            serde_json::to_string_pretty(&set_document(&document, recorded)).unwrap()
         );
         return Ok(());
     }
@@ -112,12 +121,18 @@ pub fn set(on: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
 
 /// The `set --json` document: the shape `show --json` prints, so a script
 /// reads one shape from both. `url` and `port` ride along from the host's
-/// answer (`null` when the proxy is not running).
-fn set_document(answer: &Value) -> Value {
+/// answer; when the proxy is not running they fall back to the recorded port
+/// (what `show` prints), and are `null` only when none was ever recorded.
+fn set_document(answer: &Value, recorded_port: Option<u16>) -> Value {
+    let (url, port) = match (answer["port"].as_u64(), recorded_port) {
+        (Some(_), _) => (answer["url"].clone(), answer["port"].clone()),
+        (None, Some(port)) => (json!(format!("http://127.0.0.1:{port}")), json!(port)),
+        (None, None) => (Value::Null, Value::Null),
+    };
     json!({
         "schema_version": PROXY_DOCUMENT_SCHEMA_VERSION,
-        "url": answer["url"],
-        "port": answer["port"],
+        "url": url,
+        "port": port,
         "identity_headers": answer["identity_headers"],
         "stored_identity_headers": answer["stored_identity_headers"],
         "forced_by_flag": answer["forced_by_flag"],
@@ -191,7 +206,7 @@ mod tests {
             "stored_identity_headers": false,
             "forced_by_flag": true,
         });
-        let set = set_document(&answer);
+        let set = set_document(&answer, Some(9999));
         assert_eq!(set["url"], "http://127.0.0.1:4693");
         assert_eq!(set["port"], 4693);
         assert_eq!(set["identity_headers"], true);
@@ -216,9 +231,13 @@ mod tests {
         keys.sort_unstable();
         expected.sort_unstable();
         assert_eq!(keys, expected);
-        // A proxy that is not running answers no url or port: `null`, as
-        // `show --json` prints for an address never recorded.
-        let down = set_document(&json!({"identity_headers": true}));
-        assert!(down["url"].is_null() && down["port"].is_null());
+        // A proxy that is not running answers no url or port: the recorded
+        // port stands in, as `show --json` prints it ...
+        let down = set_document(&json!({"identity_headers": true}), Some(4693));
+        assert_eq!(down["url"], "http://127.0.0.1:4693");
+        assert_eq!(down["port"], 4693);
+        // ... and only an address never recorded is `null`.
+        let never = set_document(&json!({"identity_headers": true}), None);
+        assert!(never["url"].is_null() && never["port"].is_null());
     }
 }

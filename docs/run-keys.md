@@ -267,7 +267,7 @@ When an agent runs in its own [Shim](hosting.md#agents-in-their-own-shim-a-previ
 
 ### Held calls
 
-When wire hold ships, calls held at the proxy will be re-checked when they are released, so a key revoked while a call waits is refused then.
+On main. A call held at the proxy is re-checked against the current state when it is released, so a key revoked while a call waits, or a Run that ended, is refused then and never forwarded. See [Hold, release, reroute and reject](metering-proxy.md#hold-release-reroute-and-reject).
 
 ### An authenticated proxy beyond loopback
 
