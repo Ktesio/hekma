@@ -77,16 +77,26 @@ pub fn list(args: ListArgs) -> Result<(), Box<dyn std::error::Error>> {
         let document = listing.clone().into_document(filters);
         println!("{}", serde_json::to_string_pretty(&document)?);
     } else if listing.items.is_empty() {
-        ui::note(if args.cursor.is_some() {
-            "no more calls after this cursor"
-        } else {
-            "no calls match"
-        });
+        ui::note(empty_note(&listing, args.cursor.is_some()));
     } else {
         print_table(&listing);
     }
     footer(&listing, &args);
     Ok(())
+}
+
+/// The note an empty page prints. A page the scan budget stopped found
+/// nothing in the part it searched, not in the whole history, so it must not
+/// say that no calls match; the footer names how far back it looked and the
+/// command that continues.
+fn empty_note(listing: &CallListing, after_cursor: bool) -> &'static str {
+    if listing.scan_limited {
+        "no matching calls in the part of the history searched so far"
+    } else if after_cursor {
+        "no more calls after this cursor"
+    } else {
+        "no calls match"
+    }
 }
 
 /// `hekma calls show <CALL_ID> [--json]`.
@@ -133,18 +143,39 @@ fn call_error_class(err: &CallError) -> Box<dyn std::error::Error> {
     }
 }
 
+/// The widest the calls table grows on a wide terminal: its two ids and a
+/// model name are long by nature.
+const TABLE_MAX_WIDTH: usize = 160;
+
+/// The calls table. The CALL and RUN ids and the STARTED time are never cut
+/// (an id is copied into `--run` and `calls show`, a time into `--from`); a
+/// narrow terminal takes the width from OUTCOME, MODEL and TOKENS first, and
+/// a table too wide for it wraps instead of clipping an id.
 fn print_table(listing: &CallListing) {
-    let columns = [
-        ui::TableColumn::new("CALL", 10, 31),
-        ui::TableColumn::new("RUN", 10, 30),
+    ui::print_table_up_to(
+        "Calls",
+        &table_columns(),
+        &table_rows(listing),
+        TABLE_MAX_WIDTH,
+    );
+}
+
+fn table_columns() -> [ui::TableColumn; 7] {
+    [
+        ui::TableColumn::new("CALL", 10, 31).keep_whole(),
+        ui::TableColumn::new("RUN", 10, 30).keep_whole(),
         // 15: `refused (block)` renders whole.
         ui::TableColumn::new("OUTCOME", 15, 17),
         ui::TableColumn::new("STATUS", 6, 6),
-        ui::TableColumn::new("MODEL", 5, 24),
-        ui::TableColumn::new("TOKENS (in/out)", 6, 20),
-        ui::TableColumn::flexible("STARTED", 20),
-    ];
-    let rows = listing
+        ui::TableColumn::new("MODEL", 5, 28),
+        ui::TableColumn::new("TOKENS in/out", 6, 20),
+        // `2026-11-30T09:00:00Z`: whole seconds, valid as `--from`.
+        ui::TableColumn::new("STARTED", 20, 20).keep_whole(),
+    ]
+}
+
+fn table_rows(listing: &CallListing) -> Vec<Vec<ui::TableCell>> {
+    listing
         .items
         .iter()
         .map(|call| {
@@ -158,11 +189,19 @@ fn print_table(listing: &CallListing) {
                 ),
                 ui::TableCell::plain(call.model.clone().unwrap_or_else(|| "-".to_string())),
                 ui::TableCell::plain(tokens_cell(call)),
-                ui::TableCell::plain(call.started_at.clone()),
+                ui::TableCell::plain(started_cell(&call.started_at)),
             ]
         })
-        .collect::<Vec<_>>();
-    ui::print_table("Calls", &columns, &rows);
+        .collect()
+}
+
+/// The start time to the whole second (`2026-11-30T09:00:00Z`); `show` and
+/// `--json` carry the stored microseconds.
+fn started_cell(started_at: &str) -> String {
+    match started_at.split_once('.') {
+        Some((whole, _)) => format!("{whole}Z"),
+        None => started_at.to_string(),
+    }
 }
 
 /// The outcome, with the disposition when the proxy did not pass the call.
@@ -297,6 +336,128 @@ fn show_lines(call: &CallRecord) -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RUN: &str = "run_01JZ6Q9G3S8V2X7K4M1N5P0R2T";
+    const CALL: &str = "call_01JZ6Q9G3S8V2X7K4M1N5P0R2V";
+
+    fn record(model: Option<&str>, started_at: &str) -> CallRecord {
+        serde_json::from_value(serde_json::json!({
+            "call_id": CALL,
+            "run_id": RUN,
+            "token_id": null,
+            "control_depth": "wire",
+            "binding": null,
+            "disposition": "block",
+            "hold_end": null,
+            "outcome": "refused",
+            "status": 429,
+            "status_class": "refused",
+            "model": model,
+            "input_tokens": 1200,
+            "output_tokens": null,
+            "cached_tokens": null,
+            "started_at": started_at,
+            "ended_at": started_at,
+            "latency_us": 1500,
+            "upstream_us": null,
+        }))
+        .unwrap()
+    }
+
+    fn page(items: Vec<CallRecord>) -> CallListing {
+        CallListing {
+            items,
+            next_cursor: None,
+            scan_limited: false,
+            searched_back_to: None,
+            skipped_segments: 0,
+            skipped_files: Vec::new(),
+        }
+    }
+
+    fn render(listing: &CallListing, width: usize) -> Vec<String> {
+        ui::render_table("Calls", &table_columns(), &table_rows(listing), width)
+    }
+
+    #[test]
+    fn the_table_never_cuts_a_call_id_a_run_id_or_a_start_time() {
+        let listing = page(vec![record(
+            Some("claude-sonnet-4-5-20250929"),
+            "2026-11-30T09:00:00.123456Z",
+        )]);
+        // At every width the ids and the time print whole: the table gives
+        // OUTCOME, MODEL and TOKENS the squeeze (and wraps below ~100
+        // columns rather than clip an id).
+        for width in [60, 80, 100, 120, 132, 160] {
+            let lines = render(&listing, width);
+            let row = &lines[3];
+            assert!(row.contains(CALL), "{width}: {row}");
+            assert!(row.contains(RUN), "{width}: {row}");
+            assert!(row.contains("2026-11-30T09:00:00Z"), "{width}: {row}");
+            assert!(!row.contains("2026-11-30T09:00:00.1"), "{width}: {row}");
+        }
+        // Wide enough, the model is whole too and nothing is clipped.
+        let wide = render(&listing, TABLE_MAX_WIDTH);
+        assert!(
+            wide[3].contains("claude-sonnet-4-5-20250929") && !wide[3].contains('…'),
+            "{}",
+            wide[3]
+        );
+        // A model name past the column's 28 characters is cut with `…`; the
+        // ids and the time still print whole.
+        let long = page(vec![record(
+            Some("claude-sonnet-4-5-20250929-with-a-long-suffix"),
+            "2026-11-30T09:00:00.123456Z",
+        )]);
+        let lines = render(&long, TABLE_MAX_WIDTH);
+        assert!(
+            lines[3].contains("claude-sonnet-4-5-20250929-…"),
+            "{}",
+            lines[3]
+        );
+        assert!(
+            lines[3].contains(CALL) && lines[3].contains(RUN),
+            "{}",
+            lines[3]
+        );
+        // At the common 132 columns the row fits without wrapping.
+        let standard = render(&listing, 132);
+        assert!(
+            console::measure_text_width(&standard[3]) <= 132,
+            "{}",
+            standard[3]
+        );
+        // The header names the columns; the count line counts the rows.
+        assert!(standard[0].contains("1 row"));
+        assert!(standard[1].contains("TOKENS in/out"), "{}", standard[1]);
+    }
+
+    #[test]
+    fn the_started_cell_is_the_whole_second_and_a_valid_from() {
+        assert_eq!(
+            started_cell("2026-11-30T09:00:00.123456Z"),
+            "2026-11-30T09:00:00Z"
+        );
+        assert_eq!(started_cell("2026-11-30T09:00:00Z"), "2026-11-30T09:00:00Z");
+        assert!(hekma_engine::parse_rfc3339(&started_cell("2026-11-30T09:00:00.5Z")).is_some());
+    }
+
+    #[test]
+    fn an_empty_page_the_scan_budget_stopped_does_not_say_no_call_matches() {
+        let mut listing = page(Vec::new());
+        assert_eq!(empty_note(&listing, false), "no calls match");
+        assert_eq!(
+            empty_note(&listing, true),
+            "no more calls after this cursor"
+        );
+        listing.scan_limited = true;
+        listing.searched_back_to = Some("2026-11-01T00:00:00Z".to_string());
+        for after_cursor in [false, true] {
+            let note = empty_note(&listing, after_cursor);
+            assert!(!note.contains("no calls match"), "{note}");
+            assert!(note.contains("searched so far"), "{note}");
+        }
+    }
 
     #[test]
     fn the_next_page_command_repeats_every_filter_and_quotes_what_the_shell_would_split() {

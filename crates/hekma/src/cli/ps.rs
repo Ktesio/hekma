@@ -135,20 +135,36 @@ fn render(
         footer(listing, all, next_page);
         return Ok(());
     }
-    let columns = [
+    ui::print_table("Runs", &table_columns(), &table_rows(&listing.items));
+    for item in &listing.items {
+        for note in bypass_notes(item.record.run_id.as_str(), item.bypass.as_ref()) {
+            ui::note(note);
+        }
+    }
+    footer(listing, all, next_page);
+    Ok(())
+}
+
+fn table_columns() -> [ui::TableColumn; 7] {
+    [
         ui::TableColumn::new("RUN", 10, 32),
         // 38: `supervised · custody off (no-held-key)` renders whole.
         ui::TableColumn::new("CONTROL", 8, 38),
-        ui::TableColumn::new("STATUS", 6, 6),
+        // 32: `held (3 calls, oldest 12s)` renders whole — the parked count
+        // and the oldest wait are the point of the cell, so the column takes
+        // its widest cell before the others grow and gives it up last.
+        ui::TableColumn::new("STATUS", 6, 32).prefer_whole(),
         ui::TableColumn::new("ANOMALIES", 9, 24),
         ui::TableColumn::new("LABELS", 6, 24),
         // The estimate qualifier lives in the header (AI-45's narrow-column
         // rule): a truncating cell can never strip it off a dollar figure.
         ui::TableColumn::new("Usage (tok, est. $)", 8, 26),
         ui::TableColumn::flexible("Headroom (tok, est. $)", 12),
-    ];
-    let rows = listing
-        .items
+    ]
+}
+
+fn table_rows(items: &[hekma_engine::RunSummary]) -> Vec<Vec<ui::TableCell>> {
+    items
         .iter()
         .map(|item| {
             vec![
@@ -167,15 +183,7 @@ fn render(
                 ui::TableCell::plain(headroom_cell(item)),
             ]
         })
-        .collect::<Vec<_>>();
-    ui::print_table("Runs", &columns, &rows);
-    for item in &listing.items {
-        for note in bypass_notes(item.record.run_id.as_str(), item.bypass.as_ref()) {
-            ui::note(note);
-        }
-    }
-    footer(listing, all, next_page);
-    Ok(())
+        .collect()
 }
 
 /// The CONTROL cell (story 22-2): the depth, then the custody of a Run that
@@ -794,6 +802,33 @@ mod tests {
         assert_eq!(status_cell(&item), "held (3 calls)");
         item.oldest_held_age_secs = Some(12);
         assert_eq!(status_cell(&item), "held (3 calls, oldest 12s)");
+    }
+
+    #[test]
+    fn the_rendered_table_shows_the_parked_count_and_the_oldest_wait_whole() {
+        // The unit above checks the cell; this checks the TABLE keeps it: the
+        // STATUS column used to be six characters wide and printed `held …`.
+        let mut held = summary("run_01JZ6Q9G3S8V2X7K4M1N5P0R2T", false);
+        held.record.status = hekma_engine::RunStatus::Held;
+        held.held_calls = 3;
+        held.oldest_held_age_secs = Some(12);
+        let quiet = summary("run_01JZ6Q9G3S8V2X7K4M1N5P0R2V", false);
+        let rows = table_rows(&[held, quiet]);
+        for width in [132, 120, 100, 80] {
+            let lines = ui::render_table("Runs", &table_columns(), &rows, width);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("held (3 calls, oldest 12s)")),
+                "{width}: {lines:#?}"
+            );
+            assert!(!lines.iter().any(|line| line.contains("held …")), "{width}");
+        }
+        // A listing with no parked calls keeps the narrow column: nothing is
+        // reserved for a cell that is not there.
+        let plain = table_rows(&[summary("run_01JZ6Q9G3S8V2X7K4M1N5P0R2V", false)]);
+        let lines = ui::render_table("Runs", &table_columns(), &plain, 132);
+        assert!(lines[3].contains("active"), "{}", lines[3]);
     }
 
     #[test]
