@@ -323,6 +323,33 @@ pub fn disposition_for(
     })
 }
 
+/// The refusal of a `resume` on a child Run that is `held` only because its
+/// parent is paused (`parent-paused`): nothing of its own to release, so it
+/// names the parent that holds it (story 21-6's shape, for a child with or
+/// without a wire path).
+pub(crate) fn held_by_parent(record: &super::RunRecord) -> super::RunError {
+    let parent = record
+        .parent_run_id
+        .as_ref()
+        .map(|parent| format!("its parent Run `{parent}`"))
+        .unwrap_or_else(|| "its parent Run".to_string());
+    super::RunError::VerbUnavailable {
+        run_id: record.run_id.as_str().to_string(),
+        verb: "resume".to_string(),
+        depth: record.control_depth.display_with_wire(record.wire_path),
+        reason: format!(
+            "it is held because {parent} is paused (parent-paused) — resume {}",
+            record
+                .instance
+                .as_deref()
+                .map(|instance| format!(
+                    "the agent that hosts it (`hekma agent resume {instance}`)"
+                ))
+                .unwrap_or_else(|| "its parent".to_string())
+        ),
+    }
+}
+
 pub(crate) fn run_verb_target(
     verb: RunLifecycleVerb,
     record: &super::RunRecord,
@@ -352,38 +379,23 @@ pub(crate) fn run_verb_target(
             )
         })
         .unwrap_or_else(|| "the agent that hosts it".to_string());
-    let reason = if verb == RunLifecycleVerb::Resume
+    if verb == RunLifecycleVerb::Resume
         && record.status == super::RunStatus::Held
         && !record.process_owner
     {
-        let parent = record
-            .parent_run_id
-            .as_ref()
-            .map(|parent| format!("`{parent}`"))
-            .unwrap_or_else(|| "Run".to_string());
-        format!(
-            "it is held because its parent Run {parent} is paused (parent-paused) — resume {}",
-            record
-                .instance
-                .as_deref()
-                .map(|instance| format!(
-                    "the agent that hosts it (`hekma agent resume {instance}`)"
-                ))
-                .unwrap_or_else(|| "its parent".to_string())
-        )
-    } else {
-        format!(
-            "on a {depth} Run, {} acts on its model calls ({}), which is not available until \
-             wire hold lands — {} {host}, or end the Run with `hekma run close {run_id}`",
-            verb.as_str(),
-            cell.note,
-            match verb {
-                RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => "stop",
-                RunLifecycleVerb::Pause => "pause",
-                RunLifecycleVerb::Resume => "resume",
-            },
-        )
-    };
+        return Err(held_by_parent(record));
+    }
+    let reason = format!(
+        "on a {depth} Run, {} acts on its model calls ({}), which is not available until \
+         wire hold lands — {} {host}, or end the Run with `hekma run close {run_id}`",
+        verb.as_str(),
+        cell.note,
+        match verb {
+            RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => "stop",
+            RunLifecycleVerb::Pause => "pause",
+            RunLifecycleVerb::Resume => "resume",
+        },
+    );
     Err(super::RunError::VerbUnavailable {
         run_id,
         verb: verb.as_str().to_string(),

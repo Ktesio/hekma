@@ -141,10 +141,18 @@ pub(crate) fn apply(
             store.put_disposition(run_id, "hold", None, set_by, at)?;
             (!has("hold"), "hold".to_string())
         }
-        DispositionVerb::Release => (
-            store.delete_disposition(run_id, "hold")?,
-            "release".to_string(),
-        ),
+        DispositionVerb::Release => {
+            let released = store.delete_disposition(run_id, "hold")?;
+            // A Run held with no `hold` reason of its own is held because
+            // its parent is paused (`parent-paused`): there is nothing here
+            // to release, and answering success would leave it `held`
+            // under a note that says its calls were released. Refused as a
+            // child with no wire path is, naming the parent.
+            if !released && !record.process_owner && record.status == RunStatus::Held {
+                return Err(super::verbs::held_by_parent(&record));
+            }
+            (released, "release".to_string())
+        }
         DispositionVerb::Reject => {
             store.put_disposition(run_id, "reject", None, set_by, at)?;
             (!has("reject"), "reject".to_string())

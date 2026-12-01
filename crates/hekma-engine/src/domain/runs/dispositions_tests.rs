@@ -115,6 +115,39 @@ fn hold_and_release_flip_the_status_and_each_verb_clears_only_its_own_reason() {
 }
 
 #[test]
+fn releasing_a_wire_child_held_only_by_its_paused_parent_is_refused_naming_the_parent() {
+    // A child with a wire path whose parent is paused is `held` with no
+    // `hold` reason of its own: the release has nothing to delete, and used
+    // to answer success ("releases its model calls") while the Run stayed
+    // held. It is refused as a child with no wire path is.
+    let store = store();
+    let run = wire_run(&store);
+    let mut record = store.run_record(&run).unwrap().unwrap();
+    record.status = RunStatus::Held;
+    store.save_run(&record).unwrap();
+    let err = apply(&store, &run, &DispositionVerb::Release, "operator", "t").unwrap_err();
+    assert_eq!(err.code(), "verb-unavailable", "{err}");
+    // (The named parent is pinned over HTTP, where a real parent exists.)
+    let text = err.to_string();
+    assert!(
+        text.contains("its parent Run is paused (parent-paused)"),
+        "{text}"
+    );
+    assert_eq!(
+        store.run_record(&run).unwrap().unwrap().status,
+        RunStatus::Held,
+        "nothing changed"
+    );
+    // The Operator's own hold on the same Run is released, as before.
+    act(&store, &run, DispositionVerb::Hold);
+    let (released, _) = act(&store, &run, DispositionVerb::Release);
+    assert!(released.changed);
+    // And a release with nothing to release on an ACTIVE Run is still the
+    // quiet no-op.
+    assert!(!act(&store, &run, DispositionVerb::Release).0.changed);
+}
+
+#[test]
 fn the_gate_refuses_observed_no_wire_ended_and_unknown_runs() {
     let store = store();
     let run = wire_run(&store);
