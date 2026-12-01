@@ -2157,8 +2157,8 @@ fn binding_page(query: Option<&str>) -> (Option<String>, usize) {
 
 /// `POST /v0/bindings` (Operator bearer only) — create one binding: the
 /// prefix its calls arrive on, the upstream they forward to, the labels its
-/// Runs carry, an optional custodied-key reference (inert until key
-/// custody ships). `201` + `Location` + the binding; the change is one
+/// Runs carry, an optional custodied-key reference (resolved under key
+/// custody). `201` + `Location` + the binding; the change is one
 /// event, committed before this answers.
 pub(crate) async fn binding_create(
     State(state): State<ApiState>,
@@ -2224,8 +2224,8 @@ pub(crate) async fn binding_delete(
 }
 
 /// `PUT /v0/bindings/{name}/routes/{route}` (Operator bearer only) — add or
-/// replace one reroute route (stored and validated now; reroute uses it
-/// when it ships). One event, answered with the binding.
+/// replace one reroute route (stored and validated; `hekma reroute` sends
+/// a Run's calls to it). One event, answered with the binding.
 pub(crate) async fn binding_route_put(
     State(state): State<ApiState>,
     Path((name, route)): Path<(String, String)>,

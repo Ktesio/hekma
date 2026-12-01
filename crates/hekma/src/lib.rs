@@ -181,9 +181,12 @@ const SET_VERB_AFTER_HELP: &str = "\
 Details:
   The target is an agent, a run id, or --selector key=value[,key=value...],
   which matches every open Run carrying all those labels. On the Run that
-  owns an agent's process the verb is the agent's own; a child Run is
-  refused, naming its depth (its lifecycle acts on its model calls, which is
-  not available yet). When a Selector matches more than one Run, the set is
+  owns an agent's process the verb is the agent's own. On a Run that owns no
+  process but whose calls pass through the metering proxy (a child Run, a
+  binding's Run, an announced client), the verb acts on its model calls:
+  pause holds them, resume releases them, and stop and drain refuse them and
+  end the Run. Any other Run is refused, naming its depth. When a Selector
+  matches more than one Run, the set is
   listed and you are asked to confirm (--yes skips the question; without a
   terminal the command is refused unless --yes is given); --dry-run shows
   each Run's outcome and changes nothing. Each Run reports its own result;
@@ -641,7 +644,8 @@ enum RunCommands {
         /// A per-run dollar cap over the child and its own children ("3.00")
         #[arg(long, value_name = "DOLLARS")]
         dollar_cap: Option<String>,
-        /// The Breach Action for the child's ceilings (warn)
+        /// The Breach Action for the child's ceilings: warn, or pause, stop
+        /// or block when its calls pass through the metering proxy
         #[arg(long, value_name = "ACTION")]
         breach_action: Option<String>,
         /// An id under which a retried open returns the same Run
@@ -897,8 +901,9 @@ enum BindingCommands {
         /// A label its Runs carry (key=value; repeatable)
         #[arg(long, value_name = "K=V")]
         label: Vec<String>,
-        /// A custodied key stored as a secret:NAME reference (inert until
-        /// key custody ships)
+        /// A custodied key, a secret:NAME reference Hekma resolves and holds;
+        /// a call on the binding that presents a Run Key or the binding's
+        /// proxy-access credential carries it in place of the client's own
         #[arg(long, value_name = "REF")]
         custodied_key: Option<String>,
         /// Print the result as JSON
@@ -978,7 +983,8 @@ enum ProxyCommands {
 
 #[derive(Subcommand)]
 enum BindingRouteCommands {
-    /// Add or replace one reroute route (used when reroute ships)
+    /// Add or replace one reroute route (a Run's calls go to it with
+    /// `hekma reroute`)
     Add {
         /// The binding's name
         name: String,
