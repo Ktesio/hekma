@@ -390,7 +390,10 @@ class ReleaseDocsTests(unittest.TestCase):
             "|(^|/)tests(/|\\.rs$)'",
             flat,
         )
-        self.assertIn('RUSTFLAGS: "--cfg tarpaulin_include"', coverage_step)
+        # Never set tarpaulin_include as a real cfg: it is a marker
+        # tarpaulin's source analysis reads, and compiling with it drops
+        # `main` from the helper bins (E0601 on hermes_shim).
+        self.assertNotIn("--cfg tarpaulin_include", ci)
         # The >= 95 gate (AGENTS.md), on the workspace line total.
         self.assertIn("BEGIN { exit (p + 0 >= 95) ? 0 : 1 }", coverage_step)
         self.assertIn(
