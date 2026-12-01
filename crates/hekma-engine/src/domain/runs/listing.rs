@@ -460,8 +460,11 @@ pub(crate) fn is_healthy_open(status: &str, anomalies: &str) -> bool {
 /// `settings.run_retention_days`), the one the listing and the compaction
 /// pass read; [`ENDED_RUN_RETENTION_DAYS`] is only the default of an unset
 /// window.
-pub fn ended_run_cutoff(now_unix_secs: u64, run_retention_days: u32) -> String {
-    super::retention::cutoff_for(now_unix_secs, run_retention_days)
+pub fn ended_run_cutoff(now_unix_secs: u64, run_retention_days: u64) -> String {
+    super::retention::cutoff_for(
+        now_unix_secs,
+        u32::try_from(run_retention_days).unwrap_or(u32::MAX),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -947,7 +950,7 @@ mod tests {
     fn the_cutoff_is_the_stored_window_before_the_instant() {
         // 2026-11-11T00:00:00Z minus seven days (the default window).
         assert_eq!(
-            ended_run_cutoff(1_794_355_200, ENDED_RUN_RETENTION_DAYS as u32),
+            ended_run_cutoff(1_794_355_200, ENDED_RUN_RETENTION_DAYS),
             "2026-11-04T00:00:00Z"
         );
         // A changed window moves the cutoff with it: 30 and 1 days.

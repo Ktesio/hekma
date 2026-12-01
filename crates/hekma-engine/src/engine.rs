@@ -2249,11 +2249,21 @@ impl Engine {
         window: Duration,
         notes: Option<&DiagnosticSink>,
     ) -> Vec<DrainOutcome> {
+        // No retention pass starts once the host is going down.
+        self.stop_retention();
         // Story 23-1: the proxy stops first (in-flight calls get the grace),
         // so its records flush before the drain stops the agents.
         self.stop_metering_proxy(window).await;
         let notes = crate::shutdown::Notes::over(notes);
         crate::shutdown::drain_and_stop(self, window, &notes).await
+    }
+
+    /// Stop the retention task (idempotent): a shutdown never leaves a pass
+    /// running or about to start beside the drain.
+    fn stop_retention(&self) {
+        if let Some(retention) = &self.retention {
+            retention.abort();
+        }
     }
 
     /// Story 24-2 (Handoff Mode): the shutdown that keeps agents running.
@@ -2269,6 +2279,7 @@ impl Engine {
         window: Duration,
         notes: Option<&DiagnosticSink>,
     ) -> HandoffShutdown {
+        self.stop_retention();
         self.stop_metering_proxy(window).await;
         let notes = crate::shutdown::Notes::over(notes);
         crate::shutdown::release_and_drain(self, window, &notes).await
@@ -2285,6 +2296,7 @@ impl Engine {
         window: Duration,
         notes: Option<&DiagnosticSink>,
     ) -> (HandoffShutdown, Option<std::net::TcpListener>) {
+        self.stop_retention();
         let proxy = crate::domain::bounded::cell_scope(
             &self.inner.metering_proxy,
             "metering proxy",
@@ -5577,6 +5589,31 @@ mod tests {
             .refresh_credentials(issued.refresh_credential())
             .unwrap();
         assert_ne!(rotated.token_id(), issued.token_id());
+    }
+
+    #[test]
+    fn every_shutdown_stops_the_retention_task() {
+        let window = Duration::from_millis(50);
+        for which in 0..3 {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let engine = engine_without_proxy(Some(tmp.path().to_path_buf()));
+            let task = engine.retention.clone().expect("a retention task");
+            assert!(!task.is_finished(), "the pass loop is alive until shutdown");
+            let facade = engine.blocking();
+            match which {
+                0 => drop(facade.shutdown(window, None)),
+                1 => drop(facade.shutdown_for_handoff(window, None)),
+                _ => drop(facade.shutdown_for_upgrade(window, None)),
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !task.is_finished() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "shutdown kind {which} left the retention task running"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]

@@ -27,7 +27,7 @@ fn days_ago(days: u64) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    hekma_engine::ended_run_cutoff(now, days as u32)
+    hekma_engine::ended_run_cutoff(now, days)
 }
 
 /// The seeded fixture (the story's acceptance shape):

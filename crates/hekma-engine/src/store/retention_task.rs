@@ -23,7 +23,25 @@ pub(crate) fn spawn(
     let task = handle.spawn(async move {
         let every = Duration::from_secs(crate::domain::runs::retention::COMPACTION_INTERVAL_SECS);
         loop {
-            retention_pass(&writer, calls_dir.as_deref(), &diagnostics).await;
+            // The pass runs as its own task so a panic in it is caught,
+            // reported and survived: the next pass still runs.
+            let pass = {
+                let (writer, calls_dir, diagnostics) =
+                    (writer.clone(), calls_dir.clone(), Arc::clone(&diagnostics));
+                tokio::spawn(async move {
+                    retention_pass(&writer, calls_dir.as_deref(), &diagnostics).await
+                })
+            };
+            if let Err(err) = pass.await {
+                if err.is_panic() {
+                    diagnostics(
+                        "the retention pass panicked; nothing more was compacted or deleted \
+                         this time. The next pass runs in a day, or at the next host start; \
+                         report this if it repeats"
+                            .to_string(),
+                    );
+                }
+            }
             tokio::time::sleep(every).await;
         }
     });
@@ -41,11 +59,19 @@ pub(crate) async fn retention_pass(
 ) {
     use crate::domain::runs::retention;
     use crate::store::retention_sqlite::CompactionKey;
-    let Ok(settings) = writer
+    let settings = match writer
         .call_async(|ctx| ctx.store().retention_settings())
         .await
-    else {
-        return;
+    {
+        Ok(settings) => settings,
+        Err(err) => {
+            diagnostics(format!(
+                "the retention pass could not read its windows ({err}); nothing was compacted \
+                 or deleted. The next pass tries again; check that the state directory is \
+                 readable and not full"
+            ));
+            return;
+        }
     };
     let now = crate::time::now_unix_secs();
     let at = crate::time::format_rfc3339(now);
@@ -86,22 +112,51 @@ pub(crate) async fn retention_pass(
     if let Some(dir) = calls_dir {
         let head = writer
             .call_async(|ctx| Ok(ctx.store().calls_head_path()))
-            .await
-            .ok()
-            .flatten();
-        let cutoff = retention::cutoff_for(now, settings.calls_retention_days);
-        let cutoff_date = cutoff.get(..10).unwrap_or("").to_string();
-        let dir = dir.to_path_buf();
-        files = tokio::task::spawn_blocking(move || {
-            crate::store::calls_sqlite::drop_expired_segments(&dir, head.as_deref(), &cutoff_date)
-        })
-        .await
-        .unwrap_or(0);
+            .await;
+        match head {
+            Err(err) => diagnostics(format!(
+                "the retention pass could not find the current per-call record file ({err}); \
+                 no old file was deleted. The next pass tries again"
+            )),
+            Ok(head) => {
+                let cutoff = retention::cutoff_for(now, settings.calls_retention_days);
+                let cutoff_date = cutoff.get(..10).unwrap_or("").to_string();
+                let dir = dir.to_path_buf();
+                let listed = dir.clone();
+                let dropped = tokio::task::spawn_blocking(move || {
+                    crate::store::calls_sqlite::drop_expired_segments(
+                        &dir,
+                        head.as_deref(),
+                        &cutoff_date,
+                    )
+                })
+                .await;
+                match dropped {
+                    Ok(Ok(dropped)) => files = dropped,
+                    Ok(Err(err)) => diagnostics(format!(
+                        "the retention pass could not list the per-call record files in {} \
+                         ({err}); no old file was deleted. Check the directory's permissions; \
+                         the next pass tries again",
+                        listed.display()
+                    )),
+                    Err(err) => diagnostics(format!(
+                        "the deletion of old per-call record files did not finish ({err}); \
+                         the next pass tries again"
+                    )),
+                }
+            }
+        }
     }
     let noted = at.clone();
-    let _ = writer
+    if let Err(err) = writer
         .call_async(move |ctx| ctx.store().note_compaction(runs, files, &noted))
-        .await;
+        .await
+    {
+        diagnostics(format!(
+            "the retention pass could not record what it did ({err}); `hekma run retention` \
+             may show stale totals until the next pass"
+        ));
+    }
     if runs > 0 || files > 0 {
         diagnostics(format!(
             "retention: {runs} ended Run(s) past the {}-day window were compacted and {files} \
@@ -194,9 +249,84 @@ mod tests {
             lines.iter().any(|line| line.contains("stopped early")),
             "{lines:?}"
         );
-        // Without the retention table the pass cannot read its windows and
-        // does nothing.
+    }
+
+    #[test]
+    fn a_pass_that_cannot_read_its_windows_says_so() {
         let (_dir, writer) = seeded("DROP TABLE retention;");
-        assert!(pass(&writer, None).is_empty());
+        let lines = pass(&writer, None);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("could not read its windows") && lines[0].contains("tries again"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_pass_that_cannot_record_or_list_says_so() {
+        // The compaction state table is gone: the totals cannot be recorded.
+        let (dir, writer) = seeded("DROP TABLE compaction_state;");
+        // A calls path that is a file, not a directory: it cannot be listed.
+        let calls = dir.path().join("calls-is-a-file");
+        std::fs::write(&calls, b"x").unwrap();
+        let lines = pass(&writer, Some(&calls));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("could not record what it did")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("could not list the per-call record files")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_window_waits_for_the_next_pass() {
+        let (_dir, writer) = seeded("");
+        // Move the seeded Run's end to 30 days ago, and open the window to 90.
+        let thirty = crate::time::format_rfc3339(crate::time::now_unix_secs() - 30 * 86_400);
+        writer
+            .call(move |ctx| {
+                ctx.store()
+                    .conn()
+                    .execute("UPDATE runs SET ended_at = ?1", [&thirty])
+                    .map_err(|e| crate::ports::StoreError::Backend(e.to_string()))?;
+                ctx.store().set_retention(
+                    &crate::domain::runs::retention::RetentionChange {
+                        run_retention_days: Some(90),
+                        calls_retention_days: None,
+                    },
+                    "t",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(pass(&writer, None).is_empty(), "inside the 90-day window");
+        // Narrow it: nothing happens until a pass runs.
+        let state = |w: &StoreWriter| {
+            w.call(|ctx| ctx.store().compacted_run("run_OLD").map(|r| r.is_some()))
+                .unwrap()
+        };
+        writer
+            .call(|ctx| {
+                ctx.store()
+                    .set_retention(
+                        &crate::domain::runs::retention::RetentionChange {
+                            run_retention_days: Some(7),
+                            calls_retention_days: None,
+                        },
+                        "t",
+                    )
+                    .map(|_| ())
+            })
+            .unwrap();
+        assert!(!state(&writer), "a changed window waits for the next pass");
+        let lines = pass(&writer, None);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(state(&writer), "the next pass compacts it");
     }
 }

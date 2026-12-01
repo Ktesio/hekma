@@ -73,7 +73,7 @@ fn an_engine_with_no_proxy_still_compacts_and_deletes_at_start() {
 }
 
 #[test]
-fn a_changed_window_waits_for_the_next_pass() {
+fn a_changed_window_is_picked_up_by_the_next_start() {
     let state = TempDir::new().unwrap();
     let now = hekma_engine::now_unix_secs();
     let hundred_days_ago = hekma_engine::ended_run_cutoff(now, 100);
@@ -124,15 +124,9 @@ fn a_changed_window_waits_for_the_next_pass() {
             calls_retention_days: None,
         })
         .unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(
-        engine
-            .blocking()
-            .compacted_run("run_30D")
-            .unwrap()
-            .is_none(),
-        "a changed window waits for the next pass"
-    );
+    // (That nothing acts between passes is pinned deterministically by the
+    // unit test `a_changed_window_waits_for_the_next_pass` over a real writer;
+    // here the next start's pass picks the new window up.)
     drop(engine);
     let engine = Engine::open_with_options(Some(state.path().to_path_buf()), no_proxy()).unwrap();
     wait_for("the next pass compacts it", || {
