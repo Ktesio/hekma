@@ -6,12 +6,12 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 
 > **Unreleased — retention and compaction corrections (hekma-engine 0.12.0).**
 >
-> - **`GET /v0/runs/{id}` answers a compacted Run** with the summary `hekma run show --json` prints (`{"schema_version": 1, "compacted_run": {…}}`) instead of `404 run-not-found`. A Run never stored is still a `404`; every other route on a compacted Run's id is still a `404`.
-> - **The retention pass runs wherever the engine runs.** It ran only inside the metering proxy's sweeper, so an engine with the proxy off (or one that failed to bind) never compacted a Run or deleted a calls file. It now runs once at start and then daily on its own. A window you change waits for the next pass; the Run listing follows it at once.
+> - **`GET /v0/runs/{id}` on a compacted Run answers `410 Gone`, code `run-compacted`,** with the summary `hekma run show --json` prints in the error body under `compacted_run` (a `200` is still always a `run` document), instead of `404 run-not-found`. A Run never stored is still a `404`; a store failure reading the summary is a `500`, not a `404` (the CLI says so too); every other route on a compacted Run's id is still a `404`.
+> - **The retention pass runs wherever the engine runs.** It ran only inside the metering proxy's sweeper, so an engine with the proxy off (or one that failed to bind) never compacted a Run or deleted a calls file. It now runs once at start and then about daily (while the host is awake) on its own, and stops at shutdown. Its failures (unreadable windows, unrecordable totals, an unlistable calls directory, a panic) now reach the diagnostic sink. A window you change waits for the next pass; the Run listing follows it at once.
 > - **`PUT /v0/retention` refusals carry `error.code` `invalid-retention`** for every refused body: a negative or non-integer window, a wrong type, an unknown field (all `422`), malformed JSON (`400`) and a missing content type (`415`), as `0` already did (`400`).
 > - **The unattributed Run is compacted like any ended Run.** Only the legacy Run (the pre-proxy agent's Run the legacy root route serves) is exempt; the docs said the unattributed Run was. Ruled and pinned by a test.
 > - **The calls file rolls at the first write after the UTC date changes,** not at midnight, and carries only this process's open calls; the docs now say so.
-> - **Engine surface (breaking within the unreleased 0.12.0):** `ended_run_cutoff(now, run_retention_days)` takes the stored Run window (it used a fixed seven days while the listing read the stored one); pass `Engine::retention`'s `settings.run_retention_days`.
+> - **Engine surface (breaking within the unreleased 0.12.0):** `ended_run_cutoff(now, run_retention_days: u64)` takes the stored Run window (it used a fixed seven days while the listing read the stored one); pass `Engine::retention`'s `settings.run_retention_days`.
 
 > **Unreleased — CLI output and per-call record fixes (hekma-engine 0.12.0).**
 >
