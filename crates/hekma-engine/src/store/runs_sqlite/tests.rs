@@ -1451,6 +1451,85 @@ fn a_v15_state_dir_migrates_to_v16_and_the_listing_reads_it() {
 }
 
 #[test]
+fn the_v15_step_lists_an_instance_whose_config_cannot_be_read_or_parsed_as_pending() {
+    // Cites int-n68abx#ac1.
+    // The pending-list source reads the REAL instance layer. A config.toml
+    // that cannot be read (a directory where the file goes) or parsed (not
+    // TOML) contributes no key — the instance is listed exactly like one
+    // whose config is missing, and the open's Stage 2 then fails closed on
+    // it (the domain crash drill pins that half). A malformed VALUE is
+    // PRESENT: that instance is not pending (spec 21-3, Transaction A).
+    let tmp = TempDir::new().unwrap();
+    let conn = crate::store::create_v11_for_test(&tmp.path().join("state.db"));
+    let home_of = |name: &str| {
+        let home = tmp.path().join("homes").join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    };
+    let missing = home_of("missing");
+    let explicit = home_of("explicit");
+    std::fs::write(
+        explicit.join("config.toml"),
+        "[budget]\nbreach_action = \"warn\"\n",
+    )
+    .unwrap();
+    let unreadable = home_of("unreadable");
+    std::fs::create_dir_all(unreadable.join("config.toml")).unwrap();
+    let unparseable = home_of("unparseable");
+    std::fs::write(
+        unparseable.join("config.toml"),
+        "this is = = not valid toml\n",
+    )
+    .unwrap();
+    let malformed = home_of("malformed");
+    std::fs::write(
+        malformed.join("config.toml"),
+        "[budget]\nbreach_action = \"bogus\"\n",
+    )
+    .unwrap();
+    let homes = [
+        (&missing, "missing"),
+        (&explicit, "explicit"),
+        (&unreadable, "unreadable"),
+        (&unparseable, "unparseable"),
+        (&malformed, "malformed"),
+    ];
+    for (index, (home, name)) in homes.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO agent_instances (id, name, kind, state, agent_home, created_at, \
+             updated_at) VALUES (?1, ?2, 'mock', 'registered', ?3, 't', 't')",
+            rusqlite::params![(index + 1) as i64, *name, home.to_string_lossy()],
+        )
+        .unwrap();
+    }
+    migrate_v12(&conn, &NoLegacy).unwrap();
+    migrate_v13(&conn).unwrap();
+    migrate_v14(&conn).unwrap();
+    migrate_v15(
+        &conn,
+        &crate::domain::registry_policy::RegistryBreachDefault,
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT i.name FROM breach_default_upgrade b \
+             JOIN agent_instances i ON i.id = b.instance_id ORDER BY i.name",
+        )
+        .unwrap();
+    let pending: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    drop(stmt);
+    assert_eq!(
+        pending,
+        ["missing", "unparseable", "unreadable"],
+        "only the instances without a key are pending; a malformed VALUE is present"
+    );
+}
+
+#[test]
 fn the_view_sql_matches_the_specification_predicates_row_by_row() {
     // The pure predicates in `domain/runs/listing.rs` are the views'
     // specification; the SQL arms (the partial indexes' reads) are the

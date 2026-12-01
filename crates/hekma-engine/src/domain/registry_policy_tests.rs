@@ -1148,6 +1148,59 @@ fn an_unwritable_config_keeps_pause_through_the_marker() {
     );
 }
 
+#[test]
+fn a_pending_instance_whose_config_cannot_host_the_key_is_closed_unwritten_and_its_file_is_left_alone(
+) {
+    // Cites int-n68abx#ac2.
+    // The other refusal before any write: the config parses, but a SCALAR
+    // sits where the key's parent table must go (`budget = 1`). Writing
+    // `budget.breach_action` would destroy that value, so `set_dotted`
+    // refuses (fail closed, no partial mutation) and the upgrade closes the
+    // row unwritten with the conflict named.
+    let (state, home) = mid_upgrade_state();
+    let config = home.join("config.toml");
+    let shaped = "budget = 1\n";
+    std::fs::write(&config, shaped).unwrap();
+    let mut registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        shaped,
+        "the scalar survived the upgrade untouched"
+    );
+    let notes = registry.take_open_notes();
+    let note = notes
+        .iter()
+        .find(|note| note.starts_with("kept: "))
+        .expect("the open notes name the instance whose upgrade could not write");
+    assert!(
+        note.contains("'budget.breach_action'")
+            && note.contains("'budget' is already a value, not a table"),
+        "the note names the requested key and the conflicting ancestor"
+    );
+    assert!(
+        note.contains("stays on pause through its upgrade marker"),
+        "the note says the instance stays on pause"
+    );
+    let kept = InstanceName::new("kept").unwrap();
+    assert_eq!(
+        registry.resolved_limits(&kept, None).action,
+        BreachAction::Pause,
+        "the instance stays on pause"
+    );
+    let events = registry.take_open_events();
+    assert!(
+        events.iter().any(|(seq, event)| {
+            let _ = seq;
+            matches!(
+                event,
+                EngineEvent::BreachDefaultUpgraded(event)
+                    if event.instances.len() == 1 && !event.instances[0].config_written
+            )
+        }),
+        "the event says nothing was written: {events:?}"
+    );
+}
+
 /// The per-limit field under test.
 enum LimitField {
     TokensPerRun,
