@@ -73,6 +73,12 @@ pub const TOKEN_HISTOGRAM_BOUNDS: [f64; 5] =
 /// [`hekma_engine::Micros`] into the USD `asDouble` the cost sum carries.
 const MICROS_PER_DOLLAR_F64: f64 = 1_000_000.0;
 
+/// The start of a series' cumulative window: when it began accumulating
+/// (`started`, 0 when unset), never before the process.
+pub(crate) fn series_start(process_start: u64, started: u64) -> u64 {
+    started.max(process_start)
+}
+
 /// The per-instance RUN-SERIES bound (P5): the token histogram keeps at most
 /// this many runs per instance, the most-recently-observed ones — a
 /// long-lived host running thousands of runs must keep memory and payload
@@ -107,6 +113,12 @@ impl TokenType {
 /// bucket counts for one (instance, run, token type) series.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistogramAccumulator {
+    /// When this series began accumulating (unix nanos): the moment its
+    /// first observation arrived. A series the bounded window evicts and
+    /// later re-observes is a NEW accumulator that starts again at zero, so
+    /// it carries a new start time: a cumulative series must never go
+    /// backwards under one `startTimeUnixNano`.
+    pub(crate) started: u64,
     pub(crate) count: u64,
     pub(crate) sum: f64,
     pub(crate) min: f64,
@@ -116,8 +128,9 @@ pub(crate) struct HistogramAccumulator {
 
 impl HistogramAccumulator {
     /// Record one observation, bucketing it against [`TOKEN_HISTOGRAM_BOUNDS`].
-    pub(crate) fn observe(&mut self, value: f64) {
+    pub(crate) fn observe(&mut self, value: f64, time: u64) {
         if self.count == 0 {
+            self.started = time;
             self.min = value;
             self.max = value;
         } else {
@@ -202,6 +215,12 @@ impl MetricState {
 
     /// Fold one committed engine event into the state (pure — no I/O).
     pub fn observe(&mut self, event: &EngineEvent) {
+        self.observe_at(event, unix_nanos_now());
+    }
+
+    /// [`Self::observe`] at `time` (unix nanos): the moment a new series
+    /// opens its cumulative window.
+    pub fn observe_at(&mut self, event: &EngineEvent, time: u64) {
         self.in_flight = self.in_flight.saturating_add(1);
         match event {
             EngineEvent::Transition(transition) => {
@@ -295,7 +314,7 @@ impl MetricState {
                         self.token_usage
                             .entry((instance.clone(), run.clone(), token_type))
                             .or_default()
-                            .observe(tokens as f64);
+                            .observe(tokens as f64, time);
                     }
                 }
                 self.enforce_run_window(&instance);
@@ -431,8 +450,11 @@ impl MetricState {
                         attr("hekma.instance", instance),
                         attr("hekma.run_id", run),
                     ],
-                    start_time_unix_nano: start.clone(),
-                    time_unix_nano: now.clone(),
+                    start_time_unix_nano: series_start(self.start_time_unix_nano, accum.started)
+                        .to_string(),
+                    time_unix_nano: time_unix_nano
+                        .max(series_start(self.start_time_unix_nano, accum.started))
+                        .to_string(),
                     count: accum.count.to_string(),
                     sum: accum.sum,
                     bucket_counts: accum.buckets.iter().map(|c| c.to_string()).collect(),

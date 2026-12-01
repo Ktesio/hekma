@@ -354,10 +354,6 @@ fn every_v2_sum_and_histogram_says_cumulative_two_on_the_wire() {
 }
 
 /// A Run event of `change` for `run`, carrying `anomalies` after the change.
-///
-/// An Anomaly serializes in an event as its kebab-case variant name
-/// (`unscented-call`); the exporter's `hekma.anomaly` attribute is the
-/// flag's own wire form (`unscented`).
 fn run_event(change: &str, run: &str, anomalies: &[&str]) -> EngineEvent {
     EngineEvent::Run(
         serde_json::from_value(serde_json::json!({
@@ -410,7 +406,7 @@ fn a_run_first_seen_after_a_restart_does_not_count_the_flags_it_already_had() {
     // flag gained after it is `+1`.
     let mut state = MetricStateV2::new(1, "svc".into(), Vec::new(), 200);
     state.observe_at(
-        &run_event("status-changed", "run_old", &["breach", "unscented-call"]),
+        &run_event("status-changed", "run_old", &["breach", "unscented"]),
         2,
     );
     assert!(
@@ -420,14 +416,14 @@ fn a_run_first_seen_after_a_restart_does_not_count_the_flags_it_already_had() {
     );
     // The same flags again, then one more: only the new one counts.
     state.observe_at(
-        &run_event("labels-changed", "run_old", &["breach", "unscented-call"]),
+        &run_event("labels-changed", "run_old", &["breach", "unscented"]),
         3,
     );
     state.observe_at(
         &run_event(
             "anomalies-changed",
             "run_old",
-            &["breach", "unscented-call", "bypass"],
+            &["breach", "unscented", "bypass"],
         ),
         4,
     );
@@ -440,18 +436,14 @@ fn a_run_first_seen_after_a_restart_does_not_count_the_flags_it_already_had() {
     assert_eq!(anomaly_counts(&state), expected(&[("bypass", 1)]));
     // A flag that clears and returns is gained again.
     state.observe_at(
-        &run_event(
-            "anomalies-changed",
-            "run_old",
-            &["breach", "unscented-call"],
-        ),
+        &run_event("anomalies-changed", "run_old", &["breach", "unscented"]),
         5,
     );
     state.observe_at(
         &run_event(
             "anomalies-changed",
             "run_old",
-            &["breach", "unscented-call", "bypass"],
+            &["breach", "unscented", "bypass"],
         ),
         6,
     );
@@ -462,7 +454,7 @@ fn a_run_first_seen_after_a_restart_does_not_count_the_flags_it_already_had() {
 fn a_run_the_exporter_watched_from_its_creation_counts_every_flag_it_gains() {
     let mut state = MetricStateV2::new(1, "svc".into(), Vec::new(), 200);
     // Created with a flag: that is a gain the exporter saw happen.
-    state.observe_at(&run_event("created", "run_new", &["unscented-call"]), 2);
+    state.observe_at(&run_event("created", "run_new", &["unscented"]), 2);
     // Created clean, then flagged: the second event is a gain, not a seed.
     state.observe_at(&run_event("created", "run_clean", &[]), 3);
     state.observe_at(&run_event("anomalies-changed", "run_clean", &["breach"]), 4);
@@ -483,4 +475,95 @@ fn a_run_the_exporter_watched_from_its_creation_counts_every_flag_it_gains() {
         anomaly_counts(&state).get(&("breach".to_string(), "wire".to_string())),
         Some(&1)
     );
+}
+
+#[test]
+fn a_series_the_instance_window_evicts_and_recreates_opens_a_new_cumulative_window() {
+    // Evict an instance's series (tokens, breaches and cost) by pushing it
+    // past the instance window, observe it again, and its series restart at
+    // zero under a new start time, never the old one.
+    let mut state = MetricStateV2::new(1, "svc".into(), Vec::new(), 200);
+    let window = super::super::attributes::INSTANCE_WINDOW as u64;
+    let starts = |state: &MetricStateV2, family: &str, instance: &str| -> Vec<u64> {
+        let doc = json(state);
+        let Some(metric) = metric(&doc, family) else {
+            return Vec::new();
+        };
+        let points = metric["histogram"]["dataPoints"]
+            .as_array()
+            .or_else(|| metric["sum"]["dataPoints"].as_array())
+            .unwrap();
+        points
+            .iter()
+            .filter(|p| attrs(p).contains(&("hekma.instance".into(), instance.into())))
+            .map(|p| p["startTimeUnixNano"].as_str().unwrap().parse().unwrap())
+            .collect()
+    };
+    let breach = |instance: &str| {
+        EngineEvent::BudgetBreach(hekma_engine::BudgetBreachEvent::new_cost(
+            instance,
+            "run_X",
+            hekma_engine::BreachScope::Cumulative,
+            Micros(100),
+            Micros(2_500_000),
+            hekma_engine::EstimateLabel::Estimated,
+            BreachAction::Warn,
+            "self-reported",
+            "t",
+        ))
+    };
+    let observe = |state: &mut MetricStateV2, instance: &str, time: u64| {
+        state.observe_at(
+            &usage("run_X", Some(instance), ControlDepth::Supervised, &[]),
+            time,
+        );
+        state.observe_at(&breach(instance), time);
+    };
+    observe(&mut state, "first", 100);
+    for family in [
+        "gen_ai.client.token_usage",
+        "hekma.budget.breaches",
+        "hekma.usage.cost",
+    ] {
+        assert_eq!(
+            starts(&state, family, "first"),
+            vec![100; if family.starts_with("gen_ai") { 2 } else { 1 }],
+            "{family}"
+        );
+    }
+    for n in 0..window {
+        observe(&mut state, &format!("other-{n}"), 200 + n);
+    }
+    for family in [
+        "gen_ai.client.token_usage",
+        "hekma.budget.breaches",
+        "hekma.usage.cost",
+    ] {
+        assert!(
+            starts(&state, family, "first").is_empty(),
+            "{family} evicted"
+        );
+    }
+    observe(&mut state, "first", 9_000);
+    for family in [
+        "gen_ai.client.token_usage",
+        "hekma.budget.breaches",
+        "hekma.usage.cost",
+    ] {
+        let found = starts(&state, family, "first");
+        assert!(
+            !found.is_empty() && found.iter().all(|s| *s == 9_000),
+            "{family}: {found:?}"
+        );
+    }
+    // The recreated tokens series restarted at zero (one observation of 100).
+    let doc = json(&state);
+    let point = metric(&doc, "gen_ai.client.token_usage").unwrap()["histogram"]["dataPoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| attrs(p).contains(&("hekma.instance".into(), "first".into())))
+        .unwrap()
+        .clone();
+    assert_eq!(point["count"], "1");
 }

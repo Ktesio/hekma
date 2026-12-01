@@ -26,7 +26,7 @@ use hekma_engine::{BreachDimension, BreachScope, EngineEvent, EstimateLabel, Exp
 
 use super::attributes::{depth_str, InstanceWindow, LabelProjection, INSTANCE_WINDOW};
 use super::payload::{
-    attr, unix_nanos_now, Exemplar, ExportMetricsServiceRequest, Gauge, Histogram,
+    attr, series_start, unix_nanos_now, Exemplar, ExportMetricsServiceRequest, Gauge, Histogram,
     HistogramAccumulator, HistogramDataPoint, InstrumentationScope, Metric, MetricState,
     NumberDataPoint, Resource, ResourceMetrics, ScopeMetrics, Sum, TokenType,
     AGGREGATION_TEMPORALITY_CUMULATIVE, SCOPE_NAME, TOKEN_HISTOGRAM_BOUNDS,
@@ -45,19 +45,27 @@ type Attrs = Vec<(String, String)>;
 
 /// The most-recent distinct Runs observed on one series.
 #[derive(Clone, Debug, Default)]
-struct Reservoir(VecDeque<(String, u64, u64)>);
+struct Reservoir {
+    recent: VecDeque<(String, u64, u64)>,
+    /// When the series began accumulating (unix nanos; 0 = unset): see
+    /// [`HistogramAccumulator::started`].
+    started: u64,
+}
 
 impl Reservoir {
     /// Record `run` observed at `time` with `value`: it moves to the front,
     /// and only the [`MAX_EXEMPLARS`] most recent distinct Runs stay.
     fn observe(&mut self, run: &str, time: u64, value: u64) {
-        self.0.retain(|(seen, _, _)| seen != run);
-        self.0.push_front((run.to_string(), time, value));
-        self.0.truncate(MAX_EXEMPLARS);
+        if self.started == 0 {
+            self.started = time;
+        }
+        self.recent.retain(|(seen, _, _)| seen != run);
+        self.recent.push_front((run.to_string(), time, value));
+        self.recent.truncate(MAX_EXEMPLARS);
     }
 
     fn exemplars(&self) -> Vec<Exemplar> {
-        self.0
+        self.recent
             .iter()
             .map(|(run, time, value)| Exemplar {
                 filtered_attributes: vec![attr("hekma.run_id", run)],
@@ -80,7 +88,8 @@ pub struct MetricStateV2 {
     token_usage: BTreeMap<Attrs, (HistogramAccumulator, Reservoir)>,
     breaches: BTreeMap<Attrs, (u64, Reservoir)>,
     bypass: BTreeMap<Attrs, (u64, Reservoir)>,
-    cost: BTreeMap<Attrs, f64>,
+    /// `(cost, when the series began accumulating)`.
+    cost: BTreeMap<Attrs, (f64, u64)>,
     agent_state: BTreeMap<(String, String), i64>,
     anomalies: BTreeMap<Attrs, u64>,
     /// Each open Run's Anomaly flags as the exporter last saw them (empty
@@ -173,7 +182,7 @@ impl MetricStateV2 {
                     attrs.extend(base.iter().cloned());
                     attrs.extend(labels.iter().cloned());
                     let (histogram, reservoir) = self.token_usage.entry(attrs).or_default();
-                    histogram.observe(tokens as f64);
+                    histogram.observe(tokens as f64, time);
                     reservoir.observe(&run, time, tokens);
                 }
             }
@@ -224,8 +233,8 @@ impl MetricStateV2 {
                         attrs.push(("hekma.estimate_state".to_string(), label.to_string()));
                         attrs.extend(labels);
                         let usd = micros.get().max(0) as f64 / 1_000_000.0;
-                        let entry = self.cost.entry(attrs).or_insert(0.0);
-                        *entry = entry.max(usd);
+                        let entry = self.cost.entry(attrs).or_insert((0.0, time));
+                        entry.0 = entry.0.max(usd);
                     }
                 }
             }
@@ -357,6 +366,13 @@ impl MetricStateV2 {
                 .map(|(key, value)| attr(key, value))
                 .collect::<Vec<_>>()
         };
+        // A series' cumulative window opens when the series did: a series the
+        // window evicted and a later observation recreated restarts at zero
+        // under a NEW start time, never under the old one.
+        let span = |started: u64| {
+            let open = series_start(self.start_time_unix_nano, started);
+            (open.to_string(), time_unix_nano.max(open).to_string())
+        };
         let point = |attrs: Vec<_>, int: u64| NumberDataPoint {
             attributes: attrs,
             start_time_unix_nano: start.clone(),
@@ -384,8 +400,8 @@ impl MetricStateV2 {
                 .iter()
                 .map(|(attrs, (accum, reservoir))| HistogramDataPoint {
                     attributes: kv(attrs),
-                    start_time_unix_nano: start.clone(),
-                    time_unix_nano: now.clone(),
+                    start_time_unix_nano: span(accum.started).0,
+                    time_unix_nano: span(accum.started).1,
                     count: accum.count.to_string(),
                     sum: accum.sum,
                     bucket_counts: accum.buckets.iter().map(|c| c.to_string()).collect(),
@@ -417,6 +433,8 @@ impl MetricStateV2 {
                 .iter()
                 .map(|(attrs, (count, reservoir))| NumberDataPoint {
                     exemplars: reservoir.exemplars(),
+                    start_time_unix_nano: span(reservoir.started).0,
+                    time_unix_nano: span(reservoir.started).1,
                     ..point(kv(attrs), *count)
                 })
                 .collect();
@@ -448,9 +466,11 @@ impl MetricStateV2 {
             let points = self
                 .cost
                 .iter()
-                .map(|(attrs, usd)| NumberDataPoint {
+                .map(|(attrs, (usd, started))| NumberDataPoint {
                     as_int: None,
                     as_double: Some(*usd),
+                    start_time_unix_nano: span(*started).0,
+                    time_unix_nano: span(*started).1,
                     ..point(kv(attrs), 0)
                 })
                 .collect();
