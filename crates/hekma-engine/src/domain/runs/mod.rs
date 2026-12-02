@@ -276,6 +276,9 @@ pub enum Anomaly {
     /// while the Run resolved the `shadow` Scent-Check Mode (story 22-3).
     /// Set by the first such call; cleared when a re-resolution moves the
     /// Run off `shadow`. It never acts — `enforce` refuses, this records.
+    /// Spelled `unscented` everywhere; an event an earlier build wrote as
+    /// `unscented-call` still reads.
+    #[serde(rename = "unscented", alias = "unscented-call")]
     UnscentedCall,
     /// The Run's process tree reached a listed provider host directly
     /// while its calls go through Hekma with key custody on (story 22-4).

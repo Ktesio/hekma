@@ -37,30 +37,45 @@ The export above sends Hekma's metrics out. The **receiver** takes a client's me
 |---|---|---|
 | The Run's identity | the resource attribute `hekma.run.external_id` | 1 to 128 visible ASCII characters. It is claimed beneath the credential's binding, the same identity an `x-hekma-run` split or an announce uses, so one identity is one Run on every channel. |
 | Caller labels | resource attributes `hekma.label.<key>` | At most 16, each a valid label. A key the binding sets is skipped, never written. |
-| Token usage | the metric `gen_ai.client.token_usage`, a **cumulative sum**, one point per `gen_ai.token.type` (`input`, `output` or `cached`) | The point's `gen_ai.request.model` attribute is read to price the usage, and never stored. |
+| Token usage | the metric `gen_ai.client.token_usage`, as a **cumulative sum** or a **cumulative histogram** (see **Which forms are read**, below), with a `gen_ai.token.type` attribute of `input`, `output` or `cached` on each point | The point's `gen_ai.request.model` attribute is read to price the usage, and never stored. |
 
-**Cumulative counts, counted once.** OpenTelemetry SDKs export running totals. Hekma keeps the last total it saw per Run and token type, and records only the increase as usage, in the same transaction that updates the total. A batch sent twice therefore records nothing the second time, so a retry is always safe. A total that goes down means the client restarted: the new total is recorded as the increase, and the host notes it.
+**Which forms are read.** The OpenTelemetry GenAI semantic conventions define `gen_ai.client.token_usage` as a **histogram** of tokens per operation, split by `gen_ai.token.type`. Hekma reads the metric in the two forms a client exports it, and nothing else:
+
+| Form | What is read | Notes |
+|---|---|---|
+| **Histogram**, cumulative | Each data point's `sum`: the running total of the tokens observed. | The form the conventions define. `count`, the buckets, `min` and `max` are not read; a point with no `sum` reads as `0` when it has no `count` or a `count` of `0` (proto3 JSON leaves a zero out), and is skipped with any other `count`. |
+| **Sum**, cumulative | Each data point's `asInt`, or its `asDouble` when there is no `asInt`. | The form of a counter. |
+
+A histogram's `sum` and a sum's `asDouble` are doubles, and tokens are whole: the value is read only when it is a finite whole number from 0 to 2^53 (`1200` and `1200.0` read as 1200; `1200.5`, a negative number, `NaN` and anything larger do not). A point whose value cannot be read is skipped and counted in `partialSuccess`, like a point with no `gen_ai.token.type` or an unknown one.
+
+**One form per token type.** The same tokens exported as a sum and as a histogram are one count. Where a sum of a token type is present for a Run, in the batch's metrics (or in a metric that carries both), its histogram points of that type are skipped and counted as an unread shape, never added; a type the sum does not carry is still read from the histogram. A sum point that cannot be read does not hide the histogram.
+
+**Cumulative only.** The metric's `aggregationTemporality` must be cumulative: `2`, or `AGGREGATION_TEMPORALITY_CUMULATIVE` (OTLP's `1`, delta, is not read, and neither is an unspecified one). A **delta** series is skipped and counted, never summed: a delta batch looks the same whether it is new usage or a retry of the last one, so reading it would count the same tokens twice, and Hekma meters money. To send from a client that exports delta, set it to cumulative (for the SDKs that follow the specification: `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative`), or put an OpenTelemetry Collector between them whose `deltatocumulative` processor makes the series cumulative. Exponential histograms, gauges and summaries are skipped too.
+
+**Cumulative counts, counted once.** Hekma keeps the last total it saw per Run and token type, and records only the increase as usage, in the same transaction that updates the total. A histogram's `sum` is diffed against the stored previous total exactly as a sum's value is. The total is the sum over the batch's points of that token type, so a client that exports several series for one type (several models, say) must send all of them in every batch. A batch sent twice therefore records nothing the second time. A total that goes down means the client restarted: the new total is recorded as the increase, and the host notes it.
+
+**Retries.** Sending a batch again is safe: its totals are the stored ones, so nothing more is recorded. A retry after a `503` is safe too: it records what was not recorded and nothing twice. Only a batch that arrives **after a newer one** is counted again: its total is lower than the stored one, which looks exactly like a client restart, so it is recorded in full and those tokens are counted twice. That happens when a client or Collector delivers batches out of order, for example by retrying an old batch while newer ones go through. Hekma cannot tell a late batch from a restart, so deliver batches in order.
 
 **What the usage is.** Each increase is one usage row with metering source `telemetry-reported`, priced like any Run the proxy found (the Run's Policy flat Rate, else the default Policy's entry for the model). Its dollars are always **estimated**. It counts toward the Run's budgets. An `observed` Run has no wire path and no process, so `warn` is the only Breach Action that executes there: a Policy's `block`, `pause` or `stop` acts as `warn` with the `depth-fallback` Anomaly. Telemetry never moves a Run's depth.
 
 **One Run, one source.** A Run whose calls pass through the [metering proxy](metering-proxy.md) is metered per call. Its telemetry is skipped, so the two are never summed. The post still renews its Lease.
 
-**Leases.** Every post is a sign of life: it renews the Run's Lease and brings a `silent` Run back to `active`. A Run whose telemetry stops goes `silent`, then ends after the silent window, as any announced Run does.
+**Leases.** A post is a sign of life for each Run it carries at least one readable token-usage point for: it renews that Run's Lease and brings a `silent` Run back to `active`, whether or not the totals moved, and for a Run the proxy meters too. A post with **no readable point**, such as one carrying only other metrics, a delta series or no identity, renews nothing. A Run whose telemetry stops goes `silent`, then ends after the silent window, as any announced Run does.
 
 **Answers.**
 
 | Answer | When |
 |---|---|
-| `200` | The batch was read. When points were skipped, the body is OTLP's `partialSuccess` with `rejectedDataPoints` and a fixed message naming why: no valid identity, an unread metric shape, a batch bound, or a Run metered by the proxy. |
+| `200` | The batch was read. When points were skipped, the body is OTLP's `partialSuccess` with `rejectedDataPoints` and a fixed message naming why: no valid identity, an unread metric shape (a delta series, a histogram of a type a sum also carries, an unreadable value), a batch bound, or a Run metered by the proxy. |
 | `400` | The body is not an OTLP JSON metrics request. |
-| `401` | No credential, or an unknown or revoked one. |
-| `403` | Any credential class other than an announce credential. |
+| `401` | No credential, a value Hekma never issued, or a binding's proxy-access credential, revoked or not (`unauthorized`: no Control API route accepts that class); a revoked announce credential, Run Key or refresh credential, a Run Key whose Run ended, or a refresh credential already traded in (`credential-revoked`); or a supervised Run's key presented beyond loopback (`unauthorized`). |
+| `403` | A credential Hekma recognises and has not revoked, of a class that is not an announce credential: the operator bearer, an active Run Key (on loopback), an active refresh credential. |
 | `409 too-many-children` | The binding already has 1,000 open announced Runs. |
 | `413` | The body is over 4 MiB. Nothing is read. |
-| `415` | The body is not JSON (`application/x-protobuf`, gRPC). |
-| `503` | The state store did not take the batch within one second, with `x-should-retry: true`. Retrying is safe. |
+| `415` | The `Content-Type` header is not `application/json` (`application/x-protobuf`, gRPC, or none). The header decides, never the body. |
+| `503` | The state store did not take a Run's usage within one second, with `x-should-retry: true`. The host commits one identity at a time and stops at the first that is busy: nothing for that Run was recorded (identities ahead of it in the same batch were), and a retry never counts twice, because what was recorded is not recorded again. |
 
-A batch carries at most 8 resources and 64 token-usage points; the rest are skipped and counted. Batches without `hekma.run.external_id` create nothing.
+The credential is judged first, so an unauthenticated protobuf post is `401`, not `415`. A batch carries at most 8 resources and 64 token-usage points; the rest are skipped and counted. Batches without `hekma.run.external_id` create nothing.
 
 **Protobuf and gRPC.** The receiver reads JSON only. To send from a client that exports protobuf or gRPC, run an OpenTelemetry Collector between them: its `otlp` receiver accepts any encoding, and its `otlphttp` exporter posts JSON to Hekma.
 
@@ -111,7 +126,7 @@ The same flags exist on the `hekma-host` container binary. Every flag but
 
 ## The exposition: `otlp-metrics v2`
 
-> **On main, not yet released.** v2 is the default from the next release; Hekma 0.11.0 emits v1.
+> **On main, not yet released.** Hekma 0.11.0 has no OTLP export at all. The exporter ships in the next release with v2 as its default exposition, and v1 beside it, deprecated.
 
 The metric surface is **versioned**; the version rides the payload's
 instrumentation scope (`otlp-metrics v2`). v2 groups series by what you
@@ -138,14 +153,22 @@ there are:
   the payload, and a note names the count once per flush. That is a
   window, not a drop: `hekma.otlp.dropped` does not grow from it.
 
+The exporter takes these attributes from the events themselves: a
+`usage_update` and a `budget_breach` carry their Run's depth, Policy names
+and labels. The same fields are on the `/v0/events` stream and in the
+`GET /v0/export` outbox, **Caller labels included** (the allow-list
+chooses which label keys become metric attributes; it does not limit what
+the events carry). See [Run context on usage and breach
+events](control-api.md#events).
+
 | Name | Type | Unit | Attributes | Notes |
 |------|------|------|------------|-------|
 | `gen_ai.client.token_usage` | histogram | `{token}` | `gen_ai.token.type`, `hekma.instance`?, `hekma.control_depth`, `hekma.label.*` | As in v1 (the same fixed bounds), with exemplars. |
 | `hekma.budget.breaches` | sum | `{breach}` | `hekma.instance`?, `hekma.control_depth`, `hekma.policy`, `hekma.budget.dimension`, `hekma.budget.scope`, `hekma.budget.action`, `hekma.label.*` | +1 per recorded breach, with exemplars. |
 | `hekma.usage.cost` | sum | `USD` | `hekma.instance`?, `hekma.control_depth`, **`hekma.estimate_state`**, `hekma.label.*` | As in v1. |
 | `hekma.agent.state` | gauge | `{state}` | `hekma.instance`, `hekma.state` | As in v1. |
-| `hekma.run.anomalies` | sum | `{anomaly}` | `hekma.anomaly`, `hekma.control_depth` | +1 each time a Run gains an Anomaly flag. |
-| `hekma.calls.unscented` | sum | `{call}` | `outcome` (`served`/`refused`) | Calls no Hekma credential identified, under Scent-Check `shadow` (served) or `enforce` (refused). Always two series, whatever the calls sent. |
+| `hekma.run.anomalies` | sum | `{anomaly}` | `hekma.anomaly`, `hekma.control_depth` | +1 each time a Run gains an Anomaly flag **while the exporter is watching it**. A Run whose `created` event the exporter saw counts every flag it gains. For any other Run the exporter's first event is a seed: the flags it shows are remembered and not counted, and only flags gained after it count. That first event can hide gains: a Run's event shows its flags after the change, not before, so every flag gained in that one event goes uncounted (two at once, say). It applies after a host restart (every open Run) and without one, for a Run the exporter missed through a lagged event bus or one created before the exporter subscribed. A flag that clears and is gained again counts again. |
+| `hekma.calls.unscented` | sum | `{call}` | `outcome` (`served`/`refused`) | Calls no Hekma credential identified: under Scent-Check `shadow`, every one is served; under `enforce`, every one is refused **except a call with a valid `x-hekma-announce` header**, on a binding route or a Run route, a re-announce included: it is served, raises no `unscented` Anomaly, and is counted only as `served`, because announcing is how a client gets the Run Key `enforce` asks for (past the 1,000-Run cap it is still served, with nothing issued; see [Announce](announce.md)). Calls under `off` are not counted. Always two series, whatever the calls sent. |
 | `hekma.telemetry.received` | sum | `{point}` | `outcome` (`accepted`/`skipped`) | Inbound telemetry points on `/v1/metrics`. |
 | `hekma.bypass.detected` | sum | `{detection}` | `hekma.provider.host`, `hekma.control_depth`, `hekma.label.*` | +1 per provider host a Run with key custody on reached directly ([bypass detection](run-keys.md#bypass-detection-preview)), with exemplars. Informational findings are not counted. |
 | `hekma.otlp.folded` | sum | `{observation}` | — | Label values folded past their key's cap. Always emitted. |
@@ -192,8 +215,10 @@ Wire rules (the standard opentelemetry-proto JSON mapping):
   `count` and `bucketCounts`);
 - doubles as JSON numbers (`asDouble`, histogram `sum`/`min`/`max`/
   `explicitBounds`);
-- `aggregationTemporality` numeric (`1` = CUMULATIVE) on sums; histograms
-  omit the field (the proto's default temporality applies);
+- `aggregationTemporality` numeric on every sum and every histogram, in v1
+  and v2: `2` = CUMULATIVE (in OTLP `1` is DELTA, and `0`, unspecified, is
+  never written). Every series is a running total since the host started.
+  Gauges carry no temporality;
 - the POST body is one `ExportMetricsServiceRequest` with
   `Content-Type: application/json`.
 
@@ -261,7 +286,13 @@ unlabeled dollar.
 
 ### Restart-reset semantics
 
-All sums and histograms are **cumulative from process start**. When the host
+All sums and histograms are **cumulative from process start**, except that a
+series which the bounded windows evict (the run window in v1, the instance
+window in v2) and a later observation recreates restarts from zero under a
+**new `startTimeUnixNano`**: in v2 each token histogram, breach counter and
+cost sum (in v1 the token histogram; v1 breach and cost series are never
+evicted) carries the moment its series began accumulating, so a collector sees a
+reset, never a series going backwards under one start time. When the host
 restarts, cumulative series restart from zero: counters undercount across a
 crash window (delivery is at-most-once there — the event bus's documented
 crash semantics), and the durable ledger remains the lossless record. The
@@ -302,7 +333,7 @@ The exporter never delays supervision or enforcement:
 
 ## https collectors
 
-> **On main, not yet released.** Hekma 0.11.0 accepts `http://` collectors only.
+> **On main, not yet released.** The next release takes `http://` and `https://` collectors; Hekma 0.11.0 has no exporter.
 
 `--otlp-endpoint` takes `https://` as well as `http://`. The exporter trusts
 the built-in public root certificates (never the system store) and, with

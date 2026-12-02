@@ -118,9 +118,9 @@ impl fmt::Debug for OtlpHeaderValue {
 /// The DEFAULT (`OtlpOptions::default()`) is the exporter ABSENT.
 #[derive(Clone, Default)]
 pub struct OtlpOptions {
-    /// The collector base URL (`http://host:port[/base]`) — `None` = the
-    /// exporter does not exist. http-only in v1 (`https://` is a documented
-    /// deferral, refused with a typed message naming it).
+    /// The collector base URL (`http://host:port[/base]` or `https://…`) —
+    /// `None` = the exporter does not exist. An `https://` collector is
+    /// trusted through the built-in roots plus `ca_file`.
     pub endpoint: Option<String>,
     /// The headers to attach to every POST (auth and friends). Values may be
     /// `secret:NAME` references — resolved at serve time through the

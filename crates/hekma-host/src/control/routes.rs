@@ -2309,7 +2309,8 @@ pub(crate) fn credential_note(
     match class {
         hekma_engine::BindingCredentialClass::Announce => format!(
             "This credential is shown once and is not stored. It announces Runs beneath binding \
-             `{binding}` on POST /v0/runs/announce, and heartbeats or closes the Runs it creates."
+             `{binding}` on POST /v0/runs/announce, heartbeats or closes the Runs it creates, \
+             and posts OpenTelemetry metrics for them to POST /v1/metrics."
         ),
         hekma_engine::BindingCredentialClass::ProxyAccess => format!(
             "This credential is shown once and is not stored. Clients on other machines send it \
