@@ -71,8 +71,9 @@ impl ReaperPart {
 pub(crate) fn engine_lost(cause: &str) -> String {
     format!(
         "{cause}, and the engine's state is now unusable: every command to this host fails \
-         and crash detection has stopped. End the host's process (`control.json` names its \
-         pid) and start it again, then check your agents with `hekma agent list`. Report this"
+         and crash detection has stopped. End the host's process (for a Service Host, \
+         `control.json` names its pid) and start it again, then check your agents with \
+         `hekma agent list`. Report this"
     )
 }
 
@@ -175,8 +176,8 @@ pub(crate) fn reaper_stopped(err: JoinError) -> Option<String> {
     err.is_panic().then(|| {
         format!(
             "crash detection stopped: its task panicked ({}). No agent crash is noticed and \
-             nothing is restarted until the host restarts. End the host's process \
-             (`control.json` names its pid) and start it again. Report this",
+             nothing is restarted until the host restarts. End the host's process (for a \
+             Service Host, `control.json` names its pid) and start it again. Report this",
             panic_text(err)
         )
     })
