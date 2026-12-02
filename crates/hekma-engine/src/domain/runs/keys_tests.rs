@@ -1324,6 +1324,7 @@ fn a_recovery_event_has_no_subject_run() {
         change: crate::domain::recovery::RecoveryChange::Recovered,
         posture: crate::domain::recovery::RecoveryPosture::Off,
         runs_adopted: 0,
+        runs_detached: 0,
         runs_cleaned: 1,
         calls_closed_crash: 0,
         calls_closed_recovered: 0,

@@ -130,7 +130,7 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
     })
     .map_err(|message| ServeOptionsInvalid { message })?;
     // Story 24-3: whether the Operator chose a mode, and which.
-    let chosen_handoff = handoff_mode(
+    let chosen_handoff = hekma_host::handoff_mode(
         flags.handoff,
         std::env::var("HEKMA_HANDOFF").ok().as_deref(),
     )
@@ -175,7 +175,7 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         set_token_ttl_override: None,
         // Story 24-1: the Shim preview — this binary is its own Shim
         // program (the hidden `hekma shim`).
-        shim_exe: shim_exe_from_env(),
+        shim_exe: hekma_host::shim_exe_from_env(),
         // Story 24-2: a successor's one-time token, taken out of the
         // environment so no agent this host starts inherits it.
         handoff_token: flags
@@ -335,34 +335,6 @@ fn take_handoff_token() -> Option<String> {
     token
 }
 
-/// Story 24-2: Handoff Mode — `--handoff`/`--no-handoff`, else
-/// `HEKMA_HANDOFF` (`on`/`1` or `off`/`0`), else not chosen (`None`: off by
-/// default).
-fn handoff_mode(flag: Option<bool>, env: Option<&str>) -> Result<Option<bool>, String> {
-    if let Some(on) = flag {
-        return Ok(Some(on));
-    }
-    match env.map(str::trim) {
-        None | Some("") => Ok(None),
-        Some("on" | "1") => Ok(Some(true)),
-        Some("off" | "0") => Ok(Some(false)),
-        Some(other) => Err(format!(
-            "HEKMA_HANDOFF={other} is not a Handoff Mode: use on or off (or the --handoff / \
-             --no-handoff flags)"
-        )),
-    }
-}
-
-/// Story 24-1: `HEKMA_SHIM=1` launches supervised agents through a Shim (this
-/// binary's hidden `hekma shim`), so they outlive the host. Off unless set,
-/// until the Shim is on by default.
-fn shim_exe_from_env() -> Option<std::path::PathBuf> {
-    match std::env::var("HEKMA_SHIM") {
-        Ok(value) if value == "1" => std::env::current_exe().ok(),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -429,22 +401,6 @@ mod tests {
             .downcast_ref::<ServeOptionsInvalid>()
             .expect("the InvalidOptions arm maps to the Usage class");
         assert!(mapped.message.contains("--tls-cert"), "{}", mapped.message);
-    }
-
-    #[test]
-    fn handoff_mode_follows_the_flag_then_the_environment_then_off() {
-        assert_eq!(super::handoff_mode(Some(true), Some("off")), Ok(Some(true)));
-        assert_eq!(
-            super::handoff_mode(Some(false), Some("on")),
-            Ok(Some(false))
-        );
-        assert_eq!(super::handoff_mode(None, Some("on")), Ok(Some(true)));
-        assert_eq!(super::handoff_mode(None, Some("1")), Ok(Some(true)));
-        assert_eq!(super::handoff_mode(None, Some("off")), Ok(Some(false)));
-        assert_eq!(super::handoff_mode(None, Some("")), Ok(None));
-        assert_eq!(super::handoff_mode(None, None), Ok(None));
-        let err = super::handoff_mode(None, Some("maybe")).unwrap_err();
-        assert!(err.contains("HEKMA_HANDOFF=maybe"), "{err}");
     }
 
     #[test]

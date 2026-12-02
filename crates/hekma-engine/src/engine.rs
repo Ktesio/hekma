@@ -394,6 +394,10 @@ pub struct HostRecovery {
     pub previous: PreviousHost,
     /// The agents this engine's open took over (still running), sorted.
     pub adopted: Vec<String>,
+    /// The detached starts this engine's open took over (still running),
+    /// sorted. They were asked to outlive any host, so they are kept and
+    /// never cleaned up, whatever Handoff Mode the previous owner ran.
+    pub detached: Vec<String>,
     /// The agents whose recorded Shim was gone at adoption, sorted.
     pub shims_lost: Vec<String>,
     /// Proxied calls left open that this open closed as `crash`.
@@ -684,6 +688,9 @@ impl Engine {
             registry.secrets_file(),
         ));
         custody_cache.install_diagnostics(supervisor.diagnostic_fn());
+        registry
+            .writer()
+            .set_diagnostics(supervisor.diagnostic_fn());
         supervisor.install_custody_cache(Arc::clone(&custody_cache));
         let _custody_refresher = custody_cache.start_refresher(
             rt.handle(),
@@ -815,6 +822,12 @@ impl Engine {
                 .map(|name| name.as_str().to_string())
                 .collect();
             adopted.sort();
+            let mut detached: Vec<String> = supervisor
+                .take_adopted_detached()
+                .into_iter()
+                .map(|name| name.as_str().to_string())
+                .collect();
+            detached.sort();
             let mut shims_lost: Vec<String> = supervisor
                 .take_shims_lost()
                 .into_iter()
@@ -826,6 +839,7 @@ impl Engine {
                 let found = HostRecovery {
                     previous,
                     adopted,
+                    detached,
                     shims_lost,
                     calls_closed_crash,
                     calls_closed_recovered,
@@ -2424,8 +2438,11 @@ impl Engine {
     /// the previous owner (`runs_cleaned` agents stopped). `None` without a
     /// recorded posture, while the previous owner is still alive (an
     /// in-place upgrade hands over; nothing was recovered), and when the
-    /// open found nothing to reconcile (no agent left, no Shim lost, no
-    /// call left open). The host calls it once per start.
+    /// open found nothing to reconcile (no agent left, no detached start
+    /// reconnected, no Shim lost, no call left open). Reconnecting to
+    /// detached starts is work done on its own: it records the event, which
+    /// counts them in `runs_detached` (never in `runs_adopted`). The host
+    /// calls it once per start.
     pub async fn commit_recovery(
         &self,
         runs_cleaned: usize,
@@ -2444,8 +2461,11 @@ impl Engine {
             PreviousHost::Gone { handoff: false } => RecoveryPosture::Off,
         };
         // A start that found nothing to reconcile records nothing: the
-        // event marks work done, not every start.
+        // event marks work done, not every start. Reconnecting to a
+        // detached start is work done (ruled 2026-12-02): it records the
+        // event even when nothing else happened.
         if recovery.adopted.is_empty()
+            && recovery.detached.is_empty()
             && recovery.shims_lost.is_empty()
             && recovery.calls_closed_crash == 0
             && recovery.calls_closed_recovered == 0
@@ -2457,6 +2477,7 @@ impl Engine {
             change: RecoveryChange::Recovered,
             posture,
             runs_adopted: recovery.adopted.len().saturating_sub(runs_cleaned) as u64,
+            runs_detached: recovery.detached.len() as u64,
             runs_cleaned: runs_cleaned as u64,
             calls_closed_crash: recovery.calls_closed_crash,
             calls_closed_recovered: recovery.calls_closed_recovered,

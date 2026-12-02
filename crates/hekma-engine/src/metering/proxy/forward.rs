@@ -1174,6 +1174,8 @@ async fn serve_resolved(
             return response;
         }
         guard.get().hold_end = Some("released");
+        // No longer parked: from here a crash ends an in-flight call.
+        shared.pump.clear_held(guard.get().call_id.clone());
     }
     // Story 23-4 — the reroute: the call goes to the route's upstream, with
     // the call's own rest and query; a route's own custodied key replaces

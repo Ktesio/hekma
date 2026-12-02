@@ -198,12 +198,16 @@ The Service Host that owns the metering proxy also runs its **sweeper**: every 5
 ## Agents in their own Shim (a preview)
 
 Set `HEKMA_SHIM=1` in the environment of `hekma serve` (or of the `hekma`
-command that starts the host) and the host launches each agent through its
-own small supervisor, a Shim, which this binary runs as the hidden internal
-command `hekma shim`. The Shim owns the agent's process, so the agent keeps
-running when the host exits or crashes, and the next host reconnects to it.
-Unix only, and ACP agents stay held directly. It is off by default: without
-the variable, nothing changes.
+command that starts the host, or of `hekma-host`) and the host launches each
+agent through its own small supervisor, a Shim, which the same binary runs as
+the hidden internal command `shim` (`hekma shim`, `hekma-host shim`). The
+Shim owns the agent's process, so a host that **crashes or is killed** (`kill
+-9`, out of memory, a power cut) leaves the agent running, and the next host
+reconnects to it. A host that **stops normally** (a SIGTERM or SIGINT drain, or
+an auto-started host's idle exit) stops the agent, Shim-held or not, unless
+Handoff Mode is on (below). The switch is exactly `1`: `true`, `on` or `0`
+leave it off, and nothing says so. Unix only, and ACP agents stay held
+directly. It is off by default: without the variable, nothing changes.
 
 **Handoff Mode (a preview).** By default a stopping host stops every agent,
 Shim-held or not. Start the host with `--handoff` (or `HEKMA_HANDOFF=on`) and
@@ -213,7 +217,9 @@ without sending a stop, so the agent keeps running in its Shim, and notes
 `<name> released to its Shim`. The next host, started by you or by the next
 `hekma` write, reconnects to each one. Agents held directly (ACP agents, or
 any agent while `HEKMA_SHIM` is off) are still stopped, and the started
-notice says so when Handoff Mode is on without Shims. After a plain stop,
+notice says so when Handoff Mode is on without Shims. `hekma-host` takes the
+same `--handoff` / `--no-handoff` flags and `HEKMA_HANDOFF` variable as
+`hekma serve` (`--upgrade` is a `hekma serve` command; `hekma-host` has none). After a plain stop,
 nothing serves the metering proxy or the Control API until the next host
 starts, and calls in that window are refused.
 
@@ -228,6 +234,14 @@ it as `handoff_check`:
 - **A container** ends every process in it when it stops, and ends when its first process exits. When the host is that first process (PID 1), Hekma reports `unsafe`: its exit ends the container. Otherwise it reports `unverified`, since agents outlive the host only while the container's first process keeps running. Hekma recognizes a container from `/.dockerenv`, `/run/.containerenv`, or a Docker, containerd, Kubernetes or Podman cgroup.
 - **Windows** is not checked yet: `unverified`.
 
+What these checks do not cover, because no run has settled it: a binary
+replaced at the same path (on Linux `/proc/self/exe` then reads `… (deleted)`,
+and a Homebrew upgrade moves the Cellar path), an upgrade under systemd
+`Type=simple`, where the old host's exit may end the unit and its agents, and an
+upgrade of a host that is a container's PID 1, where that exit ends the
+container. The upgrade does nothing special for either, so treat them as
+untested and prefer a plain restart there.
+
 Hekma never refuses to start on `unsafe`: it warns, and stopping every agent
 with the host remains a working configuration.
 
@@ -239,32 +253,65 @@ what the dead one recorded:
 | The crashed host ran | Its agents in their Shims (or detached) |
 |---|---|
 | `--handoff` (or `HEKMA_HANDOFF=on`) | Kept: the next host reconnects to each and says how many. |
-| `--no-handoff` (or `HEKMA_HANDOFF=off`) | Cleaned up: the next host stops each one the ordinary way (the graceful signal, then the forced kill after the stop window), its Run ends with cause `engine-crash`, and the started notice names them. A detached start is never cleaned up: it was asked to outlive any host. |
+| `--no-handoff` (or `HEKMA_HANDOFF=off`) | Cleaned up: the next host stops each one the ordinary way (the graceful signal, then the forced kill after the stop window), its Run ends with cause `engine-crash`, and the started notice names them. An agent that outlasts the stop window is force-killed and its Run ends `stop-forced` instead, with the cleanup named in the detail. A detached start is never cleaned up: it was asked to outlive any host. |
 | No mode chosen (the default), or a state directory from before this record | Kept: an unknown wish never stops anything, and the notice says so. |
 
 Agents held directly die with the host only if the operating system takes
 their process group with it; those that survive are treated the same way.
 
 A host start that had anything to reconcile then records one `recovery`
-event that sums it up: the dead host's mode (`posture`: `on`, `off` or `unknown`), the
-agents it kept (`runs_adopted`) and stopped (`runs_cleaned`), the agents
-whose Shim was gone (`shims_lost`), and the proxied calls it closed as
-`crash` or `recovered`. A start that found nothing (no agent left running,
-no call left open) records none, and so does an in-place upgrade. `GET /v0/host`
-carries the event this start recorded as `recovery` (or `null`). It is on `GET /v0/events` and in
-the export like any other event.
+event that sums it up: the previous host's mode (`posture`: `on`, `off` or
+`unknown`), the agents it kept (`runs_adopted`) and stopped (`runs_cleaned`), the
+detached starts it reconnected to (`runs_detached`, a count kept apart because
+they are never stopped with a host), the agents whose Shim was gone
+(`shims_lost`), and the proxied calls it closed as `crash` or `recovered`.
+Reconnecting to detached starts is work of its own: it records the event even
+when nothing else happened, and the started notice names them (`reconnected
+to N detached agent(s) left running by the previous host: ...`). So a host
+restarted while a detached agent runs records one `recovery` event each time
+it starts. A start that found nothing to adopt, reconnect to, clean up or
+close records none, and so does an in-place upgrade. `GET /v0/host`
+carries the event this start recorded as `recovery`, in the event's own shape
+with its `kind` (or `null`). It is on `GET /v0/events` and in the export like
+any other event.
+
+This is not only for crashes. Every host records its mode and leaves it in the
+state directory, so the next start reads it however the previous host ended.
+After a **normal Handoff Mode stop** the next start finds the released agents
+the same way: it reconnects to them, says "the previous host ran in Handoff
+Mode" in its started notice, and records the `recovery` event with posture
+`on`. A host that stopped normally without Handoff Mode left no agent running,
+so there is nothing to reconcile (a detached start is the exception: the
+next host reconnects to it, names it in its notice and records the `recovery`
+event).
 
 **What a crash can lose.** Everything a command or the Control API changes
 (a Run, a label, a limit, a Policy, a hold, a Lease, a revocation) is
 committed before the command answers, so a crash loses none of it. The only
 window is the per-call stream the metering proxy writes in the background:
-call records and their usage are written in batches of at most 250 ms or 512
-records. A call relayed in the last batch before a hard kill can go
-uncounted; its record closes at the next start as `crash` with unknown
-tokens, an under-count, never a double count. Held calls are connections, not
-records: their bytes die with the host, and their records close as `crash`.
-The 5-second loss bound promised for usage is the outer limit; the batch
-window is what the build guarantees.
+each call's start, close and usage are queued to the store's writer, which
+commits them in one transaction per batch, after at most 250 ms from the
+batch's first record or 512 records, whichever comes first. A hard kill (the
+process dies; the machine does not) loses the batch the writer was collecting
+and whatever was queued behind it, which under a heavy backlog can be more
+than 250 ms of traffic. A call whose start was committed but whose close was
+lost closes at the next start as `crash` with unknown tokens, an under-count,
+never a double count. A call whose start was lost too leaves no record at all.
+A power loss or an operating-system crash can also lose the last few
+transactions already committed, since the database syncs at checkpoints, not at
+every commit. `state.db` and the attached per-call records file are separate
+files and are not atomic with each other on a power loss, so a call's close can
+survive while its usage row is lost, or the reverse. Held calls are connections, not records: their bytes die with
+the host, and their records close as `crash`. There is no fixed time bound
+stronger than that: the batch window is the figure the build uses.
+
+A call that was released from its hold and was in flight when the host was
+killed closes as an ordinary in-flight call (`outcome: crash`, `disposition:
+pass`), because by then nothing was holding it. (A call released onto a
+reroute and in flight at the kill also closes as `pass`, without `rerouted` in
+its `hold_end`: the record cannot tell.) A call still parked at a hold,
+including one parked across UTC midnight, closes as `disposition: hold`,
+`hold_end: crash`.
 
 An agent the dead host was still starting is never left `starting`: if its
 process is alive, the next host marks it `running`. When its adapter
@@ -272,9 +319,13 @@ declares a readiness probe, the probe's answer died with the host, so the
 transition says so (cause `adopted-unconfirmed`, naming the probe) instead
 of passing as an ordinary start.
 
-**In-place upgrades (a preview, Unix).** After installing a new `hekma`, run
+**In-place upgrades (a preview, Unix).** Only Shim-held agents (`HEKMA_SHIM=1`)
+survive an upgrade. The old host stops every agent it holds directly, which is
+every agent when `HEKMA_SHIM` is off, through the stop window, as any shutdown
+does; `hekma self-update` runs this upgrade for you, so it stops them too. After installing a new `hekma`, run
 `hekma serve --upgrade` (or `POST /v0/host/upgrade`) to move the running host
-onto it without stopping agents or refusing a connection:
+onto it without refusing a connection, and without stopping the agents held in
+their own Shim:
 
 1. The host launches the new binary with its own arguments, and the two
    connect over a socket only your user can open, inside the state
@@ -293,8 +344,11 @@ onto it without stopping agents or refusing a connection:
    exits.
 
 `hekma serve --upgrade` waits until `control.json` names the new host and
-prints both pids. With no host serving the state directory it does nothing:
-the next `hekma` command starts a host on the new binary anyway. If the new
+prints both pids. With no host serving the state directory it starts nothing,
+prints that there is nothing to upgrade (the next `hekma` command starts a host
+on the new binary anyway) and exits `2`. If the host refuses the upgrade, or
+accepts it and no successor has taken over within 150 seconds, it exits `1`
+and points at the state directory's `serve.log`. If the new
 host fails after the hand-over, the old one exits with an error saying so;
 the agents keep running in their Shims and the next `hekma` command starts a
 host that reconnects to them. Calls that were in flight or held at the
@@ -312,7 +366,12 @@ Each Shim also watches its agent's process tree for direct connections to
 known provider hosts, every 5 seconds, and the host records what it finds on
 the agent's Run: [bypass detection](run-keys.md#bypass-detection-preview).
 The host resolves the provider-host list and hands it to each Shim; the Shim
-itself does no DNS. A Shim keeps its findings while no host is connected and
+itself does no DNS. The list is composed from the built-in provider hosts,
+every binding's and open Run's upstream, and every pinned custody origin. The
+host re-resolves the names every 60 seconds, keeping the last good addresses,
+and re-composes the list itself within one poll when a binding, an upstream or
+a custody origin changes, so a new binding is watched without waiting for the
+minute. A Shim keeps its findings while no host is connected and
 hands them to the next host.
 
 ## Retention

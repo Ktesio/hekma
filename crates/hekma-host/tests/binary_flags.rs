@@ -35,8 +35,14 @@ fn is_windows() -> bool {
 /// user-owned file and the plain write above is enough.
 #[cfg(unix)]
 fn chmod_600(path: &std::path::Path) {
+    chmod(path, 0o600);
+}
+
+/// The same helper for the Shim test's 0700 socket directory.
+#[cfg(unix)]
+fn chmod(path: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// The HTTP client (the control_api suite's idiom: statuses are data, not
@@ -334,4 +340,113 @@ fn handoff_from_needs_its_channel_and_its_token() {
         String::from_utf8_lossy(&output.stderr).contains("HEKMA_HANDOFF_TOKEN"),
         "{output:?}"
     );
+}
+
+/// `hekma-host` takes the same Handoff Mode surface as `hekma serve`: the
+/// flags are in its help, and an unusable `HEKMA_HANDOFF` is a usage
+/// refusal before the state directory is touched.
+#[test]
+fn the_handoff_surface_matches_hekma_serve() {
+    let help = Command::new(env!("CARGO_BIN_EXE_hekma-host"))
+        .arg("--help")
+        .output()
+        .expect("the binary must run");
+    let text = String::from_utf8_lossy(&help.stdout);
+    for needle in ["--handoff", "--no-handoff", "HEKMA_HANDOFF", "HEKMA_SHIM"] {
+        assert!(text.contains(needle), "{needle} missing from help: {text}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    for flags in [["--handoff", "--no-handoff"], ["--no-handoff", "--handoff"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hekma-host"))
+            .args(flags)
+            .arg("--state-dir")
+            .arg(&state)
+            .output()
+            .expect("the binary must run");
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cannot be used together"),
+            "{output:?}"
+        );
+        assert!(!state.exists());
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_hekma-host"))
+        .arg("--state-dir")
+        .arg(&state)
+        .env("HEKMA_HANDOFF", "maybe")
+        .output()
+        .expect("the binary must run");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("HEKMA_HANDOFF=maybe"),
+        "{output:?}"
+    );
+    assert!(!state.exists(), "the refusal touched the state directory");
+}
+
+/// The hidden `shim` command: refused without its arguments, and, given
+/// them, a real Shim that answers a hello from the host that holds its
+/// secret (so `HEKMA_SHIM=1` works on this binary).
+#[test]
+fn hekma_host_is_its_own_shim_program() {
+    let output = Command::new(env!("CARGO_BIN_EXE_hekma-host"))
+        .arg("shim")
+        .output()
+        .expect("the binary must run");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("shim is internal"));
+    let output = Command::new(env!("CARGO_BIN_EXE_hekma-host"))
+        .args([
+            "shim",
+            "--listen",
+            "/nonexistent/s.sock",
+            "--expect-secret-hash",
+            "zz",
+        ])
+        .output()
+        .expect("the binary must run");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // The Shim refuses a socket directory other users can read.
+    let socket_dir = dir.path().join("shims");
+    std::fs::create_dir(&socket_dir).unwrap();
+    #[cfg(unix)]
+    chmod(&socket_dir, 0o700);
+    let socket = socket_dir.join("s.sock");
+    let secret = [7u8; 32];
+    let hash =
+        hekma_engine::shim::secret::to_hex(&hekma_engine::shim::secret::secret_hash(&secret));
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_hekma-host"))
+            .arg("shim")
+            .arg("--listen")
+            .arg(&socket)
+            .args(["--expect-secret-hash", &hash, "--launch-id", "l1"])
+            .spawn()
+            .expect("the binary must run"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "the Shim never listened");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let hello = hekma_engine::shim::connect(&socket, &secret, Duration::from_secs(5));
+    assert!(
+        hello.is_ok(),
+        "the Shim refused its holder: {:?}",
+        hello.err()
+    );
+    drop(hello);
 }

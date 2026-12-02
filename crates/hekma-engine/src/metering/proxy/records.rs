@@ -111,6 +111,17 @@ impl RecordPump {
         }
     }
 
+    /// The call left its hold and is now in flight: a crash from here closes
+    /// it as a plain call, not as a held one.
+    pub(crate) fn clear_held(&self, call_id: String) {
+        if let Some(handle) = self.handle() {
+            let _ = handle.submit_then(
+                move |ctx| ctx.store().clear_open_call_held(&call_id),
+                |_| {},
+            );
+        }
+    }
+
     /// Submit the close record with its usage; `permit` is released once
     /// it commits or is skipped.
     pub(crate) fn close_call(

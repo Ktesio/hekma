@@ -30,6 +30,11 @@
 #[cfg(not(tarpaulin_include))]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The hidden internal `shim` command: with `HEKMA_SHIM=1` this binary is
+    // its own Shim program, exactly as `hekma shim` is for `hekma serve`.
+    if args.first().map(String::as_str) == Some("shim") {
+        run_shim(&args[1..]);
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
         std::process::exit(0);
@@ -58,6 +63,7 @@ fn main() {
     let mut tls_cert: Option<std::path::PathBuf> = None;
     let mut tls_key: Option<std::path::PathBuf> = None;
     let mut handoff_from: Option<std::path::PathBuf> = None;
+    let mut handoff_flag: Option<bool> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -158,6 +164,14 @@ fn main() {
                     Some(channel) => handoff_from = Some(std::path::PathBuf::from(channel)),
                     None => usage_error("--handoff-from needs the handoff channel's path"),
                 }
+            }
+            "--handoff" | "--no-handoff" => {
+                let on = args[i] == "--handoff";
+                // The two are mutually exclusive, as on `hekma serve`.
+                if handoff_flag.is_some_and(|earlier| earlier != on) {
+                    usage_error("--handoff and --no-handoff cannot be used together");
+                }
+                handoff_flag = Some(on);
             }
             "--log-capture" => {
                 i += 1;
@@ -274,6 +288,15 @@ fn main() {
         Ok(options) => options,
         Err(message) => usage_error(&message),
     };
+    // The same resolution as `hekma serve`: the flag, then HEKMA_HANDOFF,
+    // then off (not chosen).
+    let chosen_handoff = match hekma_host::handoff_mode(
+        handoff_flag,
+        std::env::var("HEKMA_HANDOFF").ok().as_deref(),
+    ) {
+        Ok(chosen) => chosen,
+        Err(message) => usage_error(&message),
+    };
     let options = hekma_host::ServeOptions {
         state_base: state_dir,
         stop_window,
@@ -299,6 +322,9 @@ fn main() {
             token
         }),
         handoff_from,
+        shim_exe: hekma_host::shim_exe_from_env(),
+        handoff: chosen_handoff.unwrap_or(false),
+        handoff_chosen: chosen_handoff.is_some(),
         ..hekma_host::ServeOptions::default()
     };
     match hekma_host::serve(options) {
@@ -362,6 +388,11 @@ fn usage_text() -> String {
                                   certificate chain (with --tls-key). Required\n    \
                                   for a non-loopback --listen\n    \
          --tls-key <pem>          The PEM private key for --tls-cert\n    \
+         --handoff                Handoff Mode: when this host stops, agents in\n    \
+                                  their own Shim (HEKMA_SHIM=1) are released, not\n    \
+                                  stopped. Also HEKMA_HANDOFF=on\n    \
+         --no-handoff             Stop every agent on shutdown, and clean up the\n    \
+                                  agents of a crashed host (HEKMA_HANDOFF=off)\n    \
          --log-capture <mode>     The capture posture: full (default),\n    \
                                   metadata (hashed records at rest), or off\n    \
                                   (nothing captured). Same flag and values\n    \
@@ -389,6 +420,10 @@ fn usage_text() -> String {
          -h, --help               Print this help\n    \
          -V, --version            Print the version\n\
      \n\
+     ENVIRONMENT:\n    \
+         HEKMA_SHIM=1             Launch each agent in its own Shim (a preview; Unix)\n    \
+         HEKMA_HANDOFF=on|off     Handoff Mode, when no flag says\n\
+     \n\
      The full operator surface is `hekma serve --help`."
         .to_string()
 }
@@ -400,4 +435,31 @@ fn usage_error(message: &str) -> ! {
     eprintln!("[hekma] {message}");
     eprintln!("{}", usage_text());
     std::process::exit(2);
+}
+
+/// The internal `shim --listen <socket> --expect-secret-hash <hex> --launch-id
+/// <id>` entry: runs the engine's Shim and exits.
+#[cfg(not(tarpaulin_include))]
+fn run_shim(args: &[String]) -> ! {
+    let value = |flag: &str| {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1))
+    };
+    let (Some(listen), Some(hash)) = (value("--listen"), value("--expect-secret-hash")) else {
+        eprintln!(
+            "[hekma] hekma-host shim is internal: the Service Host starts it \
+             (--listen <socket> --expect-secret-hash <hex> --launch-id <id>)"
+        );
+        std::process::exit(2);
+    };
+    match hekma_engine::shim::run(std::path::Path::new(listen), hash) {
+        Ok(_) => std::process::exit(0),
+        Err(message) => {
+            eprintln!(
+                "[hekma] {message} (hekma-host shim is internal: the Service Host starts it)"
+            );
+            std::process::exit(2);
+        }
+    }
 }

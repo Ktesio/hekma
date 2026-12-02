@@ -2384,7 +2384,28 @@ pub(crate) async fn binding_credentials(
 /// keeps agents in their own Shim running when it stops
 /// (`handoff_check`: `verified`, `unsafe` or `unverified`, with the detail).
 pub(crate) async fn host_show(State(state): State<ApiState>) -> Json<serde_json::Value> {
-    Json((*state.host).clone())
+    Json(host_document(&state.host))
+}
+
+/// The `GET /v0/host` body: the host's own document, stamped with the API's
+/// `schema_version` like every other route's.
+fn host_document(host: &serde_json::Value) -> serde_json::Value {
+    let mut doc = host.clone();
+    if let Some(map) = doc.as_object_mut() {
+        map.insert(
+            "schema_version".into(),
+            serde_json::json!(dto::CONTROL_API_SCHEMA_VERSION),
+        );
+    }
+    doc
+}
+
+/// The `POST /v0/host/upgrade` `202` body.
+fn upgrade_accepted() -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": dto::CONTROL_API_SCHEMA_VERSION,
+        "upgrading": true
+    })
 }
 
 /// Story 24-2: the refusal where the OS has no hand-over.
@@ -2410,10 +2431,7 @@ pub(crate) async fn host_upgrade(
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     upgrade_available(hekma_engine::handoff::supported())?;
     state.upgrade.notify_one();
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "upgrading": true })),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(upgrade_accepted())))
 }
 
 /// Proxy listens (`url`, `port`), or why it is not running (`error`).
@@ -2655,5 +2673,15 @@ mod tests {
             (0..count).collect::<Vec<_>>(),
             "every arm index 0..N exactly once: a new verb takes the next index"
         );
+    }
+
+    #[test]
+    fn the_host_routes_carry_the_apis_schema_version() {
+        let host = super::host_document(&serde_json::json!({ "pid": 7 }));
+        assert_eq!(host["schema_version"], dto::CONTROL_API_SCHEMA_VERSION);
+        assert_eq!(host["pid"], 7);
+        let accepted = super::upgrade_accepted();
+        assert_eq!(accepted["schema_version"], dto::CONTROL_API_SCHEMA_VERSION);
+        assert_eq!(accepted["upgrading"], true);
     }
 }

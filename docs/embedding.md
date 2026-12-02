@@ -342,21 +342,27 @@ graceful path is a contract the embedder owns:
   (`InheritedListener::new(socket)`). A connection that arrives in between
   waits in the socket's backlog. `hekma_engine::handoff` is the channel the
   Service Host uses to pass that socket and its host lock to its successor.
-- **After a crash: `EngineOptions::host_posture`.** An engine that owns the
+- **After a crash or a Handoff Mode stop: `EngineOptions::host_posture`.** An engine that owns the
   data path (a Service Host) passes its Handoff Mode
   (`HandoffPosture::On`, `Off`, or `Unset` when the Operator chose none).
   The open records it in the state directory before adopting anything, and
   first reads what the previous owner recorded: `host_recovery()` returns
-  `HostRecovery { previous, adopted }`, where `previous` is `Unknown`,
+  `HostRecovery { previous, adopted, detached, .. }`, where `previous` is `Unknown`,
   `Live` or `Gone { handoff }`. When it is `Gone { handoff: false }`, call
   `clean_up_after_crash(name, window)` for each adopted agent: the
-  ordinary stop, recorded with the `engine-crash` cause. `HostRecovery`
+  ordinary stop, recorded with the `engine-crash` cause. `adopted` never
+  includes detached starts: those are listed apart in `detached`, are always
+  kept and never cleaned up; reconnecting to them is work that records the
+  event on its own, which counts them in `runs_detached`, not in
+  `runs_adopted`. The same applies after a normal Handoff Mode stop, when the
+  released agents are adopted. `HostRecovery`
   also names the agents whose Shim was gone (`shims_lost`) and counts the
   proxied calls the open closed (`calls_closed_crash`,
   `calls_closed_recovered`). Then call `commit_recovery(runs_cleaned)` once:
   it commits and publishes one `EngineEvent::Recovery` summing it up, or
   returns `None` when the previous owner is still alive (an upgrade) or
-  the open found nothing to reconcile.
+  the open found nothing to reconcile (no agent adopted or cleaned up, no
+  detached start reconnected, no Shim lost, no call left open).
   Without `host_posture` nothing is recorded or read, and adoption is
   unchanged.
 - **Notices are optional.** Pass `Some(&sink)` (a

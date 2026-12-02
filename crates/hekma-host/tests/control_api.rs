@@ -8630,6 +8630,7 @@ fn the_host_route_names_the_mode_and_the_service_manager_check() {
     let client = client();
     let mut response = get_ok(&client, &server.addr, "/v0/host");
     let host = json_body(&mut response);
+    assert_eq!(host["schema_version"], 1);
     assert_eq!(host["pid"], std::process::id());
     assert_eq!(host["handoff"], false);
     assert_eq!(host["handoff_chosen"], false);

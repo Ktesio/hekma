@@ -1063,3 +1063,13 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: The reaper's background task drops its JoinHandle, so a panic ends it for the engine's life with only the default panic-hook line on stderr, not a diagnostic. The retention task now reports its panics; the reaper does not.
   evidence: `crates/hekma-engine/src/domain/supervisor/reaper.rs`. Trigger: the next reaper change; report a panic through the diagnostic sink as `retention_task.rs` does.
   resolved: docs-port findings item 20, on Islam's ruling of 2026-12-02 (`crates/hekma-engine/src/reaper_watch.rs` and `Engine::spawn_reaper`: a panic in the poll, a delayed restart, the provider-host refresh or the reaper task itself reaches the diagnostic sink installed at the time; one that poisoned the engine's locks is said once and ends the reaper, others once per failing stretch with a recovery note; test `a_poisoned_engine_is_reported_once_on_the_sink_installed_after_open_and_the_reaper_stops` and the `reaper_watch` unit tests; AI-55 two-pass review) 2026-12-02
+
+## From the docs-port findings, Shim, Handoff and crash recovery (items 22–24) — review, 2026-12-02
+
+- source_spec: docs-port findings item 24 (two-pass review of the hold-mark fix)
+  summary: A call that is released from a hold, then rerouted, and is still in flight when the host is killed closes as `disposition: pass` without `hold_end: rerouted`. The release clears the hold mark, and the reroute is never marked on the open-call row, so the crash close has nothing to record it from. The live close path is right; only the crash close of this sequence loses the reroute.
+  evidence: `crates/hekma-engine/src/store/calls_sqlite.rs` (the open-row close), `crates/hekma-engine/src/metering/proxy/forward.rs` (`clear_held` before the reroute); documented in `docs/hosting.md`. Trigger: the next per-call record change; mark the reroute on the open row the way `held_at` is marked.
+
+- source_spec: docs-port findings item 23 (in-place upgrades; decision dec-k7pb8m)
+  summary: Not settled by a run: an upgrade where the binary was replaced at the same path (`/proc/self/exe` reading `… (deleted)` on Linux, Homebrew's Cellar path), and an upgrade under systemd `Type=simple` or as a container's PID 1, where the old host's exit may end the unit or the container. Nothing in `begin_upgrade` handles either; the docs list them as untested.
+  evidence: `crates/hekma-host/src/lib.rs` (`begin_upgrade`), `docs/hosting.md`. Trigger: an upgrade drill on Linux under systemd and in a container.

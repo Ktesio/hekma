@@ -2896,6 +2896,79 @@ fn call_dispositions(
     }
 }
 
+/// How many open calls the head calls segment lists, and how many of them
+/// are marked as parked at a hold.
+fn open_call_marks(state: &TempDir) -> (i64, i64) {
+    let segment = std::fs::read_dir(state.path().join("calls"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .expect("the calls segment");
+    let calls = rusqlite::Connection::open(&segment).unwrap();
+    calls
+        .query_row(
+            "SELECT count(*), count(held_at) FROM open_calls",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// A call is marked as parked while it waits at a hold, and the mark is
+/// cleared when the hold releases it, so a host killed while the call is in
+/// flight closes it as an in-flight call (`crash`/`pass`), not as a held one.
+#[test]
+fn a_released_call_in_flight_is_no_longer_marked_as_parked() {
+    use hekma_engine::DispositionVerb;
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start_with(Reply::Slow(Duration::from_secs(4)));
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let run = wait_for_usage(&engine, ("binding", "openai"), 10);
+    let run_id = run.record.run_id.as_str().to_string();
+    let facade = engine.blocking();
+    facade
+        .set_disposition(&run_id, DispositionVerb::Hold, "operator")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let served = upstream.served().len();
+    let call = std::thread::spawn(move || post(port, "/openai/chat/parked", &[]));
+    let wait_for = |what: &str, done: &dyn Fn((i64, i64)) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let marks = open_call_marks(&state);
+            if done(marks) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {marks:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for("the parked call is marked", &|(open, held)| {
+        open == 1 && held == 1
+    });
+    facade
+        .set_disposition(&run_id, DispositionVerb::Release, "operator")
+        .unwrap();
+    // Forwarded and waiting on the slow upstream: open, no longer parked.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while upstream.served().len() <= served {
+        assert!(Instant::now() < deadline, "the call was never forwarded");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    wait_for("the released call's mark is cleared", &|(open, held)| {
+        open == 1 && held == 0
+    });
+    assert_eq!(call.join().unwrap().status, 200);
+}
+
 #[test]
 fn a_held_run_parks_its_calls_and_release_forwards_them_all() {
     use hekma_engine::DispositionVerb;

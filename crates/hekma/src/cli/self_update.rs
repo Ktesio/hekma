@@ -78,7 +78,7 @@ fn restart_note(
     }
     match upgrade() {
         Ok(()) => "the running host moved onto the new binary in place; agents in their own \
-                   Shim kept running"
+                   Shim kept running, and agents it held directly were stopped"
             .to_string(),
         Err(err) => format!(
             "the running host could not move onto the new binary in place ({err}); restart it \
