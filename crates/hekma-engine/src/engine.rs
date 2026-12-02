@@ -335,6 +335,13 @@ impl EngineInner {
     /// the published snapshot (no lock held while resolving) and push a
     /// changed list to every live Shim (under the supervisor lock: one
     /// local request per Shim).
+    /// Whether a panic poisoned the registry or the supervisor lock: every
+    /// later engine call that takes it panics, so the engine is unusable
+    /// until its process restarts.
+    fn state_poisoned(&self) -> bool {
+        self.registry.is_poisoned() || self.supervisor.is_poisoned()
+    }
+
     fn refresh_bypass_hosts(&self) {
         let Some(feed) = &self.bypass_feed else {
             return;
@@ -938,14 +945,6 @@ impl Engine {
         })
     }
 
-    /// Spawn the crash-detection reaper task on `rt` and return its abort handle.
-    ///
-    /// The task ticks every [`CRASH_POLL_INTERVAL`], running the sync
-    /// [`Supervisor::poll_once`] via `spawn_blocking` (rusqlite + syscalls off the
-    /// async workers, AD-13). For each returned [`RestartPlan`] it spawns a
-    /// DELAYED restart: sleep the backoff, then run [`Supervisor::restart`] via
-    /// `spawn_blocking`. A restart whose instance was meanwhile stopped is a
-    /// harmless no-op (the transition gate rejects a non-`failed` start — AC7).
     /// Start the shared Metering Proxy (story 23-1) when enabled: the port
     /// is the given one, else (sticky) the state directory's recorded one,
     /// else an OS pick — recorded when sticky. Returns the proxy, or the
@@ -1440,34 +1439,66 @@ impl Engine {
         .await
     }
 
+    /// Spawn the crash-detection reaper task on `rt` and return its abort
+    /// handle. It ticks every [`CRASH_POLL_INTERVAL`]: it refreshes the
+    /// provider-host list when due, runs the sync [`Supervisor::poll_once`]
+    /// via `spawn_blocking` (rusqlite + syscalls off the async workers,
+    /// AD-13), and for each returned [`RestartPlan`] spawns a DELAYED
+    /// restart: sleep the backoff, then run [`Supervisor::restart`] via
+    /// `spawn_blocking`. A restart whose instance was meanwhile stopped is a
+    /// harmless no-op (the transition gate rejects a non-`failed` start —
+    /// AC7). A panic in any of them, or in
+    /// the loop itself (a second task watches the loop's handle), reaches
+    /// the diagnostic sink ([`crate::reaper_watch`]). A panic that poisoned
+    /// the engine's locks, the reaper's own or any other, is said once and
+    /// ends the loop: every later poll would only panic again.
     fn spawn_reaper(rt: &Runtime, inner: Arc<EngineInner>) -> tokio::task::AbortHandle {
-        use crate::reaper_watch::{reaper_stopped, restart_panicked, ReaperPart, ReaperWatch};
+        use crate::reaper_watch::{
+            engine_lost, reaper_stopped, restart_panicked, ReaperPart, ReaperWatch, EARLIER_PANIC,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Set once the engine-lost note is out: the loop and the restart
+        // tasks say it once between them.
+        let lost_said = Arc::new(AtomicBool::new(false));
         let loop_inner = Arc::clone(&inner);
         let handle = rt.spawn(async move {
             let inner = loop_inner;
             let mut ticker = tokio::time::interval(CRASH_POLL_INTERVAL);
             // Skip missed ticks rather than bursting after a slow poll.
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // A panic in any part below reaches the diagnostic sink: once per
-            // failing stretch, and again when the part runs cleanly.
             let mut watch = ReaperWatch::default();
             loop {
                 ticker.tick().await;
+                if inner.state_poisoned() {
+                    if !lost_said.swap(true, Ordering::SeqCst) {
+                        Self::reaper_note(&inner, engine_lost(EARLIER_PANIC)).await;
+                    }
+                    break;
+                }
                 // Story 22-4: refresh the provider-host list when it is due
                 // (DNS with no lock held; the snapshot is lock-free), and
                 // hand a changed list to every live Shim.
-                if inner
+                if let Some(feed) = inner
                     .bypass_feed
                     .as_ref()
-                    .is_some_and(|feed| feed.refresh_due(&inner.run_snapshot.current()))
+                    .filter(|feed| feed.refresh_due(&inner.run_snapshot.current()))
                 {
                     let refresh_inner = Arc::clone(&inner);
                     let refreshed = tokio::task::spawn_blocking(move || {
                         refresh_inner.refresh_bypass_hosts();
                     })
                     .await;
-                    if let (_, Some(note)) = watch.outcome(ReaperPart::BypassRefresh, refreshed) {
-                        Self::reaper_note(&inner, note).await;
+                    if refreshed
+                        .as_ref()
+                        .is_err_and(tokio::task::JoinError::is_panic)
+                    {
+                        // The new list may not have reached the Shims.
+                        feed.push_again();
+                    }
+                    let seen =
+                        watch.outcome(ReaperPart::BypassRefresh, refreshed, inner.state_poisoned());
+                    if Self::reaper_said(&inner, &lost_said, seen.note, seen.stop).await {
+                        break;
                     }
                 }
                 let poll_inner = Arc::clone(&inner);
@@ -1477,18 +1508,24 @@ impl Engine {
                     supervisor.poll_once(&registry)
                 })
                 .await;
-                let (plans, note) = watch.outcome(ReaperPart::Poll, polled);
-                if let Some(note) = note {
-                    Self::reaper_note(&inner, note).await;
+                let seen = watch.outcome(ReaperPart::Poll, polled, inner.state_poisoned());
+                if Self::reaper_said(&inner, &lost_said, seen.note, seen.stop).await {
+                    break;
                 }
 
                 // Time each restart's backoff, then perform it. Spawned as
                 // independent tasks so one instance's backoff does not delay
                 // another's; each holds its own Arc<EngineInner> clone.
-                for plan in plans.unwrap_or_default() {
+                for plan in seen.value.unwrap_or_default() {
                     let restart_inner = Arc::clone(&inner);
+                    let lost_said = Arc::clone(&lost_said);
                     tokio::spawn(async move {
                         tokio::time::sleep(plan.delay).await;
+                        // A lost engine cannot restart anything, and the
+                        // panic is not this agent's: the loop says it.
+                        if restart_inner.state_poisoned() {
+                            return;
+                        }
                         let name = plan.name.as_str().to_string();
                         let blocking_inner = Arc::clone(&restart_inner);
                         let restarted = tokio::task::spawn_blocking(move || {
@@ -1498,9 +1535,9 @@ impl Engine {
                         })
                         .await;
                         if let Err(err) = restarted {
-                            if let Some(note) = restart_panicked(plan.name.as_str(), err) {
-                                Self::reaper_note(&restart_inner, note).await;
-                            }
+                            let lost = restart_inner.state_poisoned();
+                            let note = restart_panicked(plan.name.as_str(), err, lost);
+                            Self::reaper_said(&restart_inner, &lost_said, note, lost).await;
                         }
                     });
                 }
@@ -1520,11 +1557,29 @@ impl Engine {
         abort
     }
 
+    /// Emit a reaper note, if any; `lost` notes go out once per engine.
+    /// Returns `lost`: the reaper stops.
+    async fn reaper_said(
+        inner: &Arc<EngineInner>,
+        lost_said: &std::sync::atomic::AtomicBool,
+        note: Option<String>,
+        lost: bool,
+    ) -> bool {
+        if let Some(note) = note {
+            if !lost || !lost_said.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Self::reaper_note(inner, note).await;
+            }
+        }
+        lost
+    }
+
     /// Emit one reaper panic note on the diagnostic sink installed now (an
     /// embedder may have swapped it with [`Engine::with_diagnostics`] since
     /// open). The panic may have poisoned the engine's locks, so this takes
-    /// them recovering, only long enough to read the sink, and writes off the
-    /// async workers.
+    /// them recovering, only long enough to read the sink, and writes off
+    /// the async workers, after letting go of them (as the proxy's
+    /// [`Supervisor::diagnostic_fn`] does: a sink swapped in that gap gets
+    /// the next note, not this one).
     async fn reaper_note(inner: &Arc<EngineInner>, note: String) {
         let inner = Arc::clone(inner);
         let _ = tokio::task::spawn_blocking(move || {
@@ -6928,10 +6983,10 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_crash_poll_is_reported_once_on_the_sink_installed_after_open() {
+    fn a_poisoned_engine_is_reported_once_on_the_sink_installed_after_open_and_the_reaper_stops() {
         // A panic inside the reaper's poll used to end at `unwrap_or_default()`:
-        // the panic hook's stderr line and nothing on the diagnostic sink.
-        // Poison the registry lock, so every later poll panics taking it, and
+        // the panic hook's stderr line and nothing on the diagnostic sink, four
+        // times a second once a lock was poisoned. Poison the registry lock and
         // check the note reaches the sink installed after open, once.
         #[derive(Clone)]
         struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -6963,7 +7018,10 @@ mod tests {
             });
             assert!(poisoner.join().is_err());
         });
-        let note = "crash detection panicked (registry mutex poisoned";
+        // The poisoned lock is the end of the engine: one note (from
+        // whichever check sees it first, the tick's or the poll's), then
+        // the reaper stops instead of panicking four times a second.
+        let note = "and the engine's state is now unusable";
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !captured(&shared).contains(note) {
             assert!(
@@ -6973,13 +7031,22 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        // Several more polls panic on the poisoned lock; the stretch is
-        // reported once, not four times a second.
-        std::thread::sleep(CRASH_POLL_INTERVAL * 6);
+        let reaper = engine
+            .reaper
+            .as_ref()
+            .expect("a writable engine runs the reaper");
+        while !reaper.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reaper kept running on a poisoned engine"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        std::thread::sleep(CRASH_POLL_INTERVAL * 4);
         let text = captured(&shared);
         assert_eq!(text.matches(note).count(), 1, "{text}");
         assert!(text.contains("[hekma] "), "{text}");
-        assert!(text.contains("Restart the host to recover"), "{text}");
+        assert!(text.contains("End the host's process"), "{text}");
         drop(engine);
     }
 }
