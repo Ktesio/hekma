@@ -47,7 +47,7 @@
 # - Generated headless-conservative inline in the parent orchestrator (flapping classifier; deviations logged in planning artifacts)
 
 generated: 2026-07-02
-last_updated: "2026-11-09"  # 21-5 spec drafted. 21-9 in review. 21-2 done (PR #376). 21-4 done (PR #378). 21-1 done (PR #362). 2026-10-31: 19-2 done (PR #358). 2026-10-30: control-plane pivot (sprint-change-proposal-2026-10-30-control-plane-pivot.md): epic-18 + 19-1 drift fixed, 19-3 absorbed into 21-2, epics 21-25 added and renumbered into build order
+last_updated: "2026-12-01"  # 2026-12-01: epics 19, 22, 23, 24 closed with retros (AI-79..AI-94). 2026-11-09: 21-5 spec drafted. 21-9 in review. 21-2 done (PR #376). 21-4 done (PR #378). 21-1 done (PR #362). 2026-10-31: 19-2 done (PR #358). 2026-10-30: control-plane pivot (sprint-change-proposal-2026-10-30-control-plane-pivot.md): epic-18 + 19-1 drift fixed, 19-3 absorbed into 21-2, epics 21-25 added and renumbered into build order
 project: ktesio
 project_key: NOKEY
 tracking_system: file-system
@@ -190,12 +190,12 @@ development_status:
   18-4-cooperative-pause-commands-and-the-drain-verb: done  # PR #339 merged 2026-10-24 (dd658e7)
   18-5-a-service-mode-gateway-as-a-manifest-adapter: done  # PR #342 merged 2026-10-25 (e4542dd)
   epic-18-retrospective: optional
-  epic-19: in-progress  # opened 2026-09-30 (Wire Governance for Hosts; FR-43..FR-45; was Epic 17 pre-renumber). RE-SCOPED 2026-10-30 by sprint-change-proposal-2026-10-30-control-plane-pivot.md (D2a): 19-3 absorbed into 21-2; 19-2 gains "never a default; once configured always refuses whatever the Scent-Check Mode"; 19-4 gains run id + control depth and runs after 22-1 and 23-1, before 19-5
+  epic-19: done  # 2026-12-01 CLOSED: 19-1 (f7ba049/#334), 19-2 (fda3844/#358), 19-4 (f8477a6b/#403), 19-5 (a524b1cb/#446) merged; 19-3 absorbed into 21-2 (7212e9d/#376). Retro per convention (same closeout): epic-19-retro-2026-12-01.md — accepted-with-open-items, profiled. Opened 2026-09-30 (Wire Governance for Hosts; FR-43..FR-45); re-scoped 2026-10-30 by the sprint change proposal of that date (D2a)
   19-1-governance-conformance-vectors: done  # PR #334 merged 2026-10-25 (f7ba049)
   19-2-the-wire-fence-block-breach-action: done  # 2026-10-31 MERGED as fda3844 (PR #358): `block` Breach Action, proxy-wire v1 402 refusal, governance vectors 1.1.0, hekma-engine 0.10.0; site mirror Ktesio/ktesio.dev#35. Semver baseline left at 1e71389 (the #358 semver check passed against it). AC 2026-10-30: never a default; once configured always refuses whatever the Scent-Check Mode; built on today's listener; its refusal response is the first slice of proxy-wire v1; carried into the shared snapshot by 23-1; lands before 21-3
-  19-4-per-call-records-for-hosts: done  # 2026-11-30 MERGED as f8477a6b (PR #403). 2026-11-13 built (orchestrator + GLM), gates green; independent review pending. 2026-11-12 spec drafted on ktesio/19-4-per-call-records (spec-19-4-per-call-records-for-hosts.md, status draft, base ab1cab2 = 23-1 approved spec): Host read surface over the calls store — GET /v0/calls + /v0/calls/{call_id} (operator bearer only), Engine::list_calls/call (+ blocking), `hekma calls list|show`, keyset on call id with 21-5's cursor codec, scan budget, problems view, calls-store schema 2 (two indexes), no subscription; awaiting orchestrator review + Islam rulings O1-O2. AC 2026-10-30: Host read surface for the shared proxy's per-call records (run id, Control Depth, token id); runs after 22-1 and 23-1, before 19-5
-  19-5-reconciliation-ingestion: done  # 2026-12-01 MERGED as a524b1cb (PR #446); what the story did not build is in deferred-work. Earlier note: spec written and built 2026-11-14; O1-O4 await Islam; independent review pending
-  epic-19-retrospective: optional
+  19-4-per-call-records-for-hosts: done  # 2026-11-30 MERGED as f8477a6b (PR #403). 2026-11-13 built (orchestrator + GLM), gates green; independent review pending. 2026-11-12 spec drafted on ktesio/19-4-per-call-records (spec-19-4-per-call-records-for-hosts.md, status draft, base ab1cab2 = 23-1 approved spec): Host read surface over the calls store — GET /v0/calls + /v0/calls/{call_id} (operator bearer only), Engine::list_calls/call (+ blocking), `hekma calls list|show`, keyset on call id with 21-5's cursor codec, scan budget, problems view, calls-store schema 2 (two indexes), no subscription; awaiting orchestrator review + Islam rulings O1-O2. AC 2026-10-30: Host read surface for the shared proxy's per-call records (run id, Control Depth, token id); runs after 22-1 and 23-1, before 19-5 || 2026-12-01 closeout: no independent review or owner ruling was recorded before merge; see AI-81 and AI-82 (the review-pending text above predates the merge)
+  19-5-reconciliation-ingestion: done  # 2026-12-01 MERGED as a524b1cb (PR #446); what the story did not build is in deferred-work. Earlier note: spec written and built 2026-11-14; O1-O4 await Islam; independent review pending || 2026-12-01 closeout: no independent review or owner ruling was recorded before merge; see AI-81 and AI-82 (the review-pending text above predates the merge)
+  epic-19-retrospective: done  # 2026-12-01 — epic-19-retro-2026-12-01.md (accepted-with-open-items, profiled); findings F1-F7; action items AI-79..AI-81, AI-83, AI-84 (one series with the 22/23/24 retros)
   epic-20: done  # 🎉 COMPLETE 2026-10-25: all three stories merged (20-3 76e13e7/#340 gallery, 20-2 83b32b5/#341 CI recipe + dogfood lane with ktesio.dev #29 the same day, 20-1 81aa8e5/#346 OTLP export AD-21 + the coverage-gate repair 94.0183%→95.3168% after 3 CI rounds). Retro per convention (same closeout): epic-20-retro-2026-10-25.md — accepted-with-open-items, DECLARED criteria (proposal §5, all five met), pending_stories []; findings F1-F6, action items AI-72..AI-78; behavior verified live (OTLP off-by-default + degradation + semconv metrics through the real host; gallery lane; deployed site). Open: story-spec closeout + CHANGELOG banners (AI-72), telemetry site port (AI-74).
   20-1-otlp-telemetry-export: done  # 2026-10-25 MERGED as 81aa8e5 (PR #346): AD-21 OTLP/HTTP+JSON exporter in hekma-host (zero new deps) + the 95% coverage gate restored (94.0183% → 95.3168%); ~230 fault-arm lines across 3 passes; 19.4/19.5-dependent metrics join as follow-ups
   20-2-agents-in-ci-the-github-actions-recipe: done  # 2026-10-25 MERGED as 83b32b5 (PR #341, incl. the agents.md gallery pointer): recipe page + agents-in-ci dogfood lane; ktesio.dev port merged same day (ktesio.dev #29, site live with the probe-pinned title)
@@ -218,26 +218,26 @@ development_status:
   21-8-gateway-complement-identity-headers-and-recipes: done  # 2026-12-01 MERGED as a62284a8 (PR #410); what the story did not build is in deferred-work. Earlier note: built before 21-7 (21-7 waits on a spine ruling)
   21-9-bound-labels-hekma-label: done  # 2026-11-11 MERGED as 0ba9d4b (PR #391). added 2026-10-30 by the readiness gate (D3); runs after 21-2, before 21-3. 2026-11-03 built on ktesio/determined-antonelli-d69505 (spec-21-9-bound-labels.md): `hekma label set|remove` + `--selector/--dry-run/--yes/--json` (writes routed through the local Service Host, reads and dry runs read-only), `GET/PATCH /v0/runs/{id}/labels`, label origins (schema v14), the Caller guard, the no-op Policy hook for 21-3; hekma-engine stays 0.12.0. One independent review pass done; one PR; merged origin/main 78a6534; all gates green; changed-line coverage 95.91%
   epic-21-retrospective: optional
-  epic-22: backlog  # Run Identity and Key Custody (FR-53, FR-54; AD-22)
+  epic-22: done  # 2026-12-01 CLOSED: 22-1 (6a1bed67/#400), 22-2 (b347bfbf/#405), 22-3 (1dc4f688/#406), 22-4 (ecc76ea7/#448), 22-5 (2db62af8/#411). Key custody and bypass detection ship as previews. Retro: epic-22-retro-2026-12-01.md — accepted-with-open-items, declared. Run Identity and Key Custody (FR-53, FR-54; AD-22)
   22-1-run-keys-minting-hashing-refresh-and-revocation: done  # 2026-11-19 MERGED as 6a1bed67 (PR #400)
-  22-2-the-run-key-in-the-api-key-slot-key-custody-by-default: done  # 2026-11-30 MERGED as b347bfbf (PR #405). 2026-11-13 built (GLM delegate, then the orchestrator after GLM's weekly limit); independent review pending (GLM back Nov 19). Earlier note: security review before docs say supported
+  22-2-the-run-key-in-the-api-key-slot-key-custody-by-default: done  # 2026-11-30 MERGED as b347bfbf (PR #405). 2026-11-13 built (GLM delegate, then the orchestrator after GLM's weekly limit); independent review pending (GLM back Nov 19). Earlier note: security review before docs say supported || 2026-12-01 closeout: no independent review or owner ruling was recorded before merge; see AI-81 and AI-82 (the review-pending text above predates the merge)
   22-3-scent-check-modes: done  # 2026-11-30 MERGED as 1dc4f688 (PR #406). 2026-11-13 build started by the orchestrator (GLM out until Nov 19). Earlier note:  decides PRD Q9
   22-4-bypass-detection-in-the-shim: done  # 2026-12-01 MERGED as ecc76ea7 (PR #448); what the story did not build is in deferred-work. Earlier note: built 2026-11-14, stacked on 24-1 phase 2 (#420)
   22-5-an-authenticated-proxy-beyond-loopback: done  # 2026-12-01 MERGED as 2db62af8 (PR #411); what the story did not build is in deferred-work.
-  epic-22-retrospective: optional
-  epic-23: backlog  # Attach and Wire Control (FR-51, FR-52, FR-56; AD-26, AD-28)
+  epic-22-retrospective: done  # 2026-12-01 — epic-22-retro-2026-12-01.md (accepted-with-open-items, declared); findings F1-F7; action items AI-79, AI-81..AI-84
+  epic-23: done  # 2026-12-01 CLOSED: 23-1 (72193d99/#402), 23-2 (c1560eef/#407), 23-3 (5495837e/#408), 23-4 (4244322f/#409, partial: the rest is in deferred-work and AI-85). Retro: epic-23-retro-2026-12-01.md — accepted-with-open-items, profiled. Attach and Wire Control (FR-51, FR-52, FR-56; AD-26, AD-28)
   23-1-the-shared-metering-proxy: done  # 2026-11-29 MERGED as 72193d99 (PR #402)
-  23-2-self-announce-run-identities-and-leases: done  # 2026-11-30 MERGED as c1560eef (PR #407). 2026-11-13 built by the orchestrator (GLM out until Nov 19); draft PR, awaiting the independent adversarial review and the O1–O8 rulings
-  23-3-inbound-otlp-and-observed-runs: done  # 2026-11-30 MERGED as 5495837e (PR #408). 2026-11-13 built by the orchestrator (GLM out until Nov 19), stacked on 23-2; draft PR, awaiting the independent review and the O1–O8 rulings
+  23-2-self-announce-run-identities-and-leases: done  # 2026-11-30 MERGED as c1560eef (PR #407). 2026-11-13 built by the orchestrator (GLM out until Nov 19); draft PR, awaiting the independent adversarial review and the O1–O8 rulings || 2026-12-01 closeout: no independent review or owner ruling was recorded before merge; see AI-81 and AI-82 (the review-pending text above predates the merge)
+  23-3-inbound-otlp-and-observed-runs: done  # 2026-11-30 MERGED as 5495837e (PR #408). 2026-11-13 built by the orchestrator (GLM out until Nov 19), stacked on 23-2; draft PR, awaiting the independent review and the O1–O8 rulings || 2026-12-01 closeout: no independent review or owner ruling was recorded before merge; see AI-81 and AI-82 (the review-pending text above predates the merge)
   23-4-wire-hold-release-reroute-and-reject: done  # 2026-12-01 MERGED as 4244322f (PR #409); what the story did not build is in deferred-work. Earlier note: 2026-11-14 built by the orchestrator (GLM out until Nov 19), stacked on 23-3; partial — see the spec change log and deferred-work
-  epic-23-retrospective: optional
-  epic-24: backlog  # Operability at Scale (FR-55, FR-59, NFR-4, NFR-9; AD-18, AD-21, AD-23)
+  epic-23-retrospective: done  # 2026-12-01 — epic-23-retro-2026-12-01.md (accepted-with-open-items, profiled); findings F1-F10; action items AI-79, AI-81..AI-83, AI-85..AI-88
+  epic-24: done  # 2026-12-01 CLOSED: 24-1 (ef2658f0/#447), 24-2 (4b871c13/#449, a preview), 24-3 (1658a650/#450), 24-4 (90337288/#445 + 41938806/#451; main repaired by #494), 24-5 (c01f4fc7/#412). The Shim and Handoff Mode are opt-in; the default flip waits on AI-94. Retro: epic-24-retro-2026-12-01.md — accepted-with-open-items, profiled. Operability at Scale (FR-55, FR-59, NFR-4, NFR-9; AD-18, AD-21, AD-23)
   24-1-one-shim-per-supervised-process: done  # 2026-12-01 MERGED as ef2658f0 (PR #447); what the story did not build is in deferred-work. Earlier note: phases 1-2 built: the Shim library; the wiring on Unix, opt-in (HEKMA_SHIM=1) pending O3; Windows, ACP and record-before-launch remain
   24-2-handoff-mode-and-in-place-upgrades: done  # 2026-12-01 MERGED as 4b871c13 (PR #449); what the story did not build is in deferred-work. Earlier note: flips Handoff Mode to default on acceptance
   24-3-crash-recovery-and-registry-completeness: done  # 2026-12-01 MERGED as 1658a650 (PR #450); what the story did not build is in deferred-work.
   24-4-scale-substrate-and-the-run-scale-benchmark: done  # 2026-12-01 MERGED as 90337288 (PR #445, part 1) and 41938806 (PR #451, part 2); what the story did not build is in deferred-work. Earlier note: phases 1-3 and 4a-4d built (retention and compaction; the delta-log snapshot; the Run-scale ladder; AD-18 Steps 0-2 and the first Step-3 slice, #435-#436); StoreGate, the single-file splits and Step 4 remain; built before 24-1 phase 2 (it waits on the O3 ruling)
   24-5-otlp-metrics-v2: done  # 2026-12-01 MERGED as c01f4fc7 (PR #412); what the story did not build is in deferred-work. Earlier note: AI-55 two-pass review; built before 24-1 (only its bypass counter needs 22-4)
-  epic-24-retrospective: optional
+  epic-24-retrospective: done  # 2026-12-01 — epic-24-retro-2026-12-01.md (accepted-with-open-items, profiled); findings F1-F10; action items AI-79, AI-82, AI-83, AI-89..AI-94
   epic-25: backlog  # Nodes and Hub (FR-58; AD-24 reserved) — placeholder; stories after Epic 24 closes
   epic-25-retrospective: optional
   epic-9: done  # squash-merged to main 2026-07-14 as 39f0a57 (PR #114). kt --help now matches the shipped agent-runner README/GitHub positioning; v0.6.0. All 3 stories + AD-16/Epic-8 re-scope done. Issues #110/#111/#112/#113 closed. Follow-up #109 (adoption x86 CI deadlock root-cause) remains open/tracked separately, not a blocker.
@@ -1696,7 +1696,7 @@ action_items:
       Unreleased banners from the landed RELEASE_NOTES text (epic-20 retro F2: 0/9,
       0/6, 7/8 checkboxes; CHANGELOG has none of the three banners)."
     owner: "agent"
-    status: open
+    status: done  # 2026-12-01 closeout: fulfilled by ed02a8a3 (epic-20 closeout — spec flips, changelog banners); spec-20-1/2/3 read done with no unticked boxes; the ledger row lagged
     ref: "_bmad-output/implementation-artifacts/epic-20-retro-2026-10-25.md"
   - id: "AI-73"
     epic: 20
@@ -1713,7 +1713,7 @@ action_items:
       in .github/workflows/docs-probe.yml — the deployed site 404s it live (2026-10-25)
       while the page is registered in docs/meta.json (epic-20 retro F6)."
     owner: "agent"
-    status: open
+    status: done  # 2026-12-01 closeout: fulfilled by ed02a8a3 (docs-probe pins /docs/telemetry/); the docs-probe workflow is green on main (2026-11-28..30 runs); the ledger row lagged
     ref: "_bmad-output/implementation-artifacts/epic-20-retro-2026-10-25.md"
   - id: "AI-75"
     epic: 20
@@ -1752,3 +1752,100 @@ action_items:
     owner: "Islam + agent"
     status: open
     ref: "_bmad-output/implementation-artifacts/epic-20-retro-2026-10-25.md"
+  # From the Epic 19, 22, 23 and 24 retrospectives (2026-12-01, one closeout; one id per action across the four).
+  - id: "AI-79"
+    epic: "19, 22, 23, 24"
+    action: "Stack-wait rule: a built story waits at most a few days for review and rulings. Past that, fold or land the stack bottom-up, or merge main into each branch and re-run its gates before it waits again; a fix a benchmark finds merges alone and first. Write the rule in AGENTS.md (epic-19 F1, epic-22 F3, epic-23 F7 note, epic-24 F1/F4: 33 merge commits in four PRs, a 10-conflict replay, the O(n^2) reload fixed twice)."
+    owner: "Islam"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-24-retro-2026-12-01.md"
+  - id: "AI-80"
+    epic: "19"
+    action: "For a CLI story, run each documented example and one malformed input per flag (an offset timestamp, a wrong-length id, an empty store, a pipe to head) against the built binary before the PR leaves draft, and keep the probe list in the spec (epic-19 F2: #497 fixed three hekma calls defects after merge)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-19-retro-2026-12-01.md"
+  - id: "AI-81"
+    epic: "19, 22, 23, 24"
+    action: "Record the owner rulings the merged PRs said they waited on: 19-4 O1-O2, 19-5 O1-O4 (ledger question 34), the 22-1..22-5 O-items with P1/P4/P7 into AD-22 by draft-then-ratify (AI-58) and PRD Q9 (ledger items 29-31), 23-2/23-3 O1-O8 and 23-4 O1-O10 (incl. the reject code and wire stop entries in deferred-work). Each ruling or waiver goes in its spec change log."
+    owner: "Islam"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-22-retro-2026-12-01.md"
+  - id: "AI-82"
+    epic: "19, 22, 23, 24"
+    action: "Run the AI-55 independent adversarial pass on main over the stories that merged without one: 19-5, 22-2..22-5, 23-2..23-4, 24-1, 24-2, 24-5 (security lens for 22-x per the key-custody review), one fix PR per story; or record a dated waiver per story. Custody and bypass detection stay 'preview' until it is done."
+    owner: "agent (run) / Islam (waiver)"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-22-retro-2026-12-01.md"
+  - id: "AI-83"
+    epic: "19, 22, 23, 24"
+    action: "Spec closeout for epics 19 and 22-24: tick the execution boxes against the landed diffs (22-3, 22-4: 9 each; 23-1..23-4: 45; 24-1..24-5: 60; 19-4/19-5: 15) or declare the .ktesio intents their replacement, and supersede the five open '24.x:' duplicate intents. Status frontmatter and the stale tracker notes were fixed in the 2026-12-01 closeout. Same class as AI-72/AI-73."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-24-retro-2026-12-01.md"
+  - id: "AI-84"
+    epic: "19, 22"
+    action: "A PR body's 'do not merge before' or 'review has not run' line is a merge gate: before merging, the PR body, spec change log and tracker say it was met or waived. Propose a merge-time check (epic-22 F2; #405, #407-#409, #446 merged with those lines)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-22-retro-2026-12-01.md"
+  - id: "AI-85"
+    epic: "23"
+    action: "A follow-up story for what 23-4 did not build: the hold-full and held-dropped Anomalies, client-timeout/process-exit/crash hold ends, the FR-7 qualified fallback, drain as hold-wait-reject, a breach pause shown as held; plus the reject-code and wire-stop rulings (AI-81)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-23-retro-2026-12-01.md"
+  - id: "AI-86"
+    epic: "23"
+    action: "Pin the store writer's per-call cost (a unit-level timing of note_call_activity and siblings with a budget in the spec) and add a saturation note to docs/testing.md (epic-23 F1/F3: 80-165 us per call took proxy p99 from 1.2 to 75-86 ms; fixed by a8e8edbf)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-23-retro-2026-12-01.md"
+  - id: "AI-87"
+    epic: "23"
+    action: "Docs landing: flip every 'when X ships' / 'planned' line a story makes false in the change that merges it, and reword docs/attach.md's 'hold can stand in for a native pause' to what was built (epic-23 F8)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-23-retro-2026-12-01.md"
+  - id: "AI-88"
+    epic: "23"
+    action: "Drop one of the two run_identities(run_id) indexes at the next schema step, and recover the name of 23-3's once-flaky test from the #408 CI logs (epic-23 F9/F7)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-23-retro-2026-12-01.md"
+  - id: "AI-89"
+    epic: "24"
+    action: "Merge-time check for green-on-stale-base PRs: merge main into the head and re-run the required checks (or a merge queue) for stacks and for PRs that remove or rename a shared API; and decide cancel-in-progress on main so each merge keeps a CI signal (epic-24 F2: #451 + #484 broke main for about 59 minutes; #494)."
+    owner: "Islam + agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-24-retro-2026-12-01.md"
+  - id: "AI-90"
+    epic: "24"
+    action: "A perf-baseline re-anchor PR names the stories behind each metric that moved more than 10%, from main's CI leg only; decide whether the +0.25 MiB RSS floor suits the growth (epic-24 F3: third re-anchor in 20 days, 1.05 -> 1.16 -> 1.33 MiB, #485)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-24-retro-2026-12-01.md"
+  - id: "AI-91"
+    epic: "24"
+    action: "Bring the stale 'Phase 4' deferred-work entry under spec-24-4 up to date with what #451 built."
+    owner: "agent"
+    status: done  # 2026-12-01: done in the closeout change (resolved-in-part line under the Phase 4 entry)
+    ref: "_bmad-output/implementation-artifacts/epic-24-retro-2026-12-01.md"
+  - id: "AI-92"
+    epic: "24"
+    action: "Re-run the 1M Run-scale rung on current main on CI-class hardware, compose the proxy scenario with --run-scale, and fix or retire the flaky proxy added-latency gate (issue #489) (epic-24 F9, F6)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-24-retro-2026-12-01.md"
+  - id: "AI-93"
+    epic: "24"
+    action: "Print the CLI's stack headroom in cli_stack.rs so growth toward Windows' 1 MiB main stack shows before it overflows (epic-24 F5; fix 023f3ca0 runs the CLI on a 16 MiB thread)."
+    owner: "agent"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-24-retro-2026-12-01.md"
+  - id: "AI-94"
+    epic: "24"
+    action: "Rule the Shim and Handoff Mode defaults (24 O1/O3), usage events at compaction (O2) and ledger item 36, and plan the Windows Shim (named pipe) the default flip needs (epic-24 F7)."
+    owner: "Islam"
+    status: open
+    ref: "_bmad-output/implementation-artifacts/epic-24-retro-2026-12-01.md"
