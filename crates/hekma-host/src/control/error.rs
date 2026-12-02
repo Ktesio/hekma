@@ -483,6 +483,8 @@ impl From<RunError> for ApiError {
             RunError::CredentialUnavailable { .. } => ApiErrorKind::Unavailable,
             // Story 19-5: a reference reused with different figures.
             RunError::ReconciliationConflict { .. } => ApiErrorKind::Conflict,
+            // A compacted Run can no longer be reconciled.
+            RunError::RunCompacted { .. } => ApiErrorKind::Conflict,
             // The request itself cannot be honored.
             RunError::NestingTooDeep { .. }
             | RunError::ActionUnavailable { .. }

@@ -193,8 +193,7 @@ fn main() {
             "--otlp-endpoint" => {
                 i += 1;
                 match args.get(i) {
-                    // The collector base URL — http:// only in v1 (the
-                    // https deferral is named in its refusal). The scheme
+                    // The collector base URL, http:// or https://. The scheme
                     // check itself lives in `OtlpOptions::from_flags` (the
                     // ONE parse site both surfaces call); the flag-looking
                     // guard here mirrors `--bearer-secret` (a swallowed

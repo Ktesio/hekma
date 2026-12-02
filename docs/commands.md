@@ -547,16 +547,19 @@ hekma run reconcile run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --input 120000 --output 18000
 | `--cached <tokens>` | The confirmed cached input, when known |
 | `--dollars <dollars>` | The confirmed cost, when known; no cost means no dollar drift |
 | `--source provider\|host` | Who confirmed the figures (default `host`) |
-| `--ref <id>` | A reference that makes a retry safe, such as an invoice id; without it the reference is built from the figures |
+| `--ref <id>` | A reference that makes a retry safe, such as an invoice id. Without it the reference is built from everything a retry is compared on (the figures, `--source` and `--note`), so an identical re-run is a replay and a change to any one of them is a new submission |
 | `--note <text>` | A note kept with the submission (at most 512 characters) |
 | `--json` | Print `{"schema_version": 1, "reconciliation": {…}, "replayed": false}` |
 
 The newest submission is the Run's reconciled figure; `hekma run show` prints
 it as RECONCILED, labelled `(reconciled)`, with the drift against the
 `(estimated)` USAGE. Resubmitting the same reference with the same figures
-changes nothing. Exit codes:
+changes nothing. The submission is recorded as submitted by the Operator.
+Exit codes:
 
-- `4`: the same reference with different figures;
+- `4`: the same reference with different figures, or the Run was compacted
+  (a compacted Run takes no new reference; its earlier submissions stay
+  readable over the Control API);
 - `3`: no Run has the id;
 - `2`: a bad flag, source or dollar figure.
 
@@ -581,8 +584,8 @@ hekma run retention --calls 90 --json
 | `--json` | Print `{"schema_version": 1, "settings": {"run_retention_days", "calls_retention_days", "updated_at"}, "compaction": {"last_pass_at", "runs_compacted", "segments_dropped"}}` |
 
 The Run window is also `hekma ps`'s window: an ended Run is listed while it
-is inside it. A compacted Run keeps its run id, usage totals, labels, end
-cause, depth and timestamps (see [Runs](runs.md#retention)); a Run with an
+is inside it. A compacted Run keeps its run id, usage totals, labels, its
+reconciliation submissions, end cause, depth and timestamps (see [Runs](runs.md#retention)); a Run with an
 open descendant waits for the last one to end. The Service Host compacts
 when it starts and then once a day. Exit `2` for a window outside 1 to 3650
 days.
@@ -841,7 +844,7 @@ hekma binding credential list openai [--json]
 - `set --identity-headers on|off|inherit` decides whether this binding's calls carry `x-hekma-run-id` and `x-hekma-labels`, whatever the proxy setting is; `inherit` follows the proxy setting again. It applies to the next call. `show` names a binding's own setting. See [`hekma proxy`](#hekma-proxy-show--set-identity-headers-onoff).
 - `delete` ends the binding's Run and its split Runs with cause `binding-removed`. Further calls on its prefix get `404 hekma_no_route`.
 - `route add|remove` manages up to 16 **reroute routes** per binding, each with an optional custodied key. `hekma reroute --via <binding>/<route>` sends a Run's calls to one (see [`hekma hold`](#hekma-holdreleasereject-run-id--selector-selector--hekma-reroute-run-id--selector-selector---via-bindingroute--off---dry-run---yes---json)).
-- `credential issue --class announce|proxy-access` prints the binding's credential once, on stdout, with a note on stderr: `hk_ann_…` for announce, `hk_pxy_…` for proxy-access. Only its hash is stored. Issuing again revokes the previous credential of that class. `revoke` works per class, and `list` shows token ids and states, never a value. The announce credential [announces](announce.md) Runs beneath its binding, and heartbeats or closes the Runs it created; the note says so. A proxy-access credential is what a client on another machine sends as its API key to a metering proxy bound beyond loopback, on its binding's prefix only; on a loopback-bound proxy, and on the Control API, it is not accepted.
+- `credential issue --class announce|proxy-access` prints the binding's credential once, on stdout, with a note on stderr: `hk_ann_…` for announce, `hk_pxy_…` for proxy-access. Only its hash is stored. Issuing again revokes the previous credential of that class. `revoke` works per class, and `list` shows token ids and states, never a value. The announce credential [announces](announce.md) Runs beneath its binding, heartbeats or closes the Runs it created, and posts [OpenTelemetry metrics](telemetry.md#inbound-telemetry-v1metrics) for them to `/v1/metrics`; the note says so. A proxy-access credential is what a client on another machine sends as its API key to a metering proxy bound beyond loopback, on its binding's prefix only; on a loopback-bound proxy, and on the Control API, it is not accepted.
 
 There are at most 256 bindings. A refusal names the field or the clash: a bad prefix, upstream or reference, a duplicate name or prefix, or a `/` binding while an upgraded agent holds the legacy route. A refusal exits `2`, and a missing binding or route exits `3`. The same operations are on the Control API under [`/v0/bindings`](control-api.md), for the Operator bearer only.
 

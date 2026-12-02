@@ -303,6 +303,8 @@ Run refusals carry a stable `error.code` beside the `kind`:
 | `action-unavailable` | 400 | The Breach Action cannot execute at the child's depth; the message names the depth and the Metering Source |
 | `invalid-request` | 400 | A malformed label or field |
 | `run-ended` | 409 | The Run has ended, so it cannot change |
+| `run-compacted` | 409 | A reconciliation with a new reference on a compacted Run; a retry of a stored submission still replays, and `GET` still lists them |
+| `reconciliation-conflict` | 409 | A reconciliation reuses a reference the Run holds with different figures |
 | `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (a Run with no process acts on its calls otherwise); the message names the depth, or, for a child with no wire path, the parent that holds it |
 | `scope-unavailable` | 400 | A cumulative ceiling on a child Run (the cumulative scope is the agent's lifetime usage) |
 | `raise-forbidden` | 403 | A Caller loosening a limit (a Caller may only tighten) |
@@ -352,12 +354,14 @@ Run with no `credentials`.
 **The authority matrix.** Every route belongs to one family, and every
 credential class is allowed on some families only:
 
-| Class | Operator routes | `POST /v0/runs` | `POST /v0/runs/{id}/close` | `PATCH /v0/runs/{id}/limits` | `POST /v0/runs/refresh` | `POST /v0/runs/announce` | `POST /v0/runs/{id}/heartbeat` |
-|---|---|---|---|---|---|---|---|
-| Operator/Host bearer | yes | yes | yes | yes | `403 forbidden` | `403 forbidden` | `403 forbidden` |
-| Run Key | `403 forbidden` | within its subtree | within its subtree | tighten only, within its subtree | `403 forbidden` | `403 forbidden` | within its subtree |
-| Refresh credential | `403 forbidden` | `403 forbidden` | `403 forbidden` | `403 forbidden` | yes | `403 forbidden` | `403 forbidden` |
-| Announce credential | `403 forbidden` | `403 forbidden` | the Runs it created | `403 forbidden` | `403 forbidden` | beneath its binding | the Runs it created |
+| Class | Operator routes | `POST /v0/runs` | `POST /v0/runs/{id}/close` | `PATCH /v0/runs/{id}/limits` | `POST /v0/runs/refresh` | `POST /v0/runs/announce` | `POST /v0/runs/{id}/heartbeat` | `POST /v1/metrics` |
+|---|---|---|---|---|---|---|---|---|
+| Operator/Host bearer | yes | yes | yes | yes | `403 forbidden` | `403 forbidden` | `403 forbidden` | `403 forbidden` |
+| Run Key | `403 forbidden` | within its subtree | within its subtree | tighten only, within its subtree | `403 forbidden` | `403 forbidden` | within its subtree | `403 forbidden` |
+| Refresh credential | `403 forbidden` | `403 forbidden` | `403 forbidden` | `403 forbidden` | yes | `403 forbidden` | `403 forbidden` | `403 forbidden` |
+| Announce credential | `403 forbidden` | `403 forbidden` | the Runs it created | `403 forbidden` | `403 forbidden` | beneath its binding | the Runs it created | yes |
+
+A binding's proxy-access credential (`hk_pxy_`) is in no row: no Control API route accepts it, so every one answers `401 unauthorized`, revoked or not. The same `401` answers a revoked announce credential, Run Key or refresh credential (`credential-revoked`), a Run Key whose Run ended, and a refresh credential that was already traded in, on every route but the refresh route, where a traded-in one is reuse. A supervised Run's key presented beyond loopback is `401 unauthorized` whatever the route's family allows.
 
 "Operator routes" is everything else: the fleet, instances, configuration,
 labels, Policies, the listing, `GET /v0/runs/{id}`, events, export, the
@@ -464,16 +468,21 @@ are revoked.
 ### Inbound telemetry
 
 `POST /v1/metrics` takes an OTLP/HTTP+JSON metrics export request under a
-binding's announce credential, the only class allowed there (`403
-forbidden` for every other; `401` with none, or an unknown or revoked one).
+binding's announce credential, the only class allowed there. An active
+operator bearer, Run Key or refresh credential is `403 forbidden`; no
+credential, a value never issued, a binding's proxy-access credential
+(revoked or not: no Control API route accepts it), a revoked announce
+credential, a Run Key or refresh credential, a refresh credential already
+traded in, and a supervised Run's key presented beyond loopback are `401`.
 It reads `hekma.run.external_id`, `hekma.label.*` and cumulative
-`gen_ai.client.token_usage` sums, claims the identity beneath the
+`gen_ai.client.token_usage` sums or histograms (a histogram's `sum`; delta
+series are skipped), claims the identity beneath the
 credential's binding as an `observed` Run (never issuing a Run Key), and
 records the increase in each count as `telemetry-reported` usage. It
 answers `200`, with OTLP's `partialSuccess` (`rejectedDataPoints` and a
 fixed message) when points were skipped; `400` for a body that is not an
 OTLP JSON request, `409 too-many-children` past the binding's cap, `413`
-over 4 MiB, `415` for protobuf or gRPC (send them through a Collector), and
+over 4 MiB, `415` when the `Content-Type` header is not `application/json`, whatever the body holds (send protobuf or gRPC through a Collector), and
 `503` with `x-should-retry: true` past the store's one-second bound. The
 [telemetry docs](telemetry.md#inbound-telemetry-v1metrics) have the full
 contract and a Collector recipe.
@@ -565,7 +574,7 @@ event; repeating it changes nothing and emits nothing.
 
 `POST /v0/runs/{id}/reconciliation` submits a Run's confirmed usage, the
 totals for the Run and its descendants; `GET` lists every submission, newest
-first. Operator bearer only (a Run Key is `403`).
+first, for a compacted Run too. Operator bearer only (a Run Key is `403`).
 
 ```json
 {"reference": "inv-2026-11", "source": "provider", "input_tokens": 120000,
@@ -574,13 +583,14 @@ first. Operator bearer only (a Run Key is `403`).
 ```
 
 - **The body.** `source` is `provider` or `host` (default `host`). `cached_tokens`, `cost_micros` and `note` are optional, and unknown fields are refused.
-- **The answer.** `{"schema_version": 1, "reconciliation": {…, "submitted_by", "submitted_at", "estimate": "reconciled"}, "replayed": false}`. A retry with the same reference and figures answers `replayed: true` and stores nothing.
+- **The answer.** `{"schema_version": 1, "reconciliation": {…, "submitted_by", "submitted_at", "estimate": "reconciled"}, "replayed": false}`. A retry with the same reference and figures answers `replayed: true` and stores nothing. `submitted_by` is `operator` for every submission through the API: there is one Operator credential and no separate Host credential, so a Host's submission is recorded as the Operator's.
 - **Refusals:**
   - `409` code `reconciliation-conflict`: the same reference with different figures;
   - `404` code `run-not-found`: no Run has the id;
+  - `409` code `run-compacted`: the Run was compacted, so a new reference is refused (a retry of a stored submission still replays, and `GET` still lists them);
   - `400` code `invalid-request`: a bad source, reference or note;
   - `422`: a wrong shape.
-- **The Run document.** `GET /v0/runs/{id}` carries `reconciled: {current, submissions, drift}` beside `usage` (labelled `estimated`), where `drift` is reconciled − estimated per dimension. `cached_tokens` and `cost_micros` appear only when both figures know them.
+- **The Run document.** `GET /v0/runs/{id}` carries `reconciled: {current, submissions, drift}` beside `usage` (labelled `estimated`), where `drift` is reconciled − estimated per dimension. `cached_tokens` appears only when both figures know them; `cost_micros` appears whenever the newest submission carries a cost.
 - **Events and budgets.** Each accepted submission is one `reconciled` Run event. Budgets act on estimated figures only.
 
 ### Retention
@@ -824,6 +834,25 @@ engine's own kind-tagged JSON (`{"kind":"transition",…}`,
 naming the instance and the secret, never its value, and one
 `{"kind":"recovery",…}` when a host start reconciled what the previous host
 left; see [hosting](hosting.md)) — never re-shaped.
+
+**Run context on `usage_update` and `budget_breach`.** These two kinds carry
+the context their Run had when the event committed, beside their usual
+fields. Each field is left out when it is empty or unknown, and an event an
+older build committed has none of them:
+
+| Field | On | Value |
+|---|---|---|
+| `control_depth` | both | The Run's Control Depth: `observed`, `wire`, `announced` or `supervised`. |
+| `policies` | `usage_update` | The names of the Policies that supplied the Run's limits (`default` counts), sorted. |
+| `policy` | `budget_breach` | What supplied the breached limit: the Policy's name, `default`, or `explicit` for a limit set on the Run, its agent or its Caller. |
+| `labels` | both | The Run's labels as `[key, value]` pairs sorted by key: **bound and Caller labels both**. |
+
+The same fields are in the `GET /v0/export` outbox rows, which sit in the
+state database until acknowledged, and the OTLP exporter reads them as its
+attributes ([telemetry](telemetry.md#the-exposition-otlp-metrics-v2)). Caller
+labels are values a client sets, and these two kinds carry them; the `run`
+event's `labels` carry bound labels only.
+
 Every event frame also carries `id: <seq>` — the event's position in the
 global outbox, the same `seq` `GET /v0/export` serves. A client that falls
 behind the bus gets an in-stream `{"kind":"lagged","skipped":N}` frame

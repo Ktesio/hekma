@@ -488,6 +488,32 @@ fn view_reads_subtree_usage_labels_limits_and_children() {
 }
 
 #[test]
+fn clearing_the_breach_anomaly_of_a_run_with_no_row_stages_nothing() {
+    // Cites int-hzymw7#ac1.
+    let (_tmp, store) = store();
+    // The control: a breached Run's clear publishes — one anomalies-changed
+    // event and one snapshot entry, the Anomaly gone.
+    let run = RunId::mint();
+    ops::ensure_supervised(&store, &supervised(&run, true, true), AT).unwrap();
+    ops::mark_breach(&store, &run, AT).unwrap();
+    let cleared = ops::clear_breach_anomaly(&store, &run, AT).unwrap();
+    assert_eq!(cleared.events.len(), 1);
+    assert_eq!(cleared.events[0].change, RunEventKind::AnomaliesChanged);
+    assert_eq!(cleared.entries.len(), 1);
+    assert!(status(&store, &run).1.is_empty());
+    // A legacy id with no Run row: the clear is a no-op that answers Ok with
+    // NOTHING staged — no event, no entry, no note, no credential or key
+    // change — never a NotFound refusal (the caller clears best-effort once
+    // its last latch re-armed).
+    let ghost = ops::clear_breach_anomaly(&store, &RunId::from_wire("gone"), AT).unwrap();
+    assert!(ghost.events.is_empty());
+    assert!(ghost.entries.is_empty());
+    assert!(ghost.notes.is_empty());
+    assert!(ghost.credentials.is_empty());
+    assert!(ghost.keys.is_empty());
+}
+
+#[test]
 fn a_committed_change_is_published_after_commit_and_a_rolled_back_one_never() {
     let tmp = TempDir::new().unwrap();
     let store = SqliteStore::open(&tmp.path().join("state.db")).unwrap();
@@ -1507,4 +1533,34 @@ fn a_run_keeps_at_most_eight_hosts_and_an_ended_run_is_left_alone() {
     ops::record_bypass(&store, &mut changes, ended, &late, &listed, AT).unwrap();
     assert!(changes.events.is_empty());
     assert_eq!(store.run_bypass(&id).unwrap().unwrap().detection, "active");
+}
+
+#[test]
+fn every_anomaly_has_one_spelling_in_events_and_in_storage() {
+    // An event's `anomalies` array, the stored comma list, `hekma ps`, the
+    // OTLP `hekma.anomaly` value and the docs all spell the flag the same
+    // way. `UnscentedCall` serialized as its kebab-cased variant name
+    // (`unscented-call`) while `as_str()` said `unscented`.
+    for anomaly in Anomaly::ALL {
+        let json = serde_json::to_string(&anomaly).unwrap();
+        assert_eq!(json, format!("\"{}\"", anomaly.as_str()), "{anomaly:?}");
+        assert_eq!(
+            serde_json::from_str::<Anomaly>(&json).unwrap(),
+            anomaly,
+            "{anomaly:?}"
+        );
+        assert_eq!(Anomaly::decode(&Anomaly::encode(&[anomaly])), vec![anomaly]);
+    }
+    // Events an earlier build of main committed carry the old spelling in the
+    // outbox, and still read.
+    assert_eq!(
+        serde_json::from_str::<Anomaly>("\"unscented-call\"").unwrap(),
+        Anomaly::UnscentedCall
+    );
+    let old: Vec<Anomaly> =
+        serde_json::from_str("[\"breach\",\"unscented-call\",\"bypass\"]").unwrap();
+    assert_eq!(
+        old,
+        vec![Anomaly::Breach, Anomaly::UnscentedCall, Anomaly::Bypass]
+    );
 }

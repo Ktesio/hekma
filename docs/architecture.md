@@ -246,7 +246,7 @@ The calls store's head file rolls to a new `<UTC date>.db` between writer batche
 
 #### Inbound telemetry
 
-`POST /v1/metrics` is a thin adapter in `hekma-host` (`otlp/intake.rs`): it reads the identity, the Caller labels and the cumulative token sums, and calls `Engine::ingest_telemetry`. The engine's one writer job claims the identity through the announce job's telemetry arm (credentialed, never minting, never moving the depth), then diffs each token type's cumulative value against its `telemetry_counters` row (schema 21) and commits the increase as one `telemetry-reported` usage row with the counter, in one transaction. The row takes the proxied path's pricing and evaluation (`commit_run_usage`). A Run with a wire path is skipped.
+`POST /v1/metrics` is a thin adapter in `hekma-host` (`otlp/intake.rs`): it reads the identity, the Caller labels and the cumulative token totals (a sum's value or a histogram's `sum`, whole numbers only; delta series are skipped), and calls `Engine::ingest_telemetry`. The engine's one writer job claims the identity through the announce job's telemetry arm (credentialed, never minting, never moving the depth), then diffs each token type's cumulative value against its `telemetry_counters` row (schema 21) and commits the increase as one `telemetry-reported` usage row with the counter, in one transaction. The row takes the proxied path's pricing and evaluation (`commit_run_usage`). A Run with a wire path is skipped.
 
 #### Announce, Leases and the sweeper
 

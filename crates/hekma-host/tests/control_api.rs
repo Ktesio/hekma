@@ -6314,6 +6314,54 @@ fn the_calls_routes_refuse_every_credential_class_but_the_operator_bearer() {
 }
 
 #[test]
+fn a_compacted_run_refuses_a_reconciliation_but_lists_the_ones_it_kept() {
+    // A Run that retention compacted: POST answers 409 `run-compacted`
+    // (naming compaction, not `run-not-found`); GET still lists what it kept.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO compacted_runs (run_id, input_tokens, output_tokens, cached_tokens, \
+             cost_micros, labels, end_cause, control_depth, created_at, ended_at, compacted_at) \
+             VALUES ('run_OLD', 900, 250, 0, 4000, '[]', 'closed', 'announced', 't', 't', 't');
+             INSERT INTO run_reconciliations (run_id, reference, source, input_tokens, \
+             output_tokens, submitted_by, submitted_at) \
+             VALUES ('run_OLD', 'inv-1', 'provider', 1000, 200, 'operator', 't');",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let url = format!("http://{}/v0/runs/run_OLD/reconciliation", server.addr);
+    let body = serde_json::json!({
+        "reference": "inv-2", "source": "provider", "input_tokens": 1000,
+        "output_tokens": 200,
+    });
+    let mut response = call(&client, "POST", &url, Some(body));
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let refused = json_body(&mut response);
+    assert_eq!(refused["error"]["code"], "run-compacted", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("compacted"),
+        "{refused}"
+    );
+    let mut response = get_ok(&client, &server.addr, "/v0/runs/run_OLD/reconciliation");
+    let listed = json_body(&mut response);
+    assert_eq!(
+        listed["reconciliations"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
+    assert_eq!(listed["reconciliations"][0]["reference"], "inv-1");
+    server.stop().unwrap();
+}
+
+#[test]
 fn the_reconciliation_route_stores_beside_the_estimate_replays_and_refuses() {
     // Story 19-5: POST /v0/runs/{id}/reconciliation stores a Run's confirmed
     // usage (200, `replayed: false`), a retry is a replay, a reused
@@ -6369,12 +6417,17 @@ fn the_reconciliation_route_stores_beside_the_estimate_replays_and_refuses() {
     second["reference"] = serde_json::json!("inv-2");
     second.as_object_mut().unwrap().remove("source");
     let mut response = call(&client, "POST", &url, Some(second));
+    let defaulted = json_body(&mut response);
     assert_eq!(
-        json_body(&mut response)["reconciliation"]["source"],
-        "host",
+        defaulted["reconciliation"]["source"], "host",
         "the source defaults to host"
     );
-
+    // One Operator credential and no Host credential: even a `host`-sourced
+    // submission is recorded as submitted by the Operator.
+    assert_eq!(
+        defaulted["reconciliation"]["submitted_by"], "operator",
+        "{defaulted}"
+    );
     let mut response = get_ok(&client, &server.addr, "/v0/runs/run_ROOT/reconciliation");
     let listed = json_body(&mut response);
     let references: Vec<&str> = listed["reconciliations"]
@@ -6802,6 +6855,11 @@ fn the_announce_and_heartbeat_routes_follow_the_matrix_and_show_credentials_once
                 .contains("announces Runs beneath binding"),
             "{issued}"
         );
+        // The note names every route the credential works on.
+        let note = issued["note"].as_str().unwrap();
+        for route in ["/v0/runs/announce", "heartbeats or closes", "/v1/metrics"] {
+            assert!(note.contains(route), "the note names {route}: {note}");
+        }
         issued["token"].as_str().unwrap().to_string()
     };
     let ours = issue("openai", serde_json::json!([["team", "core"]]));
@@ -7196,6 +7254,484 @@ fn the_otlp_intake_accepts_announce_credentials_only_and_meters_forward_differen
             }
         }
     }
+}
+
+/// A histogram-form `gen_ai.client.token_usage` batch for `id`: one point
+/// per token type, each carrying its running `sum`.
+fn otlp_histogram_batch(id: &str, input: f64, output: f64, temporality: i32) -> serde_json::Value {
+    let point = |kind: &str, sum: f64| {
+        serde_json::json!({
+            "attributes": [{"key": "gen_ai.token.type", "value": {"stringValue": kind}}],
+            "count": "3",
+            "sum": sum,
+            "bucketCounts": ["0", "3", "0"],
+            "explicitBounds": [1000.0, 10000.0],
+        })
+    };
+    serde_json::json!({"resourceMetrics": [{
+        "resource": {"attributes": [
+            {"key": "hekma.run.external_id", "value": {"stringValue": id}},
+        ]},
+        "scopeMetrics": [{"metrics": [
+            {"name": "gen_ai.client.token_usage", "histogram": {
+                "aggregationTemporality": temporality,
+                "dataPoints": [point("input", input), point("output", output)]}},
+        ]}],
+    }]})
+}
+
+#[test]
+fn the_otlp_intake_reads_the_histogram_form_and_skips_delta_series() {
+    // The GenAI conventions define `gen_ai.client.token_usage` as a
+    // histogram: its cumulative `sum` per token type is read, diffed
+    // against the stored previous total like a sum's value, and a restart
+    // re-bases. A delta series (either form) is skipped and counted.
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let base = format!("http://{}", server.addr);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings"),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai", "upstream": "https://api.example.com/v1",
+        })),
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        json_body(&mut response)
+    );
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings/openai/credentials"),
+        Some(serde_json::json!({"class": "announce"})),
+    );
+    let announce = json_body(&mut response)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url = format!("{base}/v1/metrics");
+    let usage = |run_id: &str| {
+        let mut shown = get_ok(&client, &server.addr, &format!("/v0/runs/{run_id}"));
+        let usage = json_body(&mut shown)["run"]["usage"].clone();
+        (
+            usage["input_tokens"].as_u64().unwrap(),
+            usage["output_tokens"].as_u64().unwrap(),
+        )
+    };
+
+    // First batch: the sums are the first totals.
+    let response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_histogram_batch("h-1", 1200.0, 40.0, 2)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut listing = get_ok(&client, &server.addr, "/v0/runs?view=all");
+    let listing = json_body(&mut listing);
+    let run_id = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["identity"][1] == "h-1")
+        .unwrap_or_else(|| panic!("{listing}"))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(usage(&run_id), (1200, 40));
+    // A larger running total records only the difference; the same total
+    // again records nothing.
+    for (input, output, expected) in [(1500.0, 40.0, (1500, 40)), (1500.0, 40.0, (1500, 40))] {
+        let mut response = as_bearer(
+            &client,
+            "POST",
+            &url,
+            &announce,
+            Some(otlp_histogram_batch("h-1", input, output, 2)),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.body_mut().read_to_string().unwrap().is_empty(),
+            "every point was read"
+        );
+        assert_eq!(usage(&run_id), expected);
+    }
+    // A lower total is a client restart: re-based, so the new total is the
+    // increase.
+    let response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_histogram_batch("h-1", 200.0, 10.0, 2)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(usage(&run_id), (1700, 50));
+    // A fractional or negative total is not a token count: skipped, named.
+    let mut response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_histogram_batch("h-1", 1200.5, -1.0, 2)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(&mut response)["partialSuccess"]["rejectedDataPoints"],
+        "2"
+    );
+    assert_eq!(usage(&run_id), (1700, 50));
+    // The same tokens as a sum and as a histogram are one count, not two.
+    let mut both = otlp_histogram_batch("h-2", 500.0, 7.0, 2);
+    let sums = otlp_batch("h-2", 500, 7);
+    both["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        .as_array_mut()
+        .unwrap()
+        .push(sums["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0].clone());
+    let mut response = as_bearer(&client, "POST", &url, &announce, Some(both));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(&mut response)["partialSuccess"]["rejectedDataPoints"],
+        "2"
+    );
+    let mut listing = get_ok(&client, &server.addr, "/v0/runs?view=all");
+    let listing = json_body(&mut listing);
+    let both_id = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["identity"][1] == "h-2")
+        .unwrap_or_else(|| panic!("{listing}"))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(usage(&both_id), (500, 7), "counted once, from the sum");
+    // A delta histogram is skipped whole, and says why.
+    let mut response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_histogram_batch("h-1", 900.0, 9.0, 1)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(&mut response);
+    assert_eq!(body["partialSuccess"]["rejectedDataPoints"], "2");
+    assert!(
+        body["partialSuccess"]["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("delta"),
+        "{body}"
+    );
+    assert_eq!(usage(&run_id), (1700, 50));
+    // A delta sum is skipped the same way.
+    let mut delta_sum = otlp_batch("h-1", 900, 9);
+    delta_sum["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"]
+        ["aggregationTemporality"] = 1.into();
+    let mut response = as_bearer(&client, "POST", &url, &announce, Some(delta_sum));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(json_body(&mut response)["partialSuccess"]["errorMessage"]
+        .as_str()
+        .unwrap()
+        .contains("delta"));
+    assert_eq!(usage(&run_id), (1700, 50));
+    // A sum with `asDouble` and a whole number is read.
+    let mut as_double = otlp_batch("h-1", 0, 0);
+    let points = as_double["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"]
+        ["dataPoints"]
+        .as_array_mut()
+        .unwrap();
+    for (point, value) in points.iter_mut().zip([2000.0, 60.0]) {
+        point.as_object_mut().unwrap().remove("asInt");
+        point["asDouble"] = value.into();
+    }
+    let response = as_bearer(&client, "POST", &url, &announce, Some(as_double));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(usage(&run_id), (3500, 100));
+    server.stop().unwrap();
+}
+
+#[test]
+fn the_otlp_intake_renews_a_lease_only_for_a_run_with_a_readable_point() {
+    // A post is a sign of life for each Run it names a readable token-usage
+    // point for: a repeated total renews the Lease; a batch whose points are
+    // all skipped (a delta series, other metrics, no identity) renews
+    // nothing.
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let base = format!("http://{}", server.addr);
+    let response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings"),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai", "upstream": "https://api.example.com/v1",
+        })),
+    );
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings/openai/credentials"),
+        Some(serde_json::json!({"class": "announce"})),
+    );
+    let announce = json_body(&mut response)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url = format!("{base}/v1/metrics");
+    let response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_batch("lease-1", 100, 5)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut listing = get_ok(&client, &server.addr, "/v0/runs?view=all");
+    let listing = json_body(&mut listing);
+    let run_id = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["identity"][1] == "lease-1")
+        .unwrap_or_else(|| panic!("{listing}"))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let activity = || {
+        let mut shown = get_ok(&client, &server.addr, &format!("/v0/runs/{run_id}"));
+        let shown = json_body(&mut shown);
+        (
+            shown["run"]["last_activity_at"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            shown["run"]["lease_expires_at"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    };
+    let first = activity();
+    // Timestamps are whole seconds.
+    std::thread::sleep(Duration::from_millis(1_200));
+    // A delta series and a gauge: no readable point, nothing renewed.
+    let mut skipped = otlp_batch("lease-1", 100, 5);
+    skipped["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"]
+        ["aggregationTemporality"] = 1.into();
+    let mut response = as_bearer(&client, "POST", &url, &announce, Some(skipped));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(json_body(&mut response)["partialSuccess"]["rejectedDataPoints"] == "3");
+    assert_eq!(
+        activity(),
+        first,
+        "a post with no readable point renews nothing"
+    );
+    // The same totals again: nothing to record, but the Run is alive.
+    let response = as_bearer(
+        &client,
+        "POST",
+        &url,
+        &announce,
+        Some(otlp_batch("lease-1", 100, 5)),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let renewed = activity();
+    assert!(
+        renewed.0 > first.0 && renewed.1 > first.1,
+        "{first:?} then {renewed:?}"
+    );
+    server.stop().unwrap();
+}
+
+#[test]
+fn the_otlp_intake_refuses_by_credential_class_and_by_the_content_type_header() {
+    // Every credential a client can present at `POST /v1/metrics`, and what
+    // each is answered: an announce credential reads the batch; the other
+    // classes Hekma recognises and has revoked or used, and one it does
+    // not accept anywhere yet, are `401`; an active Run Key, a refresh
+    // credential or the operator bearer is `403`. The `415` is decided by
+    // the `Content-Type` header alone, never by the body.
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let base = format!("http://{}", server.addr);
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings"),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai", "upstream": "https://api.example.com/v1",
+        })),
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        json_body(&mut response)
+    );
+    let issue = |class: &str| {
+        let mut response = call(
+            &client,
+            "POST",
+            &format!("{base}/v0/bindings/openai/credentials"),
+            Some(serde_json::json!({"class": class})),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        json_body(&mut response)["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let announce = issue("announce");
+    let proxy_access = issue("proxy-access");
+    assert!(proxy_access.starts_with("hk_pxy_"));
+    let url = format!("{base}/v1/metrics");
+    // An announce creates a Run, and with it a Run Key and a refresh
+    // credential.
+    let mut response = as_bearer(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/announce"),
+        &announce,
+        Some(serde_json::json!({"external_id": "job-1"})),
+    );
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = json_body(&mut response);
+    let run_key = created["credentials"]["run_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let refresh = created["credentials"]["refresh_credential"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let batch = otlp_batch("job-2", 10, 1);
+    let code = |response: &mut ureq::http::Response<ureq::Body>| {
+        json_body(response)["error"]["code"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 200: the announce credential.
+    let response = as_bearer(&client, "POST", &url, &announce, Some(batch.clone()));
+    assert_eq!(response.status(), StatusCode::OK);
+    // 403 `forbidden`: the operator bearer, an active Run Key, an active
+    // refresh credential.
+    for presented in [BEARER_VALUE, run_key.as_str(), refresh.as_str()] {
+        let mut response = as_bearer(&client, "POST", &url, presented, Some(batch.clone()));
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{presented}");
+        assert_eq!(code(&mut response), "forbidden");
+    }
+    // 401 `unauthorized`: nothing, a value never issued, and a binding's
+    // proxy-access credential (nothing accepts it on the Control API).
+    let never = format!("hk_ann_{}", "9".repeat(52));
+    let mut response = client.post(&url).send_json(batch.clone()).unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&mut response), "unauthorized");
+    for presented in [never.as_str(), proxy_access.as_str()] {
+        let mut response = as_bearer(&client, "POST", &url, presented, Some(batch.clone()));
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{presented}");
+        assert_eq!(code(&mut response), "unauthorized");
+    }
+    // A revoked proxy-access credential is still `unauthorized`: the class
+    // is not a Control API credential, so there is no revoked state to name.
+    let response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings/openai/credentials/revoke"),
+        Some(serde_json::json!({"class": "proxy-access"})),
+    );
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let mut response = as_bearer(&client, "POST", &url, &proxy_access, Some(batch.clone()));
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&mut response), "unauthorized");
+    // (A supervised Run's key presented beyond loopback is `401` too; that
+    // cell needs a TLS listener and is pinned by `gate`'s unit test in
+    // `control/auth.rs`.)
+    // 401 `credential-revoked`: a refresh credential already traded in, and
+    // the Run Key of a Run that ended.
+    let mut response = as_bearer(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/refresh"),
+        &refresh,
+        None,
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        json_body(&mut response)
+    );
+    let mut response = as_bearer(&client, "POST", &url, &refresh, Some(batch.clone()));
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&mut response), "credential-revoked");
+    let run_id = created["run"]["run_id"].as_str().unwrap();
+    let response = as_bearer(
+        &client,
+        "POST",
+        &format!("{base}/v0/runs/{run_id}/close"),
+        &announce,
+        None,
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut response = as_bearer(&client, "POST", &url, &run_key, Some(batch.clone()));
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&mut response), "credential-revoked");
+
+    // 415: decided by the header. A JSON body sent as protobuf, as plain
+    // text, or with no `Content-Type` is `415`; protobuf bytes sent as
+    // `application/json` are read as JSON, and are a `400`.
+    let post = |content_type: Option<&str>, body: &[u8]| {
+        let mut request = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {announce}"));
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        request.send(body).unwrap()
+    };
+    let json = serde_json::to_vec(&batch).unwrap();
+    for content_type in [
+        Some("application/x-protobuf"),
+        Some("application/grpc"),
+        Some("text/plain"),
+        None,
+    ] {
+        let response = post(content_type, &json);
+        assert_eq!(
+            response.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type:?}"
+        );
+    }
+    let response = post(Some("application/json"), b"\x0a\x04\x0a\x02\x08\x01");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = post(Some("Application/JSON; charset=utf-8"), &json);
+    assert_eq!(response.status(), StatusCode::OK);
+    // The credential is judged first: an unauthenticated protobuf post is
+    // `401`, not `415`.
+    let response = client
+        .post(&url)
+        .header("content-type", "application/x-protobuf")
+        .send(&json[..])
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    server.stop().unwrap();
 }
 
 #[test]

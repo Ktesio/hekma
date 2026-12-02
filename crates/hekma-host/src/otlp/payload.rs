@@ -11,8 +11,8 @@
 //!   `asInt`, histogram `count`, `bucketCounts`);
 //! * doubles as JSON numbers (`asDouble`, histogram `sum`/`min`/`max`/
 //!   `explicitBounds`);
-//! * `aggregationTemporality` numeric, `1` = CUMULATIVE — carried on SUMS,
-//!   omitted on HISTOGRAMS (the proto's default temporality applies there);
+//! * `aggregationTemporality` numeric, `2` = CUMULATIVE (the proto's enum:
+//!   `1` is DELTA) — carried on SUMS and on HISTOGRAMS;
 //! * the POST body is one `ExportMetricsServiceRequest`.
 //!
 //! Derivation rules (the versioned exposition — additive-only-until-frozen):
@@ -57,9 +57,11 @@ pub const EXPOSITION_VERSION: &str = "v1";
 /// The instrumentation scope the payload stamps (the exporting component).
 pub const SCOPE_NAME: &str = "hekma-host.otlp-metrics";
 
-/// Numeric CUMULATIVE aggregation temporality (the proto's enum value) —
-/// carried on every SUM this module emits.
-pub const AGGREGATION_TEMPORALITY_CUMULATIVE: i32 = 1;
+/// Numeric CUMULATIVE aggregation temporality — the proto's
+/// `AggregationTemporality` enum is UNSPECIFIED = 0, DELTA = 1,
+/// CUMULATIVE = 2. Carried on every SUM and HISTOGRAM the exporter emits,
+/// all of which are running totals since the host started.
+pub const AGGREGATION_TEMPORALITY_CUMULATIVE: i32 = 2;
 
 /// The token histogram's FIXED explicit bounds (tokens per observation) —
 /// coarse, stable, documented in `docs/telemetry.md`; enough to see runaway
@@ -70,6 +72,12 @@ pub const TOKEN_HISTOGRAM_BOUNDS: [f64; 5] =
 /// Micro-dollars per dollar — the scale factor turning the engine's integer
 /// [`hekma_engine::Micros`] into the USD `asDouble` the cost sum carries.
 const MICROS_PER_DOLLAR_F64: f64 = 1_000_000.0;
+
+/// The start of a series' cumulative window: when it began accumulating
+/// (`started`, 0 when unset), never before the process.
+pub(crate) fn series_start(process_start: u64, started: u64) -> u64 {
+    started.max(process_start)
+}
 
 /// The per-instance RUN-SERIES bound (P5): the token histogram keeps at most
 /// this many runs per instance, the most-recently-observed ones — a
@@ -105,6 +113,12 @@ impl TokenType {
 /// bucket counts for one (instance, run, token type) series.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistogramAccumulator {
+    /// When this series began accumulating (unix nanos): the moment its
+    /// first observation arrived. A series the bounded window evicts and
+    /// later re-observes is a NEW accumulator that starts again at zero, so
+    /// it carries a new start time: a cumulative series must never go
+    /// backwards under one `startTimeUnixNano`.
+    pub(crate) started: u64,
     pub(crate) count: u64,
     pub(crate) sum: f64,
     pub(crate) min: f64,
@@ -114,8 +128,9 @@ pub(crate) struct HistogramAccumulator {
 
 impl HistogramAccumulator {
     /// Record one observation, bucketing it against [`TOKEN_HISTOGRAM_BOUNDS`].
-    pub(crate) fn observe(&mut self, value: f64) {
+    pub(crate) fn observe(&mut self, value: f64, time: u64) {
         if self.count == 0 {
+            self.started = time;
             self.min = value;
             self.max = value;
         } else {
@@ -179,8 +194,9 @@ pub struct MetricState {
 }
 
 impl MetricState {
-    /// Fresh state: `start_time_unix_nano` stamps every data point's
-    /// `startTimeUnixNano` (process start — the cumulative window's open),
+    /// Fresh state: `start_time_unix_nano` is the process start, the floor
+    /// of every series' `startTimeUnixNano` (a series begun later carries
+    /// its own start),
     /// `service_instance_id` rides the resource (the state-dir lock identity).
     pub fn new(start_time_unix_nano: u64, service_instance_id: String) -> Self {
         MetricState {
@@ -200,6 +216,12 @@ impl MetricState {
 
     /// Fold one committed engine event into the state (pure — no I/O).
     pub fn observe(&mut self, event: &EngineEvent) {
+        self.observe_at(event, unix_nanos_now());
+    }
+
+    /// [`Self::observe`] at `time` (unix nanos): the moment a new series
+    /// opens its cumulative window.
+    pub fn observe_at(&mut self, event: &EngineEvent, time: u64) {
         self.in_flight = self.in_flight.saturating_add(1);
         match event {
             EngineEvent::Transition(transition) => {
@@ -293,7 +315,7 @@ impl MetricState {
                         self.token_usage
                             .entry((instance.clone(), run.clone(), token_type))
                             .or_default()
-                            .observe(tokens as f64);
+                            .observe(tokens as f64, time);
                     }
                 }
                 self.enforce_run_window(&instance);
@@ -429,8 +451,11 @@ impl MetricState {
                         attr("hekma.instance", instance),
                         attr("hekma.run_id", run),
                     ],
-                    start_time_unix_nano: start.clone(),
-                    time_unix_nano: now.clone(),
+                    start_time_unix_nano: series_start(self.start_time_unix_nano, accum.started)
+                        .to_string(),
+                    time_unix_nano: time_unix_nano
+                        .max(series_start(self.start_time_unix_nano, accum.started))
+                        .to_string(),
                     count: accum.count.to_string(),
                     sum: accum.sum,
                     bucket_counts: accum.buckets.iter().map(|c| c.to_string()).collect(),
@@ -452,9 +477,10 @@ impl MetricState {
                 gauge: None,
                 histogram: Some(Histogram {
                     data_points,
-                    // The proto's DEFAULT temporality applies to histograms —
-                    // the field is omitted, never guessed at.
-                    aggregation_temporality: None,
+                    // Running totals since the host started, said so: a
+                    // histogram with no temporality is UNSPECIFIED, which a
+                    // collector may refuse or treat as anything.
+                    aggregation_temporality: Some(AGGREGATION_TEMPORALITY_CUMULATIVE),
                 }),
             });
         }
@@ -691,13 +717,13 @@ pub struct Metric {
     /// The UCUM-ish unit (`{token}`, `{breach}`, `USD`, `{state}`, `{event}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    /// The SUM family (cumulative temporality, numeric `1`).
+    /// The SUM family (cumulative temporality, numeric `2`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sum: Option<Sum>,
     /// The GAUGE family.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gauge: Option<Gauge>,
-    /// The HISTOGRAM family (temporality omitted — the proto default).
+    /// The HISTOGRAM family (cumulative temporality, numeric `2`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub histogram: Option<Histogram>,
 }
@@ -708,7 +734,7 @@ pub struct Metric {
 pub struct Sum {
     /// The cumulative data points.
     pub data_points: Vec<NumberDataPoint>,
-    /// Numeric `1` = CUMULATIVE (never the string form).
+    /// Numeric `2` = CUMULATIVE (never the string form; `1` is DELTA).
     pub aggregation_temporality: i32,
     /// Whether the sum can only increase (all v1 sums: true).
     pub is_monotonic: bool,
@@ -722,13 +748,13 @@ pub struct Gauge {
     pub data_points: Vec<NumberDataPoint>,
 }
 
-/// `histogram` — fixed documented bounds; temporality omitted (the default).
+/// `histogram` — fixed documented bounds, cumulative temporality.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Histogram {
     /// The cumulative histogram data points.
     pub data_points: Vec<HistogramDataPoint>,
-    /// `None` = the field is OMITTED (the proto's default temporality).
+    /// The numeric temporality; `None` omits the field (UNSPECIFIED).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_temporality: Option<i32>,
 }
