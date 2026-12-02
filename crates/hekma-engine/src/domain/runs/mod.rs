@@ -276,6 +276,9 @@ pub enum Anomaly {
     /// while the Run resolved the `shadow` Scent-Check Mode (story 22-3).
     /// Set by the first such call; cleared when a re-resolution moves the
     /// Run off `shadow`. It never acts — `enforce` refuses, this records.
+    /// Spelled `unscented` everywhere; an event an earlier build wrote as
+    /// `unscented-call` still reads.
+    #[serde(rename = "unscented", alias = "unscented-call")]
     UnscentedCall,
     /// The Run's process tree reached a listed provider host directly
     /// while its calls go through Hekma with key custody on (story 22-4).
@@ -1093,6 +1096,18 @@ pub enum RunError {
         /// The reused reference.
         reference: String,
     },
+    /// A submission named a Run that retention compacted: the Run's detail
+    /// is gone, so a new confirmed figure can no longer be set beside it.
+    /// Its totals and its earlier submissions are kept and stay readable.
+    #[error(
+        "Run `{run_id}` was compacted after its retention window, so it can no longer be \
+         reconciled — its totals are kept (`hekma run show {run_id}`) and its earlier \
+         submissions are listed by `GET /v0/runs/{run_id}/reconciliation`"
+    )]
+    RunCompacted {
+        /// The Run.
+        run_id: String,
+    },
     /// The store refused or failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -1140,6 +1155,7 @@ impl RunError {
                 "too-many-children"
             }
             RunError::ReconciliationConflict { .. } => "reconciliation-conflict",
+            RunError::RunCompacted { .. } => "run-compacted",
             RunError::Store(_) => "store",
         }
     }

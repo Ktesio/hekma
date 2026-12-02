@@ -166,7 +166,7 @@ When reasons combine, the strongest wins: reject, then hold, then reroute. `hekm
 
 ## Scent-Check
 
-Right after the `block` check, the proxy applies the [Scent-Check Mode](run-keys.md#scent-check-modes) to a call that no valid Run Key identified (an **unscented** call): the strictest mode of its Run and every Run above it. Under `off` it is served; under `shadow` it is served, counted, and its Run gets the `unscented` Anomaly; under `enforce` it is refused with `401 hekma_unscented_call` and nothing is forwarded. A latched `block` refuses first, and `enforce` has no exemption for `GET`, `HEAD` or `OPTIONS`.
+Right after the `block` check, the proxy applies the [Scent-Check Mode](run-keys.md#scent-check-modes) to a call that no valid Run Key identified (an **unscented** call): the strictest mode of its Run and every Run above it. Under `off` it is served; under `shadow` it is served, counted, and its Run gets the `unscented` Anomaly; under `enforce` it is refused with `401 hekma_unscented_call` and nothing is forwarded, unless the call carries a valid `x-hekma-announce` header ([announce](announce.md)), which is served under every mode. A latched `block` refuses first, and `enforce` has no exemption for `GET`, `HEAD` or `OPTIONS`.
 
 ## Endpoint bindings
 

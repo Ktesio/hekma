@@ -2825,8 +2825,9 @@ impl Engine {
     /// same reference and figures is a replay (`replayed`, nothing stored);
     /// with different figures [`RunError::ReconciliationConflict`]. Only the
     /// Operator or a Host may submit: a Run's own Caller is refused
-    /// ([`RunError::RunOutOfScope`]). Budgets keep acting on estimated
-    /// figures.
+    /// ([`RunError::RunOutOfScope`]). A Run that retention compacted is
+    /// refused with [`RunError::RunCompacted`]. Budgets keep acting on
+    /// estimated figures.
     pub async fn reconcile_run(
         &self,
         run_id: &str,
@@ -2856,7 +2857,7 @@ impl Engine {
     }
 
     /// Every confirmed-usage submission for a Run, newest first (story
-    /// 19-5). Reads only.
+    /// 19-5), a compacted Run's included (retention keeps them). Reads only.
     pub async fn run_reconciliations(
         &self,
         run_id: &str,

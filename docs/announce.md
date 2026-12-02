@@ -40,7 +40,7 @@ A Run Key from the announce endpoint was issued against a credential, so it can 
 
 ### Scent-Check
 
-An announcing call is **served** under every [Scent-Check Mode](run-keys.md#scent-check-modes), `enforce` included: announcing is how a client obtains the identity the mode asks for. Under `shadow` the announced Run carries the `unscented` Anomaly until a Policy change clears it. The Run's later calls that present its Run Key count as scented.
+Every unscented call with a valid `x-hekma-announce` header is **served** under every [Scent-Check Mode](run-keys.md#scent-check-modes), `enforce` included, on a binding route or a Run route, whether it creates the Run or re-announces an open identity: announcing is how a client obtains the identity the mode asks for. Past the 1,000-Run cap, or when the claim cannot be made, the call falls back to the binding or the parent Run and is still served, with nothing issued. Under `enforce` it raises no `unscented` Anomaly and is counted only as `served`; under `shadow` the Run it lands on carries the `unscented` Anomaly until a Policy change clears it. The Run's later calls that present its Run Key count as scented.
 
 ## The announce header, step by step
 

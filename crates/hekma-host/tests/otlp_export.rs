@@ -619,9 +619,16 @@ fn the_end_to_end_post_matches_the_otlp_metrics_v1_exposition() {
             .unwrap_or_else(|| panic!("{name} absent"))
     };
     let cost = find("hekma.usage.cost");
+    // OTLP's enum: DELTA = 1, CUMULATIVE = 2. Every series is a running
+    // total, so sums and histograms both say 2.
     assert_eq!(
-        cost["sum"]["aggregationTemporality"], 1,
+        cost["sum"]["aggregationTemporality"], 2,
         "numeric CUMULATIVE on sums"
+    );
+    assert_eq!(
+        find("gen_ai.client.token_usage")["histogram"]["aggregationTemporality"],
+        2,
+        "numeric CUMULATIVE on histograms"
     );
     assert_eq!(cost["unit"], "USD");
     let cost_point = &cost["sum"]["dataPoints"][0];
