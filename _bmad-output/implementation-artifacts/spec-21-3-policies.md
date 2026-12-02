@@ -2,7 +2,7 @@
 title: 'Policies, the default Policy and the warn default'
 type: 'feature'
 created: '2026-11-09'
-status: 'review'
+status: 'done'
 review_loop_iteration: 4
 baseline_commit: '0ec3ddacd66b79cbfb600a9ecad9dd8b50ef8538'
 context:

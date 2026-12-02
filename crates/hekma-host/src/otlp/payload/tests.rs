@@ -95,7 +95,7 @@ fn metric<'a>(payload: &'a Value, name: &str) -> &'a Value {
 #[test]
 fn the_wire_mapping_is_camelcase_with_decimal_string_ints() {
     let mut state = state();
-    state.observe(&usage("agent", 1_500, 200, None));
+    state.observe_at(&usage("agent", 1_500, 200, None), 1_000);
     let body = serde_json::to_value(state.snapshot(2_000)).unwrap();
     let resource = &body["resourceMetrics"][0]["resource"];
     assert_eq!(resource["attributes"][0]["key"], "service.name");
@@ -219,6 +219,57 @@ fn the_histogram_buckets_use_the_documented_fixed_bounds() {
     assert_eq!(
         point["explicitBounds"],
         Value::from(TOKEN_HISTOGRAM_BOUNDS.to_vec())
+    );
+}
+
+/// The OTLP `AggregationTemporality` enum, written out so the test does not
+/// import the constant it checks: UNSPECIFIED = 0, DELTA = 1, CUMULATIVE = 2.
+/// Every series the exporter writes is a running total since the host
+/// started, so every sum and every histogram must say `2` on the wire. A
+/// collector that honours the field reads `1` as deltas.
+#[test]
+fn every_v1_sum_and_histogram_says_cumulative_two_on_the_wire() {
+    let mut state = state();
+    state.observe(&usage("agent", 1_500, 200, Some(100)));
+    state.observe(&token_breach("agent", BreachAction::Pause));
+    state.observe(&dollar_breach(
+        "agent",
+        5_000_000,
+        EstimateLabel::Estimated,
+        BreachScope::Cumulative,
+        BreachAction::Warn,
+    ));
+    state.observe(&transition(
+        "agent",
+        LifecycleState::Starting,
+        LifecycleState::Running,
+    ));
+    // The wire JSON, serialized and parsed back: what a collector reads.
+    let wire = serde_json::to_string(&state.snapshot(2_000)).unwrap();
+    let body: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(AGGREGATION_TEMPORALITY_CUMULATIVE, 2);
+    let (mut sums, mut histograms) = (0, 0);
+    for family in body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        .as_array()
+        .unwrap()
+    {
+        let name = &family["name"];
+        if let Some(sum) = family.get("sum") {
+            sums += 1;
+            assert_eq!(sum["aggregationTemporality"], 2, "{name}");
+        }
+        if let Some(histogram) = family.get("histogram") {
+            histograms += 1;
+            assert_eq!(histogram["aggregationTemporality"], 2, "{name}");
+        }
+        if let Some(gauge) = family.get("gauge") {
+            assert!(gauge.get("aggregationTemporality").is_none(), "{name}");
+        }
+    }
+    assert_eq!(
+        (sums, histograms),
+        (3, 1),
+        "breaches, cost and dropped; token usage: {wire}"
     );
 }
 
@@ -610,7 +661,7 @@ fn a_backward_clock_never_inverts_the_cumulative_window() {
     // back past process start clamps at the window's open instead of
     // exporting start > end (P1c).
     let mut state = MetricState::new(5_000, "instance-id-1".to_string());
-    state.observe(&usage("agent", 10, 10, None));
+    state.observe_at(&usage("agent", 10, 10, None), 5_000);
     let body = serde_json::to_value(state.snapshot(4_000)).unwrap();
     let point = &metric(&body, "gen_ai.client.token_usage")["histogram"]["dataPoints"][0];
     assert_eq!(point["startTimeUnixNano"], "5000");
@@ -736,8 +787,8 @@ fn a_credential_event_exports_nothing_and_carries_no_token() {
     // the payload is byte-identical with or without one.
     let mut with = state();
     let mut without = state();
-    with.observe(&usage("agent", 10, 5, None));
-    without.observe(&usage("agent", 10, 5, None));
+    with.observe_at(&usage("agent", 10, 5, None), 1_500);
+    without.observe_at(&usage("agent", 10, 5, None), 1_500);
     with.observe(&EngineEvent::Credential(Box::new(
         hekma_engine::CredentialEvent {
             schema_version: hekma_engine::CREDENTIAL_EVENT_SCHEMA_VERSION,
@@ -775,4 +826,79 @@ fn a_recovery_event_adds_no_series() {
         at: "2026-11-14T00:00:00Z".into(),
     }));
     assert_eq!(format!("{:?}", state.snapshot(1)), before);
+}
+
+/// The `gen_ai.client.token_usage` point for `run` and `token_type`, or
+/// `None` when that series is not exported.
+fn token_series(body: &Value, run: &str, token_type: &str) -> Option<Value> {
+    metric(body, "gen_ai.client.token_usage")["histogram"]["dataPoints"]
+        .as_array()?
+        .iter()
+        .find(|point| {
+            let has = |key: &str, value: &str| {
+                point["attributes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["key"] == key && a["value"]["stringValue"] == value)
+            };
+            has("hekma.run_id", run) && has("gen_ai.token.type", token_type)
+        })
+        .cloned()
+}
+
+/// Its `startTimeUnixNano`.
+fn token_series_start(body: &Value, run: &str, token_type: &str) -> Option<u64> {
+    token_series(body, run, token_type).map(|point| {
+        point["startTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    })
+}
+
+#[test]
+fn a_run_series_the_window_evicts_and_recreates_opens_a_new_cumulative_window() {
+    // A series that leaves the bounded run window and is observed again is a
+    // NEW accumulator that restarts at zero. Under the old start time that
+    // would be a cumulative series going backwards; it must carry a new one.
+    let mut state = state();
+    let t = |n: u64| 10_000 + n * 1_000;
+    state.observe_at(&usage_in_run("agent", "run-000", 1_000, 0, None), t(0));
+    let body = serde_json::to_value(state.snapshot(t(500))).unwrap();
+    assert_eq!(token_series_start(&body, "run-000", "input"), Some(t(0)));
+    // The process-wide window opens at 1_000 (the state's own start); this
+    // series began later and says so.
+    // Push the window past its bound so `run-000` (the least recently
+    // observed) is evicted.
+    for index in 1..=MAX_RUNS_PER_INSTANCE as u64 {
+        let run = format!("run-{index:03}");
+        state.observe_at(&usage_in_run("agent", &run, 100, 0, None), t(index));
+    }
+    let body = serde_json::to_value(state.snapshot(t(900))).unwrap();
+    assert_eq!(
+        token_series_start(&body, "run-000", "input"),
+        None,
+        "evicted"
+    );
+    // A survivor keeps the start it opened with, however much it grows.
+    assert_eq!(token_series_start(&body, "run-005", "input"), Some(t(5)));
+    // Observed again: a fresh series, from zero, under a NEW start time.
+    let again = t(2_000);
+    state.observe_at(&usage_in_run("agent", "run-000", 70, 0, None), again);
+    let body = serde_json::to_value(state.snapshot(t(3_000))).unwrap();
+    assert_eq!(token_series_start(&body, "run-000", "input"), Some(again));
+    assert!(again > t(0));
+    let point = token_series(&body, "run-000", "input").unwrap();
+    assert_eq!(point["sum"], 70.0, "restarted at zero, not carried over");
+    // No point's window is inverted.
+    for p in metric(&body, "gen_ai.client.token_usage")["histogram"]["dataPoints"]
+        .as_array()
+        .unwrap()
+    {
+        let start: u64 = p["startTimeUnixNano"].as_str().unwrap().parse().unwrap();
+        let end: u64 = p["timeUnixNano"].as_str().unwrap().parse().unwrap();
+        assert!(start <= end, "{p}");
+    }
 }

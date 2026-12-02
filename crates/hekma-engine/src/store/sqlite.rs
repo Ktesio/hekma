@@ -2285,6 +2285,51 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_immediate_transaction_rolls_back_its_writes_and_leaves_the_connection_usable() {
+        // Cites int-hzymw7#ac2.
+        // The guarded write's own transaction (a connection in autocommit): a
+        // body that wrote a row and then refused has its write undone, its
+        // refusal comes back as given, and the long-lived connection is back
+        // in autocommit — the next guarded write on it starts and commits.
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .create_instance(&sample("demo", "mock", "/x/agents/demo"))
+            .unwrap();
+        assert!(store.conn.is_autocommit());
+        let refused: Result<(), StoreError> = in_immediate_txn(&store.conn, || {
+            store
+                .conn
+                .execute("DELETE FROM agent_instances WHERE name = 'demo'", [])
+                .map_err(backend)?;
+            Err(StoreError::NotFound {
+                name: "demo".to_string(),
+            })
+        });
+        assert!(
+            matches!(refused, Err(StoreError::NotFound { ref name }) if name == "demo"),
+            "the body's own refusal comes back unchanged"
+        );
+        assert!(
+            store.conn.is_autocommit(),
+            "the refused body's transaction is rolled back, not left open"
+        );
+        assert!(
+            store.get_instance(&name("demo")).unwrap().is_some(),
+            "the refused body's write is undone"
+        );
+        in_immediate_txn(&store.conn, || {
+            store
+                .conn
+                .execute("DELETE FROM agent_instances WHERE name = 'demo'", [])
+                .map(|_| ())
+                .map_err(backend)
+        })
+        .unwrap();
+        assert!(store.conn.is_autocommit());
+        assert!(store.get_instance(&name("demo")).unwrap().is_none());
+    }
+
+    #[test]
     fn empty_ledger_counts_zero() {
         let store = SqliteStore::open_in_memory().unwrap();
         store

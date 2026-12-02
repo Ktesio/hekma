@@ -165,7 +165,11 @@ Details:
   prints both, each labelled, with the drift between them. The newest
   submission is the current one. Resubmitting the same --ref with the same
   figures changes nothing; with different figures it is refused (exit 4).
-  Budgets keep acting on the estimated figures.";
+  Without --ref the reference is built from the figures, --source and --note,
+  so an identical re-run is a replay and a changed note or source is a new
+  submission. The submission is recorded as submitted by the Operator. A Run
+  that retention compacted can no longer be reconciled (exit 4). Budgets keep
+  acting on the estimated figures.";
 
 const RETENTION_AFTER_HELP: &str = "\
 Details:
@@ -557,10 +561,11 @@ enum Commands {
         /// captures nothing and disables usage reported in logs.
         #[arg(long, value_name = "MODE")]
         log_capture: Option<hekma_engine::LogCaptureMode>,
-        /// OPT-IN OTLP telemetry export: POST otlp-metrics v1 metric batches
-        /// to this collector over OTLP/HTTP+JSON (http:// in v1 — https is a
-        /// documented deferral). Default: off — no export task exists, no
-        /// socket is dialed, nothing leaves the machine.
+        /// OPT-IN OTLP telemetry export: POST otlp-metrics metric batches
+        /// (v2 unless --otlp-exposition says v1) to this collector over
+        /// OTLP/HTTP+JSON; an http:// or https:// URL. Default: off — no
+        /// export task exists, no socket is dialed, nothing leaves the
+        /// machine.
         #[arg(long, value_name = "URL")]
         otlp_endpoint: Option<String>,
         /// Headers for every OTLP POST, `name=value[,name=value...]`; a value
@@ -714,7 +719,7 @@ enum RunCommands {
         #[arg(long, value_name = "SOURCE", default_value = "host")]
         source: String,
         /// A reference that makes a retry safe (an invoice id); defaults to
-        /// one built from the figures
+        /// one built from the figures, source and note
         #[arg(long = "ref", value_name = "ID")]
         reference: Option<String>,
         /// A note kept with the submission
