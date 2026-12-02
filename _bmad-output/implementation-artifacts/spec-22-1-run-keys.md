@@ -2,7 +2,7 @@
 title: 'Run Keys: minting, hashing, refresh and revocation'
 type: 'feature'
 created: '2026-11-12'
-status: 'in-progress'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '82b01fee7c398d13bc7481caf1810f599779a9f0'
 context:

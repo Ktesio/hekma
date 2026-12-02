@@ -496,6 +496,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-21-3-policies.md` (Design Notes: Scent-Check in 21-3)
   summary: Scent-Check behavior (`off`/`shadow`/`enforce`) does not exist; 21-3 stores the field on every Policy row, resolves it through the tie order and refuses `shadow`/`enforce` at create/change with `scent-unavailable`. The modes take effect — and Q9's per-environment default is decided — with story 22.3, which never overwrites an Operator-edited default Policy.
   evidence: `domain/runs/policy.rs` (`ScentCheckMode`, the resolver's scent arm), `registry_policy.rs` (`ScentUnavailable` refusal); PRD §13 Q9 interim. Trigger: story 22.3.
+  resolved: story 22-3 (the `scent-unavailable` refusal is gone and the modes act per call at the proxy: `metering/proxy/forward.rs` Scent-Check arm, `WireError::UnscentedCall`; Q9 decided as `off`, the default Policy seed untouched) 2026-12-01
 
 - source_spec: `spec-21-3-policies.md` (Design Notes: the policy change job)
   summary: A Policy change's re-arm covers the POLICY trigger only; `hekma budget` and plain config-write raises re-arm with story 21.6 (which generalizes the same rule and clears matching fence reasons), and Selector set tokens on the Control API are 21.6's too — the CLI resolves a Selector locally today.
@@ -506,6 +507,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: Wire Runs' enforcement through the shared proxy — the snapshot entry carries the resolution but nothing reads it on a call path until 23.1; until then depths below `supervised` execute no action (the depth fallback covers them honestly). `hekma ps` (21.5) carries the "kept on pause by upgrade" note to the Run-first surface; today the note lives on `fleet`/`show`/`run show`.
   evidence: `runs/policy.rs` (the snapshot entry), `cli/agent.rs::breach_default_note`; FR-49's verb×depth table. Trigger: stories 23.1, 21.5.
   resolved-in-part by story 21-5 (2026-11-12): `hekma ps --json` items carry `kept_on_pause` (the marker reached the Run-first surface); the compact table omits it by width discipline. Trigger: story 23.1 for the enforcement half.
+  resolved: story 23-1 (the shared proxy reads the published snapshot entry per call and applies the fence, the verb dispositions and the Scent-Check Mode: `metering/proxy/forward.rs` `serve_resolved`; the `kept_on_pause` half reached `hekma ps --json` with 21-5) 2026-12-01
 
 - source_spec: `spec-21-3-policies.md` (I/O Impact Matrix)
   summary: The hekma-engine semver baseline does NOT move for 21-3 — the orchestrator ruled (2026-11-09) that every story in this unreleased cycle stays on 0.12.0, whose 0.11→0.12 bump already permits breaking changes; the new `EngineEvent`/`Anomaly`/`RunError` variants and `FleetEntry` field are breaking additions within the unreleased 0.12.0, announced in the Unreleased banners. No follow-up baseline bump is owed for this story.
@@ -514,6 +516,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-21-3-policies.md` (Verification — the bench)
   summary: The 21-1 writer bench's AFTER numbers on this branch: 10,000 pipeline events seeded at ~6,583/s (two runs: 6,583/s and 6,704/s on one build, ±2% noise), acked write p99 257 µs, usage-commit-to-decision 1.39 ms — inside 21-1's gates (batch ≤250 ms, acked p99 ≤50 ms, commit-to-action ≤1 s). The BEFORE side (the merge-base build) was not rebuilt in this session to keep the in-flight suite's target dir stable; the per-event path added one `Arc` clone and the pure resolve over a one-Policy set beside the existing config read, and the two same-build runs' spread already brackets the expected delta.
   evidence: `registry_policy.rs` (`PolicyCache`, `resolved_limits`); `store/writer/tests.rs::writer_bench_default_seed` runs of 2026-11-10. Trigger: story 24.4's scale benchmark, or the independent review demanding the base-build number.
+  resolved-in-part by story 24-4 (2026-12-01): `perf-budgets --run-scale` now gates the acked-write p99 at 10k, 100k and 1M Runs (`run_scale_acked_write_p99_le_50ms`, `docs/testing.md` ladder table: 6.0 ms at 100k, 34.5 ms at 1M); the merge-base BEFORE number for 21-3's per-event path was still never measured. Trigger: a reviewer demanding the base-build number.
 
 - source_spec: `spec-21-3-policies.md` (independent review round 4 — READY with follow-ups)
   summary: Multi-engine edges the final review rated low, left for a follow-up. (1) A supervising engine that drains usage in the same tick just after another engine's raise evaluates against its stale cached ceiling and latches again; its reload re-check never releases latches, so that key stays latched for the Run (mostly under `warn`). (2) A policy-change job stamps its own fingerprint, which also covers another engine's change committed just before it, so that change's reload re-check is skipped (a raised `block` fence stays up, fail-closed; a lowering fires one call late). (3) The relaunch re-apply reads latches with `unwrap_or_default()`, so a read error skips re-applying a latched `pause` with no diagnostic. (4) The reload re-check lifts the fence before evaluating (a tiny window) and skips silently on a read error. (5) The fingerprint has one-second resolution, and its `:` and `|` separators could be ambiguous (practically unreachable). (6) A child priced at a stored Policy Rate keeps it after an instance `cost.rate.*` write. (7) With a degraded cache, `block` on an instance with no wire listener acts as `warn`. Tests: the L1 fingerprint test can pass across a second boundary even with its fix reverted, the N6 facade test does not pin its "nothing claimed, no event" branch, and the new supervisor tests leave a 10-minute `fake_agent` running when an assertion fails.
@@ -527,15 +530,18 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-21-5-hekma-ps.md` (Design Notes: the bench mode)
   summary: The `--ps-seed` gate binds at the CI seed (10k) with the once-retry policy; the 10k/100k/1M ladder and a proxy p99 stay the scale substrate story's (24.4), which owns the proxy and the compaction work the ladder exercises. A local 100k number is recorded in docs/testing.md's measured table (30.06 ms p99, 2026-11-12).
   evidence: `crates/hekma-engine/examples/perf-budgets.rs` (`run_ps_scenario`, `PS_GATED_METRICS`); docs/testing.md. Trigger: story 24.4.
+  resolved-in-part by story 24-4 (2026-12-01): the 10k/100k/1M ladder landed as `perf-budgets --run-scale` (`run_run_scale_scenario`, CI at 100k, the 1M row in `docs/testing.md`); the proxy composition (`run_scale_proxy_p99_le_10ms`) is not built. Trigger: the proxy p99 at each rung.
 - source_spec: `spec-21-5-hekma-ps.md` (Design Notes: per-row detail)
   summary: Instance-less Runs (wire Runs) read zero usage on the listing until 23.1 re-keys the rollups — the row's usage block shows an honest zero, never a fabricated figure. Cumulative usage and cumulative headroom appear only on process-owning rows by design.
   evidence: `domain/runs/listing.rs` (`assemble`'s instance arm). Trigger: story 23.1 (the shared proxy attributes usage to wire Runs).
+  resolved: story 23-1 (the shared proxy re-keyed the rollups by run id; `domain/runs/listing.rs::assemble` reads `run_rollup_by_id` for an instance-less Run, so a wire Run's usage is real; the doc comment above `assemble` still says zero and is stale) 2026-12-01
 - source_spec: `spec-21-5-hekma-ps.md` (adversarial review 1, M6 — the listing half)
   summary: `Engine::list_runs` still assembles its page under the registry mutex (the registry owns the one read-only connection), so a large listing briefly contends with the supervisor's poll. The SSE filter half is fixed (the snapshot fast path answers open Runs lock-free), and the API default page is now 50, not 1000, so an unparameterised read is ~300 point reads, not ~6,000. Measured: the first page plus counts is 6.08 ms p99 at 10k Runs and 30.06 ms at 100k (docs/testing.md), the same lock posture as `run show`, `export_events` and every other read facade.
   evidence: `engine.rs` (`list_runs`), `domain/registry.rs` (`list_runs`, the shared `store` reader). Trigger: story 24.4's scale pass (a reader-connection pool outside the registry lock), or a measured supervision-latency regression with listings in flight.
 - source_spec: `spec-21-5-hekma-ps.md` (adversarial review 1, L2 — the plan facts)
   summary: The plan pin now reads the production statements and forbids any walk of `runs` outside the v16 listing indexes. Two plans remain linear in their index: `--all`'s open arm and the healthy count walk `idx_runs_open` (every open Run; the count also probes the table for `status`/`anomalies`), and the ended arm sorts the window's rows per page (`USE TEMP B-TREE`). After an `ANALYZE` on a mostly-open store the planner may prefer a bare scan for the count-all and healthy arms; Hekma never runs `ANALYZE` today. A covering partial index `(run_id) WHERE status='active' AND anomalies=''` would make the healthy count index-only.
   evidence: `store/runs_sqlite.rs` (`listing_arms`, `listing_healthy_count`), `store/runs_sqlite/tests.rs` (`the_listing_queries_read_indexes_only_never_a_table_scan`); 6/30 ms at 10k/100k. Trigger: story 24.4's 1M-Run ladder, or the first `ANALYZE` the engine runs.
+  resolved-in-part by story 24-4 (2026-12-01): schema v25's `idx_runs_healthy` makes the healthy count index-only (pinned as `COVERING INDEX`) and the 1M ladder ran (90.9 ms first page); the `--all` open arm still walks `idx_runs_open`, the ended arm still sorts per page, and the engine still never runs `ANALYZE`. Trigger: a measured planner miss or the first `ANALYZE`.
 - source_spec: `spec-21-5-hekma-ps.md` (adversarial review 1, L6)
   summary: `GET /v0/runs` and `GET /v0/events` ignore unknown query parameters (a typo such as `?selectr=` answers the unfiltered view with 200), and a duplicated parameter gets axum's plain-text rejection instead of the versioned envelope. This is the house convention for every query struct (`ExportQuery`, the Run reads); changing one route alone would make the API inconsistent, and changing all is a Control API contract change.
   evidence: `hekma-host/src/control/routes.rs` (`RunsListQuery`, `ExportQuery`), `control/sse.rs` (`EventsStreamQuery`) — no query struct uses `deny_unknown_fields`. Trigger: a Control API v1 contract pass, or a user report of a silently ignored parameter.
@@ -566,6 +572,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-21-6-selectors-and-hekma-budget.md` (Design Notes: Run → instance verb mapping)
   summary: A child Run's `stop`/`pause`/`resume`/`drain` are refused per Run (`verb-unavailable`, naming the depth) because the wire-verb cells at `announced` are unavailable; hold/release/reroute/reject do not take a Selector yet. The fan-out module is verb-agnostic for them.
   evidence: `domain/runs/verbs.rs` (`run_verb_target`), `crates/hekma/src/cli/fanout.rs`. Trigger: story 23.4 (wire hold/reject) — flip the cells and adopt the fan-out for the hold family.
+  resolved: story 23-4 (`hekma hold|release|reroute|reject` take `--selector` through the fan-out: `crates/hekma/src/cli/hold.rs` `fanout::run_selector`; `run_verb_target` still refuses a child's stop/pause/resume/drain by design) 2026-12-01
 
 - source_spec: `spec-21-6-selectors-and-hekma-budget.md` (the budget job's dry run)
   summary: A `--dry-run` of `hekma budget set` plans the re-arm and breach-at-once over the Run's OWN level (the pure `governance::rearm`), while the act evaluates the full ancestor chain; on a child Run the plan can miss a breach an ancestor's ceiling would fire, and it never applies a process action. Reported as planned, subject to the act. The opposite gap too (review round 1, L5): the dry run reports what WOULD fire from the pure rule even for an instance no engine supervises here, where the act only re-arms and the lowering waits for the supervising engine — "subject to act" in the docs covers it.
@@ -600,10 +607,12 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-22-1-run-keys.md` (Deferrals: the shared proxy's halves of R1.6/R1.8/R1.12)
   summary: Nothing on the wire reads a Run Key in this story (today's per-instance listener attributes by socket). The shared Metering Proxy must look a presented key up by hash in the snapshot's key index (`RunSnapshot.keys`, already published), refuse the next call after a revocation while calls already forwarded complete, answer an unknown or revoked key with a typed body that echoes nothing, and refuse a token in a URL (the listener already does — the proxy must keep it). `KeyEntry.process_owner`/`launch_generation` carry what P5's loopback rule needs there.
   evidence: `domain/runs/snapshot.rs` (`KeyEntry`, `RunSnapshot::key`), `metering/listener.rs` (`credential_in_url_response`, the `x-hekma-run-key` strip). Trigger: story 23.1 (the shared proxy and `X-Hekma-Run-Key` identification).
+  resolved: story 23-1 (`metering/proxy/identify.rs` looks a presented key up by hash in `snapshot.keys`, answers a revoked key `KeyVerdict::Revoked` from the recently-revoked set and unknown otherwise, and refuses a credential in the URL with `Refusal::CredentialInUrl`) 2026-12-01
 
 - source_spec: `spec-22-1-run-keys.md` (Deferrals: R1.7 held calls)
   summary: A call held at the proxy whose Run Key is revoked before release must be rejected at release with the typed revoked-credential response, never forwarded. No call can be held yet.
   evidence: `domain/runs/keys.rs` (revocation commits and publishes before ack; a held-call path will need to re-read the key index at release). Trigger: story 23.4 (wire hold/release).
+  resolved: story 23-4 (`metering/proxy/forward.rs` re-validates a released held call against the CURRENT snapshot: a revoked key answers `WireError::CredentialRevoked` and is never forwarded, R1.7) 2026-12-01
 
 - source_spec: `spec-22-1-run-keys.md` (Design Notes: the supervised launch; Ask First 11)
   summary: The pre-record window: a supervised launch's Run Key is minted before spawn but committed with the launch record (after the ~300 ms startup survival window), so a request presenting it in that window is refused as unknown (fail closed; documented in docs/run-keys.md). An engine crash between spawn and commit leaves a key nobody ever honours.
@@ -618,6 +627,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-22-1-run-keys.md` (Design Notes: the snapshot index)
   summary: Cross-engine revocation propagation: a second engine on the same state dir (an embedder beside `hekma serve`) publishes its own snapshot, so a revocation it commits reaches the host's snapshot only on the host's next open. Harmless for the Control API — every Run Key action is a write that re-validates the key's row inside its job, and a snapshot miss falls back to one store read (`Engine::credential_state`) — but a proxy that reads only the snapshot would honour a key another engine revoked.
   evidence: `domain/runs/keys.rs` (`caller_check`), `crates/hekma-host/src/control/auth.rs` (`authorize`'s store fallback, now on the engine's lock-free credential reader). Trigger: story 23.1 (the proxy reads only the snapshot) and story 24.4 (snapshot scale and cross-process publication).
+  resolved: story 23-1 (the foreign-commit reload: `domain/registry.rs` `data_version` check republishes a fresh base when another engine commits a revocation; 24-4 added `writer_data_version` so own commits do not reload) 2026-12-01
 
 - source_spec: `spec-22-1-run-keys.md` (Deferrals: one shared token generator)
   summary: 21-6's `hkset_` set tokens are minted and hashed by the host (`ring`), while Run Keys use the engine's `credential::mint` and std-only SHA-256. Two generators for two token families; folding the set token onto the engine's generator (and its no-fallback rule) is a host-auth change.
@@ -640,6 +650,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-22-1-run-keys.md` (security review pass 2, L5 remainder)
   summary: The metering listener's exposed-credential queue holds 64 distinct values between two reaper drains; past that a credential seen in a URL is refused but not revoked. Fix round 3 made the drop visible (counted, and the next drain writes a diagnostic naming `hekma run revoke-keys`), but it does not revoke synchronously: the listener task holds no engine or store handle, so a revocation from it needs a new seam (a channel to the supervisor, or a resolver over the published key index that prefers values that resolve). Impact is small: the listener refuses before dialling upstream and keeps no log, so the dropped value never reached a third-party log.
   evidence: `metering/listener.rs` (`ExposedTokens`, `note_exposed`, `EXPOSED_QUEUE_MAX`), `domain/supervisor/usage.rs` (`drain_exposed_for`). Trigger: story 23.1 (the shared proxy reworks the forwarding path and owns its revocation).
+  resolved: story 23-1 (obsolete: the per-instance listener and its `ExposedTokens` queue were retired in ad62a930; the shared proxy refuses a credential in the URL in `metering/proxy/identify.rs` before dialling and by design does not revoke it, `docs/metering-proxy.md`; no queue is left to overflow) 2026-12-01
 
 - source_spec: `spec-22-1-run-keys.md` (Design Notes: Display once; secret scanning)
   summary: The `hk_run_`/`hk_ref_`/`hk_ann_` prefixes are distinctive enough for secret scanners, but they are not registered with GitHub secret scanning (a follow-up outside the code).
@@ -743,6 +754,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-22-3-scent-check-modes.md` (Ask First O7)
   summary: No OTLP counter for unscented calls yet; the count surfaces through the `unscented` Anomaly, the proxy's counters and its once-a-minute note.
   evidence: `metering/proxy/forward.rs` `unscented_served` / `unscented_refused`. Trigger: `otlp-metrics v2` (24-5). **RESOLVED 2026-11-14 by 24-5 (`otlp-metrics v2`).**
+  resolved: story 24-5 (`hekma.calls.unscented` with `outcome` served/refused, `crates/hekma-host/src/otlp/v2.rs`) 2026-12-01
 
 - source_spec: `spec-22-3-scent-check-modes.md` (Design Notes: what 22-3 does not do)
   summary: Per-call records do not carry a `scented` field, and the Host read surface cannot filter unscented calls (only `disposition=enforce` refusals).
@@ -752,6 +764,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: Credentialed and uncredentialed announce, and proxy-access-only calls, have no Scent-Check rows yet.
   evidence: the matrix's reserved row. Trigger: 23.2 (announce) and 22.5 (proxy-access acceptance).
   partly-absorbed: story 23-2 (2026-11-13) — the announce rows are filled: an announcing call is served under every mode (`enforce` included) and its Run takes `unscented` under `shadow` (`metering/proxy/forward.rs`). Proxy-access-only calls stay with 22.5.
+  resolved: story 22-5 (the proxy-access-only row: a `hk_pxy_` call carries no `token_id`, so `metering/proxy/forward.rs`'s unscented arm applies to it under `shadow` and `enforce`; `identify.rs` tests pin that a proxy-access call is unscented; the announce rows were filled by 23-2) 2026-12-01
 
 ## From spec-23-2 (announce and Leases) — build, 2026-11-13
 
@@ -770,6 +783,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-23-2-self-announce-run-identities-and-leases.md` (Design Notes: the OTel channel)
   summary: The OpenTelemetry announce channel is not built; the announce job's claim shape (`AnnounceClaim`) is what it will send.
   evidence: `domain/runs/announce.rs`. Trigger: story 23.3.
+  resolved: story 23-3 (inbound OTLP announces through the same job: `domain/runs/telemetry.rs` calls `announce` with an `AnnounceClaim`) 2026-12-01
 
 - source_spec: `spec-23-2-self-announce-run-identities-and-leases.md` (Design Notes: the header channel)
   summary: A header announce whose pair cannot be minted (the OS random source failed) still claims the identity and creates the Run, with no credentials; the call is served, and the client has no key to present.
@@ -793,6 +807,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-23-3-inbound-otlp-and-observed-runs.md` (Design Notes: no new exported counter)
   summary: The intake's skips, bound-key labels and re-bases are host diagnostics and `partialSuccess` only; no exported OTLP counter yet.
   evidence: `crates/hekma-host/src/control/auth.rs` (`AuthDiagnostics::intake`). Trigger: `otlp-metrics v2` (24-5). **RESOLVED 2026-11-14 by 24-5 (`otlp-metrics v2`).**
+  resolved-in-part by story 24-5 (2026-12-01): the intake's skips export as `hekma.telemetry.received{outcome=skipped}` (`otlp/v2.rs`); bound-key labels and counter re-bases remain host diagnostics only (`AuthDiagnostics::intake`). Trigger: a request to export those two.
 
 - source_spec: `spec-23-3-inbound-otlp-and-observed-runs.md` (Design Notes: one job, and the diff is the idempotence)
   summary: The counter is per (Run, token type), summed over the batch's points; a client that reports several series per token type (one per model, say) must send all of them in every batch, as cumulative exporters do, or the sum goes down and re-bases. A batch with points for several models prices unpriced unless the Run's Policy sets a flat Rate.
@@ -863,6 +878,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: `hekma.bypass.detected` is not emitted: bypass detection (22-4) is not built yet (24-5 was built before 24-1 and 22-4). The family, its `hekma.provider.host` attribute and its exemplars join when 22-4 lands.
   evidence: `crates/hekma-host/src/otlp/v2.rs` (module docs). Trigger: 22-4's build.
   **Resolved 2026-11-14 by the 22-4 build:** `hekma.bypass.detected` is emitted (by `hekma.provider.host`, depth and allow-listed labels, the Run as exemplar), counting the `bypass` Anomaly only.
+  resolved: story 22-4 (`hekma.bypass.detected` is emitted by `hekma.provider.host`, `crates/hekma-host/src/otlp/v2.rs`) 2026-12-01
 
 - source_spec: `spec-24-5-otlp-metrics-v2.md` (Records: 23-4's counters)
   summary: Held calls and wire dispositions have no OTLP counter; 23-4 excluded them without promising a shape here.
@@ -905,6 +921,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (Phase 4)
   summary: AD-18 Steps 2–4 (named scopes with the debt ratchet, the `StoreGate` splits, `SupervisorShared`/`InstanceState`) and Step 1's full 25-instance adversarial fixture are not built yet. Step 0 landed in phase 4a. Step 1's `TimedMutex` and the tightened 6 s isolation bound landed in phase 4b, where the instrument showed a stuck send holding both engine locks for its whole bound.
   evidence: `crates/hekma-engine/src/engine.rs` (bare `.lock()` sites). Trigger: phase 4 of the story.
+  resolved-in-part by story 24-4 (2026-12-01): #451 built Step 2 (named lock scopes and the `check_ad17_debt.py` ratchet, debt paid to zero), the store gate as a closure (`RegistryCell::gate`), the `remove` split off the registry lock, `SupervisorShared`, and the first half of Step 4b (`InstanceState`). Step 3's other single-file splits (`set_config`, `register_with_adapter`, `effective_config`, `resolve_secrets`, the snapshot write) were not taken by the plan's abort rule: they wait on a per-instance lock (Step 5). Remaining: the Step 4b receiver change (`(&SupervisorShared, &RegistryGuard, &mut InstanceState)` instead of `&mut self`), Step 5, and Step 1's full 25-instance adversarial fixture. Trigger: the next AD-18 slice.
 
 - source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (O2: usage events at compaction)
   summary: Compaction keeps a Run's `usage_events` rows until O2 is ruled; deleting them would also change what the event resync replays for an instance.
@@ -956,6 +973,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: No `KillMode` (systemd) or job breakaway (Windows) check, and no `handoff_check` on `control.json` or a `GET /v0/host`. A manager that kills the whole cgroup takes the Shims down with the host.
   **Partly resolved 2026-11-14 (phase 3):** the systemd `KillMode` check and `GET /v0/host` are built. Still open: Windows job breakaway, launchd, and `control.json` carrying the check.
   evidence: `crates/hekma-host/src/lib.rs`. Trigger: the next 24-2 phase, before the default flip.
+  resolved-in-part by story 24-2 (2026-12-01): the systemd `KillMode` check, the launchd `AbandonProcessGroup` check and the container PID 1 check run at start and `GET /v0/host` reads them (`crates/hekma-host/src/service_manager.rs`); Windows job breakaway, supervisord and `control.json` carrying the check remain. Trigger: the Windows Shim or a request for the `control.json` field.
 
 - source_spec: `spec-24-2-handoff-mode-and-in-place-upgrades.md` (T7: the hand-over report and events)
   summary: No `EngineEvent::Handoff` family and no per-Run report of processes lost across the hand-over. The predecessor and successor note the released and reconnected counts instead.
@@ -969,6 +987,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
     - Windows (`WSADuplicateSocket` and the lock gap);
     - the default flip.
   evidence: the spec's phase logs. Trigger: the next 24-2 phases, in that order.
+  resolved-in-part by story 24-2 (2026-12-01): `hekma self-update` triggers the in-place upgrade (`crates/hekma/src/cli/self_update.rs` calls `serve::upgrade`); the held-call retry test, direct-held agents released rather than stopped, Windows and the default flip remain. Trigger: the next Handoff Mode story.
 
 ## From spec-24-3 (crash recovery and registry completeness) — build, 2026-11-14
 
@@ -980,11 +999,13 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 
   The existing open-time reconciles still run.
   evidence: `crates/hekma-engine/src/domain/supervisor/reaper.rs`. Trigger: 24-3 phase 2.
+  resolved-in-part by story 24-3 (2026-12-01): the `Recovery` summary event is built (`EngineEvent::Recovery`, `Engine::commit_recovery`, read over `GET /v0/host`); the estate-wide R1-R8 invariant check is not built as one check (the drills cover R1 and R2 only). Trigger: the full drill matrix.
 
 - source_spec: `spec-24-3-crash-recovery-and-registry-completeness.md` (T4: Shim death)
   summary: A lost Shim's child is not probed and supervised directly (`supervised-degraded`), and no new Shim is started for its relaunch.
   **Partly resolved 2026-11-14 (phase 2):** the child is probed and re-held directly, never relaunched beside itself, and the degradation is noted. Still open: the `supervised-degraded` Anomaly and a `shim lost` event, and updating the spawn record.
   evidence: `crates/hekma-engine/src/domain/supervisor/proc.rs`. Trigger: 24-3 phase 2.
+  resolved-in-part by story 24-3 (2026-12-01): a lost Shim's child is probed and re-held directly, never relaunched beside itself (`domain/supervisor/proc.rs`); the `supervised-degraded` Anomaly, a `shim lost` event and the spawn-record update are not built. Trigger: a request for the Anomaly or event.
 
 - source_spec: `spec-24-3-crash-recovery-and-registry-completeness.md` (T5, T6, T7)
   summary: Not built yet:
@@ -996,6 +1017,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 
   Phase 1 tests the posture split with a real SIGKILL on Unix only.
   evidence: `crates/hekma/tests/shim_cli.rs`. Trigger: 24-3 phase 2 and 3.
+  resolved-in-part by story 24-3 (2026-12-01): SM-7's auditor (`hekma_conformance::sm7`), the flush-bound statement in `docs/hosting.md`, and kill -9 drills for committed governance, parked calls and Leases landed; the in-flight-call and `wire` Run drills, the socket-activated scenario, the SDK-shaped client harness, a measured kill-during-batch drill and the Windows `taskkill /F` leg remain. Trigger: the next 24-3 drill pass.
 
 - source_spec: `spec-24-3-crash-recovery-and-registry-completeness.md` (found while building phase 9)
   summary: Some test runs leave `fake_agent` processes behind, SIGSTOPped (state `T`), so they never reach their `--linger-ms` exit. 19 were found on the build machine, up to three days old, all with `--emit-usage 1 --linger-ms 600000`. A paused agent whose test ends without a stop keeps running stopped forever.
@@ -1006,6 +1028,30 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-24-4-scale-substrate-and-the-run-scale-benchmark.md` (merge of 21-8's reload fix)
   summary: Two indexes cover `run_identities(run_id)`: 21-8's schema v23 adds `run_identities_by_run` and 24-4's retention schema adds `idx_run_identities_run`. Both are correct; one is redundant write cost. 21-8's own-commit reload skip was dropped in favour of 24-4's equivalent `writer_data_version` check.
   evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`SCHEMA_V23`), `crates/hekma-engine/src/store/retention_sqlite.rs`. Trigger: the next schema step after 24-4 lands (drop one index).
+
+## From the Epic 19, 22, 23 and 24 retrospectives (closeout, 2026-12-01)
+
+- source_spec: `epic-23-retro-2026-12-01.md` (F3)
+  summary: The store writer's saturation ceiling is gated by nothing. `perf-budgets --proxy` is now paced at 3,000 calls/s (`17acf650`), below the writer's measured 6-8k recorded calls/s; past that, record permits run dry and calls wait. The original open-loop scenario (about 14k calls/s offered) measured that back-pressure rather than the proxy, which is why it was paced. The figure lives only in `docs/testing.md` and the commit message.
+  evidence: `crates/hekma-engine/examples/perf-budgets.rs` (the proxy scenario's pacing), `docs/testing.md` (measured table). Trigger: a Host that sustains more than 3,000 proxied calls/s, or a writer change that moves its throughput.
+- source_spec: `epic-23-retro-2026-12-01.md` (F7)
+  summary: Seams the 23-2, 23-3 and 23-4 change logs and PR bodies call untested: 23-2, a `kill -9` of the Service Host mid Lease sweep; 23-3, the `503` writer-bound path, 50 concurrent first posts for one Run, the `409` cap through the route, and a `kill -9` between posts; 23-4, reroute with a route's custodied key. 23-3 also had a test that failed once and passed on retry, and its name was lost to the run's output filter (#408 body).
+  evidence: `spec-23-2-self-announce-run-identities-and-leases.md`, `spec-23-3-inbound-otlp-and-observed-runs.md`, `spec-23-4-wire-hold-release-reroute-reject.md` change logs; PR bodies #407, #408, #409. Trigger: the AI-55 independent pass over 23-2..23-4 (AI-82), or the next change to announce, inbound OTLP or reroute.
+- source_spec: `epic-23-retro-2026-12-01.md` (F8)
+  summary: 23-4 departs from the FR text in two places. `reject` answers a new `402 hekma_run_reject`, where FR-56 says "the `block` response"; and a wire `stop` ends the Run (spec O9), where the PRD verb table says the process keeps running. Either the code or the FR/PRD text has to move, as a ruled change.
+  evidence: `crates/hekma-engine/src/metering/proxy/forward.rs` and `wire.rs` (`hekma_run_reject`), spec-23-4 O9, PRD FR-56 and the verb × depth table; #409 body. Trigger: the rulings in AI-81, or the 23-4 follow-up story (AI-85).
+- source_spec: `epic-24-retro-2026-12-01.md` (F6, F9)
+  summary: The proxy added-latency gate is flaky on loaded CI runners: it read 92.7 ms against 0.33 ms on identical code on #487's merge run, and flapped again on #491. The once-retry did not absorb it. Tracked as GitHub issue #489; not in this ledger until now.
+  evidence: `perf-budgets` job runs on #487 and #491; issue Ktesio/hekma#489. Trigger: AI-92, or the next red `perf-budgets` run on main.
+- source_spec: `epic-24-retro-2026-12-01.md` (F9)
+  summary: NFR-4's 1M-Run rung is dated: the only row is a 2026-11-14 laptop run on pre-merge code. CI runs the ladder at 100k. The proxy ≤10 ms p99 scenario is measured at 1,000 Runs only and is not composed with `--run-scale`.
+  evidence: `docs/testing.md` (the Run-scale table), `crates/hekma-engine/examples/perf-budgets.rs` (`--run-scale`, `--proxy`). Trigger: AI-92, or a release that quotes NFR-4.
+- source_spec: `epic-24-retro-2026-12-01.md` (F6)
+  summary: With the `pull_request` trigger dropped (#487), a pull request from a fork gets no `ci.yml` run until a maintainer pushes its branch, and no run tests the merge result of a PR with main. Recorded so far only as Ktesio Build assumption `asm-3yre93`.
+  evidence: `.github/workflows/ci.yml` (`on:` block); #487 body. Trigger: the first outside contributor's PR, or AI-89's merge-result check.
+- source_spec: `epic-24-retro-2026-12-01.md` (F2)
+  summary: `cancel-in-progress` on main's CI cancels a run when the next merge lands: 20 of the last 40 main push runs were cancelled, so main has no per-commit CI signal during a merge burst. That is how #451 plus #484 broke main with no run showing which merge did it.
+  evidence: `.github/workflows/ci.yml` (`concurrency:`); `gh run list --branch main`. Trigger: AI-89, or the next red main during a merge burst.
 
 ## From the docs-port findings, Shim, Handoff and crash recovery (items 22–24) — review, 2026-12-02
 

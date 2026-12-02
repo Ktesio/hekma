@@ -3,7 +3,7 @@ title: 'Per-call records for Hosts'
 type: 'feature'
 created: '2026-11-12'
 status: 'done'
-review_loop_iteration: 0
+review_loop_iteration: 1
 baseline_commit: 'ab1cab22b27548a99293b4d50ec069f1625b317a'
 context:
   - '_bmad-output/planning-artifacts/epics.md (Epic 19 header, Story 19.4 as amended 2026-10-30, Stories 19.5, 23.1, 23.4, 24.4 for the seams; Epic 21 build order: 21.6 → 22.1 → 23.1 → 19.4 → 22.2 → 22.3 → 23.2)'
