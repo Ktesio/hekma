@@ -285,10 +285,17 @@ pub enum Anomaly {
     /// The hosts are on the Run's bypass slice; it never acts, and it is
     /// kept until the Run ends.
     Bypass,
+    /// The sweep marked the Run `silent` and it will end if nothing
+    /// renews it (story 23-2's sweep, the Operator's sweep settings):
+    /// raised with the `silent` status, naming when it will end
+    /// (`silent_ends_at`); cleared when the Run leaves `silent` — back to
+    /// `active` on a heartbeat, call or renewal — and never kept on an
+    /// ended Run. It never acts.
+    GoingSilent,
 }
 
 impl Anomaly {
-    const ALL: [Anomaly; 7] = [
+    const ALL: [Anomaly; 8] = [
         Anomaly::Breach,
         Anomaly::Failed,
         Anomaly::DepthFallback,
@@ -296,6 +303,7 @@ impl Anomaly {
         Anomaly::CredentialReuse,
         Anomaly::UnscentedCall,
         Anomaly::Bypass,
+        Anomaly::GoingSilent,
     ];
 
     /// The stable wire form.
@@ -308,6 +316,7 @@ impl Anomaly {
             Anomaly::CredentialReuse => "credential-reuse",
             Anomaly::UnscentedCall => "unscented",
             Anomaly::Bypass => "bypass",
+            Anomaly::GoingSilent => "going-silent",
         }
     }
 
@@ -511,14 +520,23 @@ impl RunLimits {
         self.token_per_run.is_some() || self.dollar_per_run_micros.is_some()
     }
 
-    /// Whether any field at all is set (a ceiling of either scope, or the
-    /// Breach Action).
+    /// Whether any money field is set (a ceiling of either scope, or the
+    /// Breach Action). The Scent-Check Mode is NOT counted: this decides
+    /// whether the layer carries an action row and arms the money half; a
+    /// layer holding only a mode is [`Self::is_any_set`].
     pub fn is_set(&self) -> bool {
         self.token_per_run.is_some()
             || self.dollar_per_run_micros.is_some()
             || self.token_cumulative.is_some()
             || self.dollar_cumulative_micros.is_some()
             || self.breach_action.is_some()
+    }
+
+    /// Whether any field at all is set: a money field ([`Self::is_set`]) or
+    /// a Scent-Check Mode. What "the change names nothing" and "the layer
+    /// is empty" mean.
+    pub fn is_any_set(&self) -> bool {
+        self.is_set() || self.scent_check.is_some()
     }
 
     /// The Breach Action these ceilings execute (`warn` when unset).
@@ -620,6 +638,11 @@ pub struct RunView {
     /// Story 23-2: its last identified call or heartbeat (RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity_at: Option<String>,
+    /// When it ends if nothing renews it (RFC 3339), on a `silent` Run:
+    /// the later of its silent marking and its last activity, plus the
+    /// silent window in force now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_ends_at: Option<String>,
     /// Story 23-4: its wire disposition reasons (`hold`, `reject`,
     /// `reroute <binding>/<route>`); empty when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -808,6 +831,11 @@ pub struct RunEvent {
     /// change (story 21-3, AD-14: `default` counts; empty when none did).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies: Vec<String>,
+    /// When the Run will end if nothing renews it (RFC 3339), on the
+    /// `status-changed` event that marks it `silent` (the `going-silent`
+    /// Anomaly's time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_ends_at: Option<String>,
     /// RFC 3339 time of the change.
     pub at: String,
 }

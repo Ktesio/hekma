@@ -487,6 +487,80 @@ fn the_class_by_route_family_matrix_holds_end_to_end() {
 }
 
 #[test]
+fn a_scent_check_only_patch_is_a_change_for_the_callers_key_and_names_policies_to_the_operator() {
+    // Docs-port finding 13: `{"scent_check": "enforce"}` alone was refused
+    // `400 invalid-request` ("name at least one limit to set or clear"),
+    // because the emptiness check ignored the Scent-Check Mode.
+    let state = seeded_state();
+    let server = Server::start(state.path().to_path_buf());
+    let (child, key, _) = operator_open(&server, "run_ROOT");
+    let limits = server.url(&format!("/v0/runs/{child}/limits"));
+
+    // The Run's own Caller tightens its mode with nothing else in the body.
+    let answer = call(
+        "PATCH",
+        &limits,
+        &key,
+        Some(serde_json::json!({ "scent_check": "shadow" })),
+    );
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let answer = call(
+        "PATCH",
+        &limits,
+        &key,
+        Some(serde_json::json!({ "scent_check": "enforce" })),
+    );
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.json()["resolution"]["scent_check"], "enforce");
+    // The budget read shows the Caller's layer (it once read as unset).
+    let answer = call("GET", &limits, BEARER_VALUE, None);
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(
+        answer.json()["caller_limits"]["scent_check"],
+        "enforce",
+        "{}",
+        answer.body
+    );
+    // Lowering it is still `403 raise-forbidden`.
+    let answer = call(
+        "PATCH",
+        &limits,
+        &key,
+        Some(serde_json::json!({ "scent_check": "off" })),
+    );
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    assert_eq!(answer.code(), "raise-forbidden");
+
+    // The Operator is told where modes are set, not that the body is empty.
+    let answer = call(
+        "PATCH",
+        &limits,
+        BEARER_VALUE,
+        Some(serde_json::json!({ "scent_check": "shadow" })),
+    );
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+    assert_eq!(answer.code(), "invalid-request");
+    assert!(
+        answer.body.contains("hekma policy change"),
+        "{}",
+        answer.body
+    );
+    assert!(
+        !answer.body.contains("name at least one limit"),
+        "{}",
+        answer.body
+    );
+    // An empty body is still refused as empty.
+    let answer = call("PATCH", &limits, BEARER_VALUE, Some(serde_json::json!({})));
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+    assert!(
+        answer.body.contains("name at least one limit"),
+        "{}",
+        answer.body
+    );
+}
+
+#[test]
 fn credentials_are_shown_once_refresh_rotates_and_reuse_revokes() {
     let state = seeded_state();
     let server = Server::start(state.path().to_path_buf());

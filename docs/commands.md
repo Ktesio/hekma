@@ -276,7 +276,7 @@ One interaction with detach is worth knowing — **what happens to a paused deta
 | `--yes` | Do not ask before acting on several Runs |
 | `--json` | Print `{"schema_version": 1, "verb", "dry_run", "matched", "results": [{"run_id", "outcome", "instance", "error"}]}` |
 
-When a Selector matches more than one Run, the set is listed (run id, CONTROL, STATUS, agent) and you are asked to confirm, for example `Stop these 3 Runs? [y/N]`. Only a terminal is asked: without one the command is refused (exit 2) unless `--yes` is given, and stdin is never read. A Run that owns no process acts on its model calls (a child Run, a binding's Run, an announced client): `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and end the Run. A Run whose calls skip the metering proxy, or an `observed` Run, is refused (exit 4) and the others still act; a child with no wire path that is held because its parent is paused is refused naming the parent. Each Run reports its own result, and the exit code is the first failure's (`3` not found, `4` refused by the Run's state or depth, `2` an invalid request), with the count in its message. A Selector that matches nothing is a success with a note. A set is acted on in one call carrying a set token, so exactly the listed Runs act; a Run that ended in between is its own `run-ended` refusal. Stops and drains on a set wait out their windows one after another; the command waits at most 10 seconds plus each Run's bound (capped at 10 minutes), then says it stopped waiting while the acts may still be committing. `start` and `send` take no Selector: a Selector matches open Runs, so there is nothing to start, and `send` carries text to one agent.
+When a Selector matches more than one Run, the set is listed (run id, CONTROL, STATUS, agent) and you are asked to confirm, for example `Stop these 3 Runs? [y/N]`. Only a terminal is asked: without one the command is refused (exit 2) unless `--yes` is given, and stdin is never read. A Run that owns no process acts on its model calls (a child Run, a binding's Run, an announced client): `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and end the Run. A Run whose calls skip the metering proxy, or an `observed` Run, is refused (exit 4) and the others still act; a child held only because an ancestor is held or paused has nothing of its own to release: `resume` on it is refused (exit 4), naming that ancestor, and the Run stays held until that ancestor resumes (once nothing above holds it, `resume` releases it). Each Run reports its own result, and the exit code is the first failure's (`3` not found, `4` refused by the Run's state or depth, `2` an invalid request), with the count in its message. A Selector that matches nothing is a success with a note. A set is acted on in one call carrying a set token, so exactly the listed Runs act; a Run that ended in between is its own `run-ended` refusal. Stops and drains on a set wait out their windows one after another; the command waits at most 10 seconds plus each Run's bound (capped at 10 minutes), then says it stopped waiting while the acts may still be committing. `start` and `send` take no Selector: a Selector matches open Runs, so there is nothing to start, and `send` carries text to one agent.
 
 ## `hekma agent send <name> <text>`
 
@@ -589,6 +589,34 @@ reconciliation submissions, end cause, depth and timestamps (see [Runs](runs.md#
 open descendant waits for the last one to end. The Service Host compacts
 when it starts and then once a day. Exit `2` for a window outside 1 to 3650
 days.
+
+## `hekma run sweep [--scope <scope>] [--idle-secs <seconds>] [--silent-secs <seconds>] [--json]`
+
+When quiet Runs go `silent` and end, and which Runs the sweep reads (see
+[announce](announce.md#sweep-settings)). With no option it reads the state
+directory and starts nothing; with one it goes through the local Service
+Host, like every write.
+
+```bash
+hekma run sweep
+hekma run sweep --silent-secs 7200
+hekma run sweep --scope wire-and-children --idle-secs 1800 --json
+```
+
+| Flag | Meaning |
+|---|---|
+| `--scope <scope>` | `wire` (default): the inactivity pass reads wire Runs only; `wire-and-children` also reads child Runs opened with `hekma run open` that hold no Lease, idle from when they were opened or last called or heartbeat. A process-owning Run is never swept |
+| `--idle-secs <seconds>` | Mark a Run `silent` after this many seconds without traffic (default 900, 15 minutes) |
+| `--silent-secs <seconds>` | End a Run that stayed `silent` this long, cause `silent-window` (default 3600, 60 minutes) |
+| `--json` | Print `{"schema_version": 1, "wire_inactivity_secs", "silent_window_secs", "sweep_scope", "sweep_interval_secs", "updated_at"}` (`updated_at` is absent until a setting is first changed) |
+
+Each window must be between the sweep interval (5 seconds) and 30 days; the
+scope is `wire` or `wire-and-children`. A change is stored in the state
+directory and applies at the next sweep tick, within 5 seconds, to every Run:
+the command prints that line. An option that makes no sense (a window of 0 or
+past 30 days, an unknown scope) is refused by the parser, and a window below
+the sweep interval by the engine, both with exit `2`; nothing changes.
+Setting only one option keeps the others as they were.
 
 ## Run Keys
 

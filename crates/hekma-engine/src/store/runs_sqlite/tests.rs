@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{RunLimits, RunStatus};
+use crate::domain::{Anomaly, RunEventKind, RunLimits, RunStatus};
 use crate::ports::RunStore;
 use crate::store::run_store_sqlite::{migrate_v12, NoLegacy};
 use crate::store::tokens_sqlite::migrate_v17;
@@ -1378,6 +1378,10 @@ fn a_v15_state_dir_migrates_to_v16_and_the_listing_reads_it() {
             .unwrap();
         store
             .conn()
+            .execute_batch(crate::store::lease_sqlite::UNDO_V30_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
             .execute_batch(crate::store::host_sqlite::UNDO_V29_FOR_TEST)
             .unwrap();
         store
@@ -1603,6 +1607,10 @@ fn a_v16_state_dir_migrates_to_v17_and_a_live_run_keeps_running_without_a_key() 
             .unwrap();
         store
             .conn()
+            .execute_batch(crate::store::lease_sqlite::UNDO_V30_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
             .execute_batch(crate::store::host_sqlite::UNDO_V29_FOR_TEST)
             .unwrap();
         store
@@ -1691,6 +1699,11 @@ fn the_sweep_statements_read_only_their_partial_indexes() {
             "idx_runs_activity",
         ),
         (
+            "inactive-children",
+            crate::store::runs_sqlite::SWEEP_INACTIVE_CHILDREN_SQL,
+            "idx_runs_activity",
+        ),
+        (
             "silent",
             crate::store::runs_sqlite::SWEEP_SILENT_SQL,
             "idx_runs_activity",
@@ -1722,7 +1735,7 @@ fn the_sweep_statements_read_only_their_partial_indexes() {
 
 #[test]
 fn the_sweep_silences_expired_and_idle_runs_ends_long_silent_ones_and_never_touches_a_process() {
-    use crate::domain::runs::lease::{note_activity, sweep, LeaseOptions};
+    use crate::domain::runs::lease::{note_activity, sweep, LeaseOptions, SweepScope};
     use crate::domain::runs::ops::RunChanges;
     let (_tmp, store) = store();
     let now = crate::time::parse_rfc3339("2026-11-13T12:00:00Z")
@@ -1734,12 +1747,11 @@ fn the_sweep_silences_expired_and_idle_runs_ends_long_silent_ones_and_never_touc
     owner.updated_at = old.to_string();
     insert(&store, owner, Vec::new(), RunLimits::default());
     for id in ["idle", "expired", "fresh", "leased"] {
-        insert(
-            &store,
-            record(id, None, "b", false),
-            Vec::new(),
-            RunLimits::default(),
-        );
+        let mut run = record(id, None, "b", false);
+        // The inactivity pass reads wire Runs by default; the Lease pass
+        // reads any depth.
+        run.control_depth = ControlDepth::Wire;
+        insert(&store, run, Vec::new(), RunLimits::default());
     }
     let mut long_silent = record("long_silent", None, "b", false);
     long_silent.status = RunStatus::Silent;
@@ -1758,7 +1770,7 @@ fn the_sweep_silences_expired_and_idle_runs_ends_long_silent_ones_and_never_touc
         .unwrap();
     store.touch_run_activity(&id("long_silent"), old).unwrap();
 
-    let changes = sweep(&store, &LeaseOptions::default(), now).unwrap();
+    let changes = sweep(&store, &LeaseOptions::default(), SweepScope::Wire, now).unwrap();
     let status = |raw: &str| store.run_record(&id(raw)).unwrap().unwrap().status;
     assert_eq!(
         status("owner"),
@@ -1782,6 +1794,35 @@ fn the_sweep_silences_expired_and_idle_runs_ends_long_silent_ones_and_never_touc
     assert_eq!(ended.end_cause.as_deref(), Some("silent-window"));
     // Two silent markings and one end: three events, no more.
     assert_eq!(changes.events.len(), 3, "{:?}", changes.events);
+    // A silent marking raises `going-silent` and names when the Run ends
+    // (the sweep time plus the 60-minute silent window); the end event
+    // carries neither.
+    for marked in ["idle", "expired"] {
+        let record = store.run_record(&id(marked)).unwrap().unwrap();
+        assert_eq!(record.anomalies, vec![Anomaly::GoingSilent], "{marked}");
+        let event = changes
+            .events
+            .iter()
+            .find(|event| event.run_id == id(marked))
+            .unwrap();
+        assert_eq!(event.status, RunStatus::Silent);
+        assert_eq!(event.anomalies, vec![Anomaly::GoingSilent]);
+        assert_eq!(
+            event.silent_ends_at.as_deref(),
+            Some("2026-11-13T13:00:00Z"),
+            "{marked}"
+        );
+    }
+    assert!(
+        ended.anomalies.is_empty(),
+        "an ended Run keeps no going-silent"
+    );
+    let end_event = changes
+        .events
+        .iter()
+        .find(|event| event.change == RunEventKind::Ended)
+        .unwrap();
+    assert!(end_event.anomalies.is_empty() && end_event.silent_ends_at.is_none());
 
     // Activity lifts a silent Run back to active (one event) and extends
     // its Lease; it never revives an ended one.
@@ -1797,6 +1838,14 @@ fn the_sweep_silences_expired_and_idle_runs_ends_long_silent_ones_and_never_touc
     .unwrap();
     assert_eq!(status("expired"), RunStatus::Active);
     assert_eq!(lifted.events.len(), 1);
+    // Returning to `active` clears the Anomaly in the same event.
+    assert!(lifted.events[0].anomalies.is_empty());
+    assert!(store
+        .run_record(&id("expired"))
+        .unwrap()
+        .unwrap()
+        .anomalies
+        .is_empty());
     let (lease, activity) = store.run_lease(&id("expired")).unwrap();
     assert_eq!(lease.as_deref(), Some("2026-11-13T12:01:00Z"));
     assert_eq!(activity.as_deref(), Some("2026-11-13T12:00:00Z"));
@@ -1813,8 +1862,261 @@ fn the_sweep_silences_expired_and_idle_runs_ends_long_silent_ones_and_never_touc
     assert_eq!(status("long_silent"), RunStatus::Ended);
     assert!(nothing.events.is_empty());
     // A second sweep at the same instant changes nothing more.
-    let again = sweep(&store, &LeaseOptions::default(), now).unwrap();
+    let again = sweep(&store, &LeaseOptions::default(), SweepScope::Wire, now).unwrap();
     assert!(again.events.is_empty(), "{:?}", again.events);
+}
+
+/// One Run of the sweep-scope table: a depth, whether it owns a process,
+/// whether it holds a Lease.
+fn scoped_run(
+    store: &SqliteStore,
+    id: &str,
+    depth: ControlDepth,
+    owner: bool,
+    lease: Option<&str>,
+) -> RunId {
+    let mut run = record(id, None, "a", owner);
+    run.control_depth = depth;
+    run.process_owner = owner;
+    insert(store, run, Vec::new(), RunLimits::default());
+    let run_id = RunId::from_wire(id);
+    store
+        .set_run_lease(&run_id, lease, Some("2026-11-13T09:00:00Z"))
+        .unwrap();
+    run_id
+}
+
+#[test]
+fn the_sweep_scope_pins_which_depths_and_lease_states_the_inactivity_pass_reads() {
+    use crate::domain::runs::lease::SweepScope;
+    // Every depth × owner × Lease combination, all idle for hours, all
+    // past a live Lease's expiry when they hold one is NOT the question:
+    // the Lease is live (`2026-11-13T13:00:00Z`) so only the inactivity
+    // pass can read a Run here.
+    let (_tmp, store) = store();
+    let live = Some("2026-11-13T13:00:00Z");
+    let mut idle_without_lease = Vec::new();
+    for (name, depth, owner, lease) in [
+        ("wire", ControlDepth::Wire, false, None),
+        ("announced_child", ControlDepth::Announced, false, None),
+        ("observed_child", ControlDepth::Observed, false, None),
+        ("supervised_owner", ControlDepth::Supervised, true, None),
+        ("wire_leased", ControlDepth::Wire, false, live),
+        ("announced_leased", ControlDepth::Announced, false, live),
+        ("observed_leased", ControlDepth::Observed, false, live),
+    ] {
+        scoped_run(&store, name, depth, owner, lease);
+        if lease.is_none() {
+            idle_without_lease.push(name);
+        }
+    }
+    let read = |scope: SweepScope| -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .runs_going_silent("2026-11-13T12:00:00Z", "2026-11-13T11:45:00Z", scope, 100)
+            .unwrap()
+            .into_iter()
+            .map(|id| id.as_str().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    // Process-owning Runs are never read, and a Run holding a Lease is read
+    // only when the Lease lapses (not here): under `wire` only the wire Run;
+    // opened children join under `wire-and-children`.
+    assert_eq!(read(SweepScope::Wire), vec!["wire"]);
+    assert_eq!(
+        read(SweepScope::WireAndChildren),
+        vec!["announced_child", "observed_child", "wire"]
+    );
+    // The Lease pass reads every depth the same under both scopes.
+    for scope in SweepScope::ALL {
+        let mut lapsed: Vec<String> = store
+            .runs_going_silent("2026-11-13T14:00:00Z", "2026-11-13T00:00:00Z", scope, 100)
+            .unwrap()
+            .into_iter()
+            .map(|id| id.as_str().to_string())
+            .collect();
+        lapsed.sort();
+        assert_eq!(
+            lapsed,
+            vec!["announced_leased", "observed_leased", "wire_leased"],
+            "{scope:?}"
+        );
+    }
+    assert_eq!(
+        idle_without_lease,
+        vec![
+            "wire",
+            "announced_child",
+            "observed_child",
+            "supervised_owner"
+        ]
+    );
+}
+
+#[test]
+fn a_silent_run_stays_silent_until_the_window_and_a_hold_or_a_call_clears_going_silent() {
+    use crate::domain::runs::lease::{note_activity, sweep, LeaseOptions, SweepScope};
+    use crate::domain::runs::ops::{move_to, RunChanges};
+    let (_tmp, store) = store();
+    let id = scoped_run(&store, "w", ControlDepth::Wire, false, None);
+    let now = crate::time::parse_rfc3339("2026-11-13T12:00:00Z")
+        .unwrap()
+        .0;
+    let options = LeaseOptions {
+        wire_inactivity_secs: 600,
+        silent_window_secs: 1_200,
+        ..LeaseOptions::default()
+    };
+    let changes = sweep(&store, &options, SweepScope::Wire, now).unwrap();
+    assert_eq!(changes.events.len(), 1);
+    assert_eq!(
+        changes.events[0].silent_ends_at.as_deref(),
+        Some("2026-11-13T12:20:00Z"),
+        "the sweep time plus THIS window"
+    );
+    // Held (an Operator hold on a silent Run) leaves `silent`: no Anomaly.
+    let mut moved = RunChanges::default();
+    let record = store.run_record(&id).unwrap().unwrap();
+    let anomalies = record.anomalies.clone();
+    move_to(
+        &store,
+        &mut moved,
+        record,
+        RunStatus::Held,
+        anomalies,
+        Some("hold by operator".to_string()),
+        "2026-11-13T12:00:05Z",
+    )
+    .unwrap();
+    let held = store.run_record(&id).unwrap().unwrap();
+    assert_eq!(held.status, RunStatus::Held);
+    assert!(held.anomalies.is_empty(), "{:?}", held.anomalies);
+    // A Run that is `silent` and gets activity is `active` and clean.
+    let mut again = RunChanges::default();
+    let record = store.run_record(&id).unwrap().unwrap();
+    move_to(
+        &store,
+        &mut again,
+        record,
+        RunStatus::Silent,
+        vec![Anomaly::GoingSilent],
+        None,
+        "2026-11-13T12:01:00Z",
+    )
+    .unwrap();
+    let mut lifted = RunChanges::default();
+    note_activity(&store, &mut lifted, &id, &options, now + 90, false).unwrap();
+    let back = store.run_record(&id).unwrap().unwrap();
+    assert_eq!(back.status, RunStatus::Active);
+    assert!(back.anomalies.is_empty());
+    assert_eq!(lifted.events.len(), 1);
+    assert_eq!(lifted.events[0].change, RunEventKind::StatusChanged);
+}
+
+#[test]
+fn the_v20_seed_no_longer_silences_opened_children_under_the_default_scope() {
+    // Schema 20 seeds `last_activity_at = updated_at` for every open Run,
+    // so a child Run open at the upgrade looked idle at the first sweep.
+    // Under the default scope only a stale WIRE Run is silenced by that
+    // seed; the child is read only under `wire-and-children`.
+    use crate::domain::runs::lease::{sweep, LeaseOptions, SweepScope};
+    let (_tmp, store) = store();
+    for (name, depth) in [
+        ("seeded_wire", ControlDepth::Wire),
+        ("seeded_child", ControlDepth::Announced),
+    ] {
+        let mut run = record(name, None, "a", false);
+        run.control_depth = depth;
+        run.updated_at = "2026-11-12T10:00:00Z".to_string();
+        insert(&store, run, Vec::new(), RunLimits::default());
+        // What v20's seed does: activity = updated_at, no Lease.
+        store
+            .touch_run_activity(&RunId::from_wire(name), "2026-11-12T10:00:00Z")
+            .unwrap();
+    }
+    let now = crate::time::parse_rfc3339("2026-11-13T12:00:00Z")
+        .unwrap()
+        .0;
+    let status = |name: &str| {
+        store
+            .run_record(&RunId::from_wire(name))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    sweep(&store, &LeaseOptions::default(), SweepScope::Wire, now).unwrap();
+    assert_eq!(status("seeded_wire"), RunStatus::Silent);
+    assert_eq!(
+        status("seeded_child"),
+        RunStatus::Active,
+        "an opened child is not swept by default"
+    );
+    sweep(
+        &store,
+        &LeaseOptions::default(),
+        SweepScope::WireAndChildren,
+        now,
+    )
+    .unwrap();
+    assert_eq!(status("seeded_child"), RunStatus::Silent);
+}
+
+#[test]
+fn a_run_opened_and_never_called_starts_with_its_creation_as_its_last_activity() {
+    // `last_activity_at` used to be NULL until a call or heartbeat, and a
+    // NULL never compares as idle: a child opened and never called was
+    // missed by the `wire-and-children` inactivity pass for good. Every
+    // open Run is now stamped at creation; an ended one has no activity.
+    use crate::domain::runs::lease::{sweep, LeaseOptions, SweepScope};
+    let (_tmp, store) = store();
+    let created = "2026-11-12T10:00:00Z";
+    for (name, depth, status) in [
+        (
+            "never_called_child",
+            ControlDepth::Announced,
+            RunStatus::Active,
+        ),
+        ("never_called_wire", ControlDepth::Wire, RunStatus::Active),
+        ("ended_child", ControlDepth::Announced, RunStatus::Ended),
+    ] {
+        let mut run = record(name, None, "a", false);
+        run.control_depth = depth;
+        run.status = status;
+        run.ended_at = (status == RunStatus::Ended).then(|| created.to_string());
+        run.created_at = created.to_string();
+        run.updated_at = created.to_string();
+        insert(&store, run, Vec::new(), RunLimits::default());
+    }
+    let id = |name: &str| RunId::from_wire(name);
+    assert_eq!(
+        store.run_lease(&id("never_called_child")).unwrap(),
+        (None, Some(created.to_string()))
+    );
+    assert_eq!(
+        store.run_lease(&id("ended_child")).unwrap(),
+        (None, None),
+        "an ended Run has no activity"
+    );
+    let now = crate::time::parse_rfc3339("2026-11-13T12:00:00Z")
+        .unwrap()
+        .0;
+    let status = |name: &str| store.run_record(&id(name)).unwrap().unwrap().status;
+    // The default scope reads the wire Run only; the child is left alone.
+    sweep(&store, &LeaseOptions::default(), SweepScope::Wire, now).unwrap();
+    assert_eq!(status("never_called_wire"), RunStatus::Silent);
+    assert_eq!(status("never_called_child"), RunStatus::Active);
+    // The wider scope now reads the never-called child (its creation is
+    // more than the idle window ago) and never the ended one.
+    sweep(
+        &store,
+        &LeaseOptions::default(),
+        SweepScope::WireAndChildren,
+        now,
+    )
+    .unwrap();
+    assert_eq!(status("never_called_child"), RunStatus::Silent);
+    assert_eq!(status("ended_child"), RunStatus::Ended);
 }
 
 #[test]
@@ -1837,6 +2139,10 @@ fn a_v19_state_dir_migrates_to_v20_seeding_activity_and_changing_no_run() {
         store
             .conn()
             .execute_batch(crate::store::runs_sqlite::UNDO_V28_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
+            .execute_batch(crate::store::lease_sqlite::UNDO_V30_FOR_TEST)
             .unwrap();
         store
             .conn()

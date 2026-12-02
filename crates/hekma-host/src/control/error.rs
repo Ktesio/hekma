@@ -99,6 +99,10 @@ impl ApiErrorKind {
     }
 }
 
+/// The machine `error.code` of a start that key custody refuses
+/// (`409`): stable kebab-case, branch on it, not on the prose.
+pub(crate) const CUSTODY_REFUSED_CODE: &str = "custody-refused";
+
 /// The typed error every handler returns. Converts into the versioned JSON
 /// error body (`{"schema_version":..,"error":{"kind":..,"message":..}}`) with
 /// the mapped status.
@@ -163,6 +167,12 @@ impl ApiError {
     /// intake's `413` and `415`).
     pub(crate) fn with_status(mut self, status: StatusCode) -> Self {
         self.status_override = Some(status);
+        self
+    }
+
+    /// Give the error its own machine code.
+    pub(crate) fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
         self
     }
 
@@ -382,6 +392,20 @@ impl ApiError {
             | EngineError::PauseCommandFailed { .. } => {
                 Self::new(ApiErrorKind::Conflict, message)
             }
+            // A start that key custody refuses (the instance's configuration
+            // cannot carry custody: no held key under engine-observed
+            // metering, a second delivery of the key, an origin that cannot
+            // be pinned, ...). The request is well formed and the instance
+            // exists; the refusal is a conflict with its stored
+            // configuration, fixable by changing that configuration and
+            // starting again, and the refusal fires before any state change.
+            // A 409 with its own stable code, never the 500 catch-all (which
+            // would read as a Hekma fault).
+            EngineError::Custody { .. } => {
+                let mut error = Self::new(ApiErrorKind::Conflict, message);
+                error.code = Some(CUSTODY_REFUSED_CODE);
+                error
+            }
             // A drain bound outside 1..=600_000 is the caller's value being
             // invalid → 400. Unreachable through THIS route (the handler
             // bounds-checks the body before the engine call) and through the
@@ -568,6 +592,22 @@ impl From<hekma_engine::RetentionError> for ApiError {
     }
 }
 
+impl From<hekma_engine::LeaseSettingsError> for ApiError {
+    fn from(err: hekma_engine::LeaseSettingsError) -> Self {
+        let message = err.to_string();
+        match err {
+            hekma_engine::LeaseSettingsError::Invalid { .. } => {
+                let mut error = Self::new(ApiErrorKind::InvalidBody, message);
+                error.code = Some("invalid-sweep");
+                error
+            }
+            hekma_engine::LeaseSettingsError::Store(_) => {
+                Self::new(ApiErrorKind::Internal, message)
+            }
+        }
+    }
+}
+
 impl From<ConfigError> for ApiError {
     fn from(err: ConfigError) -> Self {
         let encoded = crate::wire::encode_config(&err);
@@ -732,6 +772,27 @@ mod tests {
         ));
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(kind, "conflict");
+    }
+
+    #[test]
+    fn a_start_key_custody_refuses_maps_409_with_its_own_code_never_500() {
+        let api: ApiError = EngineError::Custody {
+            name: "probe".into(),
+            detail: "set 'provider.api_key' to a secret:NAME reference".into(),
+        }
+        .into();
+        assert_eq!(api.kind.status(), StatusCode::CONFLICT);
+        assert_eq!(api.kind.as_str(), "conflict");
+        assert_eq!(api.code, Some("custody-refused"));
+        // The refusal's own remediation is the message, and the typed
+        // engine error rides along for a linking client.
+        assert!(api.message.contains("provider.api_key"), "{}", api.message);
+        let body = serde_json::to_value(api.body_json()).unwrap();
+        assert_eq!(body["error"]["code"], "custody-refused", "{body}");
+        assert_eq!(
+            body["error"]["engine_error"]["variant"], "Custody",
+            "{body}"
+        );
     }
 
     #[test]

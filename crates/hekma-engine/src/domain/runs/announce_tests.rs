@@ -326,6 +326,108 @@ fn a_child_announce_needs_an_open_parent_and_respects_the_root_cap() {
     assert!(root_is_full(&store, &beneath).unwrap());
 }
 
+/// An opened child (`POST /v0/runs`): no Lease, no wire traffic.
+fn opened_child(store: &SqliteStore, id: &str) -> RunId {
+    let parent = created(store, &endpoint(&credential(store, "openai"), "parent"));
+    let run_id = RunId::from_wire(id);
+    store
+        .insert_run(&NewRun {
+            record: RunRecord {
+                run_id: run_id.clone(),
+                control_depth: ControlDepth::Announced,
+                wire_path: true,
+                status: RunStatus::Active,
+                anomalies: Vec::new(),
+                parent_run_id: Some(parent),
+                instance: None,
+                process_owner: false,
+                end_cause: None,
+                created_at: crate::time::format_rfc3339(NOW),
+                updated_at: crate::time::format_rfc3339(NOW),
+                ended_at: None,
+            },
+            labels: Vec::new(),
+            limits: crate::domain::runs::RunLimits::default(),
+            identity: None,
+        })
+        .unwrap();
+    run_id
+}
+
+#[test]
+fn a_heartbeat_on_an_opened_child_records_activity_and_grants_no_lease() {
+    use crate::domain::runs::lease::{sweep, SweepScope};
+    // dec-q9m7d1: an opened child is never swept by default. A heartbeat
+    // used to grant it a 60-second Lease, which the Lease pass then lapsed
+    // under every scope.
+    let store = store();
+    let child = opened_child(&store, "run_KID");
+    let options = LeaseOptions::default();
+    let heartbeat_at = NOW + 100;
+    let changes = heartbeat(
+        &store,
+        &LeaseActor::Actor(RunActor::Operator),
+        &child,
+        &options,
+        heartbeat_at,
+    )
+    .unwrap();
+    assert!(changes.events.is_empty());
+    assert_eq!(
+        store.run_lease(&child).unwrap(),
+        (None, at(heartbeat_at)),
+        "activity is recorded and no Lease is granted"
+    );
+    let status = || store.run_record(&child).unwrap().unwrap().status;
+    // Never swept under `wire`, however long it is left (the Lease pass
+    // reads nothing, the inactivity pass reads wire Runs only).
+    for later in [60, 3_600, 86_400] {
+        let swept = sweep(&store, &options, SweepScope::Wire, heartbeat_at + later).unwrap();
+        assert!(
+            swept.events.iter().all(|event| event.run_id != child),
+            "{later}"
+        );
+        assert_eq!(status(), RunStatus::Active, "{later}");
+    }
+    // Under `wire-and-children` the recorded activity is what keeps it
+    // alive: swept only once the idle window has passed since the heartbeat.
+    let idle = options.wire_inactivity_secs;
+    for before in [60, idle - 1, idle] {
+        let swept = sweep(
+            &store,
+            &options,
+            SweepScope::WireAndChildren,
+            heartbeat_at + before,
+        )
+        .unwrap();
+        assert!(
+            swept.events.iter().all(|event| event.run_id != child),
+            "{before}"
+        );
+        assert_eq!(status(), RunStatus::Active, "{before}");
+    }
+    let swept = sweep(
+        &store,
+        &options,
+        SweepScope::WireAndChildren,
+        heartbeat_at + idle + 1,
+    )
+    .unwrap();
+    assert!(swept.events.iter().any(|event| event.run_id == child));
+    assert_eq!(status(), RunStatus::Silent);
+    // A heartbeat then lifts it, and still grants no Lease.
+    heartbeat(
+        &store,
+        &LeaseActor::Actor(RunActor::Operator),
+        &child,
+        &options,
+        heartbeat_at + idle + 10,
+    )
+    .unwrap();
+    assert_eq!(status(), RunStatus::Active);
+    assert_eq!(store.run_lease(&child).unwrap().0, None);
+}
+
 #[test]
 fn heartbeat_and_close_follow_the_authority_cells() {
     let store = store();

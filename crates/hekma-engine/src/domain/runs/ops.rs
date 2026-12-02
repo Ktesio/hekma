@@ -137,6 +137,7 @@ fn note<S: RunRecords + ?Sized>(
             .as_ref()
             .map(|resolution| resolution.sources.policy_names())
             .unwrap_or_default(),
+        silent_ends_at: None,
         at: record.updated_at.clone(),
     });
     changes.entries.push(super::snapshot::entry_of(
@@ -229,6 +230,11 @@ pub(crate) fn move_to<S: RunRecords + ?Sized>(
     at: &str,
 ) -> Result<Option<RunRecord>, StoreError> {
     let mut anomalies = anomalies;
+    // `going-silent` belongs to the `silent` status alone: any other
+    // status (back to `active`, `held`, `ended`) never keeps it.
+    if status != RunStatus::Silent {
+        anomalies.retain(|anomaly| *anomaly != Anomaly::GoingSilent);
+    }
     anomalies.sort();
     anomalies.dedup();
     if record.status == status && record.anomalies == anomalies {
@@ -1381,6 +1387,7 @@ pub(crate) fn close<S: RunRecords + ?Sized>(
 pub(crate) fn view<S: RunRecords + RunStore + ?Sized>(
     store: &S,
     run_id: &RunId,
+    leases: &super::lease::LeaseOptions,
 ) -> Result<RunView, RunError> {
     let record = store
         .run_record(run_id)?
@@ -1415,9 +1422,15 @@ pub(crate) fn view<S: RunRecords + RunStore + ?Sized>(
     };
     let (lease_expires_at, last_activity_at) = store.run_lease(run_id)?;
     let (held_calls, oldest_held_at, last_hold_end) = store.run_held(run_id)?;
+    let silent_ends_at = super::lease::silent_ends_at(
+        &record,
+        last_activity_at.as_deref(),
+        super::lease::silent_window_in_force(store, leases)?,
+    );
     Ok(RunView {
         lease_expires_at,
         last_activity_at,
+        silent_ends_at,
         dispositions: store.run_disposition_reasons(run_id)?,
         held_calls,
         oldest_held_at,

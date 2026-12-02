@@ -323,6 +323,99 @@ pub fn disposition_for(
     })
 }
 
+/// The nearest ancestor of `record` that really holds it: one with its OWN
+/// `hold` disposition, or a process-owning Run that is `held` (its process is
+/// paused). An ancestor that is `held` only by the cascade (`parent-paused`
+/// from something higher) or because it was opened under a hold is skipped:
+/// naming it would send the Operator to an ancestor that cannot be released
+/// either, and the walk goes on to the one that holds it. `None` when nothing
+/// above the Run holds it, so a `held` Run is then holding only itself (a
+/// hold it was opened under has since been released) and releases for real.
+pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
+    store: &S,
+    record: &super::RunRecord,
+) -> Result<Option<super::RunRecord>, crate::ports::StoreError> {
+    for ancestor in store.run_chain(&record.run_id)?.into_iter().skip(1) {
+        let paused_owner = ancestor.process_owner && ancestor.status == super::RunStatus::Held;
+        if paused_owner
+            || store
+                .run_disposition_reasons(&ancestor.run_id)?
+                .iter()
+                .any(|reason| reason == "hold")
+        {
+            return Ok(Some(ancestor));
+        }
+    }
+    Ok(None)
+}
+
+/// The refusal of `verb` (`resume` or `release`) on a child Run that is
+/// `held` only because an ancestor is held (`parent-paused`): nothing of its
+/// own to release, so it names that ancestor (story 21-6's shape, for a
+/// child with or without a wire path). `ancestor` is `None` where the caller
+/// cannot read the chain (a child with no wire path, planned from its row
+/// alone): the refusal then names its parent.
+pub(crate) fn held_by_parent(
+    record: &super::RunRecord,
+    ancestor: Option<&super::RunRecord>,
+    verb: &str,
+) -> super::RunError {
+    let (who, paused, remedy) = match ancestor {
+        Some(ancestor) => {
+            let relation = if record.parent_run_id.as_ref() == Some(&ancestor.run_id) {
+                "parent"
+            } else {
+                "ancestor"
+            };
+            let named = format!("{relation} Run `{}`", ancestor.run_id);
+            if ancestor.process_owner {
+                // Its process is paused: resume the agent.
+                let remedy = match ancestor.instance.as_deref() {
+                    Some(instance) => {
+                        format!("resume the agent that hosts it (`hekma agent resume {instance}`)")
+                    }
+                    None => "resume the agent that hosts it".to_string(),
+                };
+                (named, "paused", remedy)
+            } else {
+                // Its own hold: release it.
+                (
+                    named,
+                    "held",
+                    format!(
+                        "release it (`hekma run release {}`)",
+                        ancestor.run_id.as_str()
+                    ),
+                )
+            }
+        }
+        None => (
+            record
+                .parent_run_id
+                .as_ref()
+                .map(|parent| format!("parent Run `{parent}`"))
+                .unwrap_or_else(|| "parent Run".to_string()),
+            "paused",
+            record
+                .instance
+                .as_deref()
+                .map(|instance| {
+                    format!("resume the agent that hosts it (`hekma agent resume {instance}`)")
+                })
+                .unwrap_or_else(|| "resume its parent".to_string()),
+        ),
+    };
+    super::RunError::VerbUnavailable {
+        run_id: record.run_id.as_str().to_string(),
+        verb: verb.to_string(),
+        depth: record.control_depth.display_with_wire(record.wire_path),
+        reason: format!(
+            "it is held because its {who} is {paused} (parent-paused), and it holds nothing of \
+             its own to {verb} — {remedy}"
+        ),
+    }
+}
+
 /// `a` or `an` for the word that follows (`an observed`, `a wire`).
 fn article_for(word: &str) -> &'static str {
     if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
@@ -361,50 +454,35 @@ pub(crate) fn run_verb_target(
             )
         })
         .unwrap_or_else(|| "the agent that hosts it".to_string());
-    let reason = if verb == RunLifecycleVerb::Resume
+    if verb == RunLifecycleVerb::Resume
         && record.status == super::RunStatus::Held
         && !record.process_owner
     {
-        let parent = record
-            .parent_run_id
-            .as_ref()
-            .map(|parent| format!("`{parent}`"))
-            .unwrap_or_else(|| "Run".to_string());
-        format!(
-            "it is held because its parent Run {parent} is paused (parent-paused) — resume {}",
-            record
-                .instance
-                .as_deref()
-                .map(|instance| format!(
-                    "the agent that hosts it (`hekma agent resume {instance}`)"
-                ))
-                .unwrap_or_else(|| "its parent".to_string())
-        )
+        return Err(held_by_parent(record, None, "resume"));
+    }
+    // Why the verb cannot act on this Run's calls. A Run whose calls do
+    // not pass through the metering proxy (an observed Run reports from
+    // its own telemetry) has nothing to hold or refuse; any other Run
+    // that reaches here shares its hosting agent's process.
+    let why = if record.wire_path {
+        "this Run shares the process of the agent that hosts it, so the verb acts on \
+         that agent"
     } else {
-        // Why the verb cannot act on this Run's calls. A Run whose calls do
-        // not pass through the metering proxy (an observed Run reports from
-        // its own telemetry) has nothing to hold or refuse; any other Run
-        // that reaches here shares its hosting agent's process.
-        let why = if record.wire_path {
-            "this Run shares the process of the agent that hosts it, so the verb acts on \
-             that agent"
-        } else {
-            "none of its model calls pass through Hekma's metering proxy, so there is \
-             nothing to hold or refuse"
-        };
-        format!(
-            "on {} {depth} Run, {} acts on its model calls ({}), but {why} — {} {host}, or end \
-             the Run with `hekma run close {run_id}`",
-            article_for(&depth),
-            verb.as_str(),
-            cell.note,
-            match verb {
-                RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => "stop",
-                RunLifecycleVerb::Pause => "pause",
-                RunLifecycleVerb::Resume => "resume",
-            },
-        )
+        "none of its model calls pass through Hekma's metering proxy, so there is \
+         nothing to hold or refuse"
     };
+    let reason = format!(
+        "on {} {depth} Run, {} acts on its model calls ({}), but {why} — {} {host}, or end \
+         the Run with `hekma run close {run_id}`",
+        article_for(&depth),
+        verb.as_str(),
+        cell.note,
+        match verb {
+            RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => "stop",
+            RunLifecycleVerb::Pause => "pause",
+            RunLifecycleVerb::Resume => "resume",
+        },
+    );
     Err(super::RunError::VerbUnavailable {
         run_id,
         verb: verb.as_str().to_string(),
@@ -548,6 +626,60 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("the agent that hosts it"));
+    }
+
+    fn child(id: &str, parent: Option<&str>) -> super::super::RunRecord {
+        super::super::RunRecord {
+            run_id: super::super::RunId::from_wire(id),
+            control_depth: ControlDepth::Announced,
+            wire_path: true,
+            status: super::super::RunStatus::Held,
+            anomalies: Vec::new(),
+            parent_run_id: parent.map(super::super::RunId::from_wire),
+            instance: None,
+            process_owner: false,
+            end_cause: None,
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            ended_at: None,
+        }
+    }
+
+    #[test]
+    fn the_held_by_parent_refusal_names_the_verb_asked_and_the_ancestor() {
+        let kid = child("run_KID", Some("run_TOP"));
+        let mut owner = child("run_TOP", None);
+        owner.process_owner = true;
+        owner.instance = Some("coder".to_string());
+        let wire_top = child("run_TOP", None);
+        for verb in ["resume", "release"] {
+            // A paused agent above: resume the agent.
+            let text = held_by_parent(&kid, Some(&owner), verb).to_string();
+            assert!(
+                text.starts_with(&format!("`{verb}` on Run `run_KID` is refused"))
+                    && text.contains("parent Run `run_TOP` is paused (parent-paused)")
+                    && text.contains(&format!("nothing of its own to {verb}"))
+                    && text.contains("hekma agent resume coder"),
+                "{text}"
+            );
+            // A held wire Run above: release it.
+            let text = held_by_parent(&kid, Some(&wire_top), verb).to_string();
+            assert!(
+                text.contains("parent Run `run_TOP` is held")
+                    && text.contains("hekma run release run_TOP"),
+                "{text}"
+            );
+            // Not the direct parent: an ancestor.
+            let grandkid = child("run_GRAND", Some("run_KID"));
+            let text = held_by_parent(&grandkid, Some(&wire_top), verb).to_string();
+            assert!(text.contains("ancestor Run `run_TOP`"), "{text}");
+            // No chain to read (a child with no wire path): its parent.
+            let text = held_by_parent(&kid, None, verb).to_string();
+            assert!(
+                text.contains("parent Run `run_TOP` is paused (parent-paused)"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

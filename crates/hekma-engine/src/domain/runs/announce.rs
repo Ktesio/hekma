@@ -364,8 +364,12 @@ fn authorize(store: &SqliteStore, actor: &LeaseActor, run: &RunRecord) -> Result
     Ok(())
 }
 
-/// The heartbeat job (story 23-2): extend the Lease of `run_id` (granting
-/// one to a Run that held none) and lift it from `silent`. An ended Run
+/// The heartbeat job (story 23-2): extend the Lease `run_id` holds (granting
+/// one to a wire Run that held none) and lift it from `silent`. A child
+/// opened over the Control API holds no Lease and is granted none: the
+/// heartbeat records its activity only (dec-q9m7d1: an opened child is
+/// never swept by default, and under `wire-and-children` this activity is
+/// what keeps it alive). An announced Run always holds a Lease. An ended Run
 /// answers [`RunError::RunEnded`].
 pub(crate) fn heartbeat(
     store: &SqliteStore,
@@ -390,7 +394,9 @@ pub(crate) fn heartbeat(
             run_id: run_id.as_str().to_string(),
         });
     }
-    note_activity(store, &mut changes, run_id, options, now_unix, true)?;
+    // Only a wire Run takes a Lease from a heartbeat.
+    let grant = record.control_depth == ControlDepth::Wire;
+    note_activity(store, &mut changes, run_id, options, now_unix, grant)?;
     Ok(changes)
 }
 

@@ -640,7 +640,10 @@ impl Engine {
             shim_exe,
             host_posture,
         } = options;
-        let registry = Registry::open(base)?;
+        let mut registry = Registry::open(base)?;
+        // The read surfaces time a `silent` Run's end with the window the
+        // sweeper itself falls back to.
+        registry.leases = metering_proxy.leases;
         let rt = Self::build_runtime()?;
         // Story 3-4: thread the engine runtime handle into the supervisor so an
         // `engine-observed` start can spawn its loopback forward listener's
@@ -2923,6 +2926,47 @@ impl Engine {
             .await?)
     }
 
+    /// The sweep settings in force: the Operator's stored windows and
+    /// scope over this engine's own (defaults 15 and 60 minutes, `wire`).
+    /// Reads only.
+    pub async fn lease_settings(
+        &self,
+    ) -> Result<crate::domain::runs::lease::LeaseSettings, crate::ports::StoreError> {
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            inner
+                .registry
+                .gate(|registry| registry.lease_settings_view(&inner.leases))
+        })
+        .await
+    }
+
+    /// Change the sweep settings (the idle-to-silent window, the
+    /// silent-to-end window, the scope): stored, and read by the sweeper at
+    /// its next tick (at most the sweep interval, 5 seconds, away). A window
+    /// of 0, below the sweep interval or past 30 days is
+    /// [`LeaseSettingsError::Invalid`].
+    ///
+    /// [`LeaseSettingsError::Invalid`]: crate::domain::runs::lease::LeaseSettingsError::Invalid
+    pub async fn set_lease_settings(
+        &self,
+        change: crate::domain::runs::lease::LeaseSettingsChange,
+    ) -> Result<
+        crate::domain::runs::lease::LeaseSettings,
+        crate::domain::runs::lease::LeaseSettingsError,
+    > {
+        change.validate(self.inner.leases.sweep_interval_secs)?;
+        self.refuse_if_read_only()?;
+        let inner = Arc::clone(&self.inner);
+        Ok(self
+            .run_blocking(move || {
+                inner
+                    .registry
+                    .gate(|registry| registry.set_lease_settings(change, inner.leases))
+            })
+            .await?)
+    }
+
     /// The open Run that owns an instance's supervised process (story
     /// 21-9): what an instance name means wherever a verb takes a Run.
     /// [`RunError::NoOpenRun`] when the instance has none. Reads only.
@@ -3019,6 +3063,23 @@ impl Engine {
             // Story 23-4: on a wire Run the verb maps to a disposition.
             if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
                 crate::domain::runs::verbs::run_verb_target(verb, &record)?;
+            } else if verb == RunLifecycleVerb::Resume
+                && record.status == crate::domain::RunStatus::Held
+                && !registry
+                    .run_disposition_reasons(&run_id)?
+                    .iter()
+                    .any(|reason| reason == "hold")
+            {
+                // Held with no hold of its own: refused only while an
+                // ancestor really is held (nothing here to release). A
+                // child held by a hold that is gone releases for real.
+                if let Some(ancestor) = registry.held_ancestor(&record)? {
+                    return Err(crate::domain::runs::verbs::held_by_parent(
+                        &record,
+                        Some(&ancestor),
+                        "resume",
+                    ));
+                }
             }
             Ok(record)
         })
@@ -3333,7 +3394,7 @@ impl Engine {
     }
 
     /// Heartbeat a Run (story 23-2, `POST /v0/runs/{id}/heartbeat`): extend
-    /// its Lease (granting one when it held none) and return a `silent` Run
+    /// the Lease it holds (a wire Run that held none is granted one; an opened child is granted none and records activity only) and return a `silent` Run
     /// to `active`. A Caller only within its own subtree; an announcer only
     /// on Runs its credential created; an ended Run is refused.
     pub async fn heartbeat(
@@ -4590,6 +4651,26 @@ impl Blocking<'_> {
         crate::domain::runs::retention::RetentionError,
     > {
         self.engine.rt.block_on(self.engine.set_retention(change))
+    }
+
+    /// Blocking twin of [`Engine::lease_settings`].
+    pub fn lease_settings(
+        &self,
+    ) -> Result<crate::domain::runs::lease::LeaseSettings, crate::ports::StoreError> {
+        self.engine.rt.block_on(self.engine.lease_settings())
+    }
+
+    /// Blocking twin of [`Engine::set_lease_settings`].
+    pub fn set_lease_settings(
+        &self,
+        change: crate::domain::runs::lease::LeaseSettingsChange,
+    ) -> Result<
+        crate::domain::runs::lease::LeaseSettings,
+        crate::domain::runs::lease::LeaseSettingsError,
+    > {
+        self.engine
+            .rt
+            .block_on(self.engine.set_lease_settings(change))
     }
 
     /// Blocking twin of [`Engine::instance_run`].

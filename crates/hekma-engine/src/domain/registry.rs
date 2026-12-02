@@ -289,6 +289,11 @@ pub struct Registry {
     /// foreign commit from this engine's own (the reader's counter moves
     /// for both); `None` until the first check anchors it.
     pub(crate) writer_data_version: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+    /// The engine's own Lease and window options, which the read surfaces
+    /// fall back to where no Operator setting is stored (`silent_ends_at`
+    /// agrees with the sweeper). The library default until the engine sets
+    /// it at open.
+    pub(crate) leases: crate::domain::runs::lease::LeaseOptions,
 }
 
 impl Registry {
@@ -412,6 +417,7 @@ impl Registry {
             open_events: std::sync::Mutex::new(Vec::new()),
             data_version: std::sync::Mutex::new(0),
             writer_data_version: std::sync::Arc::default(),
+            leases: crate::domain::runs::lease::LeaseOptions::default(),
         };
         // Story 23-1: anchor the reader's change counter so the engine's own
         // open-time jobs (the policy sweep below) never read as a foreign
@@ -597,7 +603,7 @@ impl Registry {
     ) -> Result<crate::domain::RunView, crate::domain::RunError> {
         self.store.snapshot(|store| {
             Ok(
-                crate::domain::runs::ops::view(store, run_id).and_then(|mut view| {
+                crate::domain::runs::ops::view(store, run_id, &self.leases).and_then(|mut view| {
                     view.reconciled =
                         store
                             .current_reconciliation(run_id)?
@@ -737,6 +743,36 @@ impl Registry {
         self.retention_view()
     }
 
+    /// The sweep settings in force (the stored row over `options`), read
+    /// on the read-only connection.
+    pub(crate) fn lease_settings_view(
+        &self,
+        options: &crate::domain::runs::lease::LeaseOptions,
+    ) -> Result<crate::domain::runs::lease::LeaseSettings, StoreError> {
+        let stored = self.store.snapshot(|store| store.stored_lease_settings())?;
+        Ok(crate::domain::runs::lease::LeaseSettings::of(
+            options,
+            stored.as_ref(),
+        ))
+    }
+
+    /// Change the sweep settings: one writer job reads the row in force,
+    /// merges the change over it and writes it, so two changes never lose
+    /// each other. The sweeper reads the row on its next tick.
+    pub(crate) fn set_lease_settings(
+        &self,
+        change: crate::domain::runs::lease::LeaseSettingsChange,
+        options: crate::domain::runs::lease::LeaseOptions,
+    ) -> Result<crate::domain::runs::lease::LeaseSettings, StoreError> {
+        let at = crate::time::now_rfc3339();
+        self.writer().call(move |ctx| {
+            let stored = ctx.store().stored_lease_settings()?;
+            let next = change.applied(&options, stored.as_ref(), &at);
+            ctx.store().put_lease_settings(&next)
+        })?;
+        self.lease_settings_view(&options)
+    }
+
     /// A compacted Run's summary (story 24-4), read on the read-only
     /// connection; `None` when the id was never compacted.
     pub(crate) fn compacted_run(
@@ -746,6 +782,17 @@ impl Registry {
         self.store.snapshot(|store| store.compacted_run(run_id))
     }
 
+    /// A Run's wire disposition reasons (`hold`, `reject`, `reroute …`),
+    /// read on the read-only connection.
+    pub(crate) fn run_disposition_reasons(
+        &self,
+        run_id: &crate::domain::RunId,
+    ) -> Result<Vec<String>, StoreError> {
+        use crate::ports::RunRecords;
+        self.store
+            .snapshot(|store| store.run_disposition_reasons(run_id))
+    }
+
     /// One Run's row, read on the read-only connection (story 21-9).
     pub(crate) fn run_record(
         &self,
@@ -753,6 +800,18 @@ impl Registry {
     ) -> Result<Option<crate::domain::RunRecord>, crate::domain::RunError> {
         use crate::ports::RunRecords;
         Ok(self.store.snapshot(|store| store.run_record(run_id))?)
+    }
+
+    /// The nearest ancestor of `record` that is itself `held` (read-only
+    /// connection): what a release of a `held` child must name, or `None`
+    /// when nothing above holds it.
+    pub(crate) fn held_ancestor(
+        &self,
+        record: &crate::domain::RunRecord,
+    ) -> Result<Option<crate::domain::RunRecord>, crate::domain::RunError> {
+        Ok(self
+            .store
+            .snapshot(|store| crate::domain::runs::verbs::held_ancestor(store, record))?)
     }
 
     /// The instance's open process-owning Run, read on the read-only
@@ -769,7 +828,7 @@ impl Registry {
         })?;
         self.store.snapshot(|store| {
             Ok(match store.open_process_run(&name)? {
-                Some(record) => crate::domain::runs::ops::view(store, &record.run_id),
+                Some(record) => crate::domain::runs::ops::view(store, &record.run_id, &self.leases),
                 None if store.get_instance(&name)?.is_none() => {
                     Err(crate::domain::RunError::InstanceNotFound {
                         instance: instance.to_string(),
@@ -879,7 +938,7 @@ impl Registry {
             };
             let legacy = store.legacy_run().ok().flatten();
             Ok(
-                crate::domain::runs::listing::assemble(store, records, legacy)
+                crate::domain::runs::listing::assemble(store, records, legacy, &self.leases)
                     .map_err(crate::domain::RunError::Store),
             )
         })?
@@ -917,7 +976,7 @@ impl Registry {
                     &cutoff,
                 )?;
                 let legacy = store.legacy_run().ok().flatten();
-                let items = listing::assemble(store, records, legacy)?;
+                let items = listing::assemble(store, records, legacy, &self.leases)?;
                 let counts = store.listing_counts(query.view, query.selector.as_ref(), &cutoff)?;
                 Ok(crate::domain::runs::RunListing {
                     items,
@@ -976,6 +1035,7 @@ impl Registry {
             open_events: std::sync::Mutex::new(Vec::new()),
             data_version: std::sync::Mutex::new(0),
             writer_data_version: std::sync::Arc::default(),
+            leases: crate::domain::runs::lease::LeaseOptions::default(),
         };
         // Fingerprint first, then load (see the writer open above).
         let baseline = registry.store.policies_fingerprint();

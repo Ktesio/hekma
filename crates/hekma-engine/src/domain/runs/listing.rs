@@ -237,6 +237,10 @@ pub struct RunSummary {
     /// `reroute <binding>/<route>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispositions: Vec<String>,
+    /// When a `silent` Run ends if nothing renews it (RFC 3339; the
+    /// `going-silent` Anomaly's time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_ends_at: Option<String>,
     /// Story 23-4: how many of its calls the metering proxy holds now.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub held_calls: u64,
@@ -648,6 +652,7 @@ pub(crate) fn summarize(
         custody,
         bypass: None,
         dispositions: Vec::new(),
+        silent_ends_at: None,
         held_calls: 0,
         oldest_held_age_secs: None,
         last_hold_end: None,
@@ -681,6 +686,7 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
     store: &S,
     records: Vec<RunRecord>,
     legacy: Option<RunId>,
+    leases: &super::lease::LeaseOptions,
 ) -> Result<Vec<RunSummary>, crate::ports::StoreError> {
     let usage_of = |rollup: crate::ports::Rollup| RunUsage {
         input_tokens: rollup.totals.input_tokens,
@@ -745,6 +751,18 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
             None
         };
         let custody = process_owner.then(|| CustodyView::of(custody_row));
+        // A `silent` row names when it ends (one more point read, silent
+        // rows only).
+        let silent_ends_at = if record.status == crate::domain::RunStatus::Silent {
+            let (_, last_activity) = store.run_lease(&run_id)?;
+            super::lease::silent_ends_at(
+                &record,
+                last_activity.as_deref(),
+                super::lease::silent_window_in_force(store, leases)?,
+            )
+        } else {
+            None
+        };
         let mut summary = summarize(
             record,
             labels,
@@ -758,6 +776,7 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
             custody,
         );
         summary.bypass = bypass;
+        summary.silent_ends_at = silent_ends_at;
         // Story 23-4: the held figures the proxy reported, and the reasons.
         let (held, oldest, last_end) = store.run_held(&run_id)?;
         summary.dispositions = store.run_disposition_reasons(&run_id)?;
