@@ -41,8 +41,8 @@ pub struct RecoveryEvent {
     /// counting detached starts).
     pub runs_adopted: u64,
     /// Detached starts this host reconnected to. They were asked to outlive
-    /// any host, so they are kept, never cleaned up, and never make an event
-    /// by themselves; this is their count when one is recorded.
+    /// any host, so they are kept and never cleaned up; reconnecting to them
+    /// records this event even when nothing else was reconciled.
     #[serde(default)]
     pub runs_detached: u64,
     /// Agents the previous owner left running that this host stopped

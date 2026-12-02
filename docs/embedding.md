@@ -352,8 +352,8 @@ graceful path is a contract the embedder owns:
   `clean_up_after_crash(name, window)` for each adopted agent: the
   ordinary stop, recorded with the `engine-crash` cause. `adopted` never
   includes detached starts: those are listed apart in `detached`, are always
-  kept, never cleaned up, and never make an event by themselves; an event
-  recorded for other work counts them in `runs_detached`, not in
+  kept and never cleaned up; reconnecting to them is work that records the
+  event on its own, which counts them in `runs_detached`, not in
   `runs_adopted`. The same applies after a normal Handoff Mode stop, when the
   released agents are adopted. `HostRecovery`
   also names the agents whose Shim was gone (`shims_lost`) and counts the
@@ -361,7 +361,8 @@ graceful path is a contract the embedder owns:
   `calls_closed_recovered`). Then call `commit_recovery(runs_cleaned)` once:
   it commits and publishes one `EngineEvent::Recovery` summing it up, or
   returns `None` when the previous owner is still alive (an upgrade) or
-  the open found nothing to reconcile.
+  the open found nothing to reconcile (no agent adopted or cleaned up, no
+  detached start reconnected, no Shim lost, no call left open).
   Without `host_posture` nothing is recorded or read, and adoption is
   unchanged.
 - **Notices are optional.** Pass `Some(&sink)` (a

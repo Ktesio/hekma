@@ -2302,10 +2302,11 @@ impl Engine {
     /// the previous owner (`runs_cleaned` agents stopped). `None` without a
     /// recorded posture, while the previous owner is still alive (an
     /// in-place upgrade hands over; nothing was recovered), and when the
-    /// open found nothing to reconcile (no agent left, no Shim lost, no
-    /// call left open); reconnecting to detached starts alone is not work
-    /// done (the started notice names them), though an event recorded for
-    /// other work carries their count. The host calls it once per start.
+    /// open found nothing to reconcile (no agent left, no detached start
+    /// reconnected, no Shim lost, no call left open). Reconnecting to
+    /// detached starts is work done on its own: it records the event, which
+    /// counts them in `runs_detached` (never in `runs_adopted`). The host
+    /// calls it once per start.
     pub async fn commit_recovery(
         &self,
         runs_cleaned: usize,
@@ -2324,8 +2325,11 @@ impl Engine {
             PreviousHost::Gone { handoff: false } => RecoveryPosture::Off,
         };
         // A start that found nothing to reconcile records nothing: the
-        // event marks work done, not every start.
+        // event marks work done, not every start. Reconnecting to a
+        // detached start is work done (ruled 2026-12-02): it records the
+        // event even when nothing else happened.
         if recovery.adopted.is_empty()
+            && recovery.detached.is_empty()
             && recovery.shims_lost.is_empty()
             && recovery.calls_closed_crash == 0
             && recovery.calls_closed_recovered == 0

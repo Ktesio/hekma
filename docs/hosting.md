@@ -264,11 +264,13 @@ event that sums it up: the previous host's mode (`posture`: `on`, `off` or
 `unknown`), the agents it kept (`runs_adopted`) and stopped (`runs_cleaned`), the
 detached starts it reconnected to (`runs_detached`, a count kept apart because
 they are never stopped with a host), the agents whose Shim was gone
-(`shims_lost`), and the proxied calls it closed as `crash` or `recovered`. A
-start that found nothing to adopt, clean up or close records none, and so does
-an in-place upgrade. Reconnecting to detached starts is not by itself work
-that makes an event, but the started notice always names them (`reconnected to
-N detached agent(s) left running by the previous host: ...`). `GET /v0/host`
+(`shims_lost`), and the proxied calls it closed as `crash` or `recovered`.
+Reconnecting to detached starts is work of its own: it records the event even
+when nothing else happened, and the started notice names them (`reconnected
+to N detached agent(s) left running by the previous host: ...`). So a host
+restarted while a detached agent runs records one `recovery` event each time
+it starts. A start that found nothing to adopt, reconnect to, clean up or
+close records none, and so does an in-place upgrade. `GET /v0/host`
 carries the event this start recorded as `recovery`, in the event's own shape
 with its `kind` (or `null`). It is on `GET /v0/events` and in the export like
 any other event.
@@ -280,8 +282,8 @@ the same way: it reconnects to them, says "the previous host ran in Handoff
 Mode" in its started notice, and records the `recovery` event with posture
 `on`. A host that stopped normally without Handoff Mode left no agent running,
 so there is nothing to reconcile (a detached start is the exception: the
-next host reconnects to it and its notice names it, though that alone records
-no event).
+next host reconnects to it, names it in its notice and records the `recovery`
+event).
 
 **What a crash can lose.** Everything a command or the Control API changes
 (a Run, a label, a limit, a Policy, a hold, a Lease, a revocation) is

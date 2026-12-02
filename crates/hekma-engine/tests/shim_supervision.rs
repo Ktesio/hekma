@@ -682,16 +682,16 @@ impl std::io::Write for Capture {
 }
 
 /// Detached starts are always kept, never cleaned up, and named by the
-/// started notice (the host reads `HostRecovery::detached`); reconnecting to
-/// them alone records no `recovery` event, but an event recorded for other
-/// work carries their count apart from `runs_adopted`.
+/// started notice (the host reads `HostRecovery::detached`). Reconnecting to
+/// them records its own `recovery` event, even when nothing else was
+/// reconciled, and the event counts them apart from `runs_adopted`.
 #[test]
-fn detached_reconnections_make_no_event_alone_and_are_counted_apart_when_there_is_one() {
+fn detached_reconnections_record_their_own_event_and_are_counted_apart() {
     if std::env::consts::FAMILY != "unix" {
         return;
     }
-    use hekma_engine::{HandoffPosture, PreviousHost, RecoveryPosture};
-    // Alone: no event.
+    use hekma_engine::{EngineEvent, HandoffPosture, PreviousHost, RecoveryPosture};
+    // Alone: the reconnection records the event.
     let state = TempDir::new().unwrap();
     let dir = TempDir::new().unwrap();
     manifest(dir.path(), "away", &["--linger-ms", "600000"]);
@@ -709,12 +709,52 @@ fn detached_reconnections_make_no_event_alone_and_are_counted_apart_when_there_i
     assert_eq!(recovery.previous, PreviousHost::Gone { handoff: false });
     assert!(recovery.adopted.is_empty(), "never an orphan to clean up");
     assert_eq!(recovery.detached, vec!["away".to_string()]);
-    assert!(
-        second.blocking().commit_recovery(0).unwrap().is_none(),
-        "reconnecting to a detached start is not work done"
+    let mut events = second.subscribe();
+    let summary = second
+        .blocking()
+        .commit_recovery(0)
+        .unwrap()
+        .expect("reconnecting to a detached start records the event");
+    assert_eq!(summary.posture, RecoveryPosture::Off);
+    assert_eq!(
+        (
+            summary.runs_adopted,
+            summary.runs_detached,
+            summary.runs_cleaned,
+            summary.shims_lost,
+            summary.calls_closed_crash,
+            summary.calls_closed_recovered,
+        ),
+        (0, 1, 0, 0, 0, 0)
     );
-    second.blocking().stop("away", None).unwrap();
+    let published = loop {
+        match events.try_recv() {
+            Ok(EngineEvent::Recovery(event)) => break event,
+            Ok(_) => continue,
+            Err(err) => panic!("no recovery event on the bus: {err:?}"),
+        }
+    };
+    assert_eq!(published, summary);
     drop(second);
+    // The next start reconnects to it again, and records it again.
+    let again = open_as_host(state.path(), HandoffPosture::Unset);
+    let summary = again.blocking().commit_recovery(0).unwrap().unwrap();
+    assert_eq!((summary.runs_adopted, summary.runs_detached), (0, 1));
+    again.blocking().stop("away", None).unwrap();
+    drop(again);
+    let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+    let kept: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE event LIKE '%\"kind\":\"recovery\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 2, "each reconnecting start is in the outbox");
+    // Once it is stopped, nothing is left: no event.
+    let last = open_as_host(state.path(), HandoffPosture::Unset);
+    assert!(last.blocking().commit_recovery(0).unwrap().is_none());
+    drop(last);
 
     // With other work: the event carries the count, apart from runs_adopted.
     let state = TempDir::new().unwrap();
