@@ -1441,10 +1441,16 @@ impl Engine {
     }
 
     fn spawn_reaper(rt: &Runtime, inner: Arc<EngineInner>) -> tokio::task::AbortHandle {
+        use crate::reaper_watch::{reaper_stopped, restart_panicked, ReaperPart, ReaperWatch};
+        let loop_inner = Arc::clone(&inner);
         let handle = rt.spawn(async move {
+            let inner = loop_inner;
             let mut ticker = tokio::time::interval(CRASH_POLL_INTERVAL);
             // Skip missed ticks rather than bursting after a slow poll.
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // A panic in any part below reaches the diagnostic sink: once per
+            // failing stretch, and again when the part runs cleanly.
+            let mut watch = ReaperWatch::default();
             loop {
                 ticker.tick().await;
                 // Story 22-4: refresh the provider-host list when it is due
@@ -1456,39 +1462,79 @@ impl Engine {
                     .is_some_and(|feed| feed.refresh_due(&inner.run_snapshot.current()))
                 {
                     let refresh_inner = Arc::clone(&inner);
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let refreshed = tokio::task::spawn_blocking(move || {
                         refresh_inner.refresh_bypass_hosts();
                     })
                     .await;
+                    if let (_, Some(note)) = watch.outcome(ReaperPart::BypassRefresh, refreshed) {
+                        Self::reaper_note(&inner, note).await;
+                    }
                 }
                 let poll_inner = Arc::clone(&inner);
-                let plans = tokio::task::spawn_blocking(move || {
+                let polled = tokio::task::spawn_blocking(move || {
                     let registry = poll_inner.registry.critical();
                     let mut supervisor = poll_inner.supervisor.after(&registry);
                     supervisor.poll_once(&registry)
                 })
-                .await
-                .unwrap_or_default();
+                .await;
+                let (plans, note) = watch.outcome(ReaperPart::Poll, polled);
+                if let Some(note) = note {
+                    Self::reaper_note(&inner, note).await;
+                }
 
                 // Time each restart's backoff, then perform it. Spawned as
                 // independent tasks so one instance's backoff does not delay
                 // another's; each holds its own Arc<EngineInner> clone.
-                for plan in plans {
+                for plan in plans.unwrap_or_default() {
                     let restart_inner = Arc::clone(&inner);
                     tokio::spawn(async move {
                         tokio::time::sleep(plan.delay).await;
                         let name = plan.name.as_str().to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let registry = restart_inner.registry.critical();
-                            let mut supervisor = restart_inner.supervisor.after(&registry);
-                            supervisor.restart(&registry, &name, plan.attempt, plan.delay)
+                        let blocking_inner = Arc::clone(&restart_inner);
+                        let restarted = tokio::task::spawn_blocking(move || {
+                            let registry = blocking_inner.registry.critical();
+                            let mut supervisor = blocking_inner.supervisor.after(&registry);
+                            let _ = supervisor.restart(&registry, &name, plan.attempt, plan.delay);
                         })
                         .await;
+                        if let Err(err) = restarted {
+                            if let Some(note) = restart_panicked(plan.name.as_str(), err) {
+                                Self::reaper_note(&restart_inner, note).await;
+                            }
+                        }
                     });
                 }
             }
         });
-        handle.abort_handle()
+        let abort = handle.abort_handle();
+        // The loop's own code (the tick, the refresh check, the spawns) runs
+        // outside those tasks: if it ever panics, the loop is gone, so say
+        // so. An abort (the engine dropping) ends it quietly.
+        rt.spawn(async move {
+            if let Err(err) = handle.await {
+                if let Some(note) = reaper_stopped(err) {
+                    Self::reaper_note(&inner, note).await;
+                }
+            }
+        });
+        abort
+    }
+
+    /// Emit one reaper panic note on the diagnostic sink installed now (an
+    /// embedder may have swapped it with [`Engine::with_diagnostics`] since
+    /// open). The panic may have poisoned the engine's locks, so this takes
+    /// them recovering, only long enough to read the sink, and writes off the
+    /// async workers.
+    async fn reaper_note(inner: &Arc<EngineInner>, note: String) {
+        let inner = Arc::clone(inner);
+        let _ = tokio::task::spawn_blocking(move || {
+            let emit = {
+                let registry = inner.registry.critical_recovering();
+                inner.supervisor.after_recovering(&registry).diagnostic_fn()
+            };
+            emit(note);
+        })
+        .await;
     }
 
     /// A synchronous facade over the async API for non-async callers (`hekma`).
@@ -6878,6 +6924,62 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("instance.log"), "{text}");
+        drop(engine);
+    }
+
+    #[test]
+    fn a_panicking_crash_poll_is_reported_once_on_the_sink_installed_after_open() {
+        // A panic inside the reaper's poll used to end at `unwrap_or_default()`:
+        // the panic hook's stderr line and nothing on the diagnostic sink.
+        // Poison the registry lock, so every later poll panics taking it, and
+        // check the note reaches the sink installed after open, once.
+        #[derive(Clone)]
+        struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                crate::domain::bounded::cell_scope(&self.0, "test capture", |captured| {
+                    captured.extend_from_slice(buf)
+                });
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = |shared: &Shared| {
+            let bytes = crate::domain::bounded::cell_scope(&shared.0, "test capture", |captured| {
+                captured.clone()
+            });
+            String::from_utf8(bytes).unwrap()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let shared = Shared(Arc::new(std::sync::Mutex::new(Vec::new())));
+        engine.with_diagnostics(Arc::new(std::sync::Mutex::new(Box::new(shared.clone()))));
+        std::thread::scope(|scope| {
+            let poisoner = scope.spawn(|| {
+                let _held = engine.inner.registry.critical();
+                panic!("poison the registry for the reaper test");
+            });
+            assert!(poisoner.join().is_err());
+        });
+        let note = "crash detection panicked (registry mutex poisoned";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !captured(&shared).contains(note) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no reaper note within 10 s: {:?}",
+                captured(&shared)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        // Several more polls panic on the poisoned lock; the stretch is
+        // reported once, not four times a second.
+        std::thread::sleep(CRASH_POLL_INTERVAL * 6);
+        let text = captured(&shared);
+        assert_eq!(text.matches(note).count(), 1, "{text}");
+        assert!(text.contains("[hekma] "), "{text}");
+        assert!(text.contains("Restart the host to recover"), "{text}");
         drop(engine);
     }
 }

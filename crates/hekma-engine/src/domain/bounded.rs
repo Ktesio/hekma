@@ -50,7 +50,8 @@ impl RegistryCell {
     }
 
     /// Take the registry even if a panic poisoned it — only for best-effort
-    /// teardown (a panic in `Drop` would abort the process).
+    /// teardown (a panic in `Drop` would abort the process) and for reading
+    /// the diagnostic sink to report that panic.
     #[track_caller]
     pub(crate) fn critical_recovering(&self) -> RegistryGuard<'_> {
         self.0
@@ -76,7 +77,7 @@ impl SupervisorCell {
     }
 
     /// [`SupervisorCell::after`], recovering a poisoned lock — only for
-    /// best-effort teardown.
+    /// best-effort teardown and for reporting a panic.
     #[track_caller]
     pub(crate) fn after_recovering<'a>(
         &'a self,
