@@ -923,4 +923,58 @@ mod tests {
             .fields
             .is_empty());
     }
+
+    #[test]
+    fn a_registry_or_config_engine_error_keeps_its_family_from_the_error_object() {
+        // Cites int-db7d6e#ac1.
+        // A registry-family engine error riding the set act's per-Run error
+        // object decodes back through the registry mapper — an AgentNotFound
+        // diagnostic — while the envelope's own message must NOT win and the
+        // envelope's code passes through untouched.
+        let refusal = Refusal::from_error_object(&json!({
+            "message": "envelope wording that must not win",
+            "code": "set-refused",
+            "engine_error": hekma_host::wire::encode_registry(
+                &hekma_engine::RegistryError::NotFound { name: "atlas-ghost".into() },
+            ),
+        }));
+        assert_eq!(refusal.code, "set-refused");
+        assert!(
+            refusal.diagnostic.is::<crate::error::AgentNotFound>(),
+            "a registry-family engine error must map onto the registry diagnostic"
+        );
+        assert!(
+            refusal
+                .message
+                .contains("No Agent Instance named 'atlas-ghost'"),
+            "the decoded registry error's wording must be the refusal message"
+        );
+        assert!(
+            !refusal.message.contains("envelope wording"),
+            "the envelope's own message must not win over the decoded error"
+        );
+
+        // A config-family error on the same path maps through the config
+        // mapper (the unknown-key remediation), and an absent envelope code
+        // defaults to the engine family.
+        let refusal = Refusal::from_error_object(&json!({
+            "engine_error": hekma_host::wire::encode_config(
+                &hekma_engine::ConfigError::UnknownKey {
+                    key: "tokn_limit".into(),
+                    suggestion: Some("token_limit".into()),
+                },
+            ),
+        }));
+        assert_eq!(refusal.code, "engine");
+        assert!(
+            refusal
+                .diagnostic
+                .is::<crate::error::AgentUnknownConfigKey>(),
+            "a config-family engine error must map onto the config diagnostic"
+        );
+        assert!(
+            refusal.message.contains("tokn_limit"),
+            "the decoded config error's wording must be the refusal message"
+        );
+    }
 }
