@@ -330,6 +330,9 @@ fn limits_text(limits: &RunLimits) -> String {
     if let Some(action) = limits.breach_action {
         parts.push(format!("breach action {}", action.as_str()));
     }
+    if let Some(mode) = limits.scent_check {
+        parts.push(format!("scent-check {}", mode.as_str()));
+    }
     if parts.is_empty() {
         "no Run-level limit".to_string()
     } else {
@@ -599,7 +602,7 @@ fn render_view(view: &RunLimitsView) -> String {
         "set on this Run",
         limits_text(&view.limits)
     ));
-    if view.caller_limits.is_set() {
+    if view.caller_limits.is_any_set() {
         out.push_str(&format!(
             "  {:<18} {} (applies only where tighter)\n",
             "set by the Caller",

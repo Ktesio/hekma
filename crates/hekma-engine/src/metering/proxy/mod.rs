@@ -723,9 +723,15 @@ fn spawn_sweeper(
             let inbox = Arc::clone(&inbox);
             let swept = writer
                 .call_async(move |ctx| {
+                    // The Operator's stored settings are read every tick, so
+                    // a change takes effect at the next one.
+                    let stored = ctx.store().stored_lease_settings()?;
+                    let (effective, scope) =
+                        crate::domain::runs::lease::effective(&leases, stored.as_ref());
                     let changes = crate::domain::runs::lease::sweep(
                         ctx.store(),
-                        &leases,
+                        &effective,
+                        scope,
                         crate::time::now_unix_secs(),
                     )?;
                     if changes.events.is_empty() && changes.entries.is_empty() {

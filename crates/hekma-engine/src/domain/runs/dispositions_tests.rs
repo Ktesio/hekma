@@ -114,6 +114,187 @@ fn hold_and_release_flip_the_status_and_each_verb_clears_only_its_own_reason() {
     assert!(extras.disposition.verb_reject && !extras.disposition.verb_hold);
 }
 
+/// A child of `parent` with a wire path, in `status` (a child opened under
+/// a held parent starts `held`, with no hold of its own).
+fn child_of(store: &SqliteStore, name: &str, parent: &RunId, status: RunStatus) -> RunId {
+    let run_id = RunId::from_wire(name);
+    store
+        .insert_run(&crate::ports::NewRun {
+            record: RunRecord {
+                run_id: run_id.clone(),
+                control_depth: ControlDepth::Announced,
+                wire_path: true,
+                status,
+                anomalies: Vec::new(),
+                parent_run_id: Some(parent.clone()),
+                instance: None,
+                process_owner: false,
+                end_cause: None,
+                created_at: "t".into(),
+                updated_at: "t".into(),
+                ended_at: None,
+            },
+            labels: Vec::new(),
+            limits: crate::domain::runs::RunLimits::default(),
+            identity: None,
+        })
+        .unwrap();
+    run_id
+}
+
+fn status_of(store: &SqliteStore, run: &RunId) -> RunStatus {
+    store.run_record(run).unwrap().unwrap().status
+}
+
+#[test]
+fn releasing_a_wire_child_held_by_a_held_ancestor_is_refused_naming_it_and_the_verb() {
+    // A child opened under a held parent is `held` with no `hold` reason of
+    // its own: the release has nothing to delete, and used to answer success
+    // ("releases its model calls") while the Run stayed held. It is refused
+    // as a child with no wire path is, naming the ancestor that holds it and
+    // the verb that was asked (`release`, not `resume`).
+    let store = store();
+    let top = wire_run(&store);
+    act(&store, &top, DispositionVerb::Hold);
+    assert_eq!(status_of(&store, &top), RunStatus::Held);
+    let child = child_of(&store, "run_KID", &top, RunStatus::Held);
+    let err = apply(&store, &child, &DispositionVerb::Release, "operator", "t").unwrap_err();
+    assert_eq!(err.code(), "verb-unavailable", "{err}");
+    let text = err.to_string();
+    assert!(
+        text.starts_with("`release` on Run `run_KID`")
+            && text.contains(&format!(
+                "parent Run `{}` is held (parent-paused)",
+                top.as_str()
+            )),
+        "{text}"
+    );
+    assert_eq!(
+        status_of(&store, &child),
+        RunStatus::Held,
+        "nothing changed"
+    );
+    // Two levels down, with the middle Run not held, the held ancestor is
+    // still named, as an ancestor.
+    let middle = child_of(&store, "run_MID", &top, RunStatus::Active);
+    let leaf = child_of(&store, "run_LEAF", &middle, RunStatus::Held);
+    let text = apply(&store, &leaf, &DispositionVerb::Release, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains(&format!("ancestor Run `{}`", top.as_str())),
+        "{text}"
+    );
+    // The Operator's own hold on the child is released, as before; and a
+    // release with nothing to release on an ACTIVE Run is the quiet no-op.
+    act(&store, &child, DispositionVerb::Hold);
+    let (released, _) = act(&store, &child, DispositionVerb::Release);
+    assert!(released.changed);
+    assert!(!act(&store, &child, DispositionVerb::Release).0.changed);
+}
+
+#[test]
+fn releasing_a_held_wire_child_after_its_parent_was_released_releases_it_for_real() {
+    // The Operator holds P, a child is opened under it (so it starts
+    // `held`), then P is released: the child stays `held` with nothing above
+    // holding it. The release is not refused (there is no ancestor to name):
+    // it moves the child `held` -> `active`, in one event.
+    let store = store();
+    let top = wire_run(&store);
+    act(&store, &top, DispositionVerb::Hold);
+    let child = child_of(&store, "run_KID", &top, RunStatus::Held);
+    act(&store, &top, DispositionVerb::Release);
+    assert_eq!(status_of(&store, &top), RunStatus::Active);
+    assert_eq!(status_of(&store, &child), RunStatus::Held);
+    let (outcome, changes) = act(&store, &child, DispositionVerb::Release);
+    assert!(outcome.changed);
+    assert!(outcome.reasons.is_empty(), "{:?}", outcome.reasons);
+    assert_eq!(status_of(&store, &child), RunStatus::Active);
+    let kinds: Vec<RunEventKind> = changes.events.iter().map(|e| e.change).collect();
+    assert_eq!(kinds, vec![RunEventKind::StatusChanged]);
+    // Once active, releasing again is the quiet no-op.
+    let (again, quiet) = act(&store, &child, DispositionVerb::Release);
+    assert!(!again.changed && quiet.events.is_empty());
+}
+
+#[test]
+fn the_refusal_names_the_ancestor_that_really_holds_not_one_held_by_the_cascade() {
+    // A supervised agent G is paused; the cascade holds its hint child P and
+    // P's child C (`parent-paused`), none with a hold of its own. Releasing C
+    // must name G, the paused process, with the agent's resume as the
+    // remedy: P is held only by the cascade and could not be released either.
+    let store = store();
+    store.execute_batch_for_test(
+        "INSERT INTO agent_instances (name, kind, state, agent_home, created_at, updated_at) \
+         VALUES ('coder', 'mock', 'running', '/h', 't', 't')",
+    );
+    let owner = RunId::from_wire("run_G");
+    store
+        .insert_run(&crate::ports::NewRun {
+            record: RunRecord {
+                run_id: owner.clone(),
+                control_depth: ControlDepth::Supervised,
+                wire_path: true,
+                status: RunStatus::Held,
+                anomalies: Vec::new(),
+                parent_run_id: None,
+                instance: Some("coder".into()),
+                process_owner: true,
+                end_cause: None,
+                created_at: "t".into(),
+                updated_at: "t".into(),
+                ended_at: None,
+            },
+            labels: Vec::new(),
+            limits: crate::domain::runs::RunLimits::default(),
+            identity: None,
+        })
+        .unwrap();
+    let middle = child_of(&store, "run_P", &owner, RunStatus::Held);
+    let leaf = child_of(&store, "run_C", &middle, RunStatus::Held);
+    let text = apply(&store, &leaf, &DispositionVerb::Release, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains("ancestor Run `run_G` is paused")
+            && text.contains("hekma agent resume coder")
+            && !text.contains("run_P"),
+        "{text}"
+    );
+    assert_eq!(status_of(&store, &leaf), RunStatus::Held, "nothing changed");
+    // The middle Run is refused naming the same owner, as its own parent.
+    let text = apply(&store, &middle, &DispositionVerb::Release, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains("parent Run `run_G` is paused"), "{text}");
+}
+
+#[test]
+fn a_child_under_a_run_held_by_nothing_releases_for_real_whatever_that_run_status() {
+    // P was opened under a hold that has since been released: it is still
+    // `held`, with no hold of its own and nothing above it holding. C under P
+    // is held too, but no ancestor really holds it: the release moves it.
+    let store = store();
+    let top = wire_run(&store);
+    let middle = child_of(&store, "run_P", &top, RunStatus::Held);
+    let leaf = child_of(&store, "run_C", &middle, RunStatus::Held);
+    let (outcome, changes) = act(&store, &leaf, DispositionVerb::Release);
+    assert!(outcome.changed);
+    assert_eq!(status_of(&store, &leaf), RunStatus::Active);
+    let kinds: Vec<RunEventKind> = changes.events.iter().map(|e| e.change).collect();
+    assert_eq!(kinds, vec![RunEventKind::StatusChanged]);
+    // An ancestor with a hold of its own is named again: P is held for real.
+    let other = child_of(&store, "run_D", &middle, RunStatus::Held);
+    act(&store, &middle, DispositionVerb::Hold);
+    let text = apply(&store, &other, &DispositionVerb::Release, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains("parent Run `run_P` is held") && text.contains("hekma run release run_P"),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_gate_refuses_observed_no_wire_ended_and_unknown_runs() {
     let store = store();

@@ -315,6 +315,67 @@ fn a_bypass_counts_by_host_with_the_run_as_exemplar_and_informational_ones_do_no
     assert_eq!(runs, vec!["run_B", "run_A"]);
 }
 
+/// A Run event for a status change carrying `anomalies`.
+fn status_event(run: &str, change: &str, status: &str, anomalies: &[&str]) -> EngineEvent {
+    let event: hekma_engine::RunEvent = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "change": change,
+        "run_id": run,
+        "control_depth": "wire",
+        "wire_path": true,
+        "status": status,
+        "anomalies": anomalies,
+        "labels": [],
+        "at": "t",
+    }))
+    .unwrap();
+    EngineEvent::Run(event)
+}
+
+#[test]
+fn going_silent_counts_once_per_marking_and_again_after_the_run_recovers() {
+    let mut state = MetricStateV2::new(1, "svc".into(), Vec::new(), 200);
+    let anomaly_count = |state: &MetricStateV2| {
+        let doc = json(state);
+        metric(&doc, "hekma.run.anomalies").and_then(|family| {
+            family["sum"]["dataPoints"]
+                .as_array()?
+                .iter()
+                .find(|point| {
+                    attrs(point).contains(&("hekma.anomaly".into(), "going-silent".into()))
+                        && attrs(point).contains(&("hekma.control_depth".into(), "wire".into()))
+                })
+                .map(|point| point["asInt"].as_str().unwrap().to_string())
+        })
+    };
+    // The exporter watches the Run from its creation (a Run first seen
+    // mid-life is seeded, its flags remembered and not counted).
+    state.observe_at(&status_event("run_Q", "created", "active", &[]), 1);
+    assert_eq!(anomaly_count(&state), None, "nothing yet");
+    // The sweep marks the Run silent: one count.
+    state.observe_at(
+        &status_event("run_Q", "status-changed", "silent", &["going-silent"]),
+        2,
+    );
+    assert_eq!(anomaly_count(&state).as_deref(), Some("1"));
+    // A later event on the same still-silent Run is not a second gain.
+    state.observe_at(
+        &status_event("run_Q", "labels-changed", "silent", &["going-silent"]),
+        3,
+    );
+    assert_eq!(anomaly_count(&state).as_deref(), Some("1"));
+    // Back to active clears the flag; going silent again counts again.
+    state.observe_at(&status_event("run_Q", "status-changed", "active", &[]), 4);
+    state.observe_at(
+        &status_event("run_Q", "status-changed", "silent", &["going-silent"]),
+        5,
+    );
+    assert_eq!(anomaly_count(&state).as_deref(), Some("2"));
+    // The end carries no live flag and forgets the Run.
+    state.observe_at(&status_event("run_Q", "ended", "ended", &[]), 6);
+    assert_eq!(anomaly_count(&state).as_deref(), Some("2"));
+}
+
 /// The OTLP enum is UNSPECIFIED = 0, DELTA = 1, CUMULATIVE = 2; every v2
 /// sum and histogram is a running total since the host started, so each
 /// says `2` on the wire (a collector that honours the field reads `1` as
