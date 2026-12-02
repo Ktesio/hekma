@@ -488,6 +488,32 @@ fn view_reads_subtree_usage_labels_limits_and_children() {
 }
 
 #[test]
+fn clearing_the_breach_anomaly_of_a_run_with_no_row_stages_nothing() {
+    // Cites int-hzymw7#ac1.
+    let (_tmp, store) = store();
+    // The control: a breached Run's clear publishes — one anomalies-changed
+    // event and one snapshot entry, the Anomaly gone.
+    let run = RunId::mint();
+    ops::ensure_supervised(&store, &supervised(&run, true, true), AT).unwrap();
+    ops::mark_breach(&store, &run, AT).unwrap();
+    let cleared = ops::clear_breach_anomaly(&store, &run, AT).unwrap();
+    assert_eq!(cleared.events.len(), 1);
+    assert_eq!(cleared.events[0].change, RunEventKind::AnomaliesChanged);
+    assert_eq!(cleared.entries.len(), 1);
+    assert!(status(&store, &run).1.is_empty());
+    // A legacy id with no Run row: the clear is a no-op that answers Ok with
+    // NOTHING staged — no event, no entry, no note, no credential or key
+    // change — never a NotFound refusal (the caller clears best-effort once
+    // its last latch re-armed).
+    let ghost = ops::clear_breach_anomaly(&store, &RunId::from_wire("gone"), AT).unwrap();
+    assert!(ghost.events.is_empty());
+    assert!(ghost.entries.is_empty());
+    assert!(ghost.notes.is_empty());
+    assert!(ghost.credentials.is_empty());
+    assert!(ghost.keys.is_empty());
+}
+
+#[test]
 fn a_committed_change_is_published_after_commit_and_a_rolled_back_one_never() {
     let tmp = TempDir::new().unwrap();
     let store = SqliteStore::open(&tmp.path().join("state.db")).unwrap();
