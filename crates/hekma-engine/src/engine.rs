@@ -670,6 +670,9 @@ impl Engine {
             registry.secrets_file(),
         ));
         custody_cache.install_diagnostics(supervisor.diagnostic_fn());
+        registry
+            .writer()
+            .set_diagnostics(supervisor.diagnostic_fn());
         supervisor.install_custody_cache(Arc::clone(&custody_cache));
         let _custody_refresher = custody_cache.start_refresher(
             rt.handle(),

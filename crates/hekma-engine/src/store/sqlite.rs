@@ -407,6 +407,9 @@ pub struct SqliteStore {
     /// Story 24-4: the calls segment this (writer) connection has attached,
     /// so the writer can roll it on the UTC date boundary.
     pub(super) calls_head: std::sync::Mutex<super::calls_sqlite::CallsHead>,
+    /// Where the calls store's own notices go (the engine's diagnostic sink,
+    /// installed once the engine has one).
+    pub(super) calls_diagnostics: super::calls_sqlite::DiagnosticSlot,
 }
 
 /// The import notes a v12 upgrade produced (story 21-1): legacy event-file
@@ -444,6 +447,7 @@ impl SqliteStore {
             Self {
                 conn,
                 calls_head: Default::default(),
+                calls_diagnostics: Default::default(),
             },
             notes,
         ))
@@ -461,6 +465,7 @@ impl SqliteStore {
         Ok(Self {
             conn,
             calls_head: Default::default(),
+            calls_diagnostics: Default::default(),
         })
     }
 
@@ -498,6 +503,7 @@ impl SqliteStore {
         Ok(Self {
             conn,
             calls_head: Default::default(),
+            calls_diagnostics: Default::default(),
         })
     }
 
@@ -512,6 +518,7 @@ impl SqliteStore {
         Ok(Self {
             conn,
             calls_head: Default::default(),
+            calls_diagnostics: Default::default(),
         })
     }
 
@@ -529,6 +536,7 @@ impl SqliteStore {
         Ok(Self {
             conn,
             calls_head: Default::default(),
+            calls_diagnostics: Default::default(),
         })
     }
 

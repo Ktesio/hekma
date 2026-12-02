@@ -111,6 +111,8 @@ pub(crate) struct StoreWriter {
     tx: Option<Sender<Job>>,
     thread: Option<JoinHandle<()>>,
     stats: Arc<WriterStats>,
+    /// Where the calls store's notices go (see `set_diagnostics`).
+    diagnostics: super::calls_sqlite::DiagnosticSlot,
     /// Story 21-4: a CLOSED writer (the read-only engine's) — no thread, and
     /// every write answers the typed read-only refusal, never a panic.
     read_only: bool,
@@ -119,6 +121,7 @@ pub(crate) struct StoreWriter {
 impl StoreWriter {
     /// Start the writer thread over an already-opened, migrated store.
     pub(crate) fn spawn(store: SqliteStore) -> Result<Self, StoreError> {
+        let diagnostics = store.calls_diagnostics_slot();
         let (tx, rx) = mpsc::channel::<Job>();
         let stats = Arc::new(WriterStats::default());
         let thread_stats = Arc::clone(&stats);
@@ -130,8 +133,15 @@ impl StoreWriter {
             tx: Some(tx),
             thread: Some(thread),
             stats,
+            diagnostics,
             read_only: false,
         })
+    }
+
+    /// Route the calls store's own notices (a roll that could not remove a
+    /// moved row) to the engine's diagnostic sink.
+    pub(crate) fn set_diagnostics(&self, sink: Arc<dyn Fn(String) + Send + Sync>) {
+        *self.diagnostics.lock().unwrap_or_else(|p| p.into_inner()) = Some(sink);
     }
 
     /// A closed writer for a read-only engine (story 21-4): no thread, no
@@ -141,6 +151,7 @@ impl StoreWriter {
             tx: None,
             thread: None,
             stats: Arc::new(WriterStats::default()),
+            diagnostics: Default::default(),
             read_only: true,
         }
     }

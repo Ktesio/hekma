@@ -238,6 +238,23 @@ impl super::SqliteStore {
         }
     }
 
+    /// Say something on the engine's diagnostic sink, once it has one.
+    fn calls_note(&self, note: String) {
+        let sink = self
+            .calls_diagnostics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(note);
+        }
+    }
+
+    /// The shared slot the engine installs its diagnostic sink in.
+    pub(crate) fn calls_diagnostics_slot(&self) -> DiagnosticSlot {
+        std::sync::Arc::clone(&self.calls_diagnostics)
+    }
+
     fn roll_head(&self, current: &Path, next: &Path) -> Result<(), StoreError> {
         let mine = i64::from(std::process::id());
         let carried = read_open_rows(self.conn(), "calls.open_calls", Some(mine))?;
@@ -267,13 +284,13 @@ impl super::SqliteStore {
                 .map_err(backend)
                 .and_then(|old| delete_open_rows(&old, "open_calls", &carried));
             if let Err(err) = deleted {
-                eprintln!(
-                    "[hekma] the per-call record file {} still lists {} open call(s) that moved \
-                     to {} ({err}); a later start may close them again as `crash`",
+                self.calls_note(format!(
+                    "the per-call record file {} still lists {} open call(s) that moved to {} \
+                     ({err}); a later start may close them again as `crash`",
                     current.display(),
                     carried.len(),
                     next.display()
-                );
+                ));
             }
         }
         Ok(())
@@ -583,6 +600,10 @@ pub(crate) struct CallsHead {
     pub(crate) path: Option<PathBuf>,
     pub(crate) retry_at: Option<std::time::Instant>,
 }
+
+/// The slot holding the diagnostic sink the calls store reports to.
+pub(crate) type DiagnosticSlot =
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>>>;
 
 /// How long a connection to another segment waits for its lock.
 const OPEN_ROWS_BUSY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1254,6 +1275,40 @@ mod rotation_tests {
         assert_eq!(store.absorb_open_calls(&calls, &dead).unwrap(), 1);
         assert_eq!(open_ids(&head), vec!["call_OLD".to_string()]);
         assert_eq!(held_at_of(&head, "call_OLD"), None);
+    }
+
+    #[test]
+    fn a_roll_that_cannot_remove_a_moved_row_says_so_on_the_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        std::fs::create_dir_all(&calls).unwrap();
+        let store = SqliteStore::open(&dir.path().join("state.db")).unwrap();
+        let old = calls.join("2026-11-13.db");
+        store.attach_calls(Some(&old)).unwrap();
+        store
+            .insert_open_call(&start("call_MINE", std::process::id()))
+            .unwrap();
+        // The old file refuses the delete the roll makes after the copy.
+        Connection::open(&old)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER keep BEFORE DELETE ON open_calls \
+                 BEGIN SELECT RAISE(ABORT, 'kept'); END;",
+            )
+            .unwrap();
+        let notes: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let sink = std::sync::Arc::clone(&notes);
+        *store.calls_diagnostics_slot().lock().unwrap() =
+            Some(std::sync::Arc::new(move |note: String| {
+                sink.lock().unwrap().push(note)
+            }));
+        assert!(store.rotate_calls_to("2026-11-14").is_some());
+        let notes = notes.lock().unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("still lists 1 open call(s)") && notes[0].contains("2026-11-13.db"),
+            "{notes:?}"
+        );
     }
 
     #[test]
