@@ -2,7 +2,7 @@
 title: 'Bound labels — hekma label'
 type: 'feature'
 created: '2026-11-03'
-status: 'in-review'
+status: 'done'
 review_loop_iteration: 1
 baseline_commit: '8ed253713bbabb7781ec4f90cbda1fc51e5e2bf1'
 context:
