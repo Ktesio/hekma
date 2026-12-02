@@ -106,6 +106,9 @@ mod sha256;
 /// Story 24-1: the Shim — one small process per supervised agent that owns
 /// its process (phase 1: the library, the protocol and the Unix transport).
 pub mod shim;
+// The crash-detection reaper's panic notes (surfaced on the diagnostic
+// sink, never only the panic hook's stderr line).
+mod reaper_watch;
 mod shutdown;
 mod store;
 mod time;

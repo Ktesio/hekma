@@ -275,11 +275,13 @@ pub fn show(run_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> 
         Ok(view) => view,
         Err(RunError::NotFound { .. }) => match engine.blocking().compacted_run(run_id) {
             Ok(Some(compacted)) => return render_compacted(&compacted, json),
-            _ => {
+            Ok(None) => {
                 return Err(map_run_error(RunError::NotFound {
                     run_id: run_id.to_string(),
                 }))
             }
+            // A failed read of the summary is not "not found": say so.
+            Err(err) => return Err(map_run_error(RunError::Store(err))),
         },
         Err(err) => return Err(map_run_error(err)),
     };

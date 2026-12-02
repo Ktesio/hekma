@@ -180,6 +180,9 @@ pub(crate) struct BypassFeed {
     /// When the list was last composed, and from which published snapshot
     /// (its address: a changed snapshot may carry a new origin).
     refreshed: Mutex<Option<(Instant, usize)>>,
+    /// The last refresh's list may not have reached the Shims (its push
+    /// panicked): the next refresh pushes even an unchanged list.
+    repush: std::sync::atomic::AtomicBool,
 }
 
 impl BypassFeed {
@@ -212,6 +215,14 @@ impl BypassFeed {
         })
     }
 
+    /// After a refresh whose push did not finish: make the next tick
+    /// refresh, and push its list even if it did not change.
+    pub(crate) fn push_again(&self) {
+        self.repush
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *self.refreshed.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     /// Re-compose the list from `snapshot` and re-resolve it (blocking:
     /// DNS). `Some(config)` when the list changed — the caller pushes it to
     /// every live Shim.
@@ -238,7 +249,10 @@ impl BypassFeed {
         *self.refreshed.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), seen));
         {
             let mut list = self.list.lock().unwrap_or_else(|p| p.into_inner());
-            if *list == resolved {
+            let repush = self
+                .repush
+                .swap(false, std::sync::atomic::Ordering::Relaxed);
+            if *list == resolved && !repush {
                 return None;
             }
             *list = resolved;
@@ -345,6 +359,32 @@ mod tests {
         assert_eq!(
             changed.expect("a changed list is pushed").hosts[0].host,
             "api.y.com"
+        );
+    }
+
+    #[test]
+    fn a_list_whose_push_did_not_finish_is_due_and_pushed_again_unchanged() {
+        let feed = BypassFeed::default();
+        let snapshot = std::sync::Arc::new(RunSnapshot::default());
+        let at = |host: &str, port| Endpoint {
+            host: host.to_string(),
+            port,
+        };
+        let lookup = |_: &str| Ok(vec!["10.1.2.3".parse().unwrap()]);
+        let endpoints = [at("api.x.com", 443)];
+        let key = snapshot_key(&snapshot);
+        assert!(feed.refresh_with(&endpoints, key, Some(&lookup)).is_some());
+        assert!(!feed.refresh_due(&snapshot));
+        // The reaper saw the push panic.
+        feed.push_again();
+        assert!(feed.refresh_due(&snapshot), "due at the next tick");
+        let again = feed
+            .refresh_with(&endpoints, key, Some(&lookup))
+            .expect("the unchanged list is pushed again");
+        assert_eq!(again.hosts[0].host, "api.x.com");
+        assert!(
+            feed.refresh_with(&endpoints, key, Some(&lookup)).is_none(),
+            "once pushed, an unchanged list is not pushed again"
         );
     }
 

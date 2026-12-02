@@ -820,16 +820,30 @@ pub(crate) async fn run_open(
 }
 
 /// `GET /v0/runs/{id}` — one Run: its row, labels, limits, subtree usage
-/// and open children.
+/// and open children. A `200` always carries a `run` document. A Run
+/// compacted past the retention window answers `410 run-compacted` with the
+/// kept summary under `compacted_run` in the error body (the summary
+/// `hekma run show` prints); an id never stored is `404 run-not-found`, and
+/// a store failure reading the summary is the API's usual store error, never
+/// a `404`.
 pub(crate) async fn run_show(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Json<dto::RunDocument>> {
-    let view = state.engine.run(&run_id).await?;
-    Ok(Json(dto::RunDocument {
-        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
-        run: view,
-    }))
+    match state.engine.run(&run_id).await {
+        Ok(view) => Ok(Json(dto::RunDocument {
+            schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+            run: view,
+        })),
+        Err(not_found @ hekma_engine::RunError::NotFound { .. }) => {
+            match state.engine.compacted_run(&run_id).await {
+                Ok(Some(compacted)) => Err(ApiError::run_compacted(&run_id, &compacted)),
+                Ok(None) => Err(not_found.into()),
+                Err(err) => Err(hekma_engine::RunError::Store(err).into()),
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// `POST /v0/runs/{id}/reconciliation` (story 19-5, Operator bearer only)
@@ -2439,13 +2453,17 @@ pub(crate) async fn retention_show(
 }
 
 /// `PUT /v0/retention` (story 24-4, Operator bearer only) — change one or
-/// both windows (1 to 3650 days; otherwise `400 invalid-retention`). The
-/// Run window moves the listing's ended-Run cutoff and the compaction pass
-/// together.
+/// both windows (1 to 3650 days; otherwise `400 invalid-retention`). A body
+/// the extractor rejects (a negative or non-integer window, a wrong type, an
+/// unknown field, malformed JSON) keeps its own status (422, 400 or 415) and
+/// carries the same `invalid-retention` code, so a client reads one code for
+/// every refused change. The Run window moves the listing's ended-Run cutoff
+/// and the compaction pass together.
 pub(crate) async fn retention_update(
     State(state): State<ApiState>,
-    ApiJson(request): ApiJson<dto::RetentionRequest>,
+    request: Result<ApiJson<dto::RetentionRequest>, ApiError>,
 ) -> ApiResult<Json<dto::RetentionDocument>> {
+    let ApiJson(request) = request.map_err(|err| err.with_code("invalid-retention"))?;
     let view = state
         .engine
         .set_retention(hekma_engine::RetentionChange {

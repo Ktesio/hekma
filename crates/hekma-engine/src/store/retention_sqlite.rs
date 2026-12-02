@@ -271,10 +271,16 @@ impl super::SqliteStore {
     }
 
     /// One compaction job: read candidates after `from` (ended before
-    /// `cutoff`), skip any with an open descendant or that is the
-    /// unattributed Run, and compact up to `limit` of them. Scans at most
-    /// `4 × limit` candidates, so a long run of blocked Runs cannot make a
-    /// job unbounded; the returned key resumes the pass.
+    /// `cutoff`), skip any with an open descendant or that is the legacy
+    /// Run (the one `proxy_state.legacy_run` names, which the legacy root
+    /// route still serves), and compact up to `limit` of them. The
+    /// unattributed Run is NOT exempt: it ends through the silent window and
+    /// the next unattributed call mints a fresh one. An ended Run keeps its
+    /// identity row until that next call, or until compaction deletes the
+    /// Run and the row cascades with it; either way no live pointer to a
+    /// compacted Run remains. Scans at most `4 × limit` candidates, so a
+    /// long run of blocked Runs cannot make a job unbounded; the returned
+    /// key resumes the pass.
     pub(crate) fn compact_ended_runs(
         &self,
         cutoff: &str,
@@ -554,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_descendant_a_recent_end_and_the_unattributed_run_keep_a_run_whole() {
+    fn an_open_descendant_a_recent_end_and_the_legacy_run_keep_a_run_whole() {
         let (_dir, store) = store();
         run(&store, "run_A", None, Some("2026-11-01T00:00:00Z"));
         run(&store, "run_B", Some("run_A"), Some("2026-11-02T00:00:00Z"));
@@ -599,6 +605,58 @@ mod tests {
             )
             .unwrap();
         assert_eq!(parent, None);
+    }
+
+    #[test]
+    fn an_ended_unattributed_run_is_compacted_and_the_next_call_mints_a_fresh_one() {
+        // Ruling: only the legacy Run is exempt. The unattributed Run ends
+        // through the silent window and keeps its identity row until the
+        // next call; compaction deletes the Run, the row cascades, and the
+        // next unattributed call mints a fresh Run.
+        use crate::domain::runs::wire::{ensure_wire_run, Ensured, WireIdentity};
+        let (_dir, store) = store();
+        run(&store, "run_UNATT_OLD", None, Some("2026-11-01T00:00:00Z"));
+        run(&store, "run_OTHER_OPEN", None, None);
+        detail(&store, "run_UNATT_OLD", 10);
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO run_identities (binding, external_id, run_id, created_at) \
+                     VALUES ('proxy', 'unattributed', 'run_UNATT_OLD', 't');",
+            )
+            .unwrap();
+        assert_eq!(compact_all(&store, 500), 1);
+        let kept = store
+            .compacted_run("run_UNATT_OLD")
+            .unwrap()
+            .expect("compacted");
+        assert_eq!(kept.input_tokens, 10);
+        let runs = |id: &str| {
+            count(
+                &store,
+                &format!("SELECT COUNT(*) FROM runs WHERE run_id = '{id}'"),
+            )
+        };
+        assert_eq!(runs("run_UNATT_OLD"), 0);
+        assert_eq!(runs("run_OTHER_OPEN"), 1, "an open Run stays");
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) FROM run_identities"),
+            0,
+            "the identity row cascaded away with the Run"
+        );
+        let fresh = RunId::from_wire("run_UNATT_FRESH".to_string());
+        let (ensured, _) = ensure_wire_run(
+            &store,
+            &WireIdentity::Unattributed,
+            fresh.clone(),
+            "2026-11-14T00:00:01Z",
+        )
+        .unwrap();
+        assert_eq!(
+            ensured,
+            Ensured::Run(fresh),
+            "the next unattributed call mints a fresh Run"
+        );
     }
 
     #[test]

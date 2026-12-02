@@ -6551,6 +6551,93 @@ fn the_reconciliation_route_stores_beside_the_estimate_replays_and_refuses() {
 }
 
 #[test]
+fn a_compacted_run_answers_410_with_its_summary_where_the_cli_shows_it() {
+    // `GET /v0/runs/{id}` for a Run compacted past the Run window is `410`
+    // `run-compacted` carrying the summary `hekma run show` prints under
+    // `compacted_run`; a `200` is always a `run` document, and an id never
+    // stored stays `404 run-not-found`.
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, end_cause, created_at, updated_at, ended_at) VALUES \
+             ('run_OLD', 'announced', 0, 'ended', '', 0, 'closed', '2020-01-01T00:00:00Z', \
+              '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z'); \
+             INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('run_LIVE', 'announced', 0, 'active', '', 0, 't', 't'); \
+             INSERT INTO run_labels (run_id, key, value, source) \
+                 VALUES ('run_OLD', 'team', 'red', 'caller'); \
+             INSERT INTO usage_rollup_run (run_id, events, input_tokens, output_tokens, \
+                 cached_tokens, cached_unknown, cost_micros) \
+                 VALUES ('run_OLD', 2, 100, 20, 3, 0, 1500);",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let get = |id: &str| {
+        client
+            .get(format!("http://{}/v0/runs/{id}", server.addr))
+            .header("Authorization", format!("Bearer {BEARER_VALUE}"))
+            .call()
+            .unwrap()
+    };
+    // The Service Host compacts when it starts: wait for the summary.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let shown = loop {
+        let mut response = get("run_OLD");
+        let status = response.status();
+        let body = json_body(&mut response);
+        if body.get("compacted_run").is_some() {
+            assert_eq!(status, StatusCode::GONE, "{body}");
+            break body;
+        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never compacted: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(shown["schema_version"], 1, "{shown}");
+    assert!(shown.get("run").is_none(), "{shown}");
+    assert_eq!(shown["error"]["code"], "run-compacted", "{shown}");
+    assert_eq!(shown["error"]["kind"], "not_found", "{shown}");
+    assert!(
+        shown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("compacted"),
+        "{shown}"
+    );
+    let summary = &shown["compacted_run"];
+    assert_eq!(summary["run_id"], "run_OLD", "{shown}");
+    assert_eq!(summary["input_tokens"], 100, "{shown}");
+    assert_eq!(summary["output_tokens"], 20, "{shown}");
+    assert_eq!(summary["cached_tokens"], 3, "{shown}");
+    assert_eq!(summary["cost_micros"], 1500, "{shown}");
+    assert_eq!(summary["end_cause"], "closed", "{shown}");
+    assert_eq!(summary["labels"][0]["key"], "team", "{shown}");
+    assert!(summary["compacted_at"].is_string(), "{shown}");
+
+    let mut response = get("run_LIVE");
+    assert_eq!(response.status(), StatusCode::OK);
+    let live = json_body(&mut response);
+    assert_eq!(live["run"]["run_id"], "run_LIVE", "{live}");
+    assert!(live.get("compacted_run").is_none(), "{live}");
+
+    let mut response = get("run_NEVER");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let missing = json_body(&mut response);
+    assert_eq!(missing["error"]["code"], "run-not-found", "{missing}");
+    server.stop().unwrap();
+}
+
+#[test]
 fn the_retention_route_is_operator_only_and_moves_either_window() {
     // Story 24-4: GET /v0/retention reads both windows (7 days each by
     // default) and the compaction state; PUT changes either, refusing a
@@ -6614,13 +6701,39 @@ fn the_retention_route_is_operator_only_and_moves_either_window() {
         serde_json::json!({"run_retention_days": "seven"}),
         serde_json::json!({"days": 7}),
     ] {
-        let response = call(&client, "PUT", &url, Some(body.clone()));
+        let mut response = call(&client, "PUT", &url, Some(body.clone()));
         assert_eq!(
             response.status(),
             StatusCode::UNPROCESSABLE_ENTITY,
             "{body}"
         );
+        // The extractor's status stays; the code is the route's own.
+        let refused = json_body(&mut response);
+        assert_eq!(refused["error"]["code"], "invalid-retention", "{refused}");
+        assert_eq!(refused["error"]["kind"], "invalid_body", "{refused}");
     }
+    // Malformed JSON (400) and a body with no content type (415) carry it too.
+    let mut response = client
+        .put(&url)
+        .header("Authorization", format!("Bearer {BEARER_VALUE}"))
+        .header("Content-Type", "application/json")
+        .send("{not json")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(&mut response)["error"]["code"],
+        "invalid-retention"
+    );
+    let mut response = client
+        .put(&url)
+        .header("Authorization", format!("Bearer {BEARER_VALUE}"))
+        .send(r#"{"run_retention_days":5}"#)
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        json_body(&mut response)["error"]["code"],
+        "invalid-retention"
+    );
 
     // A Run Key is not an Operator.
     let mut response = client

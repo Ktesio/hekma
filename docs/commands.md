@@ -587,7 +587,8 @@ The Run window is also `hekma ps`'s window: an ended Run is listed while it
 is inside it. A compacted Run keeps its run id, usage totals, labels, its
 reconciliation submissions, end cause, depth and timestamps (see [Runs](runs.md#retention)); a Run with an
 open descendant waits for the last one to end. The Service Host compacts
-when it starts and then once a day. Exit `2` for a window outside 1 to 3650
+when it starts and then about once a day while the host is awake, so a changed window takes effect at the next
+pass (the listing follows it at once). Exit `2` for a window outside 1 to 3650
 days.
 
 ## `hekma run sweep [--scope <scope>] [--idle-secs <seconds>] [--silent-secs <seconds>] [--json]`

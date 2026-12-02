@@ -125,6 +125,9 @@ pub(crate) struct ApiError {
     /// `error.engine_error` field a linking client decodes back into the
     /// engine's own value (so the CLI's text and exit codes never drift).
     engine_error: Option<serde_json::Value>,
+    /// `GET /v0/runs/{id}` on a compacted Run: the kept summary, carried
+    /// beside `error` (top level, same `schema_version`) in the `410`.
+    compacted_run: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -136,7 +139,25 @@ impl ApiError {
             status_override: None,
             code: None,
             engine_error: None,
+            compacted_run: None,
         }
+    }
+
+    /// `410 Gone`, code `run-compacted`: the Run was compacted past the
+    /// retention window. The kept summary rides in the body under
+    /// `compacted_run`; a `200` always means a live `run` document.
+    pub(crate) fn run_compacted(run_id: &str, summary: &hekma_engine::CompactedRun) -> Self {
+        let mut error = Self::new(
+            ApiErrorKind::NotFound,
+            format!(
+                "the Run {run_id} was compacted past the retention window; only its summary is \
+                 kept (see `compacted_run`)"
+            ),
+        )
+        .with_status(StatusCode::GONE);
+        error.code = Some("run-compacted");
+        error.compacted_run = serde_json::to_value(summary).ok();
+        error
     }
 
     /// Whether this is a 401 (story 22-1: an unresolved presentation is
@@ -170,7 +191,8 @@ impl ApiError {
         self
     }
 
-    /// Give the error its own machine code.
+    /// Carry `code` as `error.code`: a route naming its own refusal (such
+    /// as the retention route's `invalid-retention`).
     pub(crate) fn with_code(mut self, code: &'static str) -> Self {
         self.code = Some(code);
         self
@@ -352,6 +374,7 @@ impl ApiError {
                 code: self.code,
                 engine_error: self.engine_error.clone(),
             },
+            compacted_run: self.compacted_run.clone(),
         }
     }
 }
@@ -643,6 +666,8 @@ impl ApiError {
 struct ErrorBody {
     schema_version: u32,
     error: ErrorDetail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compacted_run: Option<serde_json::Value>,
 }
 
 /// The `error` object of [`ErrorBody`].
@@ -714,6 +739,7 @@ where
                 status_override: Some(rejection.status()),
                 code: None,
                 engine_error: None,
+                compacted_run: None,
             }),
         }
     }

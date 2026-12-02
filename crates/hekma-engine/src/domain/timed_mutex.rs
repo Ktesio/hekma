@@ -121,6 +121,11 @@ impl<T> TimedMutex<T> {
         }
     }
 
+    /// Whether a panic while it was held poisoned it.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+
     /// Lock it, as `Mutex::lock` does; the guard records its hold on drop
     /// when timing is on.
     #[track_caller]
