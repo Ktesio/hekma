@@ -140,6 +140,9 @@ fn render(
         for note in bypass_notes(item.record.run_id.as_str(), item.bypass.as_ref()) {
             ui::note(note);
         }
+        if let Some(note) = silent_note(item) {
+            ui::note(note);
+        }
     }
     footer(listing, all, next_page);
     Ok(())
@@ -154,7 +157,8 @@ fn table_columns() -> [ui::TableColumn; 7] {
         // and the oldest wait are the point of the cell, so the column takes
         // its widest cell before the others grow and gives it up last.
         ui::TableColumn::new("STATUS", 6, 32).prefer_whole(),
-        ui::TableColumn::new("ANOMALIES", 9, 24),
+        // 12: `going-silent` renders whole.
+        ui::TableColumn::new("ANOMALIES", 12, 24),
         ui::TableColumn::new("LABELS", 6, 24),
         // The estimate qualifier lives in the header (AI-45's narrow-column
         // rule): a truncating cell can never strip it off a dollar figure.
@@ -338,6 +342,16 @@ fn anomalies_cell(item: &hekma_engine::RunSummary) -> String {
     parts.join(",")
 }
 
+/// The note a `silent` Run earns: when it ends if nothing renews it (the
+/// `going-silent` Anomaly's time; the cell is too narrow to carry it).
+pub(crate) fn silent_note(item: &hekma_engine::RunSummary) -> Option<String> {
+    let ends = item.silent_ends_at.as_deref()?;
+    Some(format!(
+        "{} is silent and ends at {ends} unless it shows activity first (a call or a heartbeat)",
+        item.record.run_id
+    ))
+}
+
 /// Story 22-4: the note lines a Run's bypass slice earns — hosts reached
 /// directly that are expected (why, by name), and detection that could not
 /// run (why). A Run with the `bypass` Anomaly is named in its cell instead;
@@ -516,6 +530,7 @@ mod tests {
             custody: None,
             bypass: None,
             dispositions: Vec::new(),
+            silent_ends_at: None,
             held_calls: 0,
             oldest_held_age_secs: None,
             last_hold_end: None,
@@ -557,6 +572,22 @@ mod tests {
         let mut legacy = summary("run_L", true);
         legacy.before_shared_proxy = true;
         assert_eq!(run_cell(&legacy), "demo (started before the shared proxy)");
+    }
+
+    #[test]
+    fn a_silent_run_lists_going_silent_and_names_when_it_ends_in_a_note() {
+        let mut item = summary("run_Q", false);
+        item.record.status = RunStatus::Silent;
+        item.record.anomalies = vec![Anomaly::GoingSilent];
+        assert_eq!(anomalies_cell(&item), "going-silent");
+        assert_eq!(silent_note(&item), None, "no end time, no note");
+        item.silent_ends_at = Some("2026-12-01T11:00:00Z".to_string());
+        let note = silent_note(&item).unwrap();
+        assert!(
+            note.contains("run_Q is silent and ends at 2026-12-01T11:00:00Z")
+                && note.contains("unless it shows activity first"),
+            "{note}"
+        );
     }
 
     #[test]

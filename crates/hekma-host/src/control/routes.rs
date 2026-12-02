@@ -820,16 +820,30 @@ pub(crate) async fn run_open(
 }
 
 /// `GET /v0/runs/{id}` — one Run: its row, labels, limits, subtree usage
-/// and open children.
+/// and open children. A `200` always carries a `run` document. A Run
+/// compacted past the retention window answers `410 run-compacted` with the
+/// kept summary under `compacted_run` in the error body (the summary
+/// `hekma run show` prints); an id never stored is `404 run-not-found`, and
+/// a store failure reading the summary is the API's usual store error, never
+/// a `404`.
 pub(crate) async fn run_show(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Json<dto::RunDocument>> {
-    let view = state.engine.run(&run_id).await?;
-    Ok(Json(dto::RunDocument {
-        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
-        run: view,
-    }))
+    match state.engine.run(&run_id).await {
+        Ok(view) => Ok(Json(dto::RunDocument {
+            schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+            run: view,
+        })),
+        Err(not_found @ hekma_engine::RunError::NotFound { .. }) => {
+            match state.engine.compacted_run(&run_id).await {
+                Ok(Some(compacted)) => Err(ApiError::run_compacted(&run_id, &compacted)),
+                Ok(None) => Err(not_found.into()),
+                Err(err) => Err(hekma_engine::RunError::Store(err).into()),
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// `POST /v0/runs/{id}/reconciliation` (story 19-5, Operator bearer only)
@@ -2457,13 +2471,17 @@ pub(crate) async fn retention_show(
 }
 
 /// `PUT /v0/retention` (story 24-4, Operator bearer only) — change one or
-/// both windows (1 to 3650 days; otherwise `400 invalid-retention`). The
-/// Run window moves the listing's ended-Run cutoff and the compaction pass
-/// together.
+/// both windows (1 to 3650 days; otherwise `400 invalid-retention`). A body
+/// the extractor rejects (a negative or non-integer window, a wrong type, an
+/// unknown field, malformed JSON) keeps its own status (422, 400 or 415) and
+/// carries the same `invalid-retention` code, so a client reads one code for
+/// every refused change. The Run window moves the listing's ended-Run cutoff
+/// and the compaction pass together.
 pub(crate) async fn retention_update(
     State(state): State<ApiState>,
-    ApiJson(request): ApiJson<dto::RetentionRequest>,
+    request: Result<ApiJson<dto::RetentionRequest>, ApiError>,
 ) -> ApiResult<Json<dto::RetentionDocument>> {
+    let ApiJson(request) = request.map_err(|err| err.with_code("invalid-retention"))?;
     let view = state
         .engine
         .set_retention(hekma_engine::RetentionChange {
@@ -2472,6 +2490,56 @@ pub(crate) async fn retention_update(
         })
         .await?;
     Ok(Json(dto::RetentionDocument::of(view)))
+}
+
+/// `GET /v0/sweep` (Operator bearer only) — the Lease sweeper's settings in
+/// force: the idle-to-silent window, the silent-to-end window and the scope.
+pub(crate) async fn sweep_show(
+    State(state): State<ApiState>,
+) -> ApiResult<Json<dto::SweepDocument>> {
+    let settings = state
+        .engine
+        .lease_settings()
+        .await
+        .map_err(hekma_engine::LeaseSettingsError::Store)?;
+    Ok(Json(dto::SweepDocument {
+        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+        settings,
+    }))
+}
+
+/// `PATCH /v0/sweep` (Operator bearer only) — change any of the sweep's
+/// windows (between the sweep interval and 30 days) and scope; otherwise
+/// `400 invalid-sweep`. The sweeper reads the stored settings at its next
+/// tick, at most the sweep interval away. Answers the settings in force.
+pub(crate) async fn sweep_update(
+    State(state): State<ApiState>,
+    ApiJson(request): ApiJson<dto::SweepRequest>,
+) -> ApiResult<Json<dto::SweepDocument>> {
+    let sweep_scope = request
+        .sweep_scope
+        .as_deref()
+        .map(|raw| {
+            hekma_engine::SweepScope::from_wire(raw).ok_or_else(|| {
+                ApiError::invalid_body(format!(
+                    "sweep_scope: `{raw}` is not a sweep scope — use wire or wire-and-children"
+                ))
+                .with_code("invalid-sweep")
+            })
+        })
+        .transpose()?;
+    let settings = state
+        .engine
+        .set_lease_settings(hekma_engine::LeaseSettingsChange {
+            wire_inactivity_secs: request.wire_inactivity_secs,
+            silent_window_secs: request.silent_window_secs,
+            sweep_scope,
+        })
+        .await?;
+    Ok(Json(dto::SweepDocument {
+        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+        settings,
+    }))
 }
 
 fn proxy_document(state: &ApiState, settings: hekma_engine::ProxySettings) -> dto::ProxyDocument {

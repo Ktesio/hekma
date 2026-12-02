@@ -1053,6 +1053,17 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: `cancel-in-progress` on main's CI cancels a run when the next merge lands: 20 of the last 40 main push runs were cancelled, so main has no per-commit CI signal during a merge burst. That is how #451 plus #484 broke main with no run showing which merge did it.
   evidence: `.github/workflows/ci.yml` (`concurrency:`); `gh run list --branch main`. Trigger: AI-89, or the next red main during a merge burst.
 
+## From the docs-port findings, retention and compaction (item 20) — review, 2026-12-02
+
+- source_spec: docs-port findings item 20 (two-pass review of the engine retention task)
+  summary: The retention task keeps the diagnostic sink the engine had at open (`supervisor.diagnostic_fn()` captured when the task is spawned), so an embedder that later swaps the sink with `Engine::with_diagnostics` still gets retention notes on the old one (stderr for a plain `Engine::open`). `with_diagnostics` promises "every later diagnostic". The metering proxy had the same gap; the task now carries it into proxy-off engines.
+  evidence: `crates/hekma-engine/src/engine.rs` (the retention spawn), `crates/hekma-engine/src/store/retention_task.rs`. Trigger: the next diagnostics change; route background tasks through a shared, swappable sink.
+
+- source_spec: docs-port findings item 20 (same review; pre-existing)
+  summary: The reaper's background task drops its JoinHandle, so a panic ends it for the engine's life with only the default panic-hook line on stderr, not a diagnostic. The retention task now reports its panics; the reaper does not.
+  evidence: `crates/hekma-engine/src/domain/supervisor/reaper.rs`. Trigger: the next reaper change; report a panic through the diagnostic sink as `retention_task.rs` does.
+  resolved: docs-port findings item 20, on Islam's ruling of 2026-12-02 (`crates/hekma-engine/src/reaper_watch.rs` and `Engine::spawn_reaper`: a panic in the poll, a delayed restart, the provider-host refresh or the reaper task itself reaches the diagnostic sink installed at the time; one that poisoned the engine's locks is said once and ends the reaper, others once per failing stretch with a recovery note; test `a_poisoned_engine_is_reported_once_on_the_sink_installed_after_open_and_the_reaper_stops` and the `reaper_watch` unit tests; AI-55 two-pass review) 2026-12-02
+
 ## From the docs-port findings, Shim, Handoff and crash recovery (items 22–24) — review, 2026-12-02
 
 - source_spec: docs-port findings item 24 (two-pass review of the hold-mark fix)

@@ -746,15 +746,14 @@ fn segment_files(calls_dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
 /// Delete whole every calls file dated before `cutoff_date` (`YYYY-MM-DD`)
 /// that is not `head` and holds no open call (story 24-4): checkpoint it,
 /// then remove the `.db` with its `-wal` and `-shm`. A file that cannot be
-/// opened or removed now is left for the next pass. Returns how many went.
+/// opened or removed now is left for the next pass. Returns how many went,
+/// or the error that kept the directory from being listed.
 pub(crate) fn drop_expired_segments(
     calls_dir: &Path,
     head: Option<&Path>,
     cutoff_date: &str,
-) -> u64 {
-    let Ok(segments) = segment_files(calls_dir) else {
-        return 0;
-    };
+) -> Result<u64, StoreError> {
+    let segments = segment_files(calls_dir)?;
     let mut dropped = 0;
     for segment in segments {
         if head.is_some_and(|head| head == segment) {
@@ -801,7 +800,7 @@ pub(crate) fn drop_expired_segments(
         }
         dropped += 1;
     }
-    dropped
+    Ok(dropped)
 }
 
 /// The stored depth string back as the static name a record carries.
@@ -1392,16 +1391,19 @@ mod rotation_tests {
         let head = make("2026-10-01.db", false);
         std::fs::write(calls.join("2026-11-01.db-wal"), b"").unwrap();
         std::fs::write(calls.join("notes.db"), b"").unwrap();
-        let dropped = drop_expired_segments(&calls, Some(&head), "2026-11-07");
+        let dropped = drop_expired_segments(&calls, Some(&head), "2026-11-07").unwrap();
         assert_eq!(dropped, 2);
         assert!(!calls.join("2026-11-03.db").exists());
         assert!(!expired.exists());
         assert!(!calls.join("2026-11-01.db-wal").exists());
         assert!(busy.exists() && recent.exists() && head.exists());
         assert!(calls.join("notes.db").exists(), "not a dated file");
-        assert_eq!(drop_expired_segments(&calls, Some(&head), "2026-11-07"), 0);
         assert_eq!(
-            drop_expired_segments(&dir.path().join("missing"), None, "2026-11-07"),
+            drop_expired_segments(&calls, Some(&head), "2026-11-07").unwrap(),
+            0
+        );
+        assert_eq!(
+            drop_expired_segments(&dir.path().join("missing"), None, "2026-11-07").unwrap(),
             0
         );
     }

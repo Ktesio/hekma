@@ -223,6 +223,11 @@ pub struct Engine {
     /// [`Engine::drop`] so the background poll stops with the engine. `None`
     /// for a read-only engine (story 21-4), which runs no reaper.
     reaper: Option<tokio::task::AbortHandle>,
+    /// The retention task's abort handle: the pass that compacts ended Runs
+    /// and deletes old calls files at start and then daily, whether or not
+    /// a Metering Proxy is serving. Aborted on [`Engine::drop`]. `None` for
+    /// a read-only engine, which owns no writer.
+    retention: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for Engine {
@@ -231,6 +236,9 @@ impl Drop for Engine {
         // handles drop with the supervisor, killing spawned processes).
         if let Some(reaper) = &self.reaper {
             reaper.abort();
+        }
+        if let Some(retention) = &self.retention {
+            retention.abort();
         }
         // Story 15-2 (Fibery 178): before the supervised handles drop with the
         // supervisor, release every DETACHED PAUSED one — SIGCONT the child
@@ -327,6 +335,13 @@ impl EngineInner {
     /// the published snapshot (no lock held while resolving) and push a
     /// changed list to every live Shim (under the supervisor lock: one
     /// local request per Shim).
+    /// Whether a panic poisoned the registry or the supervisor lock: every
+    /// later engine call that takes it panics, so the engine is unusable
+    /// until its process restarts.
+    fn state_poisoned(&self) -> bool {
+        self.registry.is_poisoned() || self.supervisor.is_poisoned()
+    }
+
     fn refresh_bypass_hosts(&self) {
         let Some(feed) = &self.bypass_feed else {
             return;
@@ -644,7 +659,10 @@ impl Engine {
             shim_exe,
             host_posture,
         } = options;
-        let registry = Registry::open(base)?;
+        let mut registry = Registry::open(base)?;
+        // The read surfaces time a `silent` Run's end with the window the
+        // sweeper itself falls back to.
+        registry.leases = metering_proxy.leases;
         let rt = Self::build_runtime()?;
         // Story 3-4: thread the engine runtime handle into the supervisor so an
         // `engine-observed` start can spawn its loopback forward listener's
@@ -690,6 +708,17 @@ impl Engine {
             &metering_proxy,
             &custody_cache,
         );
+        // The retention pass belongs to the engine, not to the proxy: it runs
+        // once now and then daily wherever this engine owns the writer, with
+        // the proxy on, off or failed to bind.
+        let retention = registry.writer().handle().map(|writer| {
+            crate::store::retention_task::spawn(
+                rt.handle(),
+                writer,
+                Some(registry.calls_dir()),
+                supervisor.diagnostic_fn(),
+            )
+        });
         let proxy_url = proxy.as_ref().map(|proxy| proxy.info().url.clone());
         if let Some(error) = &proxy_error {
             supervisor.emit_open_note(error);
@@ -837,6 +866,7 @@ impl Engine {
             rt: Arc::new(rt),
             inner,
             reaper: Some(reaper),
+            retention,
         })
     }
 
@@ -905,6 +935,7 @@ impl Engine {
             rt: Arc::new(rt),
             inner,
             reaper: None,
+            retention: None,
         })
     }
 
@@ -931,14 +962,6 @@ impl Engine {
         })
     }
 
-    /// Spawn the crash-detection reaper task on `rt` and return its abort handle.
-    ///
-    /// The task ticks every [`CRASH_POLL_INTERVAL`], running the sync
-    /// [`Supervisor::poll_once`] via `spawn_blocking` (rusqlite + syscalls off the
-    /// async workers, AD-13). For each returned [`RestartPlan`] it spawns a
-    /// DELAYED restart: sleep the backoff, then run [`Supervisor::restart`] via
-    /// `spawn_blocking`. A restart whose instance was meanwhile stopped is a
-    /// harmless no-op (the transition gate rejects a non-`failed` start — AC7).
     /// Start the shared Metering Proxy (story 23-1) when enabled: the port
     /// is the given one, else (sticky) the state directory's recorded one,
     /// else an OS pick — recorded when sticky. Returns the proxy, or the
@@ -975,7 +998,6 @@ impl Engine {
             inbox: supervisor.proxy_inbox(),
             diagnostics,
             custody: Arc::clone(custody),
-            calls_dir: Some(registry.calls_dir()),
         };
         match crate::metering::proxy::MeteringProxy::start(rt.handle(), &chosen, deps) {
             Ok(proxy) => {
@@ -1434,55 +1456,157 @@ impl Engine {
         .await
     }
 
+    /// Spawn the crash-detection reaper task on `rt` and return its abort
+    /// handle. It ticks every [`CRASH_POLL_INTERVAL`]: it refreshes the
+    /// provider-host list when due, runs the sync [`Supervisor::poll_once`]
+    /// via `spawn_blocking` (rusqlite + syscalls off the async workers,
+    /// AD-13), and for each returned [`RestartPlan`] spawns a DELAYED
+    /// restart: sleep the backoff, then run [`Supervisor::restart`] via
+    /// `spawn_blocking`. A restart whose instance was meanwhile stopped is a
+    /// harmless no-op (the transition gate rejects a non-`failed` start —
+    /// AC7). A panic in any of them, or in
+    /// the loop itself (a second task watches the loop's handle), reaches
+    /// the diagnostic sink ([`crate::reaper_watch`]). A panic that poisoned
+    /// the engine's locks, the reaper's own or any other, is said once and
+    /// ends the loop: every later poll would only panic again.
     fn spawn_reaper(rt: &Runtime, inner: Arc<EngineInner>) -> tokio::task::AbortHandle {
+        use crate::reaper_watch::{
+            engine_lost, reaper_stopped, restart_panicked, ReaperPart, ReaperWatch, EARLIER_PANIC,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Set once the engine-lost note is out: the loop and the restart
+        // tasks say it once between them.
+        let lost_said = Arc::new(AtomicBool::new(false));
+        let loop_inner = Arc::clone(&inner);
         let handle = rt.spawn(async move {
+            let inner = loop_inner;
             let mut ticker = tokio::time::interval(CRASH_POLL_INTERVAL);
             // Skip missed ticks rather than bursting after a slow poll.
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut watch = ReaperWatch::default();
             loop {
                 ticker.tick().await;
+                if inner.state_poisoned() {
+                    if !lost_said.swap(true, Ordering::SeqCst) {
+                        Self::reaper_note(&inner, engine_lost(EARLIER_PANIC)).await;
+                    }
+                    break;
+                }
                 // Story 22-4: refresh the provider-host list when it is due
                 // (DNS with no lock held; the snapshot is lock-free), and
                 // hand a changed list to every live Shim.
-                if inner
+                if let Some(feed) = inner
                     .bypass_feed
                     .as_ref()
-                    .is_some_and(|feed| feed.refresh_due(&inner.run_snapshot.current()))
+                    .filter(|feed| feed.refresh_due(&inner.run_snapshot.current()))
                 {
                     let refresh_inner = Arc::clone(&inner);
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let refreshed = tokio::task::spawn_blocking(move || {
                         refresh_inner.refresh_bypass_hosts();
                     })
                     .await;
+                    if refreshed
+                        .as_ref()
+                        .is_err_and(tokio::task::JoinError::is_panic)
+                    {
+                        // The new list may not have reached the Shims.
+                        feed.push_again();
+                    }
+                    let seen =
+                        watch.outcome(ReaperPart::BypassRefresh, refreshed, inner.state_poisoned());
+                    if Self::reaper_said(&inner, &lost_said, seen.note, seen.stop).await {
+                        break;
+                    }
                 }
                 let poll_inner = Arc::clone(&inner);
-                let plans = tokio::task::spawn_blocking(move || {
+                let polled = tokio::task::spawn_blocking(move || {
                     let registry = poll_inner.registry.critical();
                     let mut supervisor = poll_inner.supervisor.after(&registry);
                     supervisor.poll_once(&registry)
                 })
-                .await
-                .unwrap_or_default();
+                .await;
+                let seen = watch.outcome(ReaperPart::Poll, polled, inner.state_poisoned());
+                if Self::reaper_said(&inner, &lost_said, seen.note, seen.stop).await {
+                    break;
+                }
 
                 // Time each restart's backoff, then perform it. Spawned as
                 // independent tasks so one instance's backoff does not delay
                 // another's; each holds its own Arc<EngineInner> clone.
-                for plan in plans {
+                for plan in seen.value.unwrap_or_default() {
                     let restart_inner = Arc::clone(&inner);
+                    let lost_said = Arc::clone(&lost_said);
                     tokio::spawn(async move {
                         tokio::time::sleep(plan.delay).await;
+                        // A lost engine cannot restart anything, and the
+                        // panic is not this agent's: the loop says it.
+                        if restart_inner.state_poisoned() {
+                            return;
+                        }
                         let name = plan.name.as_str().to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let registry = restart_inner.registry.critical();
-                            let mut supervisor = restart_inner.supervisor.after(&registry);
-                            supervisor.restart(&registry, &name, plan.attempt, plan.delay)
+                        let blocking_inner = Arc::clone(&restart_inner);
+                        let restarted = tokio::task::spawn_blocking(move || {
+                            let registry = blocking_inner.registry.critical();
+                            let mut supervisor = blocking_inner.supervisor.after(&registry);
+                            let _ = supervisor.restart(&registry, &name, plan.attempt, plan.delay);
                         })
                         .await;
+                        if let Err(err) = restarted {
+                            let lost = restart_inner.state_poisoned();
+                            let note = restart_panicked(plan.name.as_str(), err, lost);
+                            Self::reaper_said(&restart_inner, &lost_said, note, lost).await;
+                        }
                     });
                 }
             }
         });
-        handle.abort_handle()
+        let abort = handle.abort_handle();
+        // The loop's own code (the tick, the refresh check, the spawns) runs
+        // outside those tasks: if it ever panics, the loop is gone, so say
+        // so. An abort (the engine dropping) ends it quietly.
+        rt.spawn(async move {
+            if let Err(err) = handle.await {
+                if let Some(note) = reaper_stopped(err) {
+                    Self::reaper_note(&inner, note).await;
+                }
+            }
+        });
+        abort
+    }
+
+    /// Emit a reaper note, if any; `lost` notes go out once per engine.
+    /// Returns `lost`: the reaper stops.
+    async fn reaper_said(
+        inner: &Arc<EngineInner>,
+        lost_said: &std::sync::atomic::AtomicBool,
+        note: Option<String>,
+        lost: bool,
+    ) -> bool {
+        if let Some(note) = note {
+            if !lost || !lost_said.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Self::reaper_note(inner, note).await;
+            }
+        }
+        lost
+    }
+
+    /// Emit one reaper panic note on the diagnostic sink installed now (an
+    /// embedder may have swapped it with [`Engine::with_diagnostics`] since
+    /// open). The panic may have poisoned the engine's locks, so this takes
+    /// them recovering, only long enough to read the sink, and writes off
+    /// the async workers, after letting go of them (as the proxy's
+    /// [`Supervisor::diagnostic_fn`] does: a sink swapped in that gap gets
+    /// the next note, not this one).
+    async fn reaper_note(inner: &Arc<EngineInner>, note: String) {
+        let inner = Arc::clone(inner);
+        let _ = tokio::task::spawn_blocking(move || {
+            let emit = {
+                let registry = inner.registry.critical_recovering();
+                inner.supervisor.after_recovering(&registry).diagnostic_fn()
+            };
+            emit(note);
+        })
+        .await;
     }
 
     /// A synchronous facade over the async API for non-async callers (`hekma`).
@@ -2238,11 +2362,21 @@ impl Engine {
         window: Duration,
         notes: Option<&DiagnosticSink>,
     ) -> Vec<DrainOutcome> {
+        // No retention pass starts once the host is going down.
+        self.stop_retention();
         // Story 23-1: the proxy stops first (in-flight calls get the grace),
         // so its records flush before the drain stops the agents.
         self.stop_metering_proxy(window).await;
         let notes = crate::shutdown::Notes::over(notes);
         crate::shutdown::drain_and_stop(self, window, &notes).await
+    }
+
+    /// Stop the retention task (idempotent): a shutdown never leaves a pass
+    /// running or about to start beside the drain.
+    fn stop_retention(&self) {
+        if let Some(retention) = &self.retention {
+            retention.abort();
+        }
     }
 
     /// Story 24-2 (Handoff Mode): the shutdown that keeps agents running.
@@ -2258,6 +2392,7 @@ impl Engine {
         window: Duration,
         notes: Option<&DiagnosticSink>,
     ) -> HandoffShutdown {
+        self.stop_retention();
         self.stop_metering_proxy(window).await;
         let notes = crate::shutdown::Notes::over(notes);
         crate::shutdown::release_and_drain(self, window, &notes).await
@@ -2274,6 +2409,7 @@ impl Engine {
         window: Duration,
         notes: Option<&DiagnosticSink>,
     ) -> (HandoffShutdown, Option<std::net::TcpListener>) {
+        self.stop_retention();
         let proxy = crate::domain::bounded::cell_scope(
             &self.inner.metering_proxy,
             "metering proxy",
@@ -2944,6 +3080,47 @@ impl Engine {
             .await?)
     }
 
+    /// The sweep settings in force: the Operator's stored windows and
+    /// scope over this engine's own (defaults 15 and 60 minutes, `wire`).
+    /// Reads only.
+    pub async fn lease_settings(
+        &self,
+    ) -> Result<crate::domain::runs::lease::LeaseSettings, crate::ports::StoreError> {
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            inner
+                .registry
+                .gate(|registry| registry.lease_settings_view(&inner.leases))
+        })
+        .await
+    }
+
+    /// Change the sweep settings (the idle-to-silent window, the
+    /// silent-to-end window, the scope): stored, and read by the sweeper at
+    /// its next tick (at most the sweep interval, 5 seconds, away). A window
+    /// of 0, below the sweep interval or past 30 days is
+    /// [`LeaseSettingsError::Invalid`].
+    ///
+    /// [`LeaseSettingsError::Invalid`]: crate::domain::runs::lease::LeaseSettingsError::Invalid
+    pub async fn set_lease_settings(
+        &self,
+        change: crate::domain::runs::lease::LeaseSettingsChange,
+    ) -> Result<
+        crate::domain::runs::lease::LeaseSettings,
+        crate::domain::runs::lease::LeaseSettingsError,
+    > {
+        change.validate(self.inner.leases.sweep_interval_secs)?;
+        self.refuse_if_read_only()?;
+        let inner = Arc::clone(&self.inner);
+        Ok(self
+            .run_blocking(move || {
+                inner
+                    .registry
+                    .gate(|registry| registry.set_lease_settings(change, inner.leases))
+            })
+            .await?)
+    }
+
     /// The open Run that owns an instance's supervised process (story
     /// 21-9): what an instance name means wherever a verb takes a Run.
     /// [`RunError::NoOpenRun`] when the instance has none. Reads only.
@@ -3040,6 +3217,23 @@ impl Engine {
             // Story 23-4: on a wire Run the verb maps to a disposition.
             if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
                 crate::domain::runs::verbs::run_verb_target(verb, &record)?;
+            } else if verb == RunLifecycleVerb::Resume
+                && record.status == crate::domain::RunStatus::Held
+                && !registry
+                    .run_disposition_reasons(&run_id)?
+                    .iter()
+                    .any(|reason| reason == "hold")
+            {
+                // Held with no hold of its own: refused only while an
+                // ancestor really is held (nothing here to release). A
+                // child held by a hold that is gone releases for real.
+                if let Some(ancestor) = registry.held_ancestor(&record)? {
+                    return Err(crate::domain::runs::verbs::held_by_parent(
+                        &record,
+                        Some(&ancestor),
+                        "resume",
+                    ));
+                }
             }
             Ok(record)
         })
@@ -3354,7 +3548,7 @@ impl Engine {
     }
 
     /// Heartbeat a Run (story 23-2, `POST /v0/runs/{id}/heartbeat`): extend
-    /// its Lease (granting one when it held none) and return a `silent` Run
+    /// the Lease it holds (a wire Run that held none is granted one; an opened child is granted none and records activity only) and return a `silent` Run
     /// to `active`. A Caller only within its own subtree; an announcer only
     /// on Runs its credential created; an ended Run is refused.
     pub async fn heartbeat(
@@ -4613,6 +4807,26 @@ impl Blocking<'_> {
         self.engine.rt.block_on(self.engine.set_retention(change))
     }
 
+    /// Blocking twin of [`Engine::lease_settings`].
+    pub fn lease_settings(
+        &self,
+    ) -> Result<crate::domain::runs::lease::LeaseSettings, crate::ports::StoreError> {
+        self.engine.rt.block_on(self.engine.lease_settings())
+    }
+
+    /// Blocking twin of [`Engine::set_lease_settings`].
+    pub fn set_lease_settings(
+        &self,
+        change: crate::domain::runs::lease::LeaseSettingsChange,
+    ) -> Result<
+        crate::domain::runs::lease::LeaseSettings,
+        crate::domain::runs::lease::LeaseSettingsError,
+    > {
+        self.engine
+            .rt
+            .block_on(self.engine.set_lease_settings(change))
+    }
+
     /// Blocking twin of [`Engine::instance_run`].
     pub fn instance_run(&self, instance: &str) -> Result<RunView, RunError> {
         self.engine.rt.block_on(self.engine.instance_run(instance))
@@ -5313,6 +5527,12 @@ mod tests {
         use std::sync::atomic::Ordering;
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        // The start-up retention pass writes on a task of its own: stop it.
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .abort();
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         // Let anything already in flight land before counting.
@@ -5474,6 +5694,13 @@ mod tests {
         // The call runs on a thread with a bounded wait, and the locks are
         // released on every path before the scope joins — a refusal that
         // went on to mint would fail on the wait, not hang.
+        // The start-up retention pass writes on a task of its own: stop it
+        // before the barrier job.
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .abort();
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         registry.writer().call(|_| Ok(())).unwrap();
@@ -5520,6 +5747,13 @@ mod tests {
         // The call runs on a thread with a bounded wait, and the locks are
         // released on every path before the scope joins — a refusal that
         // went on to mint would fail on the wait, not hang.
+        // The start-up retention pass writes on a task of its own: stop it
+        // before the barrier job.
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .abort();
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         registry.writer().call(|_| Ok(())).unwrap();
@@ -5557,6 +5791,31 @@ mod tests {
     }
 
     #[test]
+    fn every_shutdown_stops_the_retention_task() {
+        let window = Duration::from_millis(50);
+        for which in 0..3 {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let engine = engine_without_proxy(Some(tmp.path().to_path_buf()));
+            let task = engine.retention.clone().expect("a retention task");
+            assert!(!task.is_finished(), "the pass loop is alive until shutdown");
+            let facade = engine.blocking();
+            match which {
+                0 => drop(facade.shutdown(window, None)),
+                1 => drop(facade.shutdown_for_handoff(window, None)),
+                _ => drop(facade.shutdown_for_upgrade(window, None)),
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !task.is_finished() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "shutdown kind {which} left the retention task running"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
     fn a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock() {
         // Cites int-b9fve6#ac4.
         // Story 21-3: the engine checks the name against the registry's
@@ -5576,9 +5835,15 @@ mod tests {
             rates: Default::default(),
         };
         let jobs = |registry: &Registry| registry.writer().stats().jobs.load(Ordering::Relaxed);
-        // A barrier job first, so anything the open already queued lands
-        // before the count (with the proxy off, nothing else produces jobs
-        // on a fresh state directory).
+        // The start-up retention pass writes (its own jobs) on a task of
+        // its own; stop it, then a barrier job, so anything the open
+        // already queued lands before the count (with the proxy off,
+        // nothing else produces jobs on a fresh state directory).
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .abort();
         engine
             .inner
             .registry
@@ -6816,6 +7081,74 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("instance.log"), "{text}");
+        drop(engine);
+    }
+
+    #[test]
+    fn a_poisoned_engine_is_reported_once_on_the_sink_installed_after_open_and_the_reaper_stops() {
+        // A panic inside the reaper's poll used to end at `unwrap_or_default()`:
+        // the panic hook's stderr line and nothing on the diagnostic sink, four
+        // times a second once a lock was poisoned. Poison the registry lock and
+        // check the note reaches the sink installed after open, once.
+        #[derive(Clone)]
+        struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                crate::domain::bounded::cell_scope(&self.0, "test capture", |captured| {
+                    captured.extend_from_slice(buf)
+                });
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = |shared: &Shared| {
+            let bytes = crate::domain::bounded::cell_scope(&shared.0, "test capture", |captured| {
+                captured.clone()
+            });
+            String::from_utf8(bytes).unwrap()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let shared = Shared(Arc::new(std::sync::Mutex::new(Vec::new())));
+        engine.with_diagnostics(Arc::new(std::sync::Mutex::new(Box::new(shared.clone()))));
+        std::thread::scope(|scope| {
+            let poisoner = scope.spawn(|| {
+                let _held = engine.inner.registry.critical();
+                panic!("poison the registry for the reaper test");
+            });
+            assert!(poisoner.join().is_err());
+        });
+        // The poisoned lock is the end of the engine: one note (from
+        // whichever check sees it first, the tick's or the poll's), then
+        // the reaper stops instead of panicking four times a second.
+        let note = "and the engine's state is now unusable";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !captured(&shared).contains(note) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no reaper note within 10 s: {:?}",
+                captured(&shared)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let reaper = engine
+            .reaper
+            .as_ref()
+            .expect("a writable engine runs the reaper");
+        while !reaper.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reaper kept running on a poisoned engine"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        std::thread::sleep(CRASH_POLL_INTERVAL * 4);
+        let text = captured(&shared);
+        assert_eq!(text.matches(note).count(), 1, "{text}");
+        assert!(text.contains("[hekma] "), "{text}");
+        assert!(text.contains("End the host's process"), "{text}");
         drop(engine);
     }
 }

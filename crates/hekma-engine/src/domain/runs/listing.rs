@@ -237,6 +237,10 @@ pub struct RunSummary {
     /// `reroute <binding>/<route>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispositions: Vec<String>,
+    /// When a `silent` Run ends if nothing renews it (RFC 3339; the
+    /// `going-silent` Anomaly's time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_ends_at: Option<String>,
     /// Story 23-4: how many of its calls the metering proxy holds now.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub held_calls: u64,
@@ -452,12 +456,19 @@ pub(crate) fn is_healthy_open(status: &str, anomalies: &str) -> bool {
     status == "active" && anomalies.is_empty()
 }
 
-/// The ended-Run window's cutoff: `ENDED_RUN_RETENTION_DAYS` before
+/// The ended-Run window's cutoff: `run_retention_days` before
 /// `now_unix_secs`, in the RFC 3339 shape the rows store (whole seconds,
 /// `Z`), so SQLite's TEXT comparison is the instant comparison.
-pub fn ended_run_cutoff(now_unix_secs: u64) -> String {
-    let cutoff = now_unix_secs.saturating_sub(ENDED_RUN_RETENTION_DAYS * 86_400);
-    crate::time::format_rfc3339(cutoff)
+///
+/// Pass the STORED Run window (`Engine::retention`'s
+/// `settings.run_retention_days`), the one the listing and the compaction
+/// pass read; [`ENDED_RUN_RETENTION_DAYS`] is only the default of an unset
+/// window.
+pub fn ended_run_cutoff(now_unix_secs: u64, run_retention_days: u64) -> String {
+    super::retention::cutoff_for(
+        now_unix_secs,
+        u32::try_from(run_retention_days).unwrap_or(u32::MAX),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -648,6 +659,7 @@ pub(crate) fn summarize(
         custody,
         bypass: None,
         dispositions: Vec::new(),
+        silent_ends_at: None,
         held_calls: 0,
         oldest_held_age_secs: None,
         last_hold_end: None,
@@ -681,6 +693,7 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
     store: &S,
     records: Vec<RunRecord>,
     legacy: Option<RunId>,
+    leases: &super::lease::LeaseOptions,
 ) -> Result<Vec<RunSummary>, crate::ports::StoreError> {
     let usage_of = |rollup: crate::ports::Rollup| RunUsage {
         input_tokens: rollup.totals.input_tokens,
@@ -745,6 +758,18 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
             None
         };
         let custody = process_owner.then(|| CustodyView::of(custody_row));
+        // A `silent` row names when it ends (one more point read, silent
+        // rows only).
+        let silent_ends_at = if record.status == crate::domain::RunStatus::Silent {
+            let (_, last_activity) = store.run_lease(&run_id)?;
+            super::lease::silent_ends_at(
+                &record,
+                last_activity.as_deref(),
+                super::lease::silent_window_in_force(store, leases)?,
+            )
+        } else {
+            None
+        };
         let mut summary = summarize(
             record,
             labels,
@@ -758,6 +783,7 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
             custody,
         );
         summary.bypass = bypass;
+        summary.silent_ends_at = silent_ends_at;
         // Story 23-4: the held figures the proxy reported, and the reasons.
         let (held, oldest, last_end) = store.run_held(&run_id)?;
         summary.dispositions = store.run_disposition_reasons(&run_id)?;
@@ -940,11 +966,17 @@ mod tests {
     }
 
     #[test]
-    fn the_cutoff_is_seven_days_before_the_instant() {
-        // 2026-11-11T00:00:00Z minus seven days.
-        assert_eq!(ended_run_cutoff(1_794_355_200), "2026-11-04T00:00:00Z");
-        // Before the epoch plus seven days: clamps, never underflows.
-        assert_eq!(ended_run_cutoff(0), "1970-01-01T00:00:00Z");
+    fn the_cutoff_is_the_stored_window_before_the_instant() {
+        // 2026-11-11T00:00:00Z minus seven days (the default window).
+        assert_eq!(
+            ended_run_cutoff(1_794_355_200, ENDED_RUN_RETENTION_DAYS),
+            "2026-11-04T00:00:00Z"
+        );
+        // A changed window moves the cutoff with it: 30 and 1 days.
+        assert_eq!(ended_run_cutoff(1_794_355_200, 30), "2026-10-12T00:00:00Z");
+        assert_eq!(ended_run_cutoff(1_794_355_200, 1), "2026-11-10T00:00:00Z");
+        // Before the epoch plus the window: clamps, never underflows.
+        assert_eq!(ended_run_cutoff(0, 7), "1970-01-01T00:00:00Z");
         assert_eq!(LISTING_MAX_LIMIT, crate::ports::PAGE_MAX);
     }
 

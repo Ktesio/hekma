@@ -73,11 +73,21 @@ pub fn run_hekma_agent_with_env(
     }
     let output = command.output().expect("Failed to execute hekma");
 
+    let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    // A host that did not come up says why only in its serve.log: carry it
+    // into the failure, so a CI run that hits this explains itself.
+    if stderr.contains("did not come up within") {
+        let log = std::fs::read_to_string(hekma_host::serve_log_file(state_dir))
+            .unwrap_or_else(|err| format!("(serve.log unreadable: {err})"));
+        stderr.push_str(&format!(
+            "\n--- serve.log ---\n{log}\n--- end serve.log ---\n"
+        ));
+    }
     KtRun {
         success: output.status.success(),
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        stderr,
     }
 }
 

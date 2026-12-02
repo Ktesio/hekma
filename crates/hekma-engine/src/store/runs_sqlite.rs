@@ -595,9 +595,18 @@ pub(crate) const SWEEP_LEASE_SQL: &str = "SELECT run_id FROM runs \
      WHERE status <> 'ended' AND process_owner = 0 AND lease_expires_at IS NOT NULL \
      AND lease_expires_at < ?1 AND status = 'active' ORDER BY lease_expires_at LIMIT ?2";
 
-/// The sweep's inactivity pass for Runs with no Lease (story 23-2): rides
-/// `idx_runs_activity`.
+/// The sweep's inactivity pass for wire Runs with no Lease (the default
+/// `wire` scope): rides `idx_runs_activity` (its predicate repeated
+/// literally), with the depth filter beside it. Opened child Runs — no
+/// Lease, depth `announced` or `observed` — are not read.
 pub(crate) const SWEEP_INACTIVE_SQL: &str = "SELECT run_id FROM runs \
+     WHERE status <> 'ended' AND process_owner = 0 AND last_activity_at < ?1 \
+     AND lease_expires_at IS NULL AND status = 'active' AND control_depth = 'wire' \
+     ORDER BY last_activity_at LIMIT ?2";
+
+/// The sweep's inactivity pass under the `wire-and-children` scope: every
+/// non-process-owning Run with no Lease (wire Runs and opened children).
+pub(crate) const SWEEP_INACTIVE_CHILDREN_SQL: &str = "SELECT run_id FROM runs \
      WHERE status <> 'ended' AND process_owner = 0 AND last_activity_at < ?1 \
      AND lease_expires_at IS NULL AND status = 'active' ORDER BY last_activity_at LIMIT ?2";
 
@@ -1365,7 +1374,8 @@ impl RunRecords for SqliteStore {
             .execute(
                 "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
                  parent_run_id, instance_id, process_owner, end_cause, created_at, updated_at, \
-                 ended_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 ended_at, last_activity_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
                     record.run_id.as_str(),
                     record.control_depth.as_str(),
@@ -1379,6 +1389,10 @@ impl RunRecords for SqliteStore {
                     record.created_at,
                     record.updated_at,
                     record.ended_at,
+                    // Every open Run starts with its creation as its last
+                    // activity, so the sweep's index read covers a child
+                    // that is opened and never called.
+                    (record.status != RunStatus::Ended).then_some(&record.created_at),
                 ],
             )
             .map_err(backend)?;
@@ -1842,17 +1856,26 @@ impl RunRecords for SqliteStore {
             .map(|changed| changed == 1)
     }
 
+    fn lease_settings(
+        &self,
+    ) -> Result<Option<crate::domain::runs::lease::StoredLeaseSettings>, StoreError> {
+        self.stored_lease_settings()
+    }
+
     fn runs_going_silent(
         &self,
         now: &str,
         inactive_before: &str,
+        scope: crate::domain::runs::lease::SweepScope,
         limit: usize,
     ) -> Result<Vec<RunId>, StoreError> {
+        use crate::domain::runs::lease::SweepScope;
+        let inactive_sql = match scope {
+            SweepScope::Wire => SWEEP_INACTIVE_SQL,
+            SweepScope::WireAndChildren => SWEEP_INACTIVE_CHILDREN_SQL,
+        };
         let mut ids = Vec::new();
-        for (sql, cutoff) in [
-            (SWEEP_LEASE_SQL, now),
-            (SWEEP_INACTIVE_SQL, inactive_before),
-        ] {
+        for (sql, cutoff) in [(SWEEP_LEASE_SQL, now), (inactive_sql, inactive_before)] {
             let mut stmt = self.conn().prepare(sql).map_err(backend)?;
             let rows = stmt
                 .query_map(rusqlite::params![cutoff, limit as i64], |row| {

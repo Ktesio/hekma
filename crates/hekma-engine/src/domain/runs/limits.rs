@@ -397,7 +397,7 @@ impl RunLimitChange {
             field: "limits".to_string(),
             reason,
         };
-        if !self.set.is_set() && self.clear.is_empty() {
+        if !self.set.is_any_set() && self.clear.is_empty() {
             return Err(invalid(
                 "name at least one limit to set or clear".to_string(),
             ));
@@ -473,8 +473,10 @@ impl RunLimitChange {
         }
     }
 
-    fn only_clears(&self) -> bool {
-        !self.set.is_set() && !self.clear.is_empty()
+    /// Whether the change only clears (it sets no field of any kind, a
+    /// Scent-Check Mode included).
+    pub(crate) fn only_clears(&self) -> bool {
+        !self.set.is_any_set() && !self.clear.is_empty()
     }
 }
 
@@ -589,7 +591,7 @@ pub struct RunLimitsView {
 
 /// Serde's skip test for an unset layer.
 fn unset_limits(limits: &RunLimits) -> bool {
-    !limits.is_set()
+    !limits.is_any_set()
 }
 
 /// The planned change on one Run — the shared half of the dry run and the
@@ -1153,7 +1155,9 @@ pub(crate) fn limits_view(
     };
     let caller_limits = store.run_caller_limits(run_id)?;
     let resolution = resolve_with(store, &record, &limits, &caller_limits, &inputs)?;
-    let view = ops::view(store, run_id)?;
+    // Only the usage is read below, so the Lease options (which time a
+    // `silent` Run's end) are the defaults.
+    let view = ops::view(store, run_id, &super::lease::LeaseOptions::default())?;
     let (cumulative_usage, cumulative_tokens, cumulative_cost) =
         match record.instance.as_deref().map(InstanceName::new) {
             Some(Ok(name)) => {

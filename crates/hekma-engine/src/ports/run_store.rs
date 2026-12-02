@@ -450,15 +450,22 @@ pub(crate) trait RunRecords: PolicyRecords {
     ) -> Result<bool, StoreError>;
 
     /// The sweep's first pass (story 23-2): open, ACTIVE, non-process-
-    /// owning Runs whose Lease expired before `now`, or that hold no Lease
-    /// and saw no activity since `inactive_before` — at most `limit`, read
-    /// off the two partial indexes.
+    /// owning Runs whose Lease expired before `now`, or that hold no Lease,
+    /// are in `scope` (`wire`: depth `wire` only; `wire-and-children`: any
+    /// depth) and saw no activity since `inactive_before` — at most
+    /// `limit`, read off the two partial indexes.
     fn runs_going_silent(
         &self,
         now: &str,
         inactive_before: &str,
+        scope: crate::domain::runs::lease::SweepScope,
         limit: usize,
     ) -> Result<Vec<RunId>, StoreError>;
+
+    /// The Operator's stored sweep settings, `None` while never set.
+    fn lease_settings(
+        &self,
+    ) -> Result<Option<crate::domain::runs::lease::StoredLeaseSettings>, StoreError>;
 
     /// The sweep's second pass (story 23-2): non-process-owning Runs
     /// `silent` since before `silent_before` — at most `limit`.

@@ -106,6 +106,9 @@ mod sha256;
 /// Story 24-1: the Shim — one small process per supervised agent that owns
 /// its process (phase 1: the library, the protocol and the Unix transport).
 pub mod shim;
+// The crash-detection reaper's panic notes (surfaced on the diagnostic
+// sink, never only the panic hook's stderr line).
+mod reaper_watch;
 mod shutdown;
 mod store;
 mod time;
@@ -256,7 +259,8 @@ pub use domain::{
 // Story 23-1: the shared Metering Proxy's options and address (the type of
 // `EngineOptions::metering_proxy` and `Engine::metering_proxy`).
 pub use domain::runs::lease::{
-    LeaseOptions, LEASE_SECS, SILENT_WINDOW_SECS, SWEEP_INTERVAL_SECS, WIRE_INACTIVITY_SECS,
+    LeaseOptions, LeaseSettings, LeaseSettingsChange, LeaseSettingsError, SweepScope, LEASE_SECS,
+    SILENT_WINDOW_SECS, SWEEP_INTERVAL_SECS, SWEEP_WINDOW_MAX_SECS, WIRE_INACTIVITY_SECS,
 };
 /// Story 22-1: the reserved credential config keys and the variable every
 /// supervised agent receives its Run Key in.

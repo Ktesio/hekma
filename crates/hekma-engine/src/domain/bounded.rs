@@ -49,8 +49,15 @@ impl RegistryCell {
         call(&self.critical())
     }
 
+    /// Whether a panic while it was held poisoned it (every later
+    /// [`Self::critical`] then panics).
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
+    }
+
     /// Take the registry even if a panic poisoned it — only for best-effort
-    /// teardown (a panic in `Drop` would abort the process).
+    /// teardown (a panic in `Drop` would abort the process) and for reading
+    /// the diagnostic sink to report that panic.
     #[track_caller]
     pub(crate) fn critical_recovering(&self) -> RegistryGuard<'_> {
         self.0
@@ -75,8 +82,13 @@ impl SupervisorCell {
         self.0.lock().expect("supervisor mutex poisoned")
     }
 
+    /// Whether a panic while it was held poisoned it.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
+    }
+
     /// [`SupervisorCell::after`], recovering a poisoned lock — only for
-    /// best-effort teardown.
+    /// best-effort teardown and for reporting a panic.
     #[track_caller]
     pub(crate) fn after_recovering<'a>(
         &'a self,

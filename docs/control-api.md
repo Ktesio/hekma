@@ -145,7 +145,7 @@ masked, exactly as the CLI displays it).
 | `PUT` | `/v0/instances/{name}/config` | Set one key: `{"key","value"}` — acknowledged with the post-write read-back plus the engine's warn-only steering warnings | 200 |
 | `POST` | `/v0/instances/{name}/config/revealed` | Record that the instance's custodied provider key is about to be revealed ([key custody](run-keys.md#key-custody-preview--not-yet-supported), a preview): one `secret_revealed` event naming the secret, committed before the answer. `hekma agent config get --reveal` calls it first and prints nothing if it fails. Answers `{"schema_version","secrets"}` with the secret names (empty, and no event, when the instance custodies nothing) | 200 |
 | `GET` | `/v0/instances/{name}/events` | Cursor pull: the engine's resync batch for one instance (lossless + idempotent) | 200 |
-| `POST` | `/v0/instances/{name}/start` | Start the agent. Optional body `{"detach": true}`: the handle is disarmed at spawn, so the agent also survives this host's exit (an `engine-observed` instance is refused). A PRESENT body must be a JSON object (a bare array such as `[true]` is a 400) and must parse | 200 + read-back |
+| `POST` | `/v0/instances/{name}/start` | Start the agent. Optional body `{"detach": true}`: the handle is disarmed at spawn, so the agent also survives this host's exit (an `engine-observed` instance is refused). A PRESENT body must be a JSON object (a bare array such as `[true]` is a 400) and must parse. A start that key custody refuses is `409 custody-refused` (see the error kinds below) | 200 + read-back |
 | `POST` | `/v0/instances/{name}/stop` | Stop through the bounded ladder; optional body `{"window_secs": N}` (1..=86400, out-of-bounds is a 400). A PRESENT body must be a JSON object (a bare array such as `[30]` is a 400) and must parse — only a truly ABSENT body means the engine's default window | 200 + read-back |
 | `POST` | `/v0/instances/{name}/pause` | Pause the agent | 200 + read-back |
 | `POST` | `/v0/instances/{name}/resume` | Resume a paused agent | 200 + read-back |
@@ -169,9 +169,9 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/runs/{id}/keys` | A Run's credentials by token id, class, state and launch generation, never a value (Operator only, below) | 200 |
 | `GET` | `/v0/runs/{id}/labels` | One Run's labels, bound and caller, each with its `source` and (bound) `origin` | 200 |
 | `PATCH` | `/v0/runs/{id}/labels` | Bind and unbind labels as the Operator (below): `{"set": {…}, "remove": […], "dry_run": bool}` | 200 + the labels after |
-| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run; any other Run is a 409 naming its depth | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
+| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
 | `GET` | `/v0/runs/{id}/limits` | One Run's budget read: the limits set on it, the resolved limits with their sources, usage, headroom and latches | 200 |
-| `PATCH` | `/v0/runs/{id}/limits` | Set or clear limits on one Run (below): `{"tokens_per_run"?, "tokens_cumulative"?, "dollars_per_run"?, "dollars_cumulative"?, "breach_action"?, "scent_check"?, "clear": […], "dry_run": bool}` (`scent_check` is the Run's own Caller's, to tighten its [Scent-Check Mode](run-keys.md#scent-check-modes); a lower value is `403 raise-forbidden`, and the Operator gets `400 invalid-request` naming the Policy surface) | 200 + the outcome |
+| `PATCH` | `/v0/runs/{id}/limits` | Set or clear limits on one Run (below): `{"tokens_per_run"?, "tokens_cumulative"?, "dollars_per_run"?, "dollars_cumulative"?, "breach_action"?, "scent_check"?, "clear": […], "dry_run": bool}` (`scent_check` is the Run's own Caller's, to tighten its [Scent-Check Mode](run-keys.md#scent-check-modes); a lower value is `403 raise-forbidden`, and the Operator gets `400 invalid-request` naming the Policy surface; `scent_check` alone in the body is a complete change, and a mode cannot be cleared) | 200 + the outcome |
 | `POST` | `/v0/runs/select` | Resolve a Selector into a set to act on: `{"selector": "team=core"}` (below) | 200 + `{"schema_version", "token", "runs", "matched", "expires_at"}` |
 | `POST` | `/v0/runs/stop` · `/pause` · `/resume` · `/drain` · `/close` | Act on a selected set: `{"set_token": …}` (plus `window_secs` on `stop`, `timeout_ms` on `drain`) | 200 + one result per Run |
 | `PATCH` | `/v0/runs/labels` | Bind and unbind labels on a selected set: `{"set_token", "set", "remove"}` | 200 + one result per Run |
@@ -291,11 +291,26 @@ with `held` when on, or `no-held-key`, `opted-out` or `pre-custody` when off
 ([key custody](run-keys.md#key-custody-preview--not-yet-supported), a
 preview). The listing's rows (`GET /v0/runs`) carry the same `custody` field.
 
+A `200` from `GET /v0/runs/{id}` is always a `run` document. A Run compacted
+past the [retention window](#retention) answers `410 Gone` with code
+`run-compacted` and a message naming compaction, and the kept summary (the
+document `hekma run show --json` prints) rides in the error body, beside
+`error`, under `compacted_run`:
+`{"schema_version": 1, "error": {"kind": "not_found", "code": "run-compacted", "message": "…"}, "compacted_run": {"run_id", "input_tokens", "output_tokens", "cached_tokens", "cost_micros", "labels", "end_cause", "control_depth", "created_at", "ended_at", "compacted_at"}}`.
+The totals include the Run's descendants. An id never stored is
+`404 run-not-found`, and a store failure reading the summary is the usual
+store error (`500`, code `store`), never a `404`. Besides this read, only
+[reconciliation](#reconciliation) answers a compacted Run (its stored
+submissions stay readable and replay; a new one is `409 run-compacted`):
+every other route on its id (labels, limits, the verbs) is
+`404 run-not-found`.
+
 Run refusals carry a stable `error.code` beside the `kind`:
 
 | `code` | Status | When |
 |--------|--------|------|
 | `run-not-found` | 404 | No Run has the id |
+| `run-compacted` | 410 | `GET /v0/runs/{id}` on a Run compacted past the retention window; the summary is in the body under `compacted_run` |
 | `no-open-run` | 409 | `parent_instance` has no open Run (start it first) |
 | `parent-ended` | 409 | The parent Run has ended |
 | `owns-process` | 409 | `close` on a Run that owns an agent's process |
@@ -455,15 +470,17 @@ label-bound`; a full binding (1000 open announced or split Runs) or subtree
 is `409 too-many-children`. A revoked announce credential is `401
 credential-revoked`.
 
-A heartbeat renews the Run's Lease, granting one to a Run that held none, and
-brings a `silent` Run back to `active`. It answers `204`; a Run outside the
-Run Key's subtree, or one the announce credential did not create, is `403
-run-out-of-scope`, and an ended Run is `409 run-ended`, naming the announce
-path, unless the request carries the ended Run's own Run Key: ending a Run
-revokes its keys first, so that heartbeat is `401 credential-revoked`. The
-operator bearer is refused on announce and heartbeat (`403 forbidden`). The announce credential closes only the Runs it created (`403
-run-out-of-scope` otherwise); the Run ends with cause `closed` and its keys
-are revoked.
+A heartbeat renews the Lease the Run holds, granting one to a wire Run that
+held none (a child opened with `POST /v0/runs` is granted none: its heartbeat
+is recorded as activity only), and brings a `silent` Run back to `active`. It
+answers `204`; a Run outside the Run Key's subtree, or one the announce
+credential did not create, is `403 run-out-of-scope`, and an ended Run is `409
+run-ended`, naming the announce path, unless the request carries the ended
+Run's own Run Key: ending a Run revokes its keys first, so that heartbeat is
+`401 credential-revoked`. The operator bearer is refused on announce and
+heartbeat (`403 forbidden`). The announce credential closes only the Runs it
+created (`403 run-out-of-scope` otherwise); the Run ends with cause `closed`
+and its keys are revoked.
 
 ### Inbound telemetry
 
@@ -593,6 +610,34 @@ first, for a compacted Run too. Operator bearer only (a Run Key is `403`).
 - **The Run document.** `GET /v0/runs/{id}` carries `reconciled: {current, submissions, drift}` beside `usage` (labelled `estimated`), where `drift` is reconciled − estimated per dimension. `cached_tokens` appears only when both figures know them; `cost_micros` appears whenever the newest submission carries a cost.
 - **Events and budgets.** Each accepted submission is one `reconciled` Run event. Budgets act on estimated figures only.
 
+### Sweep settings
+
+`GET /v0/sweep` reads the Lease sweeper's settings in force; `PATCH /v0/sweep`
+changes any of them. Operator bearer only. See
+[announce](announce.md#sweep-settings).
+
+```json
+{
+  "schema_version": 1,
+  "wire_inactivity_secs": 900,
+  "silent_window_secs": 3600,
+  "sweep_scope": "wire",
+  "sweep_interval_secs": 5,
+  "updated_at": "2026-12-01T09:00:00Z"
+}
+```
+
+The `PATCH` body names `wire_inactivity_secs`, `silent_window_secs`,
+`sweep_scope` (`wire` or `wire-and-children`) or any of them, and answers the
+document above; unknown fields are refused. A window of 0, below the sweep
+interval or past 2,592,000 seconds (30 days), an unknown scope, or a body
+that names nothing is `400` with code `invalid-sweep`; a wrong type is `422`.
+The settings are stored and the sweeper reads them at its next tick, within
+`sweep_interval_secs`. `updated_at` is absent until a setting is first
+changed. A Run the sweep marks `silent` carries the `going-silent` Anomaly,
+and its `status-changed` event and Run documents carry `silent_ends_at`, the
+time it ends if nothing renews it.
+
 ### Retention
 
 `GET /v0/retention` reads the two retention windows and what compaction has
@@ -608,10 +653,19 @@ done; `PUT /v0/retention` changes either window. Operator bearer only.
 
 The `PUT` body names `run_retention_days`, `calls_retention_days` or both
 (unknown fields are refused). A window outside 1 to 3650 days, or a body
-that names neither, is `400` with code `invalid-retention`; a wrong type is
-`422`. `updated_at` is absent until a window is first set, and
+that names neither, is `400` with code `invalid-retention`. A body the JSON
+extractor refuses (a negative or non-integer window, a wrong type, an
+unknown field) keeps the extractor's status, `422` (`400` for malformed
+JSON, `415` for a missing content type, `413` for an oversized body), and carries the same code
+`invalid-retention` with `kind` `invalid_body`, so one code names every
+refused change. `updated_at` is absent until a window is first set, and
 `last_pass_at` until the first pass. The Run window is the listing's
 ended-Run window and the compaction cutoff (see [Runs](runs.md#retention)).
+A changed Run window moves the listing at once; compaction and the deletion
+of calls files act on a changed window at the next pass, which runs when the
+host starts and then about once a day while the host is awake (the timer does
+not count time the machine sleeps), so a Run past a narrowed window stays whole
+until then.
 
 ### Lifecycle verbs on a Run
 
@@ -622,7 +676,12 @@ instance's read-back. On a Run that owns no process and has a wire path,
 they act on its model calls at the metering proxy: `pause` holds them,
 `resume` releases them, `stop` and `drain` reject them and close the Run;
 the answer carries no instance. Any other depth is a `409 verb-unavailable`
-naming it. An ended Run is a `409 run-ended`.
+naming it. A child of either kind that is `held` only because an ancestor is
+held or paused (`parent-paused`) has no hold of its own: `resume` (and
+`release`) on it is a `409 verb-unavailable` naming that ancestor and the verb
+asked, never a success. A wire child still `held` after nothing above holds
+it any more (the hold it was opened under was released) is released for real.
+An ended Run is a `409 run-ended`.
 
 ### Hold, release, reroute and reject
 
@@ -769,8 +828,11 @@ class:
 { "schema_version": 1, "error": { "kind": "not_found", "message": "…" } }
 ```
 
-The Run routes add a finer `"code"` inside `error` (see [Runs](#runs)); every
-other route omits it.
+These route families add a finer `"code"` inside `error`: the Run routes (see
+[Runs](#runs)), the binding routes, `PUT /v0/retention` (`invalid-retention`,
+including a `413` for an oversized body), the event stream (`/v0/events`:
+`cursor-below-retention` and `cursor-past-tail`) and the upgrade route
+(`POST /v0/host/upgrade`: `upgrade-unsupported`). Every other route omits it.
 
 When the failure is an engine error, the `error` object also carries the
 engine's **typed** error — the additive `engine_error` field — so a client
@@ -817,6 +879,7 @@ layer: without a valid bearer, any path answers `401` first.
 | `not_found` | 404 | The instance does not exist — or the path matches no route |
 | `method_not_allowed` | 405 | The path exists but the method does not |
 | `conflict` | 409 | The action contradicts the instance's state (stop on a stopped instance; remove a running one) — or the adapter's own lifecycle command refused it (a pause/resume/drain command that exits nonzero, cannot spawn, or overruns its bound; the instance's state is untouched and the error names the rendered command) |
+| `conflict` (code `custody-refused`) | 409 | A start that [key custody](run-keys.md) refuses, before any state changes: an `engine-observed` agent with no held provider key, a second delivery of the held key (another leaf, a pass-through provider variable or the launch environment), or an origin that cannot be pinned beside it. The message is the remediation (never a key value); change the configuration and start again |
 | `cursor_invalid` | 409 | The cursor contradicts the record: the per-instance pull's cursor PAST the family's committed count, an export cursor below the outbox's retained floor or PAST its committed tail, or an export ack past the tail — the engine's truncation/retention guards, surfaced verbatim (never a clamp) |
 | `internal` | 500 | Something failed on the host side; the message names it |
 
