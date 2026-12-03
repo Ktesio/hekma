@@ -905,4 +905,73 @@ mod tests {
         .unwrap();
         assert_eq!(change_body(&change)["dollars_per_run"], "0.500000");
     }
+
+    #[test]
+    fn a_planned_change_on_a_ghost_run_is_refused_as_run_not_found() {
+        // Cites int-c1szt6#ac1.
+        // The dry-run answer carries a per-run Err when the engine does
+        // not know the id — plan_one surfaces it as a refusal naming the
+        // Run. The None fallback builds the same refusal, so this pins
+        // the outcome, not the arm: the Some(Err) arm's pass-through is
+        // pinned by a_planned_change_on_an_ended_run_keeps_the_engines_refusal.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let change = change_from(&SetArgs {
+            tokens_per_run: Some(500_000),
+            ..set_args()
+        })
+        .unwrap();
+        let refusal = plan_one(&engine, "run_ghost", &change).unwrap_err();
+        assert_eq!(refusal.code, "run-not-found");
+        assert_eq!(refusal.message, "no Run has the id `run_ghost`");
+    }
+
+    #[test]
+    fn a_planned_change_on_an_ended_run_keeps_the_engines_refusal() {
+        // Cites int-c1szt6#ac2.
+        // The Some((_, Err(err))) arm hands the ENGINE's own refusal
+        // through, code and wording alike — a refusal the None fallback
+        // cannot produce (it builds run-not-found). An announced Run owns
+        // no process, so it closes without a stop; a change planned on
+        // the ended Run comes back as the engine's run-ended refusal.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        facade
+            .create_binding(hekma_engine::BindingSpec {
+                name: "planned".to_string(),
+                prefix: "/planned".to_string(),
+                upstream: "http://127.0.0.1:9".to_string(),
+                labels: Vec::new(),
+                custodied_key: None,
+                identity_headers: None,
+            })
+            .unwrap();
+        let issued = facade
+            .issue_binding_credential("planned", hekma_engine::BindingCredentialClass::Announce)
+            .unwrap();
+        let credential = match facade
+            .announce_credential(issued.token.expose_secret())
+            .unwrap()
+        {
+            hekma_engine::AnnounceCredentialState::Active(credential) => credential,
+            other => panic!("the issued credential is not active: {other:?}"),
+        };
+        let announced = facade
+            .announce(credential, "external-1", Vec::new())
+            .unwrap();
+        let run_id = announced.view.record.run_id.to_string();
+        facade.close_run(&run_id).unwrap();
+        let change = change_from(&SetArgs {
+            tokens_per_run: Some(500_000),
+            ..set_args()
+        })
+        .unwrap();
+        let refusal = plan_one(&engine, &run_id, &change).unwrap_err();
+        assert_eq!(refusal.code, "run-ended");
+        assert_eq!(
+            refusal.message,
+            format!("Run `{run_id}` has ended, so it cannot change")
+        );
+    }
 }
