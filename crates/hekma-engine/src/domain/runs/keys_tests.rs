@@ -1352,6 +1352,89 @@ fn the_snapshot_subject_of_a_credential_event_is_its_run() {
 }
 
 #[test]
+fn the_selector_reads_answer_from_the_published_snapshot_before_the_store() {
+    // Cites int-n68abx#ac3.
+    // Story 21-5's two snapshot-first reads, with a snapshot that deliberately
+    // disagrees with the store (the store's copy of the Run is removed out of
+    // band and the snapshot is published ahead of it): a Transition's subject
+    // is the snapshot's live owner, and a snapshotted Run's labels come from
+    // the snapshot — neither read falls through to the store for a Run the
+    // snapshot already lists.
+    let World {
+        state,
+        registry,
+        root,
+        ..
+    } = world();
+    drop(registry);
+    // The reopen's initial publish loads the instance's open process-owning Run.
+    let registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+    let instance = InstanceName::new(INSTANCE).unwrap();
+    let owner = registry
+        .run_snapshot()
+        .owner_of(INSTANCE)
+        .map(|entry| entry.record.run_id.clone());
+    assert_eq!(owner, Some(root.clone()), "the owner is in the snapshot");
+    let transition = EngineEvent::Transition(crate::domain::TransitionEvent::new(
+        INSTANCE,
+        LifecycleState::Starting,
+        LifecycleState::Running,
+        crate::domain::TransitionCause::AdapterReady,
+        "t",
+    ));
+    assert_eq!(
+        registry.event_subject_run(&transition),
+        Some(root.clone()),
+        "a Transition belongs to its instance's live owner"
+    );
+    // The store's copy of the owner is removed out of band, so the two reads'
+    // SOURCE is observable (the store's own reads would answer nothing).
+    let gone = root.clone();
+    registry
+        .writer
+        .call(move |ctx| {
+            ctx.store().execute_batch_for_test(&format!(
+                "DELETE FROM runs WHERE run_id = '{}';",
+                gone.as_str()
+            ));
+            Ok(())
+        })
+        .unwrap();
+    let newest = registry
+        .store
+        .snapshot(|store| store.latest_process_run(&instance))
+        .unwrap();
+    assert!(newest.is_none(), "the store no longer holds the owner");
+    assert_eq!(
+        registry.event_subject_run(&transition),
+        Some(root.clone()),
+        "the snapshot's live owner answers before the store"
+    );
+    // The snapshot carries a label the store does not.
+    let label = Label::bound("team", "platform");
+    let snapshot = registry.run_snapshot();
+    let entry = snapshot.run(&root).expect("the owner is in the snapshot");
+    let ahead = super::snapshot::RunEntry {
+        labels: vec![label.clone()],
+        ..entry.as_ref().clone()
+    };
+    std::sync::Arc::clone(registry.run_publisher()).publish_changes(vec![ahead], Vec::new());
+    let stored = registry
+        .store
+        .snapshot(|store| store.run_labels(&root))
+        .unwrap();
+    assert!(
+        stored.is_empty(),
+        "the store carries no label for the owner"
+    );
+    assert_eq!(
+        registry.run_current_labels(&root).unwrap(),
+        Some(vec![label]),
+        "a snapshotted Run's labels come from the snapshot"
+    );
+}
+
+#[test]
 fn a_callers_open_time_ceilings_land_in_the_caller_layer_and_only_tighten() {
     // A Caller's ceilings at open must never become the child's Operator/Host
     // layer (which outranks every Policy, the default included).
