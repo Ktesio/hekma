@@ -1207,14 +1207,11 @@ where
     // Story 24-2: a successor now serves — tell the previous host, which
     // exits on it.
     if let Some(joined) = joined.take() {
-        let reattached = rt
-            .block_on(engine.fleet())
-            .map(|fleet| drain_plan(&fleet).len())
-            .unwrap_or(0);
+        // Count only the agents this host holds a handle for (AI-18): a
+        // Fleet row the open skipped is not reconnected, and is named.
+        let (reattached, took_over) = takeover_note(engine.host_recovery().as_ref());
         match joined.ready(reattached) {
-            Ok(()) => notifier.note(&format!(
-                "took over from the previous host in place; {reattached} agent(s) reconnected"
-            )),
+            Ok(()) => notifier.note(&took_over),
             Err(err) => notifier.note(&format!(
                 "took over, but the previous host could not be told ({err}); it exits when its \
                  wait ends"
@@ -1554,6 +1551,47 @@ fn recovery_committed(
             )),
         ),
     }
+}
+
+/// An in-place upgrade's successor: how many agents it reconnected to (the
+/// count it sends the predecessor) and its notice. Only the agents its open
+/// adopted hold a handle here; any it left to another live engine are named
+/// as not reconnected, never counted.
+fn takeover_note(recovery: Option<&hekma_engine::HostRecovery>) -> (usize, String) {
+    let Some(recovery) = recovery else {
+        // Not reachable from this host (it always records its posture), but
+        // never claim a count nobody measured.
+        return (
+            0,
+            "took over from the previous host in place; how many agents it reconnected to is \
+             unknown"
+                .into(),
+        );
+    };
+    let mut held: Vec<String> = recovery.adopted.clone();
+    held.extend(
+        recovery
+            .detached
+            .iter()
+            .map(|name| format!("{name} (detached)")),
+    );
+    held.sort();
+    let mut note = format!(
+        "took over from the previous host in place; {} agent(s) reconnected",
+        held.len()
+    );
+    if !held.is_empty() {
+        note.push_str(&format!(": {}", held.join(", ")));
+    }
+    if !recovery.skipped.is_empty() {
+        note.push_str(&format!(
+            "; {} agent(s) NOT reconnected (another engine holds them, or their Shim stayed \
+             busy), so this host does not watch them: {}",
+            recovery.skipped.len(),
+            recovery.skipped.join(", ")
+        ));
+    }
+    (held.len(), note)
 }
 
 /// Story 24-3: the started notice's line about the previous owner's agents.
@@ -2028,6 +2066,41 @@ mod identity_headers_note_tests {
     }
 
     #[test]
+    fn the_takeover_note_counts_only_held_agents_and_names_skipped_ones() {
+        use hekma_engine::{HostRecovery, PreviousHost};
+        assert_eq!(
+            super::takeover_note(None),
+            (
+                0,
+                "took over from the previous host in place; how many agents it reconnected to \
+                 is unknown"
+                    .into()
+            )
+        );
+        let mut recovery = HostRecovery {
+            previous: PreviousHost::Live,
+            adopted: Vec::new(),
+            detached: Vec::new(),
+            shims_lost: Vec::new(),
+            skipped: Vec::new(),
+            calls_closed_crash: 0,
+            calls_closed_recovered: 0,
+        };
+        assert_eq!(super::takeover_note(Some(&recovery)).0, 0);
+        recovery.adopted = vec!["b".into()];
+        recovery.detached = vec!["a".into()];
+        recovery.skipped = vec!["c".into()];
+        let (count, note) = super::takeover_note(Some(&recovery));
+        assert_eq!(count, 2, "a skipped agent is not counted");
+        assert_eq!(
+            note,
+            "took over from the previous host in place; 2 agent(s) reconnected: a (detached), \
+             b; 1 agent(s) NOT reconnected (another engine holds them, or their Shim stayed \
+             busy), so this host does not watch them: c"
+        );
+    }
+
+    #[test]
     fn the_recovery_note_says_what_happened_to_the_previous_hosts_agents() {
         use hekma_engine::{HostRecovery, PreviousHost};
         let recovery = |previous, adopted: &[&str]| HostRecovery {
@@ -2035,6 +2108,7 @@ mod identity_headers_note_tests {
             adopted: adopted.iter().map(|name| name.to_string()).collect(),
             detached: Vec::new(),
             shims_lost: Vec::new(),
+            skipped: Vec::new(),
             calls_closed_crash: 0,
             calls_closed_recovered: 0,
         };

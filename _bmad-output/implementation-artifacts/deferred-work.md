@@ -1073,3 +1073,15 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: docs-port findings item 23 (in-place upgrades; decision dec-k7pb8m)
   summary: Not settled by a run: an upgrade where the binary was replaced at the same path (`/proc/self/exe` reading `… (deleted)` on Linux, Homebrew's Cellar path), and an upgrade under systemd `Type=simple` or as a container's PID 1, where the old host's exit may end the unit or the container. Nothing in `begin_upgrade` handles either; the docs list them as untested.
   evidence: `crates/hekma-host/src/lib.rs` (`begin_upgrade`), `docs/hosting.md`. Trigger: an upgrade drill on Linux under systemd and in a container.
+
+## From the docs-port findings, items 25–26 (Websites & Content re-run at 284afd81) — 2026-12-03
+
+- **An in-place upgrade dropped an agent the old host had adopted, and its notice counted it as reconnected.**
+  source_spec: docs-port findings item 26 (bug 1)
+  summary: the old host's release (`Registry::release_spawn_owner`) cleared the spawn record's owner but not its adoption lease, so the successor (which opens while the old host is alive) skipped an agent the old host had adopted after a restart: it ran on in its Shim with no host watching it, and the next upgrade or stop ended it. The successor's `took over ... N agent(s) reconnected` counted Fleet rows, so it counted the skipped agent too.
+  evidence: reproduced on 51d06bc7 (the successor logged "adopted by another live engine" and "1 agent(s) reconnected"); `crates/hekma/tests/shim_cli.rs` `an_upgrade_hands_over_an_agent_the_old_host_adopted` failed before the fix.
+  resolved: the release clears owner and lease; `HostRecovery.skipped` names what an open left to another live engine; the notice and the count sent to the old host count only held agents and name skipped ones (tests `an_upgrade_hands_over_an_agent_the_old_host_adopted`, `release_clears_the_owner_and_the_adoption_lease`, `the_takeover_note_counts_only_held_agents_and_names_skipped_ones`) 2026-12-03
+- **A Handoff Mode stop or upgrade still stops a Shim-held agent this host never reconnected to.**
+  source_spec: docs-port findings item 26 (bug 1 two-pass review, 2026-12-03)
+  summary: `release_and_drain` releases only the handles this engine holds; `drain_except` then stops every Running/Paused Fleet row it did not release, re-acquiring the process on demand. An agent the open skipped (its record still named a live engine because that engine's release write failed, or its Shim stayed busy past the grace) is therefore stopped at the next Handoff Mode stop or in-place upgrade, which Handoff Mode promises to keep. The skip itself is now named in the `took over` notice and `HostRecovery.skipped`.
+  evidence: `crates/hekma-engine/src/shutdown.rs` (`drain_except` over `drain_plan`), `crates/hekma-engine/src/domain/supervisor/mod.rs` `release_shim_held`. Reachable only after a failed release write or a Shim busy for over 2 seconds; not proven unreachable.

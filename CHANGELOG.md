@@ -4,6 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — an in-place upgrade keeps the agents the old host adopted (hekma-engine 0.12.0).**
+>
+> - **Fixed: `hekma serve --upgrade` dropped an agent the old host had adopted** (after a crash or a restart) rather than started. The old host's release cleared the agent's owner but not its adoption lease, so the new host, which opens while the old one is still alive, skipped it as held by another live engine. The agent kept running in its Shim with no host watching it, and the next upgrade or stop ended it. The release now clears both, and the new host reconnects to it.
+> - **Fixed: the new host's notice counted agents it did not hold.** `took over from the previous host in place; N agent(s) reconnected` counted the Fleet's running rows. It now counts only the agents the new host holds (the same count goes to the old host for its `handed over to the successor` note), names them (`: a, b (detached)`), and names any agent it did not reconnect to as `NOT reconnected`. A Shim still closing the old host's connection gets a moment (2 seconds) before the new host gives up on it.
+> - **Engine surface within the unreleased 0.12.0:** `HostRecovery` gains `skipped`, the agents the open found running but did not reconnect to (breaking for code that builds a `HostRecovery` literal); `StateStore` gains the defaulted `release_spawn_hold`.
+
 > **Unreleased — retention and compaction corrections (hekma-engine 0.12.0).**
 >
 > - **`GET /v0/runs/{id}` on a compacted Run answers `410 Gone`, code `run-compacted`,** with the summary `hekma run show --json` prints in the error body under `compacted_run` (a `200` is still always a `run` document), instead of `404 run-not-found`. A Run never stored is still a `404`; a store failure reading the summary is a `500`, not a `404` (the CLI says so too); every other route on a compacted Run's id is still a `404`.

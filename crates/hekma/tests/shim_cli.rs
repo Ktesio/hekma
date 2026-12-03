@@ -679,3 +679,81 @@ fn an_announced_runs_lease_survives_a_kill_9() {
         "{actions:?}"
     );
 }
+
+/// Wait (bounded) for `pid` to exit.
+fn wait_gone(pid: i64, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while alive(pid) {
+        assert!(std::time::Instant::now() < deadline, "{what} never exited");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// An in-place upgrade of a host that ADOPTED its agent (rather than
+/// starting it) hands that agent to the successor: the predecessor's
+/// release clears its adoption lease as well as its owner, so the
+/// successor reconnects instead of skipping a record a live engine still
+/// leases. The successor's notice counts only agents it holds, and the
+/// agent survives a second upgrade and still answers.
+#[test]
+fn an_upgrade_hands_over_an_agent_the_old_host_adopted() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    let manifest = tempfile::tempdir().unwrap();
+    hekma_conformance::test_support::ManifestFixture::new("svc", &["--linger-ms", "600000"])
+        .guaranteed_on_all_oses("interaction")
+        .write(manifest.path());
+    let _host = HostGuard(state_dir);
+    let env = [("HEKMA_SHIM", "1")];
+    let hekma = |args: &[&str]| run_hekma_agent_with_env(args, &ctx.project_dir, state_dir, &env);
+    let manifest_arg = manifest.path().to_string_lossy().into_owned();
+    assert!(hekma(&["agent", "register", "svc", "--manifest", &manifest_arg]).success);
+    let run = hekma(&["agent", "start", "svc"]);
+    assert!(run.success, "{}", both(&run));
+    let conn = rusqlite::Connection::open(state_dir.join("state.db")).unwrap();
+    let agent: i64 = conn
+        .query_row("SELECT pid FROM agent_runtime", [], |row| row.get(0))
+        .unwrap();
+    // A crash: the next host ADOPTS the agent (it did not start it).
+    helpers::kill_host(state_dir);
+    let run = hekma(&["agent", "register", "other", "--manifest", &manifest_arg]);
+    assert!(run.success, "{}", both(&run));
+    assert!(alive(agent), "the adopting host kept the agent");
+    for round in 1..=2 {
+        let old = control_doc(state_dir)["pid"].as_i64().unwrap();
+        let run = hekma(&["serve", "--upgrade"]);
+        assert!(run.success, "round {round}: {}", both(&run));
+        wait_gone(old, "the old host");
+        // The new host notes the take-over once the old one has its answer:
+        // wait (bounded) for this round's line.
+        let took_over = "took over from the previous host in place;";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let log = loop {
+            let log = std::fs::read_to_string(state_dir.join("serve.log")).unwrap_or_default();
+            if log.matches(took_over).count() >= round || std::time::Instant::now() >= deadline {
+                break log;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(
+            !log.contains("adopted by another live engine"),
+            "round {round}: the successor skipped the agent:\n{log}"
+        );
+        assert_eq!(
+            log.matches("took over from the previous host in place; 1 agent(s) reconnected")
+                .count(),
+            round,
+            "round {round}: the notice counts the one agent it holds:\n{log}"
+        );
+        assert!(alive(agent), "round {round}: the agent kept running");
+        let run = hekma(&["agent", "send", "svc", "ping"]);
+        assert!(run.success, "round {round}: {}", both(&run));
+    }
+    let run = hekma(&["agent", "stop", "svc"]);
+    assert!(run.success, "{}", both(&run));
+    wait_gone(agent, "the agent after its stop");
+}

@@ -1529,6 +1529,9 @@ impl Supervisor {
             // keeps NFR-1 intact on a flaky read. Surfaced, not silent
             // (AI-18): the skip is named so a confused operator reads WHY
             // `stop` from this command will refuse.
+            // The lease this pass stamps, if any (given back if the Shim
+            // stays busy).
+            let mut won_lease: Option<crate::ports::ProcessFingerprint> = None;
             if !record.detach {
                 if let Some(owner) = record.owner {
                     let owner_is_self = self_owner.is_some_and(|me| me.matches(&owner));
@@ -1541,6 +1544,7 @@ impl Supervisor {
                             name.as_str(),
                             owner.pid,
                         ));
+                        self.skipped_live.push(name.clone());
                         continue;
                     }
                 }
@@ -1586,6 +1590,7 @@ impl Supervisor {
                                     name.as_str(),
                                     held.pid,
                                 ));
+                                self.skipped_live.push(name.clone());
                                 continue;
                             }
                         }
@@ -1611,7 +1616,7 @@ impl Supervisor {
                         #[cfg(not(test))]
                         let lease = registry.try_acquire_adoption_lease(&name, record.lease, me);
                         match lease {
-                            Ok(true) => {}
+                            Ok(true) => won_lease = Some(me),
                             Ok(false) => {
                                 self.emit_diagnostic(&format!(
                                     "{}: another engine adopted this instance concurrently \
@@ -1620,6 +1625,7 @@ impl Supervisor {
                                      on demand",
                                     name.as_str(),
                                 ));
+                                self.skipped_live.push(name.clone());
                                 continue;
                             }
                             Err(e) => {
@@ -1629,6 +1635,7 @@ impl Supervisor {
                                      holds no handle for it",
                                     name.as_str(),
                                 ));
+                                self.skipped_live.push(name.clone());
                                 continue;
                             }
                         }
@@ -1644,10 +1651,24 @@ impl Supervisor {
             // reconnecting to its Shim; a Shim another engine holds is that
             // engine's (skipped, like a live owner); no Shim answering falls
             // back to the child's fingerprint.
-            let (reacquired, note) = self
+            let (mut reacquired, mut note) = self
                 .shared
                 .backend
                 .reacquire_shim(&record, registry.paths.state_base());
+            // A Shim answers Busy while its previous controller's connection
+            // is still closing — an in-place upgrade's successor opens right
+            // after the old host let go. No live engine claims this record
+            // (the gates above), so give that close a moment before skipping.
+            let busy_until = std::time::Instant::now() + SHIM_BUSY_GRACE;
+            while matches!(reacquired, proc::ShimReacquire::Busy)
+                && std::time::Instant::now() < busy_until
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                (reacquired, note) = self
+                    .shared
+                    .backend
+                    .reacquire_shim(&record, registry.paths.state_base());
+            }
             if let Some(note) = note {
                 self.emit_diagnostic(&format!("{}: {note}", name.as_str()));
             }
@@ -1659,6 +1680,18 @@ impl Supervisor {
                          handle for it",
                         name.as_str(),
                     ));
+                    // The lease this pass stamped would name an engine that
+                    // holds nothing: give it back.
+                    if let Some(me) = won_lease {
+                        if let Err(err) = registry.give_back_adoption_lease(&name, me) {
+                            self.emit_diagnostic(&format!(
+                                "{}: its adoption lease could not be given back ({err}); \
+                                 the next open skips it while this engine runs",
+                                name.as_str(),
+                            ));
+                        }
+                    }
+                    self.skipped_live.push(name.clone());
                     continue;
                 }
                 proc::ShimReacquire::None => {
@@ -2371,6 +2404,11 @@ impl Supervisor {
 /// pairs tell the operator everything, then ONE suppression note says the
 /// quiet part, and the window keeps expiring on schedule regardless.
 const LIVENESS_REOPEN_DIAGNOSTIC_BUDGET: u32 = 3;
+
+/// How long an adoption waits for a Shim that answers Busy while its
+/// previous controller's connection closes (an in-place upgrade's
+/// successor reconnects moments after the old host let go).
+const SHIM_BUSY_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The expiry-verdict onset note (review round 1, P7): for a HEARTBEAT-FILE
 /// check, how much staler the file already was at the first OBSERVED failure

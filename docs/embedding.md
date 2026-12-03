@@ -347,8 +347,11 @@ graceful path is a contract the embedder owns:
   (`HandoffPosture::On`, `Off`, or `Unset` when the Operator chose none).
   The open records it in the state directory before adopting anything, and
   first reads what the previous owner recorded: `host_recovery()` returns
-  `HostRecovery { previous, adopted, detached, .. }`, where `previous` is `Unknown`,
-  `Live` or `Gone { handoff }`. When it is `Gone { handoff: false }`, call
+  `HostRecovery { previous, adopted, detached, skipped, .. }`, where `previous` is `Unknown`,
+  `Live` or `Gone { handoff }`, and `skipped` names the agents the open
+  found running but did not reconnect to (another live engine supervises
+  or leases them, or their Shim stayed busy); this engine holds no handle
+  for them. When it is `Gone { handoff: false }`, call
   `clean_up_after_crash(name, window)` for each adopted agent: the
   ordinary stop, recorded with the `engine-crash` cause. `adopted` never
   includes detached starts: those are listed apart in `detached`, are always

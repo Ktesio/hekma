@@ -919,3 +919,45 @@ fn a_row_left_starting_is_settled_at_adoption_and_names_an_unanswered_probe() {
         facade.stop(name, Some(Duration::from_secs(5))).unwrap();
     }
 }
+
+/// An open whose Shim stays busy (another engine still holds its one
+/// connection) names the agent as skipped, gives back the adoption lease it
+/// stamped, and leaves the holder alone.
+#[test]
+fn an_open_whose_shim_stays_busy_names_the_agent_and_gives_its_lease_back() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    let state = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    manifest(dir.path(), "busy", &["--linger-ms", "600000"]);
+    let first = open(state.path());
+    let facade = first.blocking();
+    facade
+        .register_with_adapter("busy", &AdapterRef::Manifest(dir.path().to_path_buf()))
+        .unwrap();
+    facade.start("busy").unwrap();
+    // As if released, but the first engine still holds the Shim's connection.
+    let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+    conn.execute(
+        "UPDATE agent_runtime SET owner_pid = NULL, owner_start_time = NULL, \
+         lease_pid = NULL, lease_start_time = NULL",
+        [],
+    )
+    .unwrap();
+    let started = Instant::now();
+    let second = open_as_host(state.path(), hekma_engine::HandoffPosture::Unset);
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "the busy Shim got its grace"
+    );
+    let recovery = second.host_recovery().unwrap();
+    assert_eq!(recovery.skipped, vec!["busy".to_string()], "{recovery:?}");
+    assert!(recovery.adopted.is_empty(), "{recovery:?}");
+    let lease: Option<i64> = conn
+        .query_row("SELECT lease_pid FROM agent_runtime", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(lease, None, "the unused lease was given back");
+    drop(second);
+    first.blocking().stop("busy", None).unwrap();
+}
