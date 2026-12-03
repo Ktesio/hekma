@@ -729,12 +729,14 @@ pub(crate) struct CallDocument {
 /// `POST /v0/instances/{name}/start` (story 21-4) — the optional start body.
 /// ABSENT (an empty request body) or `{"detach": false}` is a supervised
 /// start; `{"detach": true}` disarms the child's handle at spawn, so the
-/// agent survives this host's exit too (the engine's `start_detached`).
+/// agent survives this host's crash or kill too (the engine's
+/// `start_detached`).
 #[derive(Deserialize, Default)]
 pub(crate) struct StartRequest {
     /// Detach the agent from this host's lifetime: it survives this host's
     /// crash or kill. A normal stop of this host still stops it, unless it
-    /// runs in its own Shim with Handoff Mode on.
+    /// runs in its own Shim with Handoff Mode on; an in-place upgrade stops
+    /// it unless it runs in its own Shim.
     #[serde(default)]
     pub detach: bool,
 }

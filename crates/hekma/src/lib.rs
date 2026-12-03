@@ -1313,8 +1313,9 @@ enum AgentCommands {
         /// Detach the agent from the local Service Host's lifetime: it keeps
         /// running if the host crashes or is killed (every start already
         /// outlives this command). A normal host stop (SIGTERM, SIGINT)
-        /// stops it too, unless it runs in its own Shim with Handoff Mode
-        /// on. Supervised while the host runs; after a crash the next host
+        /// stops it like any other agent, unless it runs in its own Shim
+        /// with Handoff Mode on; an in-place upgrade stops it unless it
+        /// runs in its own Shim. Supervised while the host runs; after a crash the next host
         /// re-adopts it, and until then there is no crash detection, no
         /// budget enforcement and no event delivery. Refused
         /// for engine-observed instances (the metering proxy they call lives

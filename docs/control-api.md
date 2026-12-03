@@ -145,7 +145,7 @@ masked, exactly as the CLI displays it).
 | `PUT` | `/v0/instances/{name}/config` | Set one key: `{"key","value"}` — acknowledged with the post-write read-back plus the engine's warn-only steering warnings | 200 |
 | `POST` | `/v0/instances/{name}/config/revealed` | Record that the instance's custodied provider key is about to be revealed ([key custody](run-keys.md#key-custody-preview--not-yet-supported), a preview): one `secret_revealed` event naming the secret, committed before the answer. `hekma agent config get --reveal` calls it first and prints nothing if it fails. Answers `{"schema_version","secrets"}` with the secret names (empty, and no event, when the instance custodies nothing) | 200 |
 | `GET` | `/v0/instances/{name}/events` | Cursor pull: the engine's resync batch for one instance (lossless + idempotent) | 200 |
-| `POST` | `/v0/instances/{name}/start` | Start the agent. Optional body `{"detach": true}`: the handle is disarmed at spawn, so the agent also survives this host's crash or kill; a normal stop of this host still stops it, unless it runs in its own Shim with Handoff Mode on (an `engine-observed` instance is refused). A PRESENT body must be a JSON object (a bare array such as `[true]` is a 400) and must parse. A start that key custody refuses is `409 custody-refused` (see the error kinds below) | 200 + read-back |
+| `POST` | `/v0/instances/{name}/start` | Start the agent. Optional body `{"detach": true}`: the handle is disarmed at spawn, so the agent also survives this host's crash or kill; a normal stop of this host still stops it, unless it runs in its own Shim with Handoff Mode on, and an in-place upgrade stops it unless it runs in its own Shim (an `engine-observed` instance is refused). A PRESENT body must be a JSON object (a bare array such as `[true]` is a 400) and must parse. A start that key custody refuses is `409 custody-refused` (see the error kinds below) | 200 + read-back |
 | `POST` | `/v0/instances/{name}/stop` | Stop through the bounded ladder; optional body `{"window_secs": N}` (1..=86400, out-of-bounds is a 400). A PRESENT body must be a JSON object (a bare array such as `[30]` is a 400) and must parse — only a truly ABSENT body means the engine's default window | 200 + read-back |
 | `POST` | `/v0/instances/{name}/pause` | Pause the agent | 200 + read-back |
 | `POST` | `/v0/instances/{name}/resume` | Resume a paused agent | 200 + read-back |
@@ -832,7 +832,7 @@ An `error` may also carry a finer `"code"`. Authentication adds one on every
 route (`unauthorized`, `forbidden`, `credential-revoked`, `credential-in-url`,
 and `store` when a credential cannot be checked). These route families add
 their own: the Run and Policy routes (see [Runs](#runs)), the call records
-(`/v0/calls`: `call-not-found`, `invalid-cursor`, ...), the binding routes, an
+(`/v0/calls`: `call-not-found`, `invalid-cursor`, ...), the binding routes and `/v0/proxy`, an
 agent start that key custody refuses (`409 custody-refused`),
 `PUT /v0/retention` (`invalid-retention`, including a `413` for an oversized
 body), `PATCH /v0/sweep` (`invalid-sweep`), the event stream (`/v0/events`:

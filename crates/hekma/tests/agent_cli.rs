@@ -1417,7 +1417,8 @@ fn start_detach_survives_the_command_exit_and_the_next_command_stops_it() {
             && run
                 .run
                 .stderr
-                .contains("A normal host stop (SIGTERM, SIGINT) stops it too")
+                .contains("A normal host stop (SIGTERM, SIGINT) stops it like any other agent")
+            && run.run.stderr.contains("an in-place upgrade")
             && run.run.stderr.contains("re-adopts"),
         "the notice must state when it survives, that a normal stop ends it, and the \
          re-adoption; stderr={}",

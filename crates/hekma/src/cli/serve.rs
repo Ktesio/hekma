@@ -301,7 +301,7 @@ pub(crate) fn upgrade(state_dir: Option<PathBuf>) -> Result<(), Box<dyn std::err
                 message: format!(
                     "the host accepted the upgrade, but no successor took over within 150s; \
                      the host notes why in its log: {} for a host a hekma command started, or \
-                     the terminal of a host started with hekma serve",
+                     its own output (its terminal, or the service manager's log) otherwise",
                     root.join("serve.log").display()
                 ),
             }));

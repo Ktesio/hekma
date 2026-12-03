@@ -327,7 +327,8 @@ fn object_body<T: serde::de::DeserializeOwned>(body: &[u8], expected: &str) -> R
 /// with the post-transition Fleet-row read-back (the state the instance
 /// ACTUALLY reached, not the state the request hoped for). Story 21-4: the
 /// optional body `{"detach": true}` is the engine's detached start (the
-/// handle is disarmed at spawn, so the agent also survives this host's exit);
+/// handle is disarmed at spawn, so the agent also survives this host's crash
+/// or kill);
 /// an absent body is a supervised start. A PRESENT body must parse — and
 /// must be the OBJECT shape (a bare array is refused even where serde's
 /// derive could read it).

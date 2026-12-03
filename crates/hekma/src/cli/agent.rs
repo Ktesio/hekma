@@ -1484,8 +1484,9 @@ pub fn start(name: &str, detach: bool) -> Result<(), Box<dyn std::error::Error>>
         ui::note(format!(
             "detached: the agent's process is not tied to the local Service Host (pid {pid}) \
              and keeps running if that host crashes or is killed. A normal host stop \
-             (SIGTERM, SIGINT) stops it too, unless it runs in its own Shim with Handoff Mode \
-             on. While the host runs it is supervised; after a crash the next hekma command's \
+             (SIGTERM, SIGINT) stops it like any other agent, unless it runs in its own Shim \
+             with Handoff Mode on; an in-place upgrade (hekma serve --upgrade, hekma \
+             self-update) stops it unless it runs in its own Shim. While the host runs it is supervised; after a crash the next hekma command's \
              host re-adopts it, and until then there is no crash detection, no budget \
              enforcement and no usage/event delivery. Stop it with: hekma agent stop {name}",
             pid = routed.host_pid,

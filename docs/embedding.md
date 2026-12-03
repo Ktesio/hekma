@@ -139,10 +139,11 @@ state directory.
 
 ### The detached-start host duty
 
-`start_detached` spawns a supervised agent whose handle is **disarmed**: your
-engine's exit — and the exit of every later engine that re-adopts it from the
-write-ahead record — leaves the process alive, until an explicit
-`stop`. That survival is the feature, and it has a cost the engine states but
+`start_detached` spawns a supervised agent whose handle is **disarmed**: an
+engine dropped without `shutdown`, or a crashed process — yours, or any later
+engine that re-adopts it from the write-ahead record — leaves the process
+alive. `shutdown` stops it like any other agent, and `shutdown_for_handoff`
+releases it only when it runs in its own Shim. That survival is the feature, and it has a cost the engine states but
 cannot itself cover: **between engine lifetimes there is no crash detection, no
 budget enforcement, and no event delivery** — supervision is command-scoped.
 A host that starts agents detached owes its operators the same honesty: keep

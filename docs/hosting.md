@@ -348,11 +348,12 @@ their own Shim:
 prints both pids. With no host serving the state directory it starts nothing,
 prints that there is nothing to upgrade (the next `hekma` command starts a host
 on the new binary anyway) and exits `2`. If the host refuses the upgrade, it
-exits `1` and prints the host's reason (the only refusal is a system with no
+exits `1` and prints the host's reason (the route's only refusal is a system with no
 hand-over). If the host accepts it but no successor has taken over within 150
 seconds, it exits `1` and points at the host's log, where the host notes why:
-the state directory's `serve.log` for a host a `hekma` command started, the
-host's own terminal for one you started with `hekma serve`. If the new
+the state directory's `serve.log` for a host a `hekma` command started, and
+the host's own output (its terminal, or the service manager's log) for one you
+started with `hekma serve` or `hekma-host`. If the new
 host fails after the hand-over, the old one exits with an error saying so;
 the agents keep running in their Shims and the next `hekma` command starts a
 host that reconnects to them. Calls that were in flight or held at the
