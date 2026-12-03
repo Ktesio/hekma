@@ -395,27 +395,107 @@ pub(crate) fn note_wire_call<S: RunRecords + ?Sized>(
     Ok(())
 }
 
-/// Restart the idle window of the Runs a lifted hold or pause frees (the
-/// ruling of 2026-12-03: a pause or hold stays until someone lifts it, and
-/// a Run released after hours parked is not silenced at the next tick):
-/// `root` and every open Run beneath it that is `active` or `silent`, owns
-/// no process and is parked by nothing else any more get `at` as their
-/// last activity. A Run still held, or parked by another hold or `pause`,
-/// is left as it is; the sweep keeps sparing it.
-pub(crate) fn restart_idle_beneath<S: RunRecords + ?Sized>(
+/// The Lease term a lift renews a lapsed Lease for (the engine's
+/// [`LeaseOptions::lease_secs`]): the writer's store carries it, set once
+/// the engine knows its options; [`LEASE_SECS`] until then.
+#[derive(Debug)]
+pub(crate) struct LeaseTerm(std::sync::atomic::AtomicU64);
+
+impl Default for LeaseTerm {
+    fn default() -> Self {
+        LeaseTerm(std::sync::atomic::AtomicU64::new(LEASE_SECS))
+    }
+}
+
+impl LeaseTerm {
+    /// The term, in seconds.
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the term, in seconds.
+    pub(crate) fn set(&self, secs: u64) {
+        self.0.store(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The open Runs beneath `root` that own no process and are parked or
+/// `held` now: the Runs a lift there may free (read BEFORE the lift, so
+/// [`restart_idle`] touches only Runs that really were parked). Empty, after
+/// one indexed read, when nothing is open beneath `root`.
+pub(crate) fn parked_below<S: RunRecords + ?Sized>(
     store: &S,
     root: &RunId,
+) -> Result<Vec<RunId>, StoreError> {
+    let below = store.open_descendant_runs(root)?;
+    if below.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parked = store.parked_runs()?;
+    Ok(below
+        .into_iter()
+        .filter(|run| {
+            !run.process_owner && (run.status == RunStatus::Held || parked.contains(&run.run_id))
+        })
+        .map(|run| run.run_id)
+        .collect())
+}
+
+/// [`parked_below`], with `root` itself first when it owns no process and
+/// is parked or `held`.
+pub(crate) fn parked_from<S: RunRecords + ?Sized>(
+    store: &S,
+    root: &RunId,
+) -> Result<Vec<RunId>, StoreError> {
+    let mut runs = Vec::new();
+    if let Some(record) = store.run_record(root)? {
+        let parked = record.status == RunStatus::Held
+            || (matches!(record.status, RunStatus::Active | RunStatus::Silent)
+                && store.parked_runs()?.contains(root));
+        if !record.process_owner && parked {
+            runs.push(record.run_id);
+        }
+    }
+    runs.extend(parked_below(store, root)?);
+    Ok(runs)
+}
+
+/// After a lift (a release, a resume, a re-arm that clears a `pause` latch,
+/// or the end of a Run above), restart the idle window of each Run of
+/// `before` (read with [`parked_from`] or [`parked_below`] before the lift)
+/// that is now `active` or `silent` and parked by nothing else (the ruling
+/// of 2026-12-03: a pause or hold stays until someone lifts it, and a Run
+/// freed after hours parked is not silenced at the next tick): `at` becomes
+/// its last activity, and a Lease that lapsed while it was parked (its calls
+/// could not renew it) is renewed for one Lease term from `at`. A Run still
+/// held, or parked by another hold or `pause`, is left as it is; the sweep
+/// keeps sparing it.
+pub(crate) fn restart_idle<S: RunRecords + ?Sized>(
+    store: &S,
+    before: &[RunId],
     at: &str,
 ) -> Result<(), StoreError> {
+    if before.is_empty() {
+        return Ok(());
+    }
     let parked = store.parked_runs()?;
-    let mut runs: Vec<RunRecord> = store.run_record(root)?.into_iter().collect();
-    runs.extend(store.open_descendant_runs(root)?);
-    for run in runs {
+    let at_unix = crate::time::parse_rfc3339(at).map_or(0, |(secs, _)| secs);
+    let term = store.lease_term_secs();
+    for run_id in before {
+        let Some(run) = store.run_record(run_id)? else {
+            continue;
+        };
         let free = !run.process_owner
             && matches!(run.status, RunStatus::Active | RunStatus::Silent)
-            && !parked.contains(&run.run_id);
-        if free {
-            store.touch_run_activity(&run.run_id, at)?;
+            && !parked.contains(run_id);
+        if !free {
+            continue;
+        }
+        match store.run_lease(run_id)?.0 {
+            Some(lease) if lease.as_str() < at => {
+                store.set_run_lease(run_id, Some(&plus(at_unix, term)), Some(at))?
+            }
+            _ => store.touch_run_activity(run_id, at)?,
         }
     }
     Ok(())

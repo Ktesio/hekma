@@ -410,6 +410,9 @@ pub struct SqliteStore {
     /// Where the calls store's own notices go (the engine's diagnostic sink,
     /// installed once the engine has one).
     pub(super) calls_diagnostics: super::calls_sqlite::DiagnosticSlot,
+    /// The Lease term a lift renews a lapsed Lease for (the engine sets it
+    /// on its writer's store at open).
+    pub(super) lease_term: crate::domain::runs::lease::LeaseTerm,
 }
 
 /// The import notes a v12 upgrade produced (story 21-1): legacy event-file
@@ -448,6 +451,7 @@ impl SqliteStore {
                 conn,
                 calls_head: Default::default(),
                 calls_diagnostics: Default::default(),
+                lease_term: Default::default(),
             },
             notes,
         ))
@@ -466,6 +470,7 @@ impl SqliteStore {
             conn,
             calls_head: Default::default(),
             calls_diagnostics: Default::default(),
+            lease_term: Default::default(),
         })
     }
 
@@ -504,6 +509,7 @@ impl SqliteStore {
             conn,
             calls_head: Default::default(),
             calls_diagnostics: Default::default(),
+            lease_term: Default::default(),
         })
     }
 
@@ -519,6 +525,7 @@ impl SqliteStore {
             conn,
             calls_head: Default::default(),
             calls_diagnostics: Default::default(),
+            lease_term: Default::default(),
         })
     }
 
@@ -537,6 +544,7 @@ impl SqliteStore {
             conn,
             calls_head: Default::default(),
             calls_diagnostics: Default::default(),
+            lease_term: Default::default(),
         })
     }
 

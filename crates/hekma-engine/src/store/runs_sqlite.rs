@@ -629,7 +629,10 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 /// only, as the snapshot's chain stops at a Run that is not open, and the
 /// last read looks each found Run up by id (`CROSS JOIN` keeps that order:
 /// left alone the planner scans the whole table).
-/// `held` Runs are left out: the sweep never reads them.
+/// `held` Runs are left out: the sweep never reads them. So are Runs whose
+/// calls never pass the metering proxy (no wire path, or depth `observed`):
+/// nothing of theirs is parked, so they are swept as usual, though the walk
+/// goes on through them to the Runs beneath.
 pub(crate) const PARKED_RUNS_SQL: &str = "WITH RECURSIVE \
      stands(id) AS ( \
          SELECT d.run_id FROM run_dispositions d JOIN runs r ON r.run_id = d.run_id \
@@ -643,7 +646,8 @@ pub(crate) const PARKED_RUNS_SQL: &str = "WITH RECURSIVE \
          UNION SELECT c.run_id, b.depth + 1 FROM runs c JOIN beneath b \
          ON c.parent_run_id = b.id WHERE b.depth < ?1 AND c.status <> 'ended') \
      SELECT DISTINCT r.run_id FROM beneath b CROSS JOIN runs r ON r.run_id = b.id \
-     WHERE r.status IN ('active', 'silent')";
+     WHERE r.status IN ('active', 'silent') AND r.wire_path = 1 \
+     AND r.control_depth <> 'observed'";
 
 /// Every open Run beneath `?1` (any instance), through open Runs only,
 /// nearest first, at most `?2` levels down.
@@ -682,6 +686,12 @@ pub(crate) struct DispositionRow {
 }
 
 impl SqliteStore {
+    /// Set the Lease term a lift renews a lapsed Lease for (the engine's
+    /// `LeaseOptions::lease_secs`), on the writer's store.
+    pub(crate) fn set_lease_term(&self, secs: u64) {
+        self.lease_term.set(secs);
+    }
+
     /// A Run's verb disposition reasons (story 23-4), by reason.
     pub(crate) fn run_dispositions(
         &self,
@@ -1954,6 +1964,10 @@ impl RunRecords for SqliteStore {
             .map_err(backend)?;
         rows.map(|row| row.map(RunId::from_wire).map_err(backend))
             .collect()
+    }
+
+    fn lease_term_secs(&self) -> u64 {
+        self.lease_term.get()
     }
 
     fn open_descendant_runs(&self, root: &RunId) -> Result<Vec<RunRecord>, StoreError> {

@@ -142,6 +142,13 @@ pub(crate) fn apply(
             run_id: run_id.as_str().to_string(),
         })?;
     gate(&record, verb)?;
+    // A release may free the Run and the Runs beneath it: read which are
+    // parked or held now, so only they restart their idle window.
+    let lifted = if *verb == DispositionVerb::Release {
+        super::lease::parked_from(store, run_id)?
+    } else {
+        Vec::new()
+    };
     let before = store.run_dispositions(run_id)?;
     let has = |reason: &str| before.iter().any(|row| row.reason == reason);
     // A release of a Run held by nothing now: only its status moves.
@@ -244,7 +251,10 @@ pub(crate) fn apply(
         }
         match verb {
             DispositionVerb::Hold => hold_beneath(store, &mut changes, run_id, at)?,
-            DispositionVerb::Release => release_beneath(store, &mut changes, run_id, at)?,
+            DispositionVerb::Release => {
+                ops::free_below_ended(store, &mut changes, run_id, at)?;
+                super::lease::restart_idle(store, &lifted, at)?;
+            }
             _ => {}
         }
     }
@@ -295,34 +305,6 @@ fn hold_beneath(
             at,
         )?;
     }
-    Ok(())
-}
-
-/// A released hold on `run_id` frees the `held` Runs beneath it that
-/// nothing else holds, and restarts the idle window of every Run it frees.
-fn release_beneath(
-    store: &SqliteStore,
-    changes: &mut RunChanges,
-    run_id: &RunId,
-    at: &str,
-) -> Result<(), RunError> {
-    for child in store.open_descendant_runs(run_id)? {
-        if child.process_owner || child.status != RunStatus::Held || ops::still_held(store, &child)?
-        {
-            continue;
-        }
-        let anomalies = child.anomalies.clone();
-        ops::move_to(
-            store,
-            changes,
-            child,
-            RunStatus::Active,
-            anomalies,
-            Some("parent-resumed".to_string()),
-            at,
-        )?;
-    }
-    super::lease::restart_idle_beneath(store, run_id, at)?;
     Ok(())
 }
 

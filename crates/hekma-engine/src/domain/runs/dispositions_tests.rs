@@ -303,7 +303,7 @@ fn a_child_under_a_run_held_by_nothing_releases_for_real_whatever_that_run_statu
         .unwrap_err()
         .to_string();
     assert!(
-        text.contains("parent Run `run_P` is held") && text.contains("hekma run release run_P"),
+        text.contains("parent Run `run_P` is held") && text.contains("hekma release run_P"),
         "{text}"
     );
 }

@@ -220,7 +220,28 @@ fn bound_only(labels: &[Label]) -> Vec<Label> {
 /// event (`ended`, `status-changed` or `anomalies-changed`). Nothing when
 /// neither changed. Story 22-1: a move to `ended` revokes the Run's
 /// remaining active credentials in the same job (`run-ended`).
+///
+/// A Run that owns no process and ends lifts whatever it held or parked
+/// beneath it (the snapshot's chain and the sweep's parked read stop at an
+/// ended Run): the `held` Runs beneath that nothing else holds go back to
+/// `active` (`parent-resumed`), and every Run it freed restarts its idle
+/// window ([`super::lease::restart_idle`]).
 pub(crate) fn move_to<S: RunRecords + ?Sized>(
+    store: &S,
+    changes: &mut RunChanges,
+    record: RunRecord,
+    status: RunStatus,
+    anomalies: Vec<Anomaly>,
+    cause: Option<String>,
+    at: &str,
+) -> Result<Option<RunRecord>, StoreError> {
+    move_to_with(store, changes, record, status, anomalies, cause, at, true)
+}
+
+/// [`move_to`]; `free_below` false skips the lift beneath an ended Run (the
+/// process cascade ends every Run beneath it anyway).
+#[allow(clippy::too_many_arguments)]
+fn move_to_with<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,
     mut record: RunRecord,
@@ -228,6 +249,7 @@ pub(crate) fn move_to<S: RunRecords + ?Sized>(
     anomalies: Vec<Anomaly>,
     cause: Option<String>,
     at: &str,
+    free_below: bool,
 ) -> Result<Option<RunRecord>, StoreError> {
     let mut anomalies = anomalies;
     // `going-silent` belongs to the `silent` status alone: any other
@@ -250,6 +272,12 @@ pub(crate) fn move_to<S: RunRecords + ?Sized>(
     } else {
         RunEventKind::AnomaliesChanged
     };
+    // Read before the end: the Runs beneath that this end may free.
+    let lifted = if kind == RunEventKind::Ended && free_below && !record.process_owner {
+        super::lease::parked_below(store, &record.run_id)?
+    } else {
+        Vec::new()
+    };
     record.status = status;
     record.anomalies = anomalies;
     record.updated_at = at.to_string();
@@ -261,8 +289,39 @@ pub(crate) fn move_to<S: RunRecords + ?Sized>(
     note(store, changes, &record, kind, prior, cause)?;
     if kind == RunEventKind::Ended {
         super::keys::on_run_ended(store, changes, &record.run_id, at)?;
+        if !lifted.is_empty() {
+            free_below_ended(store, changes, &record.run_id, at)?;
+            super::lease::restart_idle(store, &lifted, at)?;
+        }
     }
     Ok(Some(record))
+}
+
+/// The `held` Runs beneath `root` that own no process and that nothing
+/// holds any more (no hold of their own, no held Run above them) go back to
+/// `active` (`parent-resumed`): a release of `root`'s hold, or `root`'s end.
+pub(crate) fn free_below_ended<S: RunRecords + ?Sized>(
+    store: &S,
+    changes: &mut RunChanges,
+    root: &RunId,
+    at: &str,
+) -> Result<(), StoreError> {
+    for child in store.open_descendant_runs(root)? {
+        if child.process_owner || child.status != RunStatus::Held || still_held(store, &child)? {
+            continue;
+        }
+        let anomalies = child.anomalies.clone();
+        move_to(
+            store,
+            changes,
+            child,
+            RunStatus::Active,
+            anomalies,
+            Some("parent-resumed".to_string()),
+            at,
+        )?;
+    }
+    Ok(())
 }
 
 /// Cascade a process-owning Run's status change to its in-process children
@@ -285,6 +344,12 @@ fn cascade<S: RunRecords + ?Sized>(
     if from == to {
         return Ok(());
     }
+    let resuming = from == RunStatus::Held && to == RunStatus::Active;
+    let lifted = if resuming {
+        super::lease::parked_below(store, owner)?
+    } else {
+        Vec::new()
+    };
     for child in store.open_in_process_descendants(owner)? {
         let anomalies = child.anomalies.clone();
         match to {
@@ -319,7 +384,7 @@ fn cascade<S: RunRecords + ?Sized>(
                 } else {
                     "parent-ended"
                 };
-                move_to(
+                move_to_with(
                     store,
                     changes,
                     child,
@@ -327,13 +392,14 @@ fn cascade<S: RunRecords + ?Sized>(
                     anomalies,
                     Some(cause.to_string()),
                     at,
+                    false,
                 )?;
             }
             _ => {}
         }
     }
-    if from == RunStatus::Held && to == RunStatus::Active {
-        super::lease::restart_idle_beneath(store, owner, at)?;
+    if resuming {
+        super::lease::restart_idle(store, &lifted, at)?;
     }
     Ok(())
 }

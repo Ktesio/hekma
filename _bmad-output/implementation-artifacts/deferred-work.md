@@ -1095,3 +1095,44 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings item 25 (gate run, 2026-12-03)
   summary: `engine::tests::a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock` counts writer jobs around a refused Policy change and sometimes sees one extra job (`left: 7, right: 6`): run alone on this Mac it failed 3 of 4 times, and it passed in two full workspace runs. The test aborts the retention task and posts a barrier job before counting, but a pass already running on a blocking thread is not stopped by `abort()`, so its job can land after the barrier. Unrelated to the sweep change (no job is added on the open path).
   evidence: `crates/hekma-engine/src/engine.rs` (the test; the retention spawn). Trigger: the next change to the retention task or this test; wait for the retention pass to finish (or start the engine without it) before counting.
+- **A held Run that ended left the Runs it held stuck `held` (two-pass review of PR #513).**
+  source_spec: docs-port findings item 25, review of PR #513 (both passes)
+  summary: Hold wire Run A, so its wire child B is cascade-`held`; A ends (closed, or its binding removed). The snapshot chain and the parked read stop at ended A, so B's calls passed while B read `held`; the sweep never reads `held`, so B never ended and its keys stayed live; `hekma release B` was refused because `held_ancestor` walked through ended A and found its hold row. The same end on a pause-latched A left B unswept-from-a-fresh-window.
+  evidence: `crates/hekma-engine/src/domain/runs/verbs.rs` (`held_ancestor`), `crates/hekma-engine/src/domain/runs/ops.rs` (`move_to`).
+  resolved: `held_ancestor` stops at the first ended ancestor; a Run that owns no process and ends frees the `held` Runs beneath it that nothing else holds (`ops::free_below_ended`, `parent-resumed`) and restarts the idle window of every Run it parked (`lease::parked_below` read before the end, `lease::restart_idle` after); the process cascade's own ends skip it; tests `a_held_run_that_ends_frees_the_runs_it_held_beneath_it`, `a_pause_latched_run_that_ends_frees_the_runs_it_parked`, `a_held_child_left_under_an_ended_hold_releases_for_real` 2026-12-03
+- **A Lease that lapsed while its Run was parked silenced the Run at the first tick after the lift (review of PR #513).**
+  source_spec: docs-port findings item 25, review of PR #513
+  summary: The lift wrote only `last_activity_at`, so the Lease pass marked a Run `silent` at once when its Lease had lapsed while its calls waited.
+  evidence: `crates/hekma-engine/src/domain/runs/lease.rs` (the lift).
+  resolved: the lift renews a Lease that lapsed before it for one Lease term from the lift (the engine's `lease_secs`, carried on the writer's store, `LeaseTerm`); a live Lease is left as it is; test `a_lease_that_lapsed_while_parked_is_renewed_for_one_term_at_the_lift` 2026-12-03
+- **The parked read spared `observed` Runs, whose calls are never parked (review of PR #513).**
+  source_spec: docs-port findings item 25, review of PR #513
+  summary: `PARKED_RUNS_SQL` returned every active or silent Run under a stand, including Runs with no wire path or depth `observed`.
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`PARKED_RUNS_SQL`).
+  resolved: the final select keeps only Runs with a wire path and a depth other than `observed` (the walk still goes through them); `an_operator_hold_holds_the_wire_runs_already_beneath_it_and_a_release_frees_them` now pins an observed child being swept under a hold 2026-12-03
+- **The refusal to release a child under a running agent's held Run said to resume the agent (review of PR #513).**
+  source_spec: docs-port findings item 25, review of PR #513
+  summary: Newly reachable through the hold cascade: `held_by_parent` chose "resume the agent" for any process-owning ancestor, which does nothing when the agent runs and its Run is held. The remedy also named `hekma run release`, which is not a command.
+  evidence: `crates/hekma-engine/src/domain/runs/verbs.rs` (`held_by_parent`).
+  resolved: "resume the agent" only for a paused agent's Run, "release it (`hekma release <run-id>`)" otherwise; `the_held_by_parent_refusal_names_the_verb_asked_and_the_ancestor` extended 2026-12-03
+- **A child created under a Run held from further up started `active` (review of PR #513).**
+  source_spec: docs-port findings item 25, review of PR #513
+  summary: A new announced or wire child started `held` only when its direct parent was `held`, not when a Run above it held it (or its parent was a running agent's Run with a hold of its own).
+  evidence: `crates/hekma-engine/src/domain/runs/announce.rs`, `crates/hekma-engine/src/domain/runs/wire.rs`.
+  resolved: both start `held` under a held parent, a parent with a hold of its own, or any `held_ancestor`; test `a_child_opened_under_a_running_agent_an_operator_holds_starts_held`; SM-7's audit test pins the cascade's `parent-paused`/`parent-resumed` status events as consequences, not actions 2026-12-03
+- **`hekma release KID` under a still-held ancestor says "released" while KID stays `held` (review of PR #513; not fixed).**
+  source_spec: docs-port findings item 25, review of PR #513
+  summary: The release clears KID's own hold, and KID stays `held` because a Run above still holds it; the CLI answer and the Control API outcome carry only the reasons left, with no note naming the ancestor (AI-18).
+  evidence: `crates/hekma-engine/src/domain/runs/dispositions.rs` (`DispositionOutcome`), `crates/hekma/src/cli/hold.rs`. Trigger: the next disposition-surface change; add the holding ancestor to `DispositionOutcome` and print it as a note.
+- **A Run already `silent` when a `pause` latch lands keeps `going-silent` and an ENDS time that will not happen (review of PR #513; not fixed).**
+  source_spec: docs-port findings item 25, review of PR #513
+  summary: The sweep spares it, but `hekma ps`, `hekma run show` and Run documents still show `going-silent` with a past `silent_ends_at`.
+  evidence: `crates/hekma-engine/src/domain/runs/lease.rs` (`silent_ends_at`), the listing. Trigger: the next listing change; leave out or annotate ENDS for a parked Run.
+- **The parked read scans `run_dispositions` and `run_latches` whole each sweep tick (review of PR #513; not fixed).**
+  source_spec: docs-port findings item 25, review of PR #513
+  summary: Both tables are small today (open stands, plus latches of ended Runs until retention deletes them), but partial indexes on `run_dispositions(run_id) WHERE reason = 'hold'` and `run_latches(run_id) WHERE action = 'pause'` would bound the read. They need a schema step, and PR #512 takes schema 31.
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`PARKED_RUNS_SQL`). Trigger: after #512 lands, or a perf-budgets run that shows the read.
+- **A child opened with `hekma run open` under a Run held from further up starts `active` (not fixed).**
+  source_spec: docs-port findings item 25, review of PR #513 (the announce.rs nit, extended)
+  summary: `ops::open_child` still starts a child `held` only under a `held` direct parent. The sweep spares the child either way (its stand is read from the chain), but its status reads `active` while its calls wait.
+  evidence: `crates/hekma-engine/src/domain/runs/ops.rs` (`open_child`). Trigger: the next `open_child` change; use the same rule as `wire.rs` and `announce.rs`, minding children with no wire path.

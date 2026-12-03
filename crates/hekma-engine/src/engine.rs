@@ -663,6 +663,15 @@ impl Engine {
         // The read surfaces time a `silent` Run's end with the window the
         // sweeper itself falls back to.
         registry.leases = metering_proxy.leases;
+        // A lift (a release, a resume, a re-arm) renews a Lease that lapsed
+        // while its Run was parked for this engine's Lease term. A
+        // read-only open has no writer and lifts nothing, so its refusal
+        // here changes nothing.
+        let lease_term = metering_proxy.leases.lease_secs;
+        let _ = registry.writer().call(move |ctx| {
+            ctx.store().set_lease_term(lease_term);
+            Ok(())
+        });
         let rt = Self::build_runtime()?;
         // Story 3-4: thread the engine runtime handle into the supervisor so an
         // `engine-observed` start can spawn its loopback forward listener's

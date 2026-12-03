@@ -331,11 +331,17 @@ pub fn disposition_for(
 /// either, and the walk goes on to the one that holds it. `None` when nothing
 /// above the Run holds it, so a `held` Run is then holding only itself (a
 /// hold it was opened under has since been released) and releases for real.
+/// The walk stops at the first ancestor that has ended, as the snapshot's
+/// chain and the sweep's parked read do: an ended Run's hold row no longer
+/// parks anything beneath it.
 pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
     store: &S,
     record: &super::RunRecord,
 ) -> Result<Option<super::RunRecord>, crate::ports::StoreError> {
     for ancestor in store.run_chain(&record.run_id)?.into_iter().skip(1) {
+        if ancestor.is_ended() {
+            break;
+        }
         let paused_owner = ancestor.process_owner && ancestor.status == super::RunStatus::Held;
         if paused_owner
             || store
@@ -368,8 +374,11 @@ pub(crate) fn held_by_parent(
                 "ancestor"
             };
             let named = format!("{relation} Run `{}`", ancestor.run_id);
-            if ancestor.process_owner {
-                // Its process is paused: resume the agent.
+            // A paused agent's Run: resume the agent. Any other ancestor
+            // here holds a `hold` of its own (a running agent's Run can be
+            // held too, and resuming its agent would do nothing): release
+            // it.
+            if ancestor.process_owner && ancestor.status == super::RunStatus::Held {
                 let remedy = match ancestor.instance.as_deref() {
                     Some(instance) => {
                         format!("resume the agent that hosts it (`hekma agent resume {instance}`)")
@@ -382,10 +391,7 @@ pub(crate) fn held_by_parent(
                 (
                     named,
                     "held",
-                    format!(
-                        "release it (`hekma run release {}`)",
-                        ancestor.run_id.as_str()
-                    ),
+                    format!("release it (`hekma release {}`)", ancestor.run_id.as_str()),
                 )
             }
         }
@@ -666,7 +672,18 @@ mod tests {
             let text = held_by_parent(&kid, Some(&wire_top), verb).to_string();
             assert!(
                 text.contains("parent Run `run_TOP` is held")
-                    && text.contains("hekma run release run_TOP"),
+                    && text.contains("hekma release run_TOP"),
+                "{text}"
+            );
+            // A running agent's Run that an Operator holds: release it,
+            // since resuming a running agent would do nothing.
+            let mut held_owner = owner.clone();
+            held_owner.status = super::super::RunStatus::Active;
+            let text = held_by_parent(&kid, Some(&held_owner), verb).to_string();
+            assert!(
+                text.contains("parent Run `run_TOP` is held")
+                    && text.contains("hekma release run_TOP")
+                    && !text.contains("agent resume"),
                 "{text}"
             );
             // Not the direct parent: an ancestor.

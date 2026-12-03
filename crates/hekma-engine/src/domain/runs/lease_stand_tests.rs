@@ -198,8 +198,9 @@ fn an_operator_hold_holds_the_wire_runs_already_beneath_it_and_a_release_frees_t
         RunStatus::Active,
         false,
     );
-    // A Run known only from its telemetry: the hold parks none of its
-    // calls, so it keeps its status, and the sweep spares it all the same.
+    // A Run known only from its telemetry: the hold parks none of its calls
+    // (they never pass the proxy), so it keeps its status and the sweep
+    // takes it as usual when its Lease lapses.
     let observed = run(&store, "run_OBS", Some("run_TOP"), RunStatus::Active, false);
     let mut row = store.run_record(&observed).unwrap().unwrap();
     row.control_depth = ControlDepth::Observed;
@@ -235,7 +236,11 @@ fn an_operator_hold_holds_the_wire_runs_already_beneath_it_and_a_release_frees_t
     for id in [&top, &child, &quiet, &grandchild] {
         assert_eq!(status_of(&store, id), RunStatus::Held, "{id}");
     }
-    assert_eq!(status_of(&store, &observed), RunStatus::Active, "spared");
+    assert_eq!(
+        status_of(&store, &observed),
+        RunStatus::Silent,
+        "nothing of it is parked"
+    );
 
     // The release, hours later, frees all four, each from a fresh idle
     // window: the next sweep does not silence them at once.
@@ -253,11 +258,12 @@ fn an_operator_hold_holds_the_wire_runs_already_beneath_it_and_a_release_frees_t
         .iter()
         .filter(|event| event.run_id != top)
         .all(|event| event.cause.as_deref() == Some("parent-resumed")));
-    // Only the observed Run moves: it holds a Lease, and a Lease follows its
-    // heartbeats and telemetry, which no hold parks; it lapsed long ago.
-    let after = sweep_at(&store, "2026-12-03T12:14:00Z");
-    let moved: Vec<&RunId> = after.events.iter().map(|event| &event.run_id).collect();
-    assert_eq!(moved, vec![&observed]);
+    // The release did not touch the observed Run: it was never parked.
+    assert_eq!(
+        store.run_lease(&observed).unwrap().1.as_deref(),
+        Some(LONG_AGO)
+    );
+    assert!(sweep_at(&store, "2026-12-03T12:14:00Z").events.is_empty());
     sweep_at(&store, "2026-12-03T12:15:01Z");
     assert_eq!(status_of(&store, &child), RunStatus::Silent);
 }
@@ -397,4 +403,168 @@ fn parked_runs_at_the_old_end_of_the_index_never_crowd_out_the_batch() {
         .unwrap();
     sweep_at(&store, NOW);
     assert_eq!(status_of(&store, &leased), RunStatus::Active);
+}
+
+#[test]
+fn a_held_run_that_ends_frees_the_runs_it_held_beneath_it() {
+    // Hold A, so its wire child B is `held` by the cascade, then A ends (its
+    // client closes it). Nothing parks B's calls any more (the snapshot's
+    // chain stops at an ended Run), so B must not read `held`: it goes back
+    // to `active`, can be released, and is swept again from a fresh idle
+    // window. It used to stay `held` forever, unswept with its keys live,
+    // and `hekma release B` was refused naming the ended A.
+    let store = store();
+    let top = run(&store, "run_TOP", None, RunStatus::Active, false);
+    let kid = run(&store, "run_KID", Some("run_TOP"), RunStatus::Active, false);
+    let mine = run(
+        &store,
+        "run_MINE",
+        Some("run_TOP"),
+        RunStatus::Active,
+        false,
+    );
+    apply(&store, &top, &DispositionVerb::Hold, "operator", LONG_AGO).unwrap();
+    apply(&store, &mine, &DispositionVerb::Hold, "operator", LONG_AGO).unwrap();
+    assert_eq!(status_of(&store, &kid), RunStatus::Held);
+    let changes = ops::close(&store, &top, NOW).unwrap();
+    assert_eq!(status_of(&store, &top), RunStatus::Ended);
+    assert_eq!(status_of(&store, &kid), RunStatus::Active);
+    let freed = changes
+        .events
+        .iter()
+        .find(|event| event.run_id == kid)
+        .unwrap();
+    assert_eq!(freed.cause.as_deref(), Some("parent-resumed"));
+    assert_eq!(store.run_lease(&kid).unwrap().1.as_deref(), Some(NOW));
+    // A Run with a hold of its own stays held; its release now succeeds
+    // (the ended A no longer counts as holding it).
+    assert_eq!(status_of(&store, &mine), RunStatus::Held);
+    let (released, _) = apply(&store, &mine, &DispositionVerb::Release, "operator", NOW).unwrap();
+    assert!(released.changed);
+    assert_eq!(status_of(&store, &mine), RunStatus::Active);
+    assert!(sweep_at(&store, "2026-12-03T12:14:00Z").events.is_empty());
+    sweep_at(&store, "2026-12-03T12:15:01Z");
+    assert_eq!(status_of(&store, &kid), RunStatus::Silent);
+}
+
+#[test]
+fn a_held_child_left_under_an_ended_hold_releases_for_real() {
+    // A store written before this change can hold a child `held` under an
+    // ended Run whose hold row remains: the release is no longer refused
+    // naming the ended Run.
+    let store = store();
+    let top = run(&store, "run_TOP", None, RunStatus::Active, false);
+    let kid = run(&store, "run_KID", Some("run_TOP"), RunStatus::Held, false);
+    store
+        .put_disposition(&top, "hold", None, "operator", LONG_AGO)
+        .unwrap();
+    let mut ended = store.run_record(&top).unwrap().unwrap();
+    ended.status = RunStatus::Ended;
+    ended.ended_at = Some(LONG_AGO.to_string());
+    store.save_run(&ended).unwrap();
+    let (outcome, _) = apply(&store, &kid, &DispositionVerb::Release, "operator", NOW).unwrap();
+    assert!(outcome.changed);
+    assert_eq!(status_of(&store, &kid), RunStatus::Active);
+}
+
+#[test]
+fn a_pause_latched_run_that_ends_frees_the_runs_it_parked() {
+    // A's breach latched under `pause` parks B's calls (B stays `active`);
+    // A ends. B is parked by nothing now: it is swept again, from a fresh
+    // idle window that starts at A's end.
+    let store = store();
+    let top = run(&store, "run_TOP", None, RunStatus::Active, false);
+    let kid = run(&store, "run_KID", Some("run_TOP"), RunStatus::Active, false);
+    store
+        .latch(&top, pause_latch(), BreachAction::Pause, LONG_AGO)
+        .unwrap();
+    sweep_at(&store, NOW);
+    assert_eq!(status_of(&store, &kid), RunStatus::Active, "parked");
+    ops::close(&store, &top, NOW).unwrap();
+    assert_eq!(store.run_lease(&kid).unwrap().1.as_deref(), Some(NOW));
+    assert!(sweep_at(&store, "2026-12-03T12:14:00Z").events.is_empty());
+    sweep_at(&store, "2026-12-03T12:15:01Z");
+    assert_eq!(status_of(&store, &kid), RunStatus::Silent);
+}
+
+#[test]
+fn a_lease_that_lapsed_while_parked_is_renewed_for_one_term_at_the_lift() {
+    // An announced Run holds a Lease. While its calls were held the client
+    // could not renew it, so it lapsed; at the release it gets one Lease
+    // term from the release, not an instant `silent` at the next tick. A
+    // Lease still live at the lift is left as it is.
+    let store = store();
+    store.set_lease_term(90);
+    let top = run(&store, "run_TOP", None, RunStatus::Active, false);
+    let lapsed = run(
+        &store,
+        "run_LAPSED",
+        Some("run_TOP"),
+        RunStatus::Active,
+        false,
+    );
+    let live = run(
+        &store,
+        "run_LIVE",
+        Some("run_TOP"),
+        RunStatus::Active,
+        false,
+    );
+    store
+        .set_run_lease(&lapsed, Some(LONG_AGO), Some(LONG_AGO))
+        .unwrap();
+    store
+        .set_run_lease(&live, Some("2026-12-03T12:30:00Z"), Some(LONG_AGO))
+        .unwrap();
+    apply(&store, &top, &DispositionVerb::Hold, "operator", LONG_AGO).unwrap();
+    sweep_at(&store, NOW);
+    apply(&store, &top, &DispositionVerb::Release, "operator", NOW).unwrap();
+    assert_eq!(
+        store.run_lease(&lapsed).unwrap(),
+        (
+            Some("2026-12-03T12:01:30Z".to_string()),
+            Some(NOW.to_string())
+        )
+    );
+    assert_eq!(
+        store.run_lease(&live).unwrap(),
+        (
+            Some("2026-12-03T12:30:00Z".to_string()),
+            Some(NOW.to_string())
+        )
+    );
+    assert!(sweep_at(&store, "2026-12-03T12:01:00Z").events.is_empty());
+    sweep_at(&store, "2026-12-03T12:01:31Z");
+    assert_eq!(status_of(&store, &lapsed), RunStatus::Silent);
+    assert_eq!(status_of(&store, &live), RunStatus::Active);
+}
+
+#[test]
+fn a_child_opened_under_a_running_agent_an_operator_holds_starts_held() {
+    // The hold is on a supervised agent's own Run, which keeps its status
+    // (its process runs); a wire child created beneath it starts `held`.
+    let store = store();
+    let owner = run(&store, "own_A", None, RunStatus::Active, true);
+    store
+        .put_disposition(&owner, "hold", None, "operator", LONG_AGO)
+        .unwrap();
+    let (ensured, _) = crate::domain::runs::wire::ensure_wire_run(
+        &store,
+        &crate::domain::runs::wire::WireIdentity::Child {
+            parent: owner.clone(),
+            external: "job-1".to_string(),
+            caller_labels: Vec::new(),
+        },
+        RunId::from_wire("run_HINT"),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(
+        ensured,
+        crate::domain::runs::wire::Ensured::Run(_)
+    ));
+    assert_eq!(
+        status_of(&store, &RunId::from_wire("run_HINT")),
+        RunStatus::Held
+    );
 }

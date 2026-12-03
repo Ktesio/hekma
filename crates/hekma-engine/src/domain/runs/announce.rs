@@ -147,7 +147,15 @@ pub(crate) fn announce(
             {
                 return Ok((Claimed::Capped, changes));
             }
-            let held = parent.status == RunStatus::Held;
+            // Held under a held parent, or under any Run above it that
+            // really holds it (a hold of its own, or a paused agent), as the
+            // hold cascade would have left it.
+            let held = parent.status == RunStatus::Held
+                || super::verbs::held_ancestor(store, &parent)?.is_some()
+                || store
+                    .run_disposition_reasons(&parent.run_id)?
+                    .iter()
+                    .any(|reason| reason == "hold");
             (Some(parent.run_id), parent.instance, held, Vec::new())
         }
     };

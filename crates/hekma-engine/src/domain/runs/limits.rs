@@ -163,6 +163,18 @@ pub(crate) fn re_arm(
     let re_armed = governance::re_armed_keys(&level_arms(run, resolution), &totals);
     let mut any_latch_left = false;
     if !re_armed.is_empty() {
+        // The Runs a lifted `pause` may free, read before the unlatch.
+        let lifts_pause = !run.process_owner
+            && store
+                .latches(&run.run_id)
+                .map_err(RunError::Store)?
+                .iter()
+                .any(|(key, action)| *action == BreachAction::Pause && re_armed.contains(key));
+        let lifted = if lifts_pause {
+            super::lease::parked_from(store, &run.run_id).map_err(RunError::Store)?
+        } else {
+            Vec::new()
+        };
         for (key, action) in store.latches(&run.run_id).map_err(RunError::Store)? {
             if re_armed.contains(&key) {
                 store
@@ -186,12 +198,11 @@ pub(crate) fn re_arm(
             );
         }
         // A lifted `pause` on a Run that owns no process frees its parked
-        // calls: the Run and those beneath it restart their idle window
-        // (the sweep spared them while it stood).
+        // calls: the Runs it parked restart their idle window (the sweep
+        // spared them while it stood).
         let paused = |(_, action): &(LatchKey, BreachAction)| *action == BreachAction::Pause;
         if !run.process_owner && report.unlatched.iter().any(paused) {
-            super::lease::restart_idle_beneath(store, &run.run_id, &now_rfc3339())
-                .map_err(RunError::Store)?;
+            super::lease::restart_idle(store, &lifted, &now_rfc3339()).map_err(RunError::Store)?;
         }
         // Story 23-1: the snapshot entry's disposition follows the latch
         // rows — a lifted `block` reason stops refusing at the proxy in
