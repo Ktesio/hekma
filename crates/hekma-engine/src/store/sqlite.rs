@@ -104,7 +104,7 @@ use crate::ports::{
 /// (additive, no backfill: a Run live at upgrade honestly reads
 /// `pre-custody`) — see [`super::runs_sqlite`].
 /// v20 (story 23-2): Leases — `runs.last_activity_at`
-/// (seeded from `updated_at` for open Runs), `created_by_hash`, and the two
+/// (seeded with the migration's time for open Runs), `created_by_hash`, and the two
 /// partial indexes the sweeper reads (`lease_expires_at` exists since v13) — see [`super::runs_sqlite`].
 /// v21 (story 23-3): `telemetry_counters`, the last cumulative token count
 /// inbound telemetry reported per (Run, token type) — see
