@@ -6,7 +6,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 
 > **Unreleased — the schema-20 upgrade no longer silences busy Runs (hekma-engine 0.12.0).**
 >
-> - **Fixed: the first sweep after the schema-20 upgrade no longer marks busy Runs `silent`.** The upgrade set each open Run's last activity to its `updated_at`, which older builds never moved on a proxied call. Within seconds of the first start, the sweep marked every open wire Run not updated in 15 minutes `silent` with the `going-silent` Anomaly, busy ones included, and ended those with no call in the next 60 minutes. The upgrade now sets last activity to its own time, so every open Run starts a fresh idle window.
+> - **Fixed: the first sweep after the schema-20 upgrade no longer marks busy Runs `silent`.** The upgrade set each open Run's last activity to its `updated_at`, which older builds never moved on a proxied call. Within seconds of the first start, the sweep marked every active wire Run (one with no process and no Lease) not updated in 15 minutes `silent` with the `going-silent` Anomaly, busy ones included, and ended those with no call in the next 60 minutes. The upgrade now sets last activity to its own time, so every open Run's idle window starts at the upgrade. No released build had this: v0.11.0 and earlier have no schema 20. A state directory a build from `main` already moved past schema 20 keeps the seed it got.
 
 > **Unreleased — retention and compaction corrections (hekma-engine 0.12.0).**
 >
@@ -198,7 +198,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **A per-root cap.** A Run's whole subtree holds at most 1,000 open Runs that Callers opened or announced (`409 too-many-children`; the header channel stays on the parent instead). The Operator and Hosts are not capped.
 > - **Scent-Check:** an announcing call is served under every mode, `enforce` included; under `shadow` the announced Run gets the `unscented` Anomaly.
 > - **Visible.** `hekma run show` prints LEASE and LAST SEEN; Run documents gain `lease_expires_at` and `last_activity_at`.
-> - **One-way upgrade.** The first open migrates `state.db` to schema 20 (`runs.last_activity_at`, set to the upgrade's time for open Runs, `runs.created_by_hash`, and two partial indexes for the sweeper). Every open Run starts a fresh idle window at the upgrade, so the first sweep marks none `silent`. No Run's status or depth changes at upgrade.
+> - **One-way upgrade.** The first open migrates `state.db` to schema 20 (`runs.last_activity_at`, set to the upgrade's time for open Runs, `runs.created_by_hash`, and two partial indexes for the sweeper). Every open Run's idle window starts at the upgrade. No Run's status or depth changes at upgrade.
 > - **Engine surface within the unreleased `hekma-engine` 0.12.0** (no version bump): `Engine::announce_credential`, `announce`, `heartbeat` and `close_run_by` with their `Blocking` twins; `AnnounceCredential`, `AnnounceCredentialState`, `Announced`, `LeaseActor`, `LeaseOptions` (on `MeteringProxyOptions.leases`) and its default constants; `RunError::TooManyCallerRuns`; `MAX_ROOT_OPEN_DESCENDANTS`; `RunView.lease_expires_at` and `last_activity_at`.
 
 > **Unreleased — Scent-Check Modes act at the metering proxy (hekma-engine 0.12.0).**

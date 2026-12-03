@@ -2094,7 +2094,7 @@ fn a_silent_run_stays_silent_until_the_window_and_a_hold_or_a_call_clears_going_
 }
 
 #[test]
-fn the_v20_seed_no_longer_silences_opened_children_under_the_default_scope() {
+fn a_stale_opened_child_is_not_silenced_under_the_default_scope() {
     // A Run whose last activity is long past (schema 20 once seeded it
     // from `updated_at`, so a child open at the upgrade looked idle at the
     // first sweep). Under the default scope only a stale WIRE Run is
