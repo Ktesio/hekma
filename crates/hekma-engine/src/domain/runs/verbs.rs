@@ -644,6 +644,7 @@ mod tests {
 
     #[test]
     fn the_held_by_parent_refusal_names_the_verb_asked_and_the_ancestor() {
+        // Cites int-cag008#ac6.
         let kid = child("run_KID", Some("run_TOP"));
         let mut owner = child("run_TOP", None);
         owner.process_owner = true;

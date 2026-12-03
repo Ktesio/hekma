@@ -1333,6 +1333,9 @@ fn run_hekma_agent_bounded_with_env(
 
 #[test]
 fn start_detach_survives_the_command_exit_and_the_next_command_stops_it() {
+    // Cites int-cag008#ac1 (the docs and help it backs are checked by check_docs
+    // and review: int-cag008#ac2, int-cag008#ac3, int-cag008#ac4, int-cag008#ac5,
+    // int-cag008#ac7).
     // Story 12-1, the acceptance criterion AT THE CLI, cross-OS: `hekma agent
     // start --detach` exits 0 printing `running`; the stderr notice carries
     // the ratified enforcement-window honesty (no crash detection / budget
