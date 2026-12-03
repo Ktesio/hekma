@@ -3570,6 +3570,7 @@ mod tests {
 
     #[test]
     fn release_clears_the_owner_and_the_adoption_lease() {
+        // Cites int-gdcjjk#ac1.
         // An in-place upgrade's successor opens while the releasing engine is
         // still alive. An engine that ADOPTED the process holds it through
         // the lease: a release that cleared only the owner left the lease

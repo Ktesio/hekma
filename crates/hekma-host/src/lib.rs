@@ -2067,6 +2067,7 @@ mod identity_headers_note_tests {
 
     #[test]
     fn the_takeover_note_counts_only_held_agents_and_names_skipped_ones() {
+        // Cites int-gdcjjk#ac3, int-gdcjjk#ac4.
         use hekma_engine::{HostRecovery, PreviousHost};
         assert_eq!(
             super::takeover_note(None),

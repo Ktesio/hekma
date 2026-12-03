@@ -925,6 +925,7 @@ fn a_row_left_starting_is_settled_at_adoption_and_names_an_unanswered_probe() {
 /// stamped, and leaves the holder alone.
 #[test]
 fn an_open_whose_shim_stays_busy_names_the_agent_and_gives_its_lease_back() {
+    // Cites int-gdcjjk#ac4.
     if std::env::consts::FAMILY != "unix" {
         return;
     }

@@ -697,6 +697,7 @@ fn wait_gone(pid: i64, what: &str) {
 /// agent survives a second upgrade and still answers.
 #[test]
 fn an_upgrade_hands_over_an_agent_the_old_host_adopted() {
+    // Cites int-gdcjjk#ac2, int-gdcjjk#ac3 (and the docs it backs, int-gdcjjk#ac5).
     if std::env::consts::FAMILY != "unix" {
         return;
     }
