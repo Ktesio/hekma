@@ -1090,7 +1090,3 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings items 25–26 (found on the way)
   summary: a timeout or broken connection on `POST /v0/host/upgrade` prints "the host refused the upgrade: <Rust debug text>" (`call_message` in `crates/hekma/src/cli/serve.rs` falls back to `{:?}`), which reads as a refusal.
   evidence: `crates/hekma/src/cli/serve.rs` `call_message`; `CallError` has no `Display`.
-- **Stopping the retention task leaves a pass already running.**
-  source_spec: docs-port findings items 25–26 (found on the way, 2026-12-03)
-  summary: `store/retention_task.rs` runs each pass as its own `tokio::spawn` inside the outer task; `Engine::stop_retention` aborts only the outer task, and dropping the inner `JoinHandle` detaches the pass, so a pass in flight at shutdown keeps submitting writer jobs. The writer-job-counting engine tests (`a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock`, `an_active_run_key_on_the_refresh_route_is_unknown_and_costs_no_job`) abort the task and then count jobs, so they fail under load.
-  evidence: `crates/hekma-engine/src/store/retention_task.rs` `spawn`; both tests failed inside full-suite runs on a loaded machine and passed alone.
