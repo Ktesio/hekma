@@ -629,10 +629,13 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 /// only, as the snapshot's chain stops at a Run that is not open, and the
 /// last read looks each found Run up by id (`CROSS JOIN` keeps that order:
 /// left alone the planner scans the whole table).
-/// `held` Runs are left out: the sweep never reads them. So are Runs whose
-/// calls never pass the metering proxy (no wire path, or depth `observed`):
-/// nothing of theirs is parked, so they are swept as usual, though the walk
-/// goes on through them to the Runs beneath.
+/// `held` Runs are left out: the sweep never reads them. So are Runs that
+/// can never send a call through the metering proxy ([`REACHES_PROXY_SQL`]:
+/// no wire path, no Lease and no active Run Key): nothing of theirs is
+/// parked, so they are swept as usual, though the walk goes on through them
+/// to the Runs beneath. An endpoint-announced Run stays in: it is
+/// `observed` with no wire path until its first call closes, but its Run
+/// Key reaches the proxy and that first call can be the one parked.
 pub(crate) const PARKED_RUNS_SQL: &str = "WITH RECURSIVE \
      stands(id) AS ( \
          SELECT d.run_id FROM run_dispositions d JOIN runs r ON r.run_id = d.run_id \
@@ -646,8 +649,18 @@ pub(crate) const PARKED_RUNS_SQL: &str = "WITH RECURSIVE \
          UNION SELECT c.run_id, b.depth + 1 FROM runs c JOIN beneath b \
          ON c.parent_run_id = b.id WHERE b.depth < ?1 AND c.status <> 'ended') \
      SELECT DISTINCT r.run_id FROM beneath b CROSS JOIN runs r ON r.run_id = b.id \
-     WHERE r.status IN ('active', 'silent') AND r.wire_path = 1 \
-     AND r.control_depth <> 'observed'";
+     WHERE r.status IN ('active', 'silent') AND (r.wire_path = 1 \
+     OR r.lease_expires_at IS NOT NULL OR EXISTS (SELECT 1 FROM tokens t \
+     WHERE t.run_id = r.run_id AND t.class = 'run' AND t.state = 'active'))";
+
+/// Whether a Run (`r`) can send a call through the metering proxy, so a
+/// hold or a `pause` above it can park one: a wire path, a Lease (an
+/// endpoint announce, or telemetry), or an active Run Key. The same test is
+/// written literally at the end of [`PARKED_RUNS_SQL`] (a test keeps the
+/// two equal).
+pub(crate) const REACHES_PROXY_SQL: &str = "(r.wire_path = 1 \
+     OR r.lease_expires_at IS NOT NULL OR EXISTS (SELECT 1 FROM tokens t \
+     WHERE t.run_id = r.run_id AND t.class = 'run' AND t.state = 'active'))";
 
 /// Every open Run beneath `?1` (any instance), through open Runs only,
 /// nearest first, at most `?2` levels down.
@@ -1964,6 +1977,18 @@ impl RunRecords for SqliteStore {
             .map_err(backend)?;
         rows.map(|row| row.map(RunId::from_wire).map_err(backend))
             .collect()
+    }
+
+    fn reaches_proxy(&self, run_id: &RunId) -> Result<bool, StoreError> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {REACHES_PROXY_SQL} FROM runs r WHERE r.run_id = ?1"),
+                [run_id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|reaches| reaches.unwrap_or(false))
+            .map_err(backend)
     }
 
     fn lease_term_secs(&self) -> u64 {

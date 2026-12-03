@@ -277,10 +277,12 @@ pub(crate) fn apply(
 }
 
 /// A new hold on `run_id` holds the open Runs already beneath it whose
-/// calls it parks: those that own no process and have a wire path (an
-/// `observed` Run's calls never pass the proxy, so `held` would claim a
-/// hold that does not act; the sweep spares it all the same). A child
-/// opened later starts `held` under a held parent.
+/// calls it can park: those that own no process and can send a call
+/// through the metering proxy ([`crate::ports::RunRecords::reaches_proxy`],
+/// the same test the sweep's parked read uses, so a Run labelled `held` is
+/// exactly a Run the sweep spares). A Run that can never reach the proxy
+/// (no wire path, no Lease, no Run Key) keeps its status and is swept as
+/// usual. A child opened later starts `held` under a holding ancestor.
 fn hold_beneath(
     store: &SqliteStore,
     changes: &mut RunChanges,
@@ -288,10 +290,10 @@ fn hold_beneath(
     at: &str,
 ) -> Result<(), RunError> {
     for child in store.open_descendant_runs(run_id)? {
-        let parked = !child.process_owner
-            && child.wire_path
-            && child.control_depth != super::ControlDepth::Observed;
-        if !parked || !matches!(child.status, RunStatus::Active | RunStatus::Silent) {
+        if child.process_owner
+            || !matches!(child.status, RunStatus::Active | RunStatus::Silent)
+            || !store.reaches_proxy(&child.run_id)?
+        {
             continue;
         }
         let anomalies = child.anomalies.clone();

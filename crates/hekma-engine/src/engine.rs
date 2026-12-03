@@ -663,15 +663,6 @@ impl Engine {
         // The read surfaces time a `silent` Run's end with the window the
         // sweeper itself falls back to.
         registry.leases = metering_proxy.leases;
-        // A lift (a release, a resume, a re-arm) renews a Lease that lapsed
-        // while its Run was parked for this engine's Lease term. A
-        // read-only open has no writer and lifts nothing, so its refusal
-        // here changes nothing.
-        let lease_term = metering_proxy.leases.lease_secs;
-        let _ = registry.writer().call(move |ctx| {
-            ctx.store().set_lease_term(lease_term);
-            Ok(())
-        });
         let rt = Self::build_runtime()?;
         // Story 3-4: thread the engine runtime handle into the supervisor so an
         // `engine-observed` start can spawn its loopback forward listener's
@@ -688,6 +679,22 @@ impl Engine {
         let mut supervisor = Supervisor::with_runtime(rt.handle().clone());
         if let Some(sink) = diagnostics {
             supervisor.install_diagnostics(sink);
+        }
+        // A lift (a release, a resume, a re-arm) renews a Lease that lapsed
+        // while its Run was parked for this engine's Lease term, which the
+        // writer's store carries. If it cannot be set the library default
+        // (60 seconds) applies, and the diagnostic sink says so.
+        let lease_term = metering_proxy.leases.lease_secs;
+        if let Err(err) = registry.writer().call(move |ctx| {
+            ctx.store().set_lease_term(lease_term);
+            Ok(())
+        }) {
+            (supervisor.diagnostic_fn())(format!(
+                "the Lease term ({lease_term} seconds) could not be set on the store writer \
+                 ({err}); a Run released after its Lease lapsed while its calls waited gets \
+                 the default term ({} seconds) instead",
+                crate::domain::runs::lease::LEASE_SECS
+            ));
         }
         // Story 22-2: the custody cache — the one in-memory home for
         // custodied provider values — is created BEFORE the supervisor and

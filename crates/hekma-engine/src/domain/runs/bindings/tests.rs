@@ -391,3 +391,91 @@ fn a_patch_tells_an_absent_custodied_key_from_a_null_one() {
         "a value sets it"
     );
 }
+
+#[test]
+fn deleting_a_binding_ends_its_runs_and_frees_only_the_children_it_leaves_open() {
+    // The binding's Run and a split are held, and a hint child under the
+    // split is held by the cascade. The delete ends the binding's Run and
+    // the split (each once, `binding-removed`, never first freed): they are
+    // top-level, so neither is beneath the other. The hint child stays open
+    // and nothing parks it any more, so it goes back to `active`.
+    use super::super::dispositions::{apply, DispositionVerb};
+    use super::super::wire::{ensure_wire_run, Ensured, WireIdentity};
+    use crate::domain::RunId;
+    use crate::ports::RunRecords as _;
+    let (_tmp, writer, reader, publisher) = writer();
+    run_job(&writer, &publisher, |job| {
+        create(job, spec("openai", "/openai"), None, "t1")
+    })
+    .unwrap();
+    let ids = writer
+        .call(|ctx| {
+            let store = ctx.store();
+            let ensure = |identity: WireIdentity, id: &str| match ensure_wire_run(
+                store,
+                &identity,
+                RunId::from_wire(id),
+                "t2",
+            )?
+            .0
+            {
+                Ensured::Run(run) => Ok(run),
+                other => panic!("{other:?}"),
+            };
+            let own = ensure(
+                WireIdentity::Binding {
+                    binding: "openai".into(),
+                    labels: vec![("team".into(), "core".into())],
+                },
+                "run_OWN",
+            )?;
+            let split = ensure(
+                WireIdentity::Split {
+                    binding: "openai".into(),
+                    external: "job-1".into(),
+                    labels: vec![("team".into(), "core".into())],
+                },
+                "run_SPLIT",
+            )?;
+            let hint = ensure(
+                WireIdentity::Child {
+                    parent: split.clone(),
+                    external: "step-1".into(),
+                    caller_labels: Vec::new(),
+                },
+                "run_HINT",
+            )?;
+            for run in [&own, &split] {
+                apply(store, run, &DispositionVerb::Hold, "operator", "t3")
+                    .map_err(|err| StoreError::Backend(err.to_string()))?;
+            }
+            Ok((own, split, hint))
+        })
+        .unwrap();
+    let (own, split, hint) = ids;
+    assert_eq!(
+        reader.run_record(&hint).unwrap().unwrap().status,
+        RunStatus::Held
+    );
+    let deleted = run_job(&writer, &publisher, |job| delete(job, "openai", "t4")).unwrap();
+    let run_events: Vec<_> = deleted
+        .events
+        .iter()
+        .filter_map(|(event, _)| match event {
+            EngineEvent::Run(event) => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
+    for run in [&own, &split] {
+        let mine: Vec<_> = run_events.iter().filter(|e| &e.run_id == run).collect();
+        assert_eq!(mine.len(), 1, "{run}: {mine:?}");
+        assert_eq!(mine[0].cause.as_deref(), Some("binding-removed"));
+    }
+    let freed: Vec<_> = run_events.iter().filter(|e| e.run_id == hint).collect();
+    assert_eq!(freed.len(), 1, "{freed:?}");
+    assert_eq!(freed[0].cause.as_deref(), Some("parent-resumed"));
+    assert_eq!(
+        reader.run_record(&hint).unwrap().unwrap().status,
+        RunStatus::Active
+    );
+}

@@ -1813,6 +1813,16 @@ fn the_sweep_statements_read_only_their_partial_indexes() {
 }
 
 #[test]
+fn the_parked_runs_read_ends_with_the_reaches_proxy_test_verbatim() {
+    let parked = crate::store::runs_sqlite::PARKED_RUNS_SQL;
+    let reaches = crate::store::runs_sqlite::REACHES_PROXY_SQL;
+    assert!(
+        parked.ends_with(&format!("AND {reaches}")),
+        "{parked}\n{reaches}"
+    );
+}
+
+#[test]
 fn the_parked_runs_read_walks_small_tables_and_partial_indexes() {
     // The sweep reads the parked Runs every tick: the paused-agent arm
     // rides `idx_runs_open_owner` and the walk down rides `idx_runs_parent`,

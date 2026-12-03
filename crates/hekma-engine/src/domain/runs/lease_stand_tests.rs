@@ -74,6 +74,39 @@ fn run(
     run_id
 }
 
+/// An `observed` Run with no wire path beneath `parent`, idle since
+/// [`LONG_AGO`]: an endpoint-announced Run before its first call closes
+/// once it holds a Lease or a Run Key, otherwise one that can never reach
+/// the proxy.
+fn observed_child(store: &SqliteStore, id: &str, parent: &str) -> RunId {
+    let run_id = run(store, id, Some(parent), RunStatus::Active, false);
+    let mut row = store.run_record(&run_id).unwrap().unwrap();
+    row.control_depth = ControlDepth::Observed;
+    row.wire_path = false;
+    store.save_run(&row).unwrap();
+    run_id
+}
+
+/// Give `run_id` an active Run Key, as an endpoint announce does.
+fn run_key(store: &SqliteStore, run_id: &RunId) {
+    store
+        .insert_token(&crate::ports::TokenRow {
+            hash: crate::domain::credential::TokenHash::of(run_id.as_str()),
+            token_id: "abcdefabcdef".to_string(),
+            class: crate::domain::credential::TokenClass::RunKey,
+            run_id: run_id.clone(),
+            launch_generation: None,
+            paired_hash: None,
+            issued_by_hash: None,
+            custody_eligible: false,
+            state: crate::domain::credential::TokenState::Active,
+            issued_at: LONG_AGO.to_string(),
+            revoked_at: None,
+            revoke_cause: None,
+        })
+        .unwrap();
+}
+
 fn status_of(store: &SqliteStore, id: &RunId) -> RunStatus {
     store.run_record(id).unwrap().unwrap().status
 }
@@ -198,28 +231,27 @@ fn an_operator_hold_holds_the_wire_runs_already_beneath_it_and_a_release_frees_t
         RunStatus::Active,
         false,
     );
-    // A Run known only from its telemetry: the hold parks none of its calls
-    // (they never pass the proxy), so it keeps its status and the sweep
-    // takes it as usual when its Lease lapses.
-    let observed = run(&store, "run_OBS", Some("run_TOP"), RunStatus::Active, false);
-    let mut row = store.run_record(&observed).unwrap().unwrap();
-    row.control_depth = ControlDepth::Observed;
-    row.wire_path = false;
-    store.save_run(&row).unwrap();
-    let (_, changes) = apply(&store, &top, &DispositionVerb::Hold, "operator", LONG_AGO).unwrap();
-    for id in [&top, &child, &quiet, &grandchild] {
-        assert_eq!(status_of(&store, id), RunStatus::Held, "{id}");
-    }
-    assert_eq!(status_of(&store, &observed), RunStatus::Active);
+    // An endpoint-announced Run: `observed` with no wire path until its
+    // first call closes, but it holds a Lease, so its calls reach the proxy
+    // and the hold parks them: it is held like the others.
+    let observed = observed_child(&store, "run_OBS", "run_TOP");
     store
         .set_run_lease(&observed, Some(LONG_AGO), Some(LONG_AGO))
         .unwrap();
+    // A Run that can never reach the proxy (no wire path, no Lease, no Run
+    // Key): the hold parks nothing of it, so it keeps its status.
+    let unreachable = observed_child(&store, "run_UNREACHABLE", "run_TOP");
+    let (_, changes) = apply(&store, &top, &DispositionVerb::Hold, "operator", LONG_AGO).unwrap();
+    for id in [&top, &child, &quiet, &grandchild, &observed] {
+        assert_eq!(status_of(&store, id), RunStatus::Held, "{id}");
+    }
+    assert_eq!(status_of(&store, &unreachable), RunStatus::Active);
     let cascaded: Vec<_> = changes
         .events
         .iter()
         .filter(|event| event.run_id != top)
         .collect();
-    assert_eq!(cascaded.len(), 3, "{cascaded:?}");
+    assert_eq!(cascaded.len(), 4, "{cascaded:?}");
     assert!(cascaded
         .iter()
         .all(|event| event.cause.as_deref() == Some("parent-paused")));
@@ -233,14 +265,9 @@ fn an_operator_hold_holds_the_wire_runs_already_beneath_it_and_a_release_frees_t
         "a held Run keeps no going-silent"
     );
     sweep_at(&store, NOW);
-    for id in [&top, &child, &quiet, &grandchild] {
-        assert_eq!(status_of(&store, id), RunStatus::Held, "{id}");
+    for id in [&top, &child, &quiet, &grandchild, &observed] {
+        assert_eq!(status_of(&store, id), RunStatus::Held, "{id}: spared");
     }
-    assert_eq!(
-        status_of(&store, &observed),
-        RunStatus::Silent,
-        "nothing of it is parked"
-    );
 
     // The release, hours later, frees all four, each from a fresh idle
     // window: the next sweep does not silence them at once.
@@ -258,12 +285,26 @@ fn an_operator_hold_holds_the_wire_runs_already_beneath_it_and_a_release_frees_t
         .iter()
         .filter(|event| event.run_id != top)
         .all(|event| event.cause.as_deref() == Some("parent-resumed")));
-    // The release did not touch the observed Run: it was never parked.
+    // The observed Run's Lease lapsed while its calls waited: it gets one
+    // Lease term (60 seconds) from the release; the unreachable Run was
+    // never parked and is not touched.
+    assert_eq!(status_of(&store, &observed), RunStatus::Active);
     assert_eq!(
-        store.run_lease(&observed).unwrap().1.as_deref(),
+        store.run_lease(&observed).unwrap(),
+        (
+            Some("2026-12-03T12:01:00Z".to_string()),
+            Some(NOW.to_string())
+        )
+    );
+    assert_eq!(
+        store.run_lease(&unreachable).unwrap().1.as_deref(),
         Some(LONG_AGO)
     );
-    assert!(sweep_at(&store, "2026-12-03T12:14:00Z").events.is_empty());
+    // Only the observed Run moves at 12:14: its Lease term ran out with no
+    // heartbeat after the release.
+    let after = sweep_at(&store, "2026-12-03T12:14:00Z");
+    let moved: Vec<&RunId> = after.events.iter().map(|event| &event.run_id).collect();
+    assert_eq!(moved, vec![&observed]);
     sweep_at(&store, "2026-12-03T12:15:01Z");
     assert_eq!(status_of(&store, &child), RunStatus::Silent);
 }
@@ -567,4 +608,50 @@ fn a_child_opened_under_a_running_agent_an_operator_holds_starts_held() {
         status_of(&store, &RunId::from_wire("run_HINT")),
         RunStatus::Held
     );
+}
+
+#[test]
+fn an_endpoint_announced_child_whose_first_call_is_parked_is_not_swept() {
+    // An endpoint announce creates an `observed` Run with no wire path, a
+    // 60-second Lease and a Run Key; it becomes `announced` only when its
+    // first call CLOSES. If that first call is parked (its parent's breach
+    // latched under `pause`), the Lease lapses while the call waits: the
+    // sweep must not silence it and end it, revoking the key the waiting
+    // call carries. Likewise with only the Run Key (the Lease dropped).
+    let store = store();
+    let parent = run(&store, "run_PARENT", None, RunStatus::Active, false);
+    store
+        .latch(&parent, pause_latch(), BreachAction::Pause, LONG_AGO)
+        .unwrap();
+    let leased = observed_child(&store, "run_LEASED", "run_PARENT");
+    store
+        .set_run_lease(&leased, Some(LONG_AGO), Some(LONG_AGO))
+        .unwrap();
+    run_key(&store, &leased);
+    let keyed = observed_child(&store, "run_KEYED", "run_PARENT");
+    run_key(&store, &keyed);
+    let parked = store.parked_runs().unwrap();
+    assert!(
+        parked.contains(&leased) && parked.contains(&keyed),
+        "{parked:?}"
+    );
+    for at in [NOW, "2026-12-03T20:00:00Z"] {
+        let changes = sweep(
+            &store,
+            &LeaseOptions::default(),
+            SweepScope::WireAndChildren,
+            unix(at),
+        )
+        .unwrap();
+        assert!(changes.events.is_empty(), "{at}: {:?}", changes.events);
+    }
+    for id in [&leased, &keyed] {
+        assert_eq!(status_of(&store, id), RunStatus::Active, "{id}");
+    }
+    // With no Lease and no Run Key, nothing of it can be parked.
+    let bare = observed_child(&store, "run_BARE", "run_PARENT");
+    assert!(!store.parked_runs().unwrap().contains(&bare));
+    assert!(!store.reaches_proxy(&bare).unwrap());
+    assert!(store.reaches_proxy(&keyed).unwrap());
+    assert!(!store.reaches_proxy(&RunId::from_wire("run_NONE")).unwrap());
 }
