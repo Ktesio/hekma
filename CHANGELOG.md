@@ -4,6 +4,10 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a shutdown stops a retention pass in progress (hekma-engine 0.12.0).**
+>
+> - **Fixed: stopping the retention task left a pass already running.** Each pass runs as its own task, and stopping the task cancelled only the loop around it, so a pass in progress at shutdown went on queueing writes while the shutdown drained. Stopping the task now cancels the pass too (a write it already queued still completes).
+
 > **Unreleased — retention and compaction corrections (hekma-engine 0.12.0).**
 >
 > - **`GET /v0/runs/{id}` on a compacted Run answers `410 Gone`, code `run-compacted`,** with the summary `hekma run show --json` prints in the error body under `compacted_run` (a `200` is still always a `run` document), instead of `404 run-not-found`. A Run never stored is still a `404`; a store failure reading the summary is a `500`, not a `404` (the CLI says so too); every other route on a compacted Run's id is still a `404`.
