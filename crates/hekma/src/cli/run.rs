@@ -498,16 +498,25 @@ fn render_compacted_text(run: &hekma_engine::CompactedRun) -> String {
         }
     ));
     out.push_str(&format!("  compacted  {}\n", run.compacted_at));
+    // An unpriced Run shows the honest `—`, as it did while live.
+    let dollars = match run.cost_micros {
+        Some(cost) => hekma_engine::render_dollars(
+            hekma_engine::Micros(cost),
+            hekma_engine::EstimateLabel::Estimated,
+        ),
+        None => "—".to_string(),
+    };
     out.push_str(&format!(
-        "  usage      {} in / {} out / cached {}, {}\n",
-        run.input_tokens,
-        run.output_tokens,
-        run.cached_tokens,
-        hekma_engine::render_dollars(
-            hekma_engine::Micros(run.cost_micros),
-            hekma_engine::EstimateLabel::Estimated
-        )
+        "  usage      {} in / {} out / cached {}, {dollars}\n",
+        run.input_tokens, run.output_tokens, run.cached_tokens,
     ));
+    // A zero compacted before Hekma recorded pricing may be an unpriced Run.
+    if !run.pricing_known && run.cost_micros == Some(0) {
+        out.push_str(
+            "  note       compacted before Hekma recorded pricing: this $0.00 may be an \
+             unpriced Run\n",
+        );
+    }
     if run.labels.is_empty() {
         out.push_str("  labels     none\n");
     } else {
@@ -1008,12 +1017,7 @@ fn render_text(view: &RunView, verb: &str) -> String {
 /// never a fabricated `$0.00 (estimated)`; a zero beside a resolved Rate is
 /// a true one and keeps its label.
 fn usage_cell(view: &RunView) -> String {
-    let priced = view.usage.cost_micros.0 > 0
-        || view
-            .policy
-            .as_ref()
-            .is_some_and(|resolution| resolution.rate.is_some());
-    let dollars = if priced {
+    let dollars = if view.priced() {
         hekma_engine::render_dollars(view.usage.cost_micros, view.usage.estimate)
     } else {
         "—".to_string()
@@ -1048,6 +1052,45 @@ fn render_limits(limits: &RunLimits) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compacted(cost_micros: Option<i64>, pricing_known: bool) -> hekma_engine::CompactedRun {
+        hekma_engine::CompactedRun {
+            run_id: "run_OLD".to_string(),
+            input_tokens: 120,
+            output_tokens: 30,
+            cached_tokens: 0,
+            cost_micros,
+            pricing_known,
+            labels: Vec::new(),
+            end_cause: String::new(),
+            control_depth: "announced".to_string(),
+            created_at: "t".to_string(),
+            ended_at: "t".to_string(),
+            compacted_at: "t".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_compacted_summary_shows_a_dash_when_unpriced_and_says_when_pricing_is_unknown() {
+        let usage = |text: &str| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with("usage"))
+                .unwrap()
+                .to_string()
+        };
+        let unpriced = render_compacted_text(&compacted(None, true));
+        assert!(usage(&unpriced).ends_with(", —"), "{unpriced}");
+        assert!(!unpriced.contains("note"), "{unpriced}");
+        let free = render_compacted_text(&compacted(Some(0), true));
+        assert!(usage(&free).ends_with("$0.00 (estimated)"), "{free}");
+        assert!(!free.contains("note"), "{free}");
+        let unknown = render_compacted_text(&compacted(Some(0), false));
+        assert!(usage(&unknown).ends_with("$0.00 (estimated)"), "{unknown}");
+        assert!(unknown.contains("may be an unpriced Run"), "{unknown}");
+        // A cost is priced by the rule whether or not it was recorded.
+        let paid = render_compacted_text(&compacted(Some(2_500_000), false));
+        assert!(!paid.contains("note"), "{paid}");
+    }
 
     fn args(parent: &str) -> OpenArgs {
         OpenArgs {

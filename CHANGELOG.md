@@ -4,6 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).**
+>
+> - **Fixed: a compacted unpriced Run no longer shows a made-up `$0.00`.** A Run with no cost and no Rate shows `—` for its dollars while live. Once compacted, `hekma run show` printed `$0.00 (estimated)` for it, and its JSON and the Control API's `410` `compacted_run` body said `cost_micros: 0`. Compaction now records whether the Run was priced, by the same rule the live view uses (a cost above zero, or a Rate resolved for the Run). An unpriced summary shows `—` and its `cost_micros` is `null`; a priced Run with no cost keeps a true `$0.00`.
+> - **One-way upgrade: `state.db` migrates to schema 31,** which adds the priced flag to compacted summaries. A summary compacted before it with a cost is marked priced. One with a zero cost cannot be told apart, so it keeps `$0.00`, `hekma run show` adds a line saying it may be an unpriced Run, and its JSON carries `pricing_known: false`.
+> - **Engine surface (breaking within the unreleased 0.12.0):** `CompactedRun.cost_micros` is now `Option<i64>` (`None` when unpriced), and `CompactedRun` gains `pricing_known: bool`. `RunView::priced()` is new: the rule both the live view and compaction use.
+
 > **Unreleased — retention and compaction corrections (hekma-engine 0.12.0).**
 >
 > - **`GET /v0/runs/{id}` on a compacted Run answers `410 Gone`, code `run-compacted`,** with the summary `hekma run show --json` prints in the error body under `compacted_run` (a `200` is still always a `run` document), instead of `404 run-not-found`. A Run never stored is still a `404`; a store failure reading the summary is a `500`, not a `404` (the CLI says so too); every other route on a compacted Run's id is still a `404`.

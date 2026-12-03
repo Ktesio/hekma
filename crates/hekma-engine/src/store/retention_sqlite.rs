@@ -2,7 +2,8 @@
 //!
 //! Schema v24 adds three tables: `retention` (one row, the two windows),
 //! `compaction_state` (one row, what the passes have done) and
-//! `compacted_runs` (what a compacted Run keeps). A compaction job reduces
+//! `compacted_runs` (what a compacted Run keeps; v31 adds whether it was
+//! priced). A compaction job reduces
 //! a bounded batch of ended Runs inside one writer transaction: the totals
 //! move from the Run's own rollup row (which already includes its
 //! descendants), then the Run's detail rows go — `runs` (cascading its
@@ -17,7 +18,7 @@ use crate::domain::runs::retention::{
     CompactedRun, CompactionState, RetentionChange, RetentionSettings,
 };
 use crate::domain::RunId;
-use crate::ports::{RunRecords, StoreError};
+use crate::ports::{PolicyRecords, RunRecords, StoreError};
 
 /// Schema v24: the retention row, the compaction state and the compacted
 /// Runs. Additive; no backfill (no row means the defaults).
@@ -58,6 +59,25 @@ CREATE INDEX IF NOT EXISTS idx_runs_healthy ON runs(run_id) \
 WHERE status = 'active' AND anomalies = '';
 CREATE INDEX IF NOT EXISTS idx_run_identities_run ON run_identities(run_id);
 ";
+
+/// Schema v31: whether a compacted Run was priced (`1`), unpriced (`0`), or
+/// compacted before this step and not known (`NULL`). One way: a summary
+/// already holding a cost is priced (the live rule's first half); a zero
+/// cost cannot be derived, since the Run's Policy resolution went with it,
+/// so it stays `NULL` and reads as not known.
+pub(super) const SCHEMA_V31: &str = "\
+ALTER TABLE compacted_runs ADD COLUMN priced INTEGER;
+UPDATE compacted_runs SET priced = 1 WHERE cost_micros > 0;
+";
+
+/// Undo v31 on a fully migrated store, for the upgrade tests.
+#[cfg(test)]
+pub(crate) const UNDO_V31_FOR_TEST: &str = "ALTER TABLE compacted_runs DROP COLUMN priced;";
+
+/// Run the v31 step.
+pub(super) fn migrate_v31(conn: &Connection) -> Result<(), StoreError> {
+    super::runs_sqlite::migrate_runs_step(conn, 31, SCHEMA_V31)
+}
 
 /// Undo v25 on a fully migrated store, for the older upgrade tests.
 #[cfg(test)]
@@ -225,7 +245,7 @@ impl super::SqliteStore {
             .conn()
             .query_row(
                 "SELECT run_id, input_tokens, output_tokens, cached_tokens, cost_micros, labels, \
-                 end_cause, control_depth, created_at, ended_at, compacted_at \
+                 end_cause, control_depth, created_at, ended_at, compacted_at, priced \
                  FROM compacted_runs WHERE run_id = ?1",
                 [run_id],
                 |row| {
@@ -241,14 +261,35 @@ impl super::SqliteStore {
                         row.get::<_, String>(8)?,
                         row.get::<_, String>(9)?,
                         row.get::<_, String>(10)?,
+                        row.get::<_, Option<i64>>(11)?,
                     ))
                 },
             )
             .optional()
             .map_err(backend)?;
-        let Some((id, input, output, cached, cost, labels, cause, depth, created, ended, at)) = row
+        let Some((
+            id,
+            input,
+            output,
+            cached,
+            cost,
+            labels,
+            cause,
+            depth,
+            created,
+            ended,
+            at,
+            priced,
+        )) = row
         else {
             return Ok(None);
+        };
+        // `0`: unpriced, no cost. `NULL`: compacted before v31 with a zero
+        // cost, so whether it was priced is not known.
+        let (cost_micros, pricing_known) = match priced {
+            Some(0) => (None, true),
+            Some(_) => (Some(cost), true),
+            None => (Some(cost), false),
         };
         let labels = serde_json::from_str(&labels).map_err(|err| {
             StoreError::Backend(format!(
@@ -260,7 +301,8 @@ impl super::SqliteStore {
             input_tokens: input.max(0) as u64,
             output_tokens: output.max(0) as u64,
             cached_tokens: cached.max(0) as u64,
-            cost_micros: cost,
+            cost_micros,
+            pricing_known,
             labels,
             end_cause: cause,
             control_depth: depth,
@@ -355,11 +397,17 @@ impl super::SqliteStore {
             .optional()
             .map_err(backend)?
             .unwrap_or_default();
+        // Whether it was priced, by the live view's rule, read before its
+        // Policy resolution cascades away with the Run.
+        let policy = self.run_policy(&id)?;
+        let priced =
+            crate::domain::runs::priced(totals.3, policy.as_ref().map(|row| &row.resolution));
         self.conn()
             .execute(
                 "INSERT OR REPLACE INTO compacted_runs (run_id, input_tokens, output_tokens, \
                  cached_tokens, cost_micros, labels, end_cause, control_depth, created_at, \
-                 ended_at, compacted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 ended_at, compacted_at, priced) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 rusqlite::params![
                     run_id,
                     totals.0,
@@ -371,7 +419,8 @@ impl super::SqliteStore {
                     depth,
                     created,
                     ended.unwrap_or_default(),
-                    now
+                    now,
+                    i64::from(priced)
                 ],
             )
             .map_err(backend)?;
@@ -526,8 +575,9 @@ mod tests {
                 kept.cached_tokens,
                 kept.cost_micros
             ),
-            (10, 20, 3, 1500)
+            (10, 20, 3, Some(1500))
         );
+        assert!(kept.pricing_known);
         assert_eq!(kept.end_cause, "closed");
         assert_eq!(kept.control_depth, "announced");
         assert_eq!(kept.ended_at, "2026-11-01T00:00:00Z");
@@ -704,13 +754,156 @@ mod tests {
         assert_eq!(compact_all(&store, 1), 0);
     }
 
+    /// A stored Policy resolution on `id`, with or without a Rate.
+    fn resolution(store: &SqliteStore, id: &str, rate: bool) {
+        let mut resolved = crate::domain::runs::policy::resolve(&Default::default());
+        resolved.rate = rate.then_some(crate::domain::Rate {
+            input_micros_per_1m: 3_000_000,
+            output_micros_per_1m: 15_000_000,
+            cached_micros_per_1m: None,
+        });
+        store
+            .set_run_policy(
+                &RunId::from_wire(id.to_string()),
+                &resolved,
+                &Default::default(),
+                NOW,
+            )
+            .unwrap();
+    }
+
+    /// A rollup row costing `cost` micro-dollars.
+    fn rollup(store: &SqliteStore, id: &str, cost: i64) {
+        store
+            .conn()
+            .execute(
+                "INSERT INTO usage_rollup_run (run_id, events, input_tokens, output_tokens, \
+                 cached_tokens, cached_unknown, cost_micros) VALUES (?1, 1, 40, 10, 0, 0, ?2)",
+                rusqlite::params![id, cost],
+            )
+            .unwrap();
+    }
+
+    /// The summary as its JSON document (what the CLI and the 410 print).
+    fn summary(store: &SqliteStore, id: &str) -> serde_json::Value {
+        serde_json::to_value(store.compacted_run(id).unwrap().expect(id)).unwrap()
+    }
+
+    #[test]
+    fn compaction_records_whether_the_run_was_priced_by_the_live_rule() {
+        // The live view's rule: priced when the Run has a cost or its stored
+        // Policy resolution resolved a Rate. An unpriced Run's summary
+        // carries no cost (null, shown `—`); a priced Run with no cost keeps
+        // a true zero.
+        let (_dir, store) = store();
+        for id in [
+            "run_UNPRICED",
+            "run_BARE",
+            "run_FREE",
+            "run_COST",
+            "run_RATED",
+        ] {
+            run(&store, id, None, Some("2026-11-01T00:00:00Z"));
+        }
+        rollup(&store, "run_UNPRICED", 0);
+        resolution(&store, "run_UNPRICED", false);
+        rollup(&store, "run_FREE", 0);
+        resolution(&store, "run_FREE", true);
+        rollup(&store, "run_COST", 700);
+        rollup(&store, "run_RATED", 900);
+        resolution(&store, "run_RATED", true);
+        assert_eq!(compact_all(&store, 500), 5);
+
+        for unpriced in ["run_UNPRICED", "run_BARE"] {
+            let doc = summary(&store, unpriced);
+            assert!(doc["cost_micros"].is_null(), "{unpriced}: {doc}");
+            assert_eq!(doc["pricing_known"], true, "{unpriced}: {doc}");
+        }
+        for (priced, cost) in [("run_FREE", 0), ("run_COST", 700), ("run_RATED", 900)] {
+            let doc = summary(&store, priced);
+            assert_eq!(doc["cost_micros"], cost, "{priced}: {doc}");
+            assert_eq!(doc["pricing_known"], true, "{priced}: {doc}");
+        }
+        let stored: Vec<(String, Option<i64>)> = {
+            let mut stmt = store
+                .conn()
+                .prepare("SELECT run_id, priced FROM compacted_runs ORDER BY run_id")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(
+            stored,
+            vec![
+                ("run_BARE".to_string(), Some(0)),
+                ("run_COST".to_string(), Some(1)),
+                ("run_FREE".to_string(), Some(1)),
+                ("run_RATED".to_string(), Some(1)),
+                ("run_UNPRICED".to_string(), Some(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_summary_compacted_before_v31_is_priced_by_its_cost_or_says_pricing_is_unknown() {
+        // A store at v30 holds summaries with no priced flag. The v31 step
+        // marks a non-zero cost priced (the live rule's first half); a zero
+        // cost stays unknown, since the Run's Policy resolution went with
+        // it: it keeps its `0` and says the pricing is not known.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        {
+            let store = SqliteStore::open(&db).unwrap();
+            store
+                .conn()
+                .execute_batch(UNDO_V31_FOR_TEST)
+                .expect("undo v31");
+            store
+                .conn()
+                .execute_batch(
+                    "INSERT INTO compacted_runs (run_id, input_tokens, output_tokens, \
+                     cached_tokens, cost_micros, labels, end_cause, control_depth, created_at, \
+                     ended_at, compacted_at) VALUES \
+                     ('run_PAID', 1, 2, 0, 1500, '[]', 'closed', 'announced', 't', 't', 't'), \
+                     ('run_ZERO', 1, 2, 0, 0, '[]', 'closed', 'announced', 't', 't', 't'); \
+                     PRAGMA user_version = 30;",
+                )
+                .unwrap();
+        }
+        let store = SqliteStore::open(&db).unwrap();
+        let version: i64 = store
+            .conn()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 31);
+        let paid = summary(&store, "run_PAID");
+        assert_eq!(paid["cost_micros"], 1500, "{paid}");
+        assert_eq!(paid["pricing_known"], true, "{paid}");
+        let zero = summary(&store, "run_ZERO");
+        assert_eq!(zero["cost_micros"], 0, "{zero}");
+        assert_eq!(zero["pricing_known"], false, "{zero}");
+        let flags: Vec<Option<i64>> = {
+            let mut stmt = store
+                .conn()
+                .prepare("SELECT priced FROM compacted_runs ORDER BY run_id")
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(flags, vec![Some(1), None]);
+    }
+
     #[test]
     fn unreadable_compacted_labels_are_a_store_error_not_a_panic() {
         let (_dir, store) = store();
         store
             .conn()
             .execute(
-                "INSERT INTO compacted_runs VALUES ('run_X', 1, 2, 3, 4, 'not json', 'c', \
+                "INSERT INTO compacted_runs (run_id, input_tokens, output_tokens, \
+                 cached_tokens, cost_micros, labels, end_cause, control_depth, created_at, \
+                 ended_at, compacted_at) VALUES ('run_X', 1, 2, 3, 4, 'not json', 'c', \
                  'announced', 't', 't', 't')",
                 [],
             )

@@ -121,7 +121,12 @@ use crate::ports::{
 /// `bypass_reason` and `bypass_hosts` (additive, no backfill).
 /// v29 (story 24-3): the host posture row — `host_state` (see
 /// [`super::host_sqlite`]).
-pub(crate) const SCHEMA_VERSION: i64 = 30;
+/// v30 (story 23-2): the Operator's sweep settings — `lease_settings` (see
+/// [`super::lease_sqlite`]).
+/// v31: `compacted_runs.priced`, whether a compacted Run was priced (one
+/// way; a pre-v31 summary with a cost is priced, a zero one stays unknown)
+/// — see [`super::retention_sqlite`].
+pub(crate) const SCHEMA_VERSION: i64 = 31;
 
 /// Schema v1 DDL: registry+lifecycle table and the append-only Usage Ledger.
 ///
@@ -864,6 +869,11 @@ fn migrate(
     // scope).
     if version < 30 {
         super::runs_sqlite::migrate_runs_step(conn, 30, super::lease_sqlite::V30_DDL)?;
+    }
+    // v31 records whether a compacted Run was priced (one way: a summary
+    // with a cost is priced, a zero one stays unknown).
+    if version < 31 {
+        super::retention_sqlite::migrate_v31(conn)?;
     }
     Ok(notes)
 }

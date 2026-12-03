@@ -6,7 +6,7 @@
 //! window drives BOTH the listing's ended-Run cutoff and the compaction
 //! pass, so the two can never disagree. Past it, an ended Run with no open
 //! descendant is reduced to a [`CompactedRun`]: its id, usage totals,
-//! labels, end cause, Control Depth and timestamps. Its detail rows are
+//! whether it was priced, labels, end cause, Control Depth and timestamps. Its detail rows are
 //! deleted; its ancestors' rollups, its events and its outbox rows stay.
 //! The calls window drops whole calls-store segments.
 
@@ -139,8 +139,16 @@ pub struct CompactedRun {
     pub output_tokens: u64,
     /// Cached input tokens, the Run and its descendants together.
     pub cached_tokens: u64,
-    /// The estimated cost in micro-dollars.
-    pub cost_micros: i64,
+    /// The estimated cost in micro-dollars, its descendants included;
+    /// `None` (JSON `null`, shown `—`) when the Run was unpriced: no cost
+    /// and no Rate resolved for it, by [`super::RunView::priced`]'s rule.
+    pub cost_micros: Option<i64>,
+    /// Whether the summary knows if the Run was priced. `false` only on a
+    /// summary compacted before schema 31 whose cost is zero: the Run's
+    /// Rate was not recorded, so that zero may be an unpriced Run. A
+    /// document without the field reads `false`.
+    #[serde(default)]
+    pub pricing_known: bool,
     /// Its labels at compaction, with their sources.
     pub labels: Vec<Label>,
     /// Why it ended.
