@@ -115,9 +115,11 @@ pub(crate) struct ApiError {
     /// JSON-extractor rejections keep axum's 400/415/422 distinction; review
     /// item 9). Every other construction leaves it `None`.
     status_override: Option<StatusCode>,
-    /// A finer machine code for the Run routes (story 21-2: `run-not-found`,
-    /// `parent-ended`, `action-unavailable`, …), carried as `error.code`
-    /// beside the frozen `kind`. `None` everywhere else (the field is then
+    /// A finer machine code (the Run routes' `run-not-found`,
+    /// `parent-ended`, `action-unavailable`, …; the auth layer's
+    /// `unauthorized`/`forbidden`/…; the calls, binding, retention, sweep,
+    /// event-stream and upgrade routes' own), carried as `error.code` beside
+    /// the frozen `kind`. `None` for any other refusal (the field is then
     /// omitted — additive).
     code: Option<&'static str>,
     /// Story 21-4: the engine's TYPED error, encoded by [`crate::wire`],

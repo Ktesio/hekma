@@ -382,10 +382,7 @@ pub(crate) fn held_by_parent(
                 (
                     named,
                     "held",
-                    format!(
-                        "release it (`hekma run release {}`)",
-                        ancestor.run_id.as_str()
-                    ),
+                    format!("release it (`hekma release {}`)", ancestor.run_id.as_str()),
                 )
             }
         }
@@ -666,7 +663,7 @@ mod tests {
             let text = held_by_parent(&kid, Some(&wire_top), verb).to_string();
             assert!(
                 text.contains("parent Run `run_TOP` is held")
-                    && text.contains("hekma run release run_TOP"),
+                    && text.contains("hekma release run_TOP"),
                 "{text}"
             );
             // Not the direct parent: an ancestor.

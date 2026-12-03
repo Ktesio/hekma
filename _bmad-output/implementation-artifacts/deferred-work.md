@@ -1073,3 +1073,24 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: docs-port findings item 23 (in-place upgrades; decision dec-k7pb8m)
   summary: Not settled by a run: an upgrade where the binary was replaced at the same path (`/proc/self/exe` reading `… (deleted)` on Linux, Homebrew's Cellar path), and an upgrade under systemd `Type=simple` or as a container's PID 1, where the old host's exit may end the unit or the container. Nothing in `begin_upgrade` handles either; the docs list them as untested.
   evidence: `crates/hekma-host/src/lib.rs` (`begin_upgrade`), `docs/hosting.md`. Trigger: an upgrade drill on Linux under systemd and in a container.
+
+## From the docs-port findings, items 25–26 (Websites & Content re-run at 284afd81) — 2026-12-03
+
+- **A detached agent was said to survive any host exit; a normal host stop ends it.**
+  source_spec: docs-port findings item 26 (bug 2; ruling dec-frg4th)
+  summary: the `--detach` notice, `start --help`, `docs/commands.md`, the Control API start body and `docs/hosting.md` said a detached agent keeps running even if the host exits. A normal stop (SIGTERM/SIGINT) drains it like any other agent; only a crash or kill, or a Shim with Handoff Mode on, leaves it running.
+  evidence: reproduced on main 51d06bc7 (no Shim: stopped; Shim without Handoff: stopped; Shim + Handoff on: released); `Engine::shutdown` drains every live row, detached ones included.
+  resolved: notice, help and docs say what really happens (Islam's ruling 2026-12-03: docs, not code); test `start_detach_survives_the_command_exit_and_the_next_command_stops_it` pins the new notice 2026-12-03
+- **Doc slips from the item-25 re-run.**
+  source_spec: docs-port findings items 25–26 (doc slips)
+  summary: control-api.md said every route but a few omits `error.code` (auth, calls, Policy, custody start and sweep add codes); hosting.md said a refused upgrade points at `serve.log` (it prints the host's reason; only the 150 s stall points at the log, which is `serve.log` only for an auto-started host); the CHANGELOG said the started notice "always names" reconnected detached agents (not after an in-place upgrade); run-keys.md omitted the bypass list's re-composition on a binding/upstream/custody change; the held-child remedy named a nonexistent `hekma run release`; the CHANGELOG said every other route on a compacted Run is a `404` (reconciliation is a `409`).
+  evidence: checked against the code at 51d06bc7 (findings note in the shared session notes, item-25-26-slips-findings.md).
+  resolved: docs, the stall message and the remedy text corrected; tests in `verbs.rs` and `dispositions_tests.rs` pin `hekma release` 2026-12-03
+- **`hekma serve --upgrade` renders a transport failure as a refusal.**
+  source_spec: docs-port findings items 25–26 (found on the way)
+  summary: a timeout or broken connection on `POST /v0/host/upgrade` prints "the host refused the upgrade: <Rust debug text>" (`call_message` in `crates/hekma/src/cli/serve.rs` falls back to `{:?}`), which reads as a refusal.
+  evidence: `crates/hekma/src/cli/serve.rs` `call_message`; `CallError` has no `Display`.
+- **Stopping the retention task leaves a pass already running.**
+  source_spec: docs-port findings items 25–26 (found on the way, 2026-12-03)
+  summary: `store/retention_task.rs` runs each pass as its own `tokio::spawn` inside the outer task; `Engine::stop_retention` aborts only the outer task, and dropping the inner `JoinHandle` detaches the pass, so a pass in flight at shutdown keeps submitting writer jobs. The writer-job-counting engine tests (`a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock`, `an_active_run_key_on_the_refresh_route_is_unknown_and_costs_no_job`) abort the task and then count jobs, so they fail under load.
+  evidence: `crates/hekma-engine/src/store/retention_task.rs` `spawn`; both tests failed inside full-suite runs on a loaded machine and passed alone.

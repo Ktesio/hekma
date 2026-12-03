@@ -240,7 +240,7 @@ A call is **scented** when a valid Run Key identifies it: sent in `x-hekma-run-k
 
 When an agent runs in its own [Shim](hosting.md#agents-in-their-own-shim-a-preview), the Shim checks the agent's process tree every 5 seconds for established TCP connections to a known provider host, and reports what it finds on the agent's Run.
 
-**The provider-host list.** The built-in provider hosts (the ones key custody knows), every endpoint binding's upstream, every open Run's upstream, and every origin pinned beside a held key. Every agent is checked against the whole list, so an agent calling a provider that is not its own is noticed too. Hekma resolves the hosts to addresses, re-resolves them every 60 seconds and keeps the last good addresses when a lookup fails; the Shim compares each connection's address and port.
+**The provider-host list.** The built-in provider hosts (the ones key custody knows), every endpoint binding's upstream, every open Run's upstream, and every origin pinned beside a held key. Every agent is checked against the whole list, so an agent calling a provider that is not its own is noticed too. Hekma resolves the hosts to addresses, re-resolves them every 60 seconds and keeps the last good addresses when a lookup fails. When a binding, a Run's upstream or a custody origin changes, it re-composes the list within one 5-second poll, so a new binding is watched without waiting for the minute. The Shim compares each connection's address and port.
 
 | The Run | A connection to a listed host is |
 |---|---|

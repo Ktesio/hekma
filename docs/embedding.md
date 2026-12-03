@@ -112,7 +112,7 @@ surface `hekma` uses. The capabilities you will reach for first:
 | `harden_host_memory()` | A free function: on Linux, mark the process non-dumpable with a core-dump limit of 0 (it holds custodied keys in memory); elsewhere, nothing. `hekma serve` calls it at start; an embedding host may call it too. |
 | `start` / `stop` / `pause` / `resume` | Drive the lifecycle; `stop` takes a graceful-shutdown window and kills the whole process group. |
 | `shutdown` / `Blocking::shutdown` | Stop EVERY live agent through the same bounded ladder in one call — the graceful half of the embedder contract (below). |
-| `start_detached` / `Blocking::start_detached` | Spawn an instance that outlives your engine handle; refused with `EngineError::DetachRefused` for engine-observed instances. See the host duty below. |
+| `start_detached` / `Blocking::start_detached` | Spawn an instance that outlives your engine handle when it is dropped without a shutdown (a crash); `shutdown` stops it like any other; refused with `EngineError::DetachRefused` for engine-observed instances. See the host duty below. |
 | `subscribe` / `Blocking::subscribe` | Receive the event stream (below). |
 | `resync_events` / `Blocking::resync_events` | Backfill the committed events a subscriber missed (below). |
 | `with_diagnostics` / `Blocking::with_diagnostics` | Route the engine's two stderr diagnostics into your own writer (below). |

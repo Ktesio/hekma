@@ -1410,9 +1410,14 @@ fn start_detach_survives_the_command_exit_and_the_next_command_stops_it() {
     assert!(
         run.run
             .stderr
-            .contains("keeps running even if that host exits")
+            .contains("keeps running if that host crashes or is killed")
+            && run
+                .run
+                .stderr
+                .contains("A normal host stop (SIGTERM, SIGINT) stops it too")
             && run.run.stderr.contains("re-adopts"),
-        "the notice must state the survival + re-adoption; stderr={}",
+        "the notice must state when it survives, that a normal stop ends it, and the \
+         re-adoption; stderr={}",
         run.run.stderr
     );
     for window in ["crash detection", "budget enforcement"] {

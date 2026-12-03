@@ -732,7 +732,9 @@ pub(crate) struct CallDocument {
 /// agent survives this host's exit too (the engine's `start_detached`).
 #[derive(Deserialize, Default)]
 pub(crate) struct StartRequest {
-    /// Detach the agent from this host's lifetime.
+    /// Detach the agent from this host's lifetime: it survives this host's
+    /// crash or kill. A normal stop of this host still stops it, unless it
+    /// runs in its own Shim with Handoff Mode on.
     #[serde(default)]
     pub detach: bool,
 }
