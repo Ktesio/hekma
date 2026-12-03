@@ -6769,7 +6769,8 @@ fn resuming_or_releasing_a_wire_child_held_by_its_paused_parent_is_refused_namin
     // `hold` of its own: `resume` and `release` answered success while it
     // stayed held. They are the same `409 verb-unavailable` a child with no
     // wire path gets, naming the parent. An Operator's own hold on a child
-    // still releases.
+    // still releases, but the child stays `held` while its parent is paused:
+    // the release lifts only the hold it named.
     let state = tempfile::tempdir().unwrap();
     drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
     {
@@ -6831,7 +6832,14 @@ fn resuming_or_releasing_a_wire_child_held_by_its_paused_parent_is_refused_namin
     );
     assert_eq!(response.status(), StatusCode::OK);
     let mut response = get_ok(&client, &server.addr, "/v0/runs/run_KID");
-    assert_eq!(json_body(&mut response)["run"]["status"], "active");
+    let run = json_body(&mut response);
+    assert_eq!(run["run"]["status"], "held", "its parent is still paused");
+    assert!(
+        !run["run"]["dispositions"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| reason == "hold")),
+        "its own hold was released: {run}"
+    );
     server.stop().unwrap();
 }
 

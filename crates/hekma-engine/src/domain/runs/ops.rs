@@ -266,10 +266,13 @@ pub(crate) fn move_to<S: RunRecords + ?Sized>(
 }
 
 /// Cascade a process-owning Run's status change to its in-process children
-/// (PRD FR-49): `held` → children held (`parent-paused`), back to `active` →
-/// held children active (`parent-resumed`; a child never holds on its own
-/// before wire hold exists), `ended` → children ended (`parent-stopped` on a
-/// stop, `parent-ended` otherwise).
+/// (PRD FR-49): `held` → `active` and `silent` children held
+/// (`parent-paused`: a silent child is held too, so the sweep cannot end it
+/// while its agent is paused), back to `active` → held children active
+/// (`parent-resumed`) unless something else still holds them (a hold of
+/// their own, or a held Run above them), with a fresh idle window, `ended`
+/// → children ended (`parent-stopped` on a stop, `parent-ended`
+/// otherwise).
 fn cascade<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,
@@ -285,7 +288,7 @@ fn cascade<S: RunRecords + ?Sized>(
     for child in store.open_in_process_descendants(owner)? {
         let anomalies = child.anomalies.clone();
         match to {
-            RunStatus::Held if child.status == RunStatus::Active => {
+            RunStatus::Held if matches!(child.status, RunStatus::Active | RunStatus::Silent) => {
                 move_to(
                     store,
                     changes,
@@ -297,6 +300,9 @@ fn cascade<S: RunRecords + ?Sized>(
                 )?;
             }
             RunStatus::Active if child.status == RunStatus::Held => {
+                if still_held(store, &child)? {
+                    continue;
+                }
                 move_to(
                     store,
                     changes,
@@ -326,7 +332,24 @@ fn cascade<S: RunRecords + ?Sized>(
             _ => {}
         }
     }
+    if from == RunStatus::Held && to == RunStatus::Active {
+        super::lease::restart_idle_beneath(store, owner, at)?;
+    }
     Ok(())
+}
+
+/// Whether a `held` Run stays held when the hold above it lifts: a hold of
+/// its own, or a Run above it that is still held (a hold reason, or a
+/// paused agent).
+pub(crate) fn still_held<S: RunRecords + ?Sized>(
+    store: &S,
+    record: &RunRecord,
+) -> Result<bool, StoreError> {
+    Ok(store
+        .run_disposition_reasons(&record.run_id)?
+        .iter()
+        .any(|reason| reason == "hold")
+        || super::verbs::held_ancestor(store, record)?.is_some())
 }
 
 /// Project a lifecycle transition onto the instance's open process-owning

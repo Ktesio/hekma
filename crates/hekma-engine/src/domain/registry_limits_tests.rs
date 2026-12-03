@@ -2115,3 +2115,66 @@ fn a_guarded_limit_write_names_a_ghost_run_not_found() {
         }
     }
 }
+
+#[test]
+fn a_raise_that_lifts_a_wire_pause_restarts_the_idle_window_beneath_it() {
+    // The sweep spares a Run whose breach latched under `pause` (its calls
+    // are parked) and the Runs beneath it. The raise that lifts the latch
+    // frees them; they count the lift as their last activity, so a Run
+    // parked for hours is not marked silent at the next sweep. A Run still
+    // held by something else keeps its last activity.
+    let seeded = seed();
+    let child = add_child(&seeded, true);
+    let grandchild = RunId::mint();
+    let held = RunId::mint();
+    let long_ago = "2026-01-01T00:00:00Z";
+    let rows = [
+        record(&grandchild, false, true, Some(&child)),
+        record(&held, false, true, Some(&child)),
+    ];
+    let (paused, quiet, kept) = (child.clone(), grandchild.clone(), held.clone());
+    seeded
+        .registry
+        .writer
+        .call(move |ctx| {
+            let store = ctx.store();
+            for row in rows {
+                store.insert_run(&crate::ports::NewRun {
+                    record: row,
+                    labels: Vec::new(),
+                    limits: Default::default(),
+                    identity: None,
+                })?;
+            }
+            store.latch(
+                &paused,
+                LatchKey::new(BreachDimension::Tokens, crate::domain::BreachScope::PerRun),
+                BreachAction::Pause,
+                long_ago,
+            )?;
+            store.put_disposition(&kept, "hold", None, "operator", long_ago)?;
+            for run in [&paused, &quiet, &kept] {
+                store.touch_run_activity(run, long_ago)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    set(
+        &seeded.registry,
+        &child,
+        limits(RunLimits {
+            token_per_run: Some(2_000_000),
+            ..RunLimits::default()
+        }),
+        LimitActor::Operator,
+        context(false, PolicyLimits::default()),
+    )
+    .unwrap();
+    assert!(latched(&seeded.registry, &child).is_empty());
+    let last = |run: &RunId| seeded.registry.reader().run_lease(run).unwrap().1;
+    for run in [&child, &grandchild] {
+        let at = last(run).unwrap();
+        assert!(at.as_str() > long_ago, "{run}: {at}");
+    }
+    assert_eq!(last(&held).as_deref(), Some(long_ago), "still held");
+}

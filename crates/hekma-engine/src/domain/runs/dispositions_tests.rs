@@ -185,34 +185,47 @@ fn releasing_a_wire_child_held_by_a_held_ancestor_is_refused_naming_it_and_the_v
         text.contains(&format!("ancestor Run `{}`", top.as_str())),
         "{text}"
     );
-    // The Operator's own hold on the child is released, as before; and a
-    // release with nothing to release on an ACTIVE Run is the quiet no-op.
+    // The Operator's own hold on the child is released, as before, but the
+    // child stays `held`: its parent still holds it. A second release is
+    // refused naming the parent; once the parent is released the child is
+    // `active`, and a release with nothing to release is the quiet no-op.
     act(&store, &child, DispositionVerb::Hold);
     let (released, _) = act(&store, &child, DispositionVerb::Release);
     assert!(released.changed);
+    assert_eq!(status_of(&store, &child), RunStatus::Held, "top holds it");
+    let text = apply(&store, &child, &DispositionVerb::Release, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains(&format!("parent Run `{}`", top.as_str())),
+        "{text}"
+    );
+    act(&store, &top, DispositionVerb::Release);
+    assert_eq!(status_of(&store, &child), RunStatus::Active);
     assert!(!act(&store, &child, DispositionVerb::Release).0.changed);
 }
 
 #[test]
-fn releasing_a_held_wire_child_after_its_parent_was_released_releases_it_for_real() {
+fn releasing_a_held_parent_releases_the_children_opened_under_it() {
     // The Operator holds P, a child is opened under it (so it starts
-    // `held`), then P is released: the child stays `held` with nothing above
-    // holding it. The release is not refused (there is no ancestor to name):
-    // it moves the child `held` -> `active`, in one event.
+    // `held`), then P is released: the release cascades as an agent's
+    // resume does, so the child is `active` again (`parent-resumed`), not
+    // left `held` with nothing above holding it.
     let store = store();
     let top = wire_run(&store);
     act(&store, &top, DispositionVerb::Hold);
     let child = child_of(&store, "run_KID", &top, RunStatus::Held);
-    act(&store, &top, DispositionVerb::Release);
+    let (_, changes) = act(&store, &top, DispositionVerb::Release);
     assert_eq!(status_of(&store, &top), RunStatus::Active);
-    assert_eq!(status_of(&store, &child), RunStatus::Held);
-    let (outcome, changes) = act(&store, &child, DispositionVerb::Release);
-    assert!(outcome.changed);
-    assert!(outcome.reasons.is_empty(), "{:?}", outcome.reasons);
     assert_eq!(status_of(&store, &child), RunStatus::Active);
-    let kinds: Vec<RunEventKind> = changes.events.iter().map(|e| e.change).collect();
-    assert_eq!(kinds, vec![RunEventKind::StatusChanged]);
-    // Once active, releasing again is the quiet no-op.
+    let freed = changes
+        .events
+        .iter()
+        .find(|event| event.run_id == child)
+        .unwrap();
+    assert_eq!(freed.change, RunEventKind::StatusChanged);
+    assert_eq!(freed.cause.as_deref(), Some("parent-resumed"));
+    // Once active, releasing it is the quiet no-op.
     let (again, quiet) = act(&store, &child, DispositionVerb::Release);
     assert!(!again.changed && quiet.events.is_empty());
 }

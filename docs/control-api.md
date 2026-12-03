@@ -679,8 +679,10 @@ the answer carries no instance. Any other depth is a `409 verb-unavailable`
 naming it. A child of either kind that is `held` only because an ancestor is
 held or paused (`parent-paused`) has no hold of its own: `resume` (and
 `release`) on it is a `409 verb-unavailable` naming that ancestor and the verb
-asked, never a success. A wire child still `held` after nothing above holds
-it any more (the hold it was opened under was released) is released for real.
+asked, never a success. Releasing a child's own hold while a Run above it is
+still held or paused clears that hold and leaves the child `held`. A wire
+child still `held` after nothing above holds it any more is released for
+real (a release of the Run above now frees it too).
 An ended Run is a `409 run-ended`.
 
 ### Hold, release, reroute and reject

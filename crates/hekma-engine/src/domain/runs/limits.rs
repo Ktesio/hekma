@@ -185,6 +185,14 @@ pub(crate) fn re_arm(
                     .map_err(RunError::Store)?,
             );
         }
+        // A lifted `pause` on a Run that owns no process frees its parked
+        // calls: the Run and those beneath it restart their idle window
+        // (the sweep spared them while it stood).
+        let paused = |(_, action): &(LatchKey, BreachAction)| *action == BreachAction::Pause;
+        if !run.process_owner && report.unlatched.iter().any(paused) {
+            super::lease::restart_idle_beneath(store, &run.run_id, &now_rfc3339())
+                .map_err(RunError::Store)?;
+        }
         // Story 23-1: the snapshot entry's disposition follows the latch
         // rows — a lifted `block` reason stops refusing at the proxy in
         // the same commit, per reason.

@@ -119,7 +119,15 @@ fn check_route_key(
 
 /// The writer job for one verb on one Run (see the module docs). Holding
 /// a Run that owns no process flips it to `held`; releasing it flips it
-/// back to `active`.
+/// back to `active` (unless a Run above it is still held).
+///
+/// A hold applies to every Run beneath its Run, so it cascades as an
+/// agent's pause does (`parent-paused`): every open `active` or `silent`
+/// Run beneath that owns no process is set `held`, and the sweep never
+/// takes one. A release cascades back (`parent-resumed`) to every `held`
+/// Run beneath that nothing else holds (a hold of its own, or a Run above
+/// it still held), and the freed Runs restart their idle window from the
+/// release.
 pub(crate) fn apply(
     store: &SqliteStore,
     run_id: &RunId,
@@ -203,7 +211,9 @@ pub(crate) fn apply(
                 _ => None,
             },
             DispositionVerb::Release if !current.process_owner => {
-                (current.status == RunStatus::Held).then_some(RunStatus::Active)
+                let free = current.status == RunStatus::Held
+                    && super::verbs::held_ancestor(store, &current)?.is_none();
+                free.then_some(RunStatus::Active)
             }
             _ => None,
         };
@@ -232,6 +242,11 @@ pub(crate) fn apply(
                 format!("{cause} by {set_by}"),
             )?;
         }
+        match verb {
+            DispositionVerb::Hold => hold_beneath(store, &mut changes, run_id, at)?,
+            DispositionVerb::Release => release_beneath(store, &mut changes, run_id, at)?,
+            _ => {}
+        }
     }
     let reasons = store
         .run_dispositions(run_id)?
@@ -249,6 +264,66 @@ pub(crate) fn apply(
         },
         changes,
     ))
+}
+
+/// A new hold on `run_id` holds the open Runs already beneath it whose
+/// calls it parks: those that own no process and have a wire path (an
+/// `observed` Run's calls never pass the proxy, so `held` would claim a
+/// hold that does not act; the sweep spares it all the same). A child
+/// opened later starts `held` under a held parent.
+fn hold_beneath(
+    store: &SqliteStore,
+    changes: &mut RunChanges,
+    run_id: &RunId,
+    at: &str,
+) -> Result<(), RunError> {
+    for child in store.open_descendant_runs(run_id)? {
+        let parked = !child.process_owner
+            && child.wire_path
+            && child.control_depth != super::ControlDepth::Observed;
+        if !parked || !matches!(child.status, RunStatus::Active | RunStatus::Silent) {
+            continue;
+        }
+        let anomalies = child.anomalies.clone();
+        ops::move_to(
+            store,
+            changes,
+            child,
+            RunStatus::Held,
+            anomalies,
+            Some("parent-paused".to_string()),
+            at,
+        )?;
+    }
+    Ok(())
+}
+
+/// A released hold on `run_id` frees the `held` Runs beneath it that
+/// nothing else holds, and restarts the idle window of every Run it frees.
+fn release_beneath(
+    store: &SqliteStore,
+    changes: &mut RunChanges,
+    run_id: &RunId,
+    at: &str,
+) -> Result<(), RunError> {
+    for child in store.open_descendant_runs(run_id)? {
+        if child.process_owner || child.status != RunStatus::Held || ops::still_held(store, &child)?
+        {
+            continue;
+        }
+        let anomalies = child.anomalies.clone();
+        ops::move_to(
+            store,
+            changes,
+            child,
+            RunStatus::Active,
+            anomalies,
+            Some("parent-resumed".to_string()),
+            at,
+        )?;
+    }
+    super::lease::restart_idle_beneath(store, run_id, at)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -395,12 +395,46 @@ pub(crate) fn note_wire_call<S: RunRecords + ?Sized>(
     Ok(())
 }
 
+/// Restart the idle window of the Runs a lifted hold or pause frees (the
+/// ruling of 2026-12-03: a pause or hold stays until someone lifts it, and
+/// a Run released after hours parked is not silenced at the next tick):
+/// `root` and every open Run beneath it that is `active` or `silent`, owns
+/// no process and is parked by nothing else any more get `at` as their
+/// last activity. A Run still held, or parked by another hold or `pause`,
+/// is left as it is; the sweep keeps sparing it.
+pub(crate) fn restart_idle_beneath<S: RunRecords + ?Sized>(
+    store: &S,
+    root: &RunId,
+    at: &str,
+) -> Result<(), StoreError> {
+    let parked = store.parked_runs()?;
+    let mut runs: Vec<RunRecord> = store.run_record(root)?.into_iter().collect();
+    runs.extend(store.open_descendant_runs(root)?);
+    for run in runs {
+        let free = !run.process_owner
+            && matches!(run.status, RunStatus::Active | RunStatus::Silent)
+            && !parked.contains(&run.run_id);
+        if free {
+            store.touch_run_activity(&run.run_id, at)?;
+        }
+    }
+    Ok(())
+}
+
 /// One sweep (story 23-2): Runs whose Lease expired, or that hold none, are
 /// in `scope` and were idle past the inactivity window, go `silent` with the
 /// `going-silent` Anomaly (naming when they will end); Runs `silent` past
 /// the silent window end (`silent-window`). Process-owning Runs are never
 /// read (the predicates exclude them), and under [`SweepScope::Wire`] neither
 /// are child Runs opened over the Control API.
+///
+/// A Run whose calls are parked is never swept (the ruling of 2026-12-03):
+/// an Operator's hold or a breach latched under `pause` on it or on a Run
+/// above it, or a paused agent above it ([`RunRecords::parked_runs`]). The
+/// indexed reads stay as they are and the parked Runs are filtered out
+/// after them; each read asks for the batch PLUS the parked count, so
+/// parked Runs at the old end of the index can never crowd the batch out
+/// and starve the Runs behind them.
 pub(crate) fn sweep<S: RunRecords + ?Sized>(
     store: &S,
     options: &LeaseOptions,
@@ -409,8 +443,16 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
 ) -> Result<RunChanges, StoreError> {
     let mut changes = RunChanges::default();
     let at = crate::time::format_rfc3339(now_unix);
+    let parked = store.parked_runs()?;
+    let read = SWEEP_BATCH.saturating_add(parked.len());
+    let unparked = |ids: Vec<RunId>| -> Vec<RunId> {
+        ids.into_iter()
+            .filter(|id| !parked.contains(id))
+            .take(SWEEP_BATCH)
+            .collect()
+    };
     let silent_before = minus(now_unix, options.silent_window_secs);
-    for run_id in store.silent_runs_past(&silent_before, SWEEP_BATCH)? {
+    for run_id in unparked(store.silent_runs_past(&silent_before, read)?) {
         // Re-read: skip a Run that changed since the index read.
         let current = store.run_record(&run_id)?;
         let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Silent)
@@ -430,7 +472,7 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
         store.set_run_lease(&run_id, None, None)?;
     }
     let inactive_before = minus(now_unix, options.wire_inactivity_secs);
-    for run_id in store.runs_going_silent(&at, &inactive_before, scope, SWEEP_BATCH)? {
+    for run_id in unparked(store.runs_going_silent(&at, &inactive_before, scope, read)?) {
         // Re-read: skip a Run that changed since the index read.
         let current = store.run_record(&run_id)?;
         let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Active)
@@ -456,6 +498,10 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
     }
     Ok(changes)
 }
+
+#[cfg(test)]
+#[path = "lease_stand_tests.rs"]
+mod stand_tests;
 
 #[cfg(test)]
 mod tests {

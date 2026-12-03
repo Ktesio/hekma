@@ -4,6 +4,15 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — the sweep leaves paused and held Runs alone (hekma-engine 0.12.0).**
+>
+> Fixed:
+>
+> - **A budget pause no longer expires on its own.** A wire Run whose budget breached under `pause` kept the status `active` while its calls waited. If its client gave up, the sweep marked the Run silent after 15 minutes and ended it after 60, revoking its keys, and the client's next call opened a new Run with a fresh per-run budget. The sweep now skips any Run under a hold or a `pause` latch, on itself or on a Run above it, until someone lifts it.
+> - **Holding a Run holds the Runs beneath it.** `hekma hold` set only the Run you named to `held`; its existing wire children stayed `active` and were swept while their calls waited. They are now set `held` too (cause `parent-paused`), and `hekma release` sets them back to `active` (`parent-resumed`) unless something else still holds them. Releasing a Run whose ancestor is still held leaves it `held`.
+> - **Pausing an agent holds its silent children.** A child Run already `silent` when its agent was paused stayed `silent` and was ended while the agent was paused. It is now set `held` with the others. Resuming the agent no longer sets `active` a child that an Operator holds.
+> - **A released Run gets a fresh idle window.** After a release, a resume or a raised or reset ceiling, the freed Runs count the release as their last activity, so a Run parked for hours is not marked silent at the next sweep.
+
 > **Unreleased — retention and compaction corrections (hekma-engine 0.12.0).**
 >
 > - **`GET /v0/runs/{id}` on a compacted Run answers `410 Gone`, code `run-compacted`,** with the summary `hekma run show --json` prints in the error body under `compacted_run` (a `200` is still always a `run` document), instead of `404 run-not-found`. A Run never stored is still a `404`; a store failure reading the summary is a `500`, not a `404` (the CLI says so too); every other route on a compacted Run's id is still a `404`.
