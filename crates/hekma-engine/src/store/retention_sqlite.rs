@@ -18,7 +18,7 @@ use crate::domain::runs::retention::{
     CompactedRun, CompactionState, RetentionChange, RetentionSettings,
 };
 use crate::domain::RunId;
-use crate::ports::{PolicyRecords, RunRecords, StoreError};
+use crate::ports::{RunRecords, StoreError};
 
 /// Schema v24: the retention row, the compaction state and the compacted
 /// Runs. Additive; no backfill (no row means the defaults).
@@ -131,6 +131,9 @@ pub(crate) struct CompactionKey {
 pub(crate) struct CompactionStep {
     /// Runs compacted by this job.
     pub compacted: u64,
+    /// Runs it compacted whose Policy resolution could not be read, so
+    /// whether they were priced is not known (stored `NULL`).
+    pub pricing_unknown: Vec<String>,
     /// Where the next job starts; `None` when no candidate is left.
     pub next: Option<CompactionKey>,
 }
@@ -359,7 +362,9 @@ impl super::SqliteStore {
             if open_descendant {
                 continue;
             }
-            self.compact_one(&run_id, now)?;
+            if !self.compact_one(&run_id, now)? {
+                step.pricing_unknown.push(run_id.clone());
+            }
             step.compacted += 1;
             if step.compacted as usize >= limit {
                 return Ok(step);
@@ -372,7 +377,8 @@ impl super::SqliteStore {
     }
 
     /// Reduce one ended Run to its compacted row.
-    fn compact_one(&self, run_id: &str, now: &str) -> Result<(), StoreError> {
+    /// Answers whether the summary knows if the Run was priced.
+    fn compact_one(&self, run_id: &str, now: &str) -> Result<bool, StoreError> {
         let id = RunId::from_wire(run_id.to_string());
         let labels = serde_json::to_string(&self.run_labels(&id)?).map_err(|err| {
             StoreError::Backend(format!("could not encode the labels of {run_id} ({err})"))
@@ -398,10 +404,18 @@ impl super::SqliteStore {
             .map_err(backend)?
             .unwrap_or_default();
         // Whether it was priced, by the live view's rule, read before its
-        // Policy resolution cascades away with the Run.
-        let policy = self.run_policy(&id)?;
-        let priced =
-            crate::domain::runs::priced(totals.3, policy.as_ref().map(|row| &row.resolution));
+        // Policy resolution cascades away with the Run. An unreadable
+        // resolution never stops the job: a cost still prices the Run, and
+        // a zero is stored as not known (`NULL`) and named by the pass.
+        let priced = match self.stored_resolution(run_id)? {
+            StoredResolution::None => Some(crate::domain::runs::priced(totals.3, None)),
+            StoredResolution::Read(resolution) => {
+                Some(crate::domain::runs::priced(totals.3, Some(&resolution)))
+            }
+            StoredResolution::Unreadable => {
+                crate::domain::runs::priced(totals.3, None).then_some(true)
+            }
+        };
         self.conn()
             .execute(
                 "INSERT OR REPLACE INTO compacted_runs (run_id, input_tokens, output_tokens, \
@@ -420,7 +434,7 @@ impl super::SqliteStore {
                     created,
                     ended.unwrap_or_default(),
                     now,
-                    i64::from(priced)
+                    priced.map(i64::from)
                 ],
             )
             .map_err(backend)?;
@@ -432,8 +446,40 @@ impl super::SqliteStore {
         self.conn()
             .execute("DELETE FROM runs WHERE run_id = ?1", [run_id])
             .map_err(backend)?;
-        Ok(())
+        Ok(priced.is_some())
     }
+
+    /// The Run's stored Policy resolution, read only for its Rate: a row
+    /// that does not decode is `Unreadable`, never an error, so one bad row
+    /// cannot stop a compaction job.
+    fn stored_resolution(&self, run_id: &str) -> Result<StoredResolution, StoreError> {
+        let text: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT resolution FROM run_policy WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(backend)?;
+        Ok(match text {
+            None => StoredResolution::None,
+            Some(text) => match serde_json::from_str(&text) {
+                Ok(resolution) => StoredResolution::Read(Box::new(resolution)),
+                Err(_) => StoredResolution::Unreadable,
+            },
+        })
+    }
+}
+
+/// What compaction found of a Run's stored Policy resolution.
+enum StoredResolution {
+    /// No row: the Run resolved nothing (no Rate).
+    None,
+    /// The row decoded.
+    Read(Box<crate::domain::runs::PolicyResolution>),
+    /// The row did not decode: whether a Rate resolved is not known.
+    Unreadable,
 }
 
 #[cfg(test)]
@@ -756,6 +802,7 @@ mod tests {
 
     /// A stored Policy resolution on `id`, with or without a Rate.
     fn resolution(store: &SqliteStore, id: &str, rate: bool) {
+        use crate::ports::PolicyRecords;
         let mut resolved = crate::domain::runs::policy::resolve(&Default::default());
         resolved.rate = rate.then_some(crate::domain::Rate {
             input_micros_per_1m: 3_000_000,
@@ -844,6 +891,46 @@ mod tests {
                 ("run_UNPRICED".to_string(), Some(0)),
             ]
         );
+    }
+
+    #[test]
+    fn an_unreadable_policy_resolution_never_stops_compaction_and_leaves_pricing_unknown() {
+        // One undecodable `run_policy` row must not roll back the job (the
+        // next pass would meet it first again, forever). Its Run compacts:
+        // a cost still prices it; a zero is stored as not known and named.
+        let (_dir, store) = store();
+        for id in ["run_BAD_ZERO", "run_BAD_PAID", "run_GOOD"] {
+            run(&store, id, None, Some("2026-11-01T00:00:00Z"));
+        }
+        rollup(&store, "run_BAD_ZERO", 0);
+        rollup(&store, "run_BAD_PAID", 300);
+        rollup(&store, "run_GOOD", 0);
+        resolution(&store, "run_GOOD", true);
+        for bad in ["run_BAD_ZERO", "run_BAD_PAID"] {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO run_policy (run_id, resolution, inputs, updated_at) \
+                     VALUES (?1, '{\"rate\": \"garbage\"', 'not json', 't')",
+                    [bad],
+                )
+                .unwrap();
+        }
+        let step = store
+            .compact_ended_runs(CUTOFF, &CompactionKey::default(), 500, NOW)
+            .unwrap();
+        assert_eq!(step.compacted, 3);
+        assert_eq!(step.pricing_unknown, vec!["run_BAD_ZERO".to_string()]);
+        let zero = summary(&store, "run_BAD_ZERO");
+        assert_eq!(zero["cost_micros"], 0, "{zero}");
+        assert_eq!(zero["pricing_known"], false, "{zero}");
+        let paid = summary(&store, "run_BAD_PAID");
+        assert_eq!(paid["cost_micros"], 300, "{paid}");
+        assert_eq!(paid["pricing_known"], true, "{paid}");
+        let good = summary(&store, "run_GOOD");
+        assert_eq!(good["cost_micros"], 0, "{good}");
+        assert_eq!(good["pricing_known"], true, "{good}");
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM runs"), 0);
     }
 
     #[test]

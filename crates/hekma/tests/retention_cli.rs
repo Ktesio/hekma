@@ -318,3 +318,90 @@ fn a_compacted_unpriced_run_shows_a_dash_and_an_older_zero_says_its_pricing_is_u
     assert_eq!(shown["compacted_run"]["cost_micros"], 0, "{shown}");
     assert_eq!(shown["compacted_run"]["pricing_known"], false, "{shown}");
 }
+
+#[test]
+fn a_compacted_priced_run_with_no_cost_keeps_a_true_zero() {
+    // A Run whose Policy resolution resolved a Rate but that spent nothing
+    // was priced: compacted, it keeps a true `$0.00 (estimated)`, not `—`.
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    let no_proxy = || hekma_engine::EngineOptions {
+        metering_proxy: hekma_engine::MeteringProxyOptions {
+            enabled: false,
+            ..hekma_engine::MeteringProxyOptions::default()
+        },
+        ..hekma_engine::EngineOptions::default()
+    };
+    drop(
+        hekma_engine::Engine::open_with_options(Some(state_dir.to_path_buf()), no_proxy()).unwrap(),
+    );
+    {
+        let conn = rusqlite::Connection::open(state_dir.join("state.db")).unwrap();
+        let ended = days_ago(40);
+        conn.execute(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, end_cause, created_at, updated_at, ended_at) \
+             VALUES ('run_FREE', 'announced', 0, 'ended', '', 0, 'closed', ?1, ?1, ?1)",
+            [&ended],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_rollup_run (run_id, events, input_tokens, output_tokens, \
+             cached_tokens, cached_unknown, cost_micros) VALUES ('run_FREE', 1, 0, 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        // The resolution the store writes for a Run priced by a Rate.
+        let resolution = serde_json::json!({
+            "tokens": {"per_run": null, "cumulative": null},
+            "dollars": {"per_run": null, "cumulative": null},
+            "action": "warn",
+            "effective_action": "warn",
+            "scent_check": "off",
+            "rate": {"input_micros_per_1m": 3_000_000, "output_micros_per_1m": 15_000_000},
+            "sources": {
+                "tokens_per_run": "unset", "tokens_cumulative": "unset",
+                "dollars_per_run": "unset", "dollars_cumulative": "unset",
+                "breach_action": "default", "scent_check": "default", "rate": "unset"
+            }
+        });
+        conn.execute(
+            "INSERT INTO run_policy (run_id, resolution, inputs, updated_at) \
+             VALUES ('run_FREE', ?1, '{\"explicit\": {}}', 't')",
+            [resolution.to_string()],
+        )
+        .unwrap();
+    }
+    let engine =
+        hekma_engine::Engine::open_with_options(Some(state_dir.to_path_buf()), no_proxy()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while engine
+        .blocking()
+        .compacted_run("run_FREE")
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "never compacted");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(engine);
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+
+    let run = hekma(&["run", "show", "run_FREE"]);
+    assert!(run.success, "{}", both(&run));
+    let zero = hekma_engine::render_dollars(
+        hekma_engine::Micros(0),
+        hekma_engine::EstimateLabel::Estimated,
+    );
+    let usage = run
+        .stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("usage"))
+        .unwrap_or_else(|| panic!("no usage line: {}", run.stdout));
+    assert!(usage.ends_with(&zero), "{usage}");
+    assert!(!run.stdout.contains("note"), "{}", run.stdout);
+    let shown = json(&hekma(&["run", "show", "run_FREE", "--json"]));
+    assert_eq!(shown["compacted_run"]["cost_micros"], 0, "{shown}");
+    assert_eq!(shown["compacted_run"]["pricing_known"], true, "{shown}");
+}

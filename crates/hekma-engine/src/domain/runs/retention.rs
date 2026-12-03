@@ -143,10 +143,11 @@ pub struct CompactedRun {
     /// `None` (JSON `null`, shown `—`) when the Run was unpriced: no cost
     /// and no Rate resolved for it, by [`super::RunView::priced`]'s rule.
     pub cost_micros: Option<i64>,
-    /// Whether the summary knows if the Run was priced. `false` only on a
-    /// summary compacted before schema 31 whose cost is zero: the Run's
-    /// Rate was not recorded, so that zero may be an unpriced Run. A
-    /// document without the field reads `false`.
+    /// Whether the summary knows if the Run was priced. The store answers
+    /// `false` for a summary with no cost above zero that was compacted
+    /// before schema 31, or whose Policy resolution could not be read at
+    /// compaction: that zero may be an unpriced Run. A deserialized
+    /// document without the field reads `false`, whatever its cost.
     #[serde(default)]
     pub pricing_known: bool,
     /// Its labels at compaction, with their sources.

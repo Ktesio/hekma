@@ -510,10 +510,11 @@ fn render_compacted_text(run: &hekma_engine::CompactedRun) -> String {
         "  usage      {} in / {} out / cached {}, {dollars}\n",
         run.input_tokens, run.output_tokens, run.cached_tokens,
     ));
-    // A zero compacted before Hekma recorded pricing may be an unpriced Run.
-    if !run.pricing_known && run.cost_micros == Some(0) {
+    // Whether the Run was priced was not recorded (compacted before schema
+    // 31, or its Policy resolution was unreadable): say so beside the cost.
+    if !run.pricing_known {
         out.push_str(
-            "  note       compacted before Hekma recorded pricing: this $0.00 may be an \
+            "  note       whether this Run was priced is not known: a zero cost here may be an \
              unpriced Run\n",
         );
     }
@@ -1081,15 +1082,21 @@ mod tests {
         let unpriced = render_compacted_text(&compacted(None, true));
         assert!(usage(&unpriced).ends_with(", —"), "{unpriced}");
         assert!(!unpriced.contains("note"), "{unpriced}");
+        // A true zero renders through the one currency module.
+        let zero = hekma_engine::render_dollars(
+            hekma_engine::Micros(0),
+            hekma_engine::EstimateLabel::Estimated,
+        );
         let free = render_compacted_text(&compacted(Some(0), true));
-        assert!(usage(&free).ends_with("$0.00 (estimated)"), "{free}");
+        assert!(usage(&free).ends_with(&zero), "{free}");
         assert!(!free.contains("note"), "{free}");
         let unknown = render_compacted_text(&compacted(Some(0), false));
-        assert!(usage(&unknown).ends_with("$0.00 (estimated)"), "{unknown}");
+        assert!(usage(&unknown).ends_with(&zero), "{unknown}");
         assert!(unknown.contains("may be an unpriced Run"), "{unknown}");
-        // A cost is priced by the rule whether or not it was recorded.
-        let paid = render_compacted_text(&compacted(Some(2_500_000), false));
-        assert!(!paid.contains("note"), "{paid}");
+        // Any summary that does not know its pricing says so, whatever its
+        // cost (a pre-31 negative cost stays unknown too).
+        let negative = render_compacted_text(&compacted(Some(-5), false));
+        assert!(negative.contains("may be an unpriced Run"), "{negative}");
     }
 
     fn args(parent: &str) -> OpenArgs {

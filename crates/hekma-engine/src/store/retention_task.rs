@@ -78,6 +78,7 @@ pub(crate) async fn retention_pass(
     let cutoff = retention::cutoff_for(now, settings.run_retention_days);
     let mut key = CompactionKey::default();
     let mut runs = 0u64;
+    let mut pricing_unknown: Vec<String> = Vec::new();
     let mut stopped: Option<crate::ports::StoreError> = None;
     let mut busy = 0;
     loop {
@@ -91,6 +92,7 @@ pub(crate) async fn retention_pass(
         match step {
             Ok(step) => {
                 runs += step.compacted;
+                pricing_unknown.extend(step.pricing_unknown);
                 match step.next {
                     Some(next) => key = next,
                     None => break,
@@ -162,6 +164,14 @@ pub(crate) async fn retention_pass(
             "retention: {runs} ended Run(s) past the {}-day window were compacted and {files} \
              per-call record file(s) past the {}-day window were deleted",
             settings.run_retention_days, settings.calls_retention_days
+        ));
+    }
+    if !pricing_unknown.is_empty() {
+        diagnostics(format!(
+            "retention: {} compacted Run(s) had an unreadable Policy resolution, so whether \
+             they were priced is not known; `hekma run show` keeps their cost and says so: {}",
+            pricing_unknown.len(),
+            pricing_unknown.join(", ")
         ));
     }
     if let Some(err) = stopped {
@@ -239,6 +249,39 @@ mod tests {
         assert_eq!((compacted, dropped), (1, 1));
         // Nothing left: the next pass says nothing.
         assert!(pass(&writer, Some(&calls)).is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_policy_resolution_is_named_and_the_pass_carries_on() {
+        let (_dir, writer) = seeded(
+            "INSERT INTO run_policy (run_id, resolution, inputs, updated_at) \
+             VALUES ('run_OLD', 'not json', 'not json', 't');",
+        );
+        let lines = pass(&writer, None);
+        assert!(
+            lines.iter().any(|line| line.contains("1 ended Run(s)")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("unreadable Policy resolution")
+                    && line.contains("run_OLD")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("stopped early")),
+            "{lines:?}"
+        );
+        let known = writer
+            .call(|ctx| {
+                Ok(ctx
+                    .store()
+                    .compacted_run("run_OLD")?
+                    .map(|run| run.pricing_known))
+            })
+            .unwrap();
+        assert_eq!(known, Some(false));
     }
 
     #[test]
