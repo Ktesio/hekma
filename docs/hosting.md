@@ -263,11 +263,12 @@ A host start that had anything to reconcile then records one `recovery`
 event that sums it up: the previous host's mode (`posture`: `on`, `off` or
 `unknown`), the agents it kept (`runs_adopted`) and stopped (`runs_cleaned`), the
 detached starts it reconnected to (`runs_detached`, a count kept apart because
-they are never stopped with a host), the agents whose Shim was gone
+a crash cleanup never stops them), the agents whose Shim was gone
 (`shims_lost`), and the proxied calls it closed as `crash` or `recovered`.
 Reconnecting to detached starts is work of its own: it records the event even
 when nothing else happened, and the started notice names them (`reconnected
-to N detached agent(s) left running by the previous host: ...`). So a host
+to N detached agent(s) left running by the previous host: ...`); after an
+in-place upgrade the new host's `took over` notice names them instead. So a host
 restarted while a detached agent runs records one `recovery` event each time
 it starts. A start that found nothing to adopt, reconnect to, clean up or
 close records none, and so does an in-place upgrade. `GET /v0/host`
@@ -351,9 +352,13 @@ their own Shim:
 `hekma serve --upgrade` waits until `control.json` names the new host and
 prints both pids. With no host serving the state directory it starts nothing,
 prints that there is nothing to upgrade (the next `hekma` command starts a host
-on the new binary anyway) and exits `2`. If the host refuses the upgrade, or
-accepts it and no successor has taken over within 150 seconds, it exits `1`
-and points at the state directory's `serve.log`. If the new
+on the new binary anyway) and exits `2`. If the host refuses the upgrade, it
+exits `1` and prints the host's reason (the route's only refusal is a system with no
+hand-over). If the host accepts it but no successor has taken over within 150
+seconds, it exits `1` and points at the host's log, where the host notes why:
+the state directory's `serve.log` for a host a `hekma` command started, and
+the host's own output (its terminal, or the service manager's log) for one you
+started with `hekma serve` or `hekma-host`. If the new
 host fails after the hand-over, the old one exits with an error saying so;
 the agents keep running in their Shims and the next `hekma` command starts a
 host that reconnects to them. Calls that were in flight or held at the

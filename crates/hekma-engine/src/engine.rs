@@ -2312,7 +2312,8 @@ impl Engine {
     }
 
     /// Start a registered Agent Instance DETACHED (story 12-1): the child's
-    /// handle is disarmed at spawn so it survives THIS engine session's exit;
+    /// handle is disarmed at spawn so it survives THIS engine being dropped
+    /// without a shutdown or crashing (`shutdown` still stops it);
     /// the next engine open re-adopts it via the existing fingerprint path.
     /// An `engine-observed` instance is refused before any side effect
     /// ([`EngineError::DetachRefused`]). The caller owes the operator the

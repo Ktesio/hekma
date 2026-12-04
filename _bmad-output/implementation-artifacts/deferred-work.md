@@ -1156,6 +1156,20 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: `store/retention_task.rs` ran each pass as its own `tokio::spawn` inside the outer task; `Engine::stop_retention` aborted only the outer task, and dropping the inner handle detached the pass, so a pass in flight at shutdown kept submitting writer jobs. The writer-job-counting engine tests aborted the task and then counted, so they flaked (and the crash-detection reaper's poll, stopped only after the count, added a job of its own).
   evidence: `a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock` failed in CI on macOS 3 of 3 retries and locally about 1 run in 3.
   resolved: `RetentionTask` cancels the pass with the loop (an abort-on-drop guard plus a direct abort); the job-counting tests stop the reaper and the retention task (`quiesce_background`) before counting; test `stopping_the_task_also_stops_a_pass_in_progress` (fails without the fix: the pass ran on to the writer's one-second bound); the policy test passed 25 of 25 runs 2026-12-04
+- **A detached agent was said to survive any host exit; a normal host stop ends it.**
+  source_spec: docs-port findings item 26 (bug 2; ruling dec-frg4th)
+  summary: the `--detach` notice, `start --help`, `docs/commands.md`, the Control API start body and `docs/hosting.md` said a detached agent keeps running even if the host exits. A normal stop (SIGTERM/SIGINT) drains it like any other agent; only a crash or kill, or a Shim with Handoff Mode on, leaves it running.
+  evidence: reproduced on main 51d06bc7 (no Shim: stopped; Shim without Handoff: stopped; Shim + Handoff on: released); `Engine::shutdown` drains every live row, detached ones included.
+  resolved: notice, help and docs say what really happens (Islam's ruling 2026-12-03: docs, not code); test `start_detach_survives_the_command_exit_and_the_next_command_stops_it` pins the new notice 2026-12-03
+- **Doc slips from the item-25 re-run.**
+  source_spec: docs-port findings items 25–26 (doc slips)
+  summary: control-api.md said every route but a few omits `error.code` (auth, calls, Policy, custody start and sweep add codes); hosting.md said a refused upgrade points at `serve.log` (it prints the host's reason; only the 150 s stall points at the log, which is `serve.log` only for an auto-started host); the CHANGELOG said the started notice "always names" reconnected detached agents (not after an in-place upgrade); run-keys.md omitted the bypass list's re-composition on a binding/upstream/custody change; the held-child remedy named a nonexistent `hekma run release`; the CHANGELOG said every other route on a compacted Run is a `404` (reconciliation is a `409`).
+  evidence: checked against the code at 51d06bc7 (findings note in the shared session notes, item-25-26-slips-findings.md).
+  resolved: docs, the stall message and the remedy text corrected; tests in `verbs.rs` and `dispositions_tests.rs` pin `hekma release` 2026-12-03
+- **`hekma serve --upgrade` renders a transport failure as a refusal.**
+  source_spec: docs-port findings items 25–26 (found on the way)
+  summary: a timeout or broken connection on `POST /v0/host/upgrade` prints "the host refused the upgrade: <Rust debug text>" (`call_message` in `crates/hekma/src/cli/serve.rs` falls back to `{:?}`), which reads as a refusal.
+  evidence: `crates/hekma/src/cli/serve.rs` `call_message`; `CallError` has no `Display`.
 - **An in-place upgrade dropped an agent the old host had adopted, and its notice counted it as reconnected.**
   source_spec: docs-port findings item 26 (bug 1)
   summary: the old host's release (`Registry::release_spawn_owner`) cleared the spawn record's owner but not its adoption lease, so the successor (which opens while the old host is alive) skipped an agent the old host had adopted after a restart: it ran on in its Shim with no host watching it, and the next upgrade or stop ended it. The successor's `took over ... N agent(s) reconnected` counted Fleet rows, so it counted the skipped agent too.

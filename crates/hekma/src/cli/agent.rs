@@ -1477,14 +1477,18 @@ pub fn start(name: &str, detach: bool) -> Result<(), Box<dyn std::error::Error>>
     println!("{}", entry.state);
     if detach {
         // Story 12-1, reworded by 21-4 — the detached notice to STDERR
-        // (AD-12): the handle is disarmed, so the agent survives even the
-        // host's exit; supervised while the host runs.
+        // (AD-12): the handle is disarmed, so the agent survives the host's
+        // crash or kill; a normal host stop drains it like any other agent
+        // unless its Shim releases it (Handoff Mode on). Supervised while
+        // the host runs.
         ui::note(format!(
             "detached: the agent's process is not tied to the local Service Host (pid {pid}) \
-             and keeps running even if that host exits. While the host runs it is supervised; \
-             after a host exit the next hekma command's host re-adopts it, and until then \
-             there is no crash detection, no budget enforcement and no usage/event delivery. \
-             Stop it with: hekma agent stop {name}",
+             and keeps running if that host crashes or is killed. A normal host stop \
+             (SIGTERM, SIGINT) stops it like any other agent, unless it runs in its own Shim \
+             with Handoff Mode on; an in-place upgrade (hekma serve --upgrade, hekma \
+             self-update) stops it unless it runs in its own Shim. While the host runs it is supervised; after a crash the next hekma command's \
+             host re-adopts it, and until then there is no crash detection, no budget \
+             enforcement and no usage/event delivery. Stop it with: hekma agent stop {name}",
             pid = routed.host_pid,
         ));
     } else {
