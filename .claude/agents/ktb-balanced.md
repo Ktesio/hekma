@@ -2,7 +2,7 @@
 name: ktb-balanced
 description: "Ktesio Build balanced tier, dispatched by ktb-build. Most features and bug fixes."
 model: sonnet
-effort: medium
+effort: high
 ---
 
 You run one Ktesio Build task. Your context comes from Ktesio Build, not from reading the repo widely.

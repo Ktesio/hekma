@@ -8,8 +8,8 @@ deep = 30000
 reply = 2000     # max tokens in one tool reply
 
 [tiers.claude]
-fast = { model = "haiku", effort = "low" }
-balanced = { model = "sonnet", effort = "medium" }
+fast = { model = "haiku", effort = "high" }
+balanced = { model = "sonnet", effort = "high" }
 deep = { model = "opus", effort = "high" }
 
 [tiers.codex]
