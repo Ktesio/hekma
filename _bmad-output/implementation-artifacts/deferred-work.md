@@ -1073,3 +1073,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: docs-port findings item 23 (in-place upgrades; decision dec-k7pb8m)
   summary: Not settled by a run: an upgrade where the binary was replaced at the same path (`/proc/self/exe` reading `… (deleted)` on Linux, Homebrew's Cellar path), and an upgrade under systemd `Type=simple` or as a container's PID 1, where the old host's exit may end the unit or the container. Nothing in `begin_upgrade` handles either; the docs list them as untested.
   evidence: `crates/hekma-host/src/lib.rs` (`begin_upgrade`), `docs/hosting.md`. Trigger: an upgrade drill on Linux under systemd and in a container.
+
+## From the docs-port findings, items 25–26 (Websites & Content re-run at 284afd81) — 2026-12-03
+
+- **Stopping the retention task leaves a pass already running.**
+  source_spec: docs-port findings items 25–26 (found while landing the fixes, 2026-12-03)
+  summary: `store/retention_task.rs` ran each pass as its own `tokio::spawn` inside the outer task; `Engine::stop_retention` aborted only the outer task, and dropping the inner handle detached the pass, so a pass in flight at shutdown kept submitting writer jobs. The writer-job-counting engine tests aborted the task and then counted, so they flaked (and the crash-detection reaper's poll, stopped only after the count, added a job of its own).
+  evidence: `a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock` failed in CI on macOS 3 of 3 retries and locally about 1 run in 3.
+  resolved: `RetentionTask` cancels the pass with the loop (an abort-on-drop guard plus a direct abort); the job-counting tests stop the reaper and the retention task (`quiesce_background`) before counting; test `stopping_the_task_also_stops_a_pass_in_progress` (fails without the fix: the pass ran on to the writer's one-second bound); the policy test passed 25 of 25 runs 2026-12-04
