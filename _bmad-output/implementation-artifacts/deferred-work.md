@@ -1076,6 +1076,16 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 
 ## From the docs-port findings, items 25–26 (Websites & Content re-run at 284afd81) — 2026-12-03
 
+- **The schema-20 upgrade silenced busy wire Runs at the first sweep.**
+  source_spec: docs-port findings item 25 (decision dec-x24ngk, Islam's ruling 2026-12-03)
+  summary: The v20 migration seeded each open Run's `last_activity_at` from `updated_at`. Older builds never moved `updated_at` on a proxied call, so the sweeper's first tick (within 5 s of the first host start) marked every open wire Run not updated in 15 minutes `silent` with the `going-silent` Anomaly, busy ones included, and ended those with no call after the 60-minute silent window. The CHANGELOG said no Run's status changes at upgrade.
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`SCHEMA_V20`, `migrate_v20`), `CHANGELOG.md` (the Leases block). Ruled: change the code, not the docs.
+  resolved: the v20 migration seeds `last_activity_at` with its own time (`crate::time::now_rfc3339()`, the stored shape the sweep compares as text), so every open Run starts a fresh idle window at upgrade; CHANGELOG, RELEASE_NOTES and architecture say so; test `a_busy_wire_run_open_at_the_v20_upgrade_is_not_silenced_by_the_first_sweep` 2026-12-03
+- **Stopping the retention task leaves a pass already running.**
+  source_spec: docs-port findings items 25–26 (found while landing the fixes, 2026-12-03)
+  summary: `store/retention_task.rs` ran each pass as its own `tokio::spawn` inside the outer task; `Engine::stop_retention` aborted only the outer task, and dropping the inner handle detached the pass, so a pass in flight at shutdown kept submitting writer jobs. The writer-job-counting engine tests aborted the task and then counted, so they flaked (and the crash-detection reaper's poll, stopped only after the count, added a job of its own).
+  evidence: `a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock` failed in CI on macOS 3 of 3 retries and locally about 1 run in 3.
+  resolved: `RetentionTask` cancels the pass with the loop (an abort-on-drop guard plus a direct abort); the job-counting tests stop the reaper and the retention task (`quiesce_background`) before counting; test `stopping_the_task_also_stops_a_pass_in_progress` (fails without the fix: the pass ran on to the writer's one-second bound); the policy test passed 25 of 25 runs 2026-12-04
 - **A detached agent was said to survive any host exit; a normal host stop ends it.**
   source_spec: docs-port findings item 26 (bug 2; ruling dec-frg4th)
   summary: the `--detach` notice, `start --help`, `docs/commands.md`, the Control API start body and `docs/hosting.md` said a detached agent keeps running even if the host exits. A normal stop (SIGTERM/SIGINT) drains it like any other agent; only a crash or kill, or a Shim with Handoff Mode on, leaves it running.
@@ -1090,3 +1100,12 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings items 25–26 (found on the way)
   summary: a timeout or broken connection on `POST /v0/host/upgrade` prints "the host refused the upgrade: <Rust debug text>" (`call_message` in `crates/hekma/src/cli/serve.rs` falls back to `{:?}`), which reads as a refusal.
   evidence: `crates/hekma/src/cli/serve.rs` `call_message`; `CallError` has no `Display`.
+- **An in-place upgrade dropped an agent the old host had adopted, and its notice counted it as reconnected.**
+  source_spec: docs-port findings item 26 (bug 1)
+  summary: the old host's release (`Registry::release_spawn_owner`) cleared the spawn record's owner but not its adoption lease, so the successor (which opens while the old host is alive) skipped an agent the old host had adopted after a restart: it ran on in its Shim with no host watching it, and the next upgrade or stop ended it. The successor's `took over ... N agent(s) reconnected` counted Fleet rows, so it counted the skipped agent too.
+  evidence: reproduced on 51d06bc7 (the successor logged "adopted by another live engine" and "1 agent(s) reconnected"); `crates/hekma/tests/shim_cli.rs` `an_upgrade_hands_over_an_agent_the_old_host_adopted` failed before the fix.
+  resolved: the release clears owner and lease; `HostRecovery.skipped` names what an open left to another live engine; the notice and the count sent to the old host count only held agents and name skipped ones (tests `an_upgrade_hands_over_an_agent_the_old_host_adopted`, `release_clears_the_owner_and_the_adoption_lease`, `the_takeover_note_counts_only_held_agents_and_names_skipped_ones`) 2026-12-03
+- **A Handoff Mode stop or upgrade still stops a Shim-held agent this host never reconnected to.**
+  source_spec: docs-port findings item 26 (bug 1 two-pass review, 2026-12-03)
+  summary: `release_and_drain` releases only the handles this engine holds; `drain_except` then stops every Running/Paused Fleet row it did not release, re-acquiring the process on demand. An agent the open skipped (its record still named a live engine because that engine's release write failed, or its Shim stayed busy past the grace) is therefore stopped at the next Handoff Mode stop or in-place upgrade, which Handoff Mode promises to keep. The skip itself is now named in the `took over` notice and `HostRecovery.skipped`.
+  evidence: `crates/hekma-engine/src/shutdown.rs` (`drain_except` over `drain_plan`), `crates/hekma-engine/src/domain/supervisor/mod.rs` `release_shim_held`. Reachable only after a failed release write or a Shim busy for over 2 seconds; not proven unreachable.

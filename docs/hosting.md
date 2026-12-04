@@ -342,7 +342,12 @@ their own Shim:
    the state directory in between.
 4. The new host opens the state directory, reconnects to every Shim, serves
    on the same socket, writes `control.json`, and tells the old host, which
-   exits.
+   exits. The agents it reconnects to include those the old host adopted
+   after a restart rather than started. Its notice
+   (`took over from the previous host in place; N agent(s) reconnected: ...`)
+   counts and names only the agents it now holds; an agent it did not
+   reconnect to (another engine holds it, or its Shim stayed busy) is named
+   as `NOT reconnected`: this host does not watch it.
 
 `hekma serve --upgrade` waits until `control.json` names the new host and
 prints both pids. With no host serving the state directory it starts nothing,

@@ -104,7 +104,7 @@ use crate::ports::{
 /// (additive, no backfill: a Run live at upgrade honestly reads
 /// `pre-custody`) — see [`super::runs_sqlite`].
 /// v20 (story 23-2): Leases — `runs.last_activity_at`
-/// (seeded from `updated_at` for open Runs), `created_by_hash`, and the two
+/// (seeded with the migration's time for open Runs), `created_by_hash`, and the two
 /// partial indexes the sweeper reads (`lease_expires_at` exists since v13) — see [`super::runs_sqlite`].
 /// v21 (story 23-3): `telemetry_counters`, the last cumulative token count
 /// inbound telemetry reported per (Run, token type) — see
@@ -1485,6 +1485,40 @@ impl StateStore for SqliteStore {
             )
             .map_err(backend)?;
         Ok(rows == 1)
+    }
+
+    fn release_spawn_hold(
+        &self,
+        name: &InstanceName,
+        releaser: Option<ProcessFingerprint>,
+        owner_too: bool,
+    ) -> Result<(), StoreError> {
+        // One UPDATE (every SET expression reads the row as it was): the
+        // owner goes when asked, and the lease only while it still names
+        // the releaser, so a lease another engine took between this
+        // engine's last read and now is kept.
+        let Some(id) = self.instance_id(name)? else {
+            return Ok(());
+        };
+        self.conn
+            .execute(
+                "UPDATE agent_runtime SET \
+                 owner_pid = CASE WHEN ?4 THEN NULL ELSE owner_pid END, \
+                 owner_start_time = CASE WHEN ?4 THEN NULL ELSE owner_start_time END, \
+                 lease_pid = CASE WHEN lease_pid IS ?2 AND lease_start_time IS ?3 \
+                     THEN NULL ELSE lease_pid END, \
+                 lease_start_time = CASE WHEN lease_pid IS ?2 AND lease_start_time IS ?3 \
+                     THEN NULL ELSE lease_start_time END \
+                 WHERE instance_id = ?1",
+                rusqlite::params![
+                    id,
+                    releaser.map(|fp| fp.pid as i64),
+                    releaser.map(|fp| fp.start_time as i64),
+                    owner_too,
+                ],
+            )
+            .map_err(backend)?;
+        Ok(())
     }
 
     fn settle_spawn_record(&self, name: &InstanceName) -> Result<bool, StoreError> {

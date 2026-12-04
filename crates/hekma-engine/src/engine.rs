@@ -223,11 +223,11 @@ pub struct Engine {
     /// [`Engine::drop`] so the background poll stops with the engine. `None`
     /// for a read-only engine (story 21-4), which runs no reaper.
     reaper: Option<tokio::task::AbortHandle>,
-    /// The retention task's abort handle: the pass that compacts ended Runs
+    /// The retention task (its loop and the pass in progress): the pass that compacts ended Runs
     /// and deletes old calls files at start and then daily, whether or not
     /// a Metering Proxy is serving. Aborted on [`Engine::drop`]. `None` for
     /// a read-only engine, which owns no writer.
-    retention: Option<tokio::task::AbortHandle>,
+    retention: Option<crate::store::retention_task::RetentionTask>,
 }
 
 impl Drop for Engine {
@@ -400,6 +400,12 @@ pub struct HostRecovery {
     pub detached: Vec<String>,
     /// The agents whose recorded Shim was gone at adoption, sorted.
     pub shims_lost: Vec<String>,
+    /// The agents this open found running but did not reconnect to, sorted:
+    /// another live engine supervises or leases them, another engine won the
+    /// adoption lease, the lease could not be written, or their Shim stayed
+    /// busy. This engine holds no handle for them, so they are not counted
+    /// as reconnected (an in-place upgrade's notice names them).
+    pub skipped: Vec<String>,
     /// Proxied calls left open that this open closed as `crash`.
     pub calls_closed_crash: u64,
     /// Proxied calls left open that this open closed as `recovered`.
@@ -834,6 +840,12 @@ impl Engine {
                 .map(|name| name.as_str().to_string())
                 .collect();
             shims_lost.sort();
+            let mut skipped: Vec<String> = supervisor
+                .take_skipped_live()
+                .into_iter()
+                .map(|name| name.as_str().to_string())
+                .collect();
+            skipped.sort();
             if let Some(previous) = previous {
                 let (calls_closed_crash, calls_closed_recovered) = registry.closed_calls;
                 let found = HostRecovery {
@@ -841,6 +853,7 @@ impl Engine {
                     adopted,
                     detached,
                     shims_lost,
+                    skipped,
                     calls_closed_crash,
                     calls_closed_recovered,
                 };
@@ -5529,11 +5542,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
         // The start-up retention pass writes on a task of its own: stop it.
-        engine
-            .retention
-            .as_ref()
-            .expect("a writable engine runs the retention task")
-            .abort();
+        quiesce_background(&engine);
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         // Let anything already in flight land before counting.
@@ -5607,6 +5616,34 @@ mod tests {
             )
             .unwrap();
         tmp
+    }
+
+    /// Stop the engine's background writers — the crash-detection reaper
+    /// and the retention task with any pass in progress — and wait until
+    /// both tasks have ended, so a test can count jobs. A reaper poll still
+    /// running on a blocking thread is not waited for: a test takes the
+    /// registry lock (or queues a barrier job) after this, which lets it
+    /// finish first.
+    fn quiesce_background(engine: &Engine) {
+        // Cites int-39yf3a#ac2.
+        let reaper = engine
+            .reaper
+            .as_ref()
+            .expect("a writable engine runs the reaper");
+        reaper.abort();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !reaper.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reaper did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine
+            .retention
+            .as_ref()
+            .expect("a writable engine runs the retention task")
+            .stop_and_wait();
     }
 
     /// An engine opened WITHOUT its Metering Proxy (story 23-2). The proxy's
@@ -5697,11 +5734,7 @@ mod tests {
         // went on to mint would fail on the wait, not hang.
         // The start-up retention pass writes on a task of its own: stop it
         // before the barrier job.
-        engine
-            .retention
-            .as_ref()
-            .expect("a writable engine runs the retention task")
-            .abort();
+        quiesce_background(&engine);
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         registry.writer().call(|_| Ok(())).unwrap();
@@ -5750,11 +5783,7 @@ mod tests {
         // went on to mint would fail on the wait, not hang.
         // The start-up retention pass writes on a task of its own: stop it
         // before the barrier job.
-        engine
-            .retention
-            .as_ref()
-            .expect("a writable engine runs the retention task")
-            .abort();
+        quiesce_background(&engine);
         let registry = engine.inner.registry.critical();
         let supervisor = engine.inner.supervisor.after(&registry);
         registry.writer().call(|_| Ok(())).unwrap();
@@ -5840,11 +5869,7 @@ mod tests {
         // its own; stop it, then a barrier job, so anything the open
         // already queued lands before the count (with the proxy off,
         // nothing else produces jobs on a fresh state directory).
-        engine
-            .retention
-            .as_ref()
-            .expect("a writable engine runs the retention task")
-            .abort();
+        quiesce_background(&engine);
         engine
             .inner
             .registry
