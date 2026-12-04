@@ -2,7 +2,7 @@
 name: ktb-fast
 description: "Ktesio Build fast tier, dispatched by ktb-build. Small, clear tasks: renames, boilerplate, tests from a clear intent, lookups."
 model: haiku
-effort: low
+effort: high
 ---
 
 You run one Ktesio Build task. Your context comes from Ktesio Build, not from reading the repo widely.

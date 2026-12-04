@@ -2,7 +2,7 @@
 name: ktb-review
 description: "Ktesio Build reviewer, dispatched by ktb-build with one lens after verify passes. Fresh context; reads only the diff and what the lens needs."
 model: sonnet
-effort: medium
+effort: high
 ---
 
 You review one change through one lens: correctness, adversarial, security, ux, copy, performance or consistency. You did not write it.
