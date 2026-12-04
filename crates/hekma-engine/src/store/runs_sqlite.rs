@@ -577,12 +577,13 @@ ALTER TABLE runs ADD COLUMN custody_key_ref TEXT;
 
 /// Schema v20 (story 23-2): Leases. Two additive columns (`lease_expires_at`
 /// has been reserved, always NULL, since v13) and the two partial indexes the sweeper reads (open, non-process-owner Runs by Lease
-/// expiry and by last activity); `last_activity_at` is seeded from
-/// `updated_at` for open Runs. No Run's status or depth changes here.
+/// expiry and by last activity). [`migrate_v20`] seeds `last_activity_at`
+/// with the migration's own time for open Runs (older builds never moved
+/// `updated_at` on a proxied call, so seeding from it silenced busy Runs at
+/// the first sweep). No Run's status or depth changes here.
 const SCHEMA_V20: &str = "\
 ALTER TABLE runs ADD COLUMN last_activity_at TEXT;
 ALTER TABLE runs ADD COLUMN created_by_hash BLOB;
-UPDATE runs SET last_activity_at = updated_at WHERE status <> 'ended';
 CREATE INDEX IF NOT EXISTS idx_runs_lease ON runs(lease_expires_at)
     WHERE status <> 'ended' AND process_owner = 0 AND lease_expires_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_runs_activity ON runs(last_activity_at)
@@ -1019,6 +1020,13 @@ pub(super) fn migrate_v20(conn: &Connection) -> Result<(), StoreError> {
             return Ok(false);
         }
         conn.execute_batch(SCHEMA_V20).map_err(backend)?;
+        // Every open Run starts a fresh idle window at the upgrade, in the
+        // stored shape the sweep compares as text.
+        conn.execute(
+            "UPDATE runs SET last_activity_at = ?1 WHERE status <> 'ended'",
+            [crate::time::now_rfc3339()],
+        )
+        .map_err(backend)?;
         conn.execute_batch("PRAGMA user_version = 20")
             .map_err(backend)?;
         Ok(true)

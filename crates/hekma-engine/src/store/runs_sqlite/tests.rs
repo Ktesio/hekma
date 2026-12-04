@@ -2148,11 +2148,11 @@ fn a_silent_run_stays_silent_until_the_window_and_a_hold_or_a_call_clears_going_
 }
 
 #[test]
-fn the_v20_seed_no_longer_silences_opened_children_under_the_default_scope() {
-    // Schema 20 seeds `last_activity_at = updated_at` for every open Run,
-    // so a child Run open at the upgrade looked idle at the first sweep.
-    // Under the default scope only a stale WIRE Run is silenced by that
-    // seed; the child is read only under `wire-and-children`.
+fn a_stale_opened_child_is_not_silenced_under_the_default_scope() {
+    // A Run whose last activity is long past (schema 20 once seeded it
+    // from `updated_at`, so a child open at the upgrade looked idle at the
+    // first sweep). Under the default scope only a stale WIRE Run is
+    // silenced; the child is read only under `wire-and-children`.
     use crate::domain::runs::lease::{sweep, LeaseOptions, SweepScope};
     let (_tmp, store) = store();
     for (name, depth) in [
@@ -2163,7 +2163,7 @@ fn the_v20_seed_no_longer_silences_opened_children_under_the_default_scope() {
         run.control_depth = depth;
         run.updated_at = "2026-11-12T10:00:00Z".to_string();
         insert(&store, run, Vec::new(), RunLimits::default());
-        // What v20's seed does: activity = updated_at, no Lease.
+        // A stale last activity, no Lease.
         store
             .touch_run_activity(&RunId::from_wire(name), "2026-11-12T10:00:00Z")
             .unwrap();
@@ -2252,75 +2252,82 @@ fn a_run_opened_and_never_called_starts_with_its_creation_as_its_last_activity()
     assert_eq!(status("ended_child"), RunStatus::Ended);
 }
 
+/// A store at `db` rebuilt to the v19 shape (v20 adds two columns and two
+/// indexes; every later step is undone first), with `rows` run against it
+/// and the version stamped 19, so the next open runs the v20 step.
+fn v19_store_with(db: &std::path::Path, rows: &str) {
+    let store = SqliteStore::open(db).unwrap();
+    store
+        .conn()
+        .execute_batch(
+            "ALTER TABLE agent_runtime DROP COLUMN shim_socket; \
+             ALTER TABLE agent_runtime DROP COLUMN shim_launch_id;",
+        )
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::runs_sqlite::UNDO_V28_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::lease_sqlite::UNDO_V30_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::host_sqlite::UNDO_V29_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::reconcile_sqlite::UNDO_V26_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::retention_sqlite::UNDO_V25_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::retention_sqlite::UNDO_V24_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::runs_sqlite::UNDO_V23_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::runs_sqlite::UNDO_V22_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::runs_sqlite::UNDO_V21_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::runs_sqlite::UNDO_V20_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(&format!("{rows} PRAGMA user_version = 19;"))
+        .unwrap();
+}
+
 #[test]
 fn a_v19_state_dir_migrates_to_v20_seeding_activity_and_changing_no_run() {
-    // Story 23-2: rebuild the v19 shape (v20 adds two columns and two
-    // indexes) with an open and an ended Run; reopen — the open Run's
-    // `last_activity_at` is its `updated_at`, the ended one has none, no
-    // Run holds a Lease, and no status or depth moved.
+    // Story 23-2: rebuild the v19 shape with an open and an ended Run;
+    // reopen — the open Run's `last_activity_at` is the upgrade's time (not
+    // its `updated_at`), the ended one has none, no Run holds a Lease, and
+    // no status or depth moved.
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("state.db");
-    {
-        let store = SqliteStore::open(&db).unwrap();
-        store
-            .conn()
-            .execute_batch(
-                "ALTER TABLE agent_runtime DROP COLUMN shim_socket; \
-                 ALTER TABLE agent_runtime DROP COLUMN shim_launch_id;",
-            )
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::runs_sqlite::UNDO_V28_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::lease_sqlite::UNDO_V30_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::host_sqlite::UNDO_V29_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::reconcile_sqlite::UNDO_V26_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::retention_sqlite::UNDO_V25_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::retention_sqlite::UNDO_V24_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::runs_sqlite::UNDO_V23_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::runs_sqlite::UNDO_V22_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::runs_sqlite::UNDO_V21_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(crate::store::runs_sqlite::UNDO_V20_FOR_TEST)
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(
-                "INSERT INTO runs (run_id, control_depth, wire_path, status, process_owner, \
-                 created_at, updated_at) VALUES \
-                 ('run_OPEN', 'wire', 1, 'active', 0, 't', '2026-11-12T10:00:00Z'), \
-                 ('run_DONE', 'wire', 1, 'ended', 0, 't', '2026-11-12T09:00:00Z'); \
-                 PRAGMA user_version = 19;",
-            )
-            .unwrap();
-    }
+    v19_store_with(
+        &db,
+        "INSERT INTO runs (run_id, control_depth, wire_path, status, process_owner, \
+         created_at, updated_at) VALUES \
+         ('run_OPEN', 'wire', 1, 'active', 0, 't', '2026-11-12T10:00:00Z'), \
+         ('run_DONE', 'wire', 1, 'ended', 0, 't', '2026-11-12T09:00:00Z');",
+    );
+    let before = crate::time::now_rfc3339();
     let reopened = SqliteStore::open(&db).unwrap();
+    let after = crate::time::now_rfc3339();
     let version: i64 = reopened
         .conn()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -2328,14 +2335,18 @@ fn a_v19_state_dir_migrates_to_v20_seeding_activity_and_changing_no_run() {
     assert_eq!(version, SCHEMA_VERSION);
     let open = RunId::from_wire("run_OPEN");
     let done = RunId::from_wire("run_DONE");
-    assert_eq!(
-        reopened.run_lease(&open).unwrap(),
-        (None, Some("2026-11-12T10:00:00Z".to_string()))
+    let (lease, seeded) = reopened.run_lease(&open).unwrap();
+    assert_eq!(lease, None);
+    let seeded = seeded.expect("an open Run is seeded");
+    assert!(
+        before <= seeded && seeded <= after,
+        "seeded {seeded} outside the upgrade [{before}, {after}]"
     );
     assert_eq!(reopened.run_lease(&done).unwrap(), (None, None));
     let record = reopened.run_record(&open).unwrap().unwrap();
     assert_eq!(record.status, RunStatus::Active);
     assert_eq!(record.control_depth.as_str(), "wire");
+    assert_eq!(record.updated_at, "2026-11-12T10:00:00Z");
     assert_eq!(
         reopened.run_record(&done).unwrap().unwrap().status,
         RunStatus::Ended
@@ -2346,7 +2357,75 @@ fn a_v19_state_dir_migrates_to_v20_seeding_activity_and_changing_no_run() {
     let again = SqliteStore::open(&db).unwrap();
     assert_eq!(
         again.run_lease(&open).unwrap().1.as_deref(),
-        Some("2026-11-12T10:00:00Z")
+        Some(seeded.as_str())
+    );
+}
+
+#[test]
+fn a_busy_wire_run_open_at_the_v20_upgrade_is_not_silenced_by_the_first_sweep() {
+    // Cites int-0wa11z#ac1, int-0wa11z#ac2 (and the docs it backs, int-0wa11z#ac3).
+    // Older builds never touched `updated_at` on a proxied call, so a busy
+    // wire Run can read as last updated hours ago. The v20 step used to seed
+    // `last_activity_at` from it, and the sweeper's first tick marked the
+    // Run `silent`. The seed is now the upgrade's own time, in the stored
+    // shape, so the first sweep leaves the Run alone and a fresh idle
+    // window starts at the upgrade.
+    use crate::domain::runs::lease::{sweep, LeaseOptions, SweepScope};
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("state.db");
+    let two_hours_ago = crate::time::format_rfc3339(crate::time::now_unix_secs() - 7_200);
+    v19_store_with(
+        &db,
+        &format!(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, process_owner, \
+             created_at, updated_at) VALUES \
+             ('run_BUSY', 'wire', 1, 'active', 0, '{two_hours_ago}', '{two_hours_ago}');"
+        ),
+    );
+    let before = crate::time::now_rfc3339();
+    let store = SqliteStore::open(&db).unwrap();
+    let after = crate::time::now_rfc3339();
+    let busy = RunId::from_wire("run_BUSY");
+    let options = LeaseOptions::default();
+    // The first tick, a few seconds after the first start.
+    sweep(
+        &store,
+        &options,
+        SweepScope::Wire,
+        crate::time::now_unix_secs() + 5,
+    )
+    .unwrap();
+    let record = store.run_record(&busy).unwrap().unwrap();
+    assert_eq!(record.status, RunStatus::Active, "not silenced at upgrade");
+    assert!(
+        !record.anomalies.contains(&Anomaly::GoingSilent),
+        "no going-silent at upgrade: {:?}",
+        record.anomalies
+    );
+    let seeded = store.run_lease(&busy).unwrap().1.expect("seeded");
+    assert_ne!(seeded, two_hours_ago, "the seed is not `updated_at`");
+    assert!(
+        before <= seeded && seeded <= after,
+        "seeded {seeded} outside the upgrade [{before}, {after}]"
+    );
+    let (seeded_unix, micros) = crate::time::parse_rfc3339(&seeded).unwrap();
+    assert_eq!(micros, 0);
+    assert_eq!(
+        crate::time::format_rfc3339(seeded_unix),
+        seeded,
+        "the seed has the stored shape the sweep compares as text"
+    );
+    // The idle window still runs, from the upgrade.
+    sweep(
+        &store,
+        &options,
+        SweepScope::Wire,
+        seeded_unix + options.wire_inactivity_secs + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        store.run_record(&busy).unwrap().unwrap().status,
+        RunStatus::Silent
     );
 }
 
