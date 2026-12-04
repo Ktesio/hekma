@@ -498,16 +498,26 @@ fn render_compacted_text(run: &hekma_engine::CompactedRun) -> String {
         }
     ));
     out.push_str(&format!("  compacted  {}\n", run.compacted_at));
+    // An unpriced Run shows the honest `—`, as it did while live.
+    let dollars = match run.cost_micros {
+        Some(cost) => hekma_engine::render_dollars(
+            hekma_engine::Micros(cost),
+            hekma_engine::EstimateLabel::Estimated,
+        ),
+        None => "—".to_string(),
+    };
     out.push_str(&format!(
-        "  usage      {} in / {} out / cached {}, {}\n",
-        run.input_tokens,
-        run.output_tokens,
-        run.cached_tokens,
-        hekma_engine::render_dollars(
-            hekma_engine::Micros(run.cost_micros),
-            hekma_engine::EstimateLabel::Estimated
-        )
+        "  usage      {} in / {} out / cached {}, {dollars}\n",
+        run.input_tokens, run.output_tokens, run.cached_tokens,
     ));
+    // Whether the Run was priced was not recorded (compacted before schema
+    // 31, or its Policy resolution was unreadable): say so beside the cost.
+    if !run.pricing_known {
+        out.push_str(
+            "  note       whether this Run was priced is not known: a zero cost here may be an \
+             unpriced Run\n",
+        );
+    }
     if run.labels.is_empty() {
         out.push_str("  labels     none\n");
     } else {
@@ -1008,12 +1018,7 @@ fn render_text(view: &RunView, verb: &str) -> String {
 /// never a fabricated `$0.00 (estimated)`; a zero beside a resolved Rate is
 /// a true one and keeps its label.
 fn usage_cell(view: &RunView) -> String {
-    let priced = view.usage.cost_micros.0 > 0
-        || view
-            .policy
-            .as_ref()
-            .is_some_and(|resolution| resolution.rate.is_some());
-    let dollars = if priced {
+    let dollars = if view.priced() {
         hekma_engine::render_dollars(view.usage.cost_micros, view.usage.estimate)
     } else {
         "—".to_string()
@@ -1048,6 +1053,51 @@ fn render_limits(limits: &RunLimits) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compacted(cost_micros: Option<i64>, pricing_known: bool) -> hekma_engine::CompactedRun {
+        hekma_engine::CompactedRun {
+            run_id: "run_OLD".to_string(),
+            input_tokens: 120,
+            output_tokens: 30,
+            cached_tokens: 0,
+            cost_micros,
+            pricing_known,
+            labels: Vec::new(),
+            end_cause: String::new(),
+            control_depth: "announced".to_string(),
+            created_at: "t".to_string(),
+            ended_at: "t".to_string(),
+            compacted_at: "t".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_compacted_summary_shows_a_dash_when_unpriced_and_says_when_pricing_is_unknown() {
+        let usage = |text: &str| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with("usage"))
+                .unwrap()
+                .to_string()
+        };
+        let unpriced = render_compacted_text(&compacted(None, true));
+        assert!(usage(&unpriced).ends_with(", —"), "{unpriced}");
+        assert!(!unpriced.contains("note"), "{unpriced}");
+        // A true zero renders through the one currency module.
+        let zero = hekma_engine::render_dollars(
+            hekma_engine::Micros(0),
+            hekma_engine::EstimateLabel::Estimated,
+        );
+        let free = render_compacted_text(&compacted(Some(0), true));
+        assert!(usage(&free).ends_with(&zero), "{free}");
+        assert!(!free.contains("note"), "{free}");
+        let unknown = render_compacted_text(&compacted(Some(0), false));
+        assert!(usage(&unknown).ends_with(&zero), "{unknown}");
+        assert!(unknown.contains("may be an unpriced Run"), "{unknown}");
+        // Any summary that does not know its pricing says so, whatever its
+        // cost (a pre-31 negative cost stays unknown too).
+        let negative = render_compacted_text(&compacted(Some(-5), false));
+        assert!(negative.contains("may be an unpriced Run"), "{negative}");
+    }
 
     fn args(parent: &str) -> OpenArgs {
         OpenArgs {

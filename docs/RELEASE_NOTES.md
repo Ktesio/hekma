@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).** A compacted Run that had no cost and no Rate now shows `—` in `hekma run show`, with a `null` `cost_micros` in JSON and in the `410` `compacted_run` body, instead of `$0.00 (estimated)`. `state.db` migrates one way to schema 31; an older compacted summary with a zero cost keeps `$0.00` and says it may be an unpriced Run (`pricing_known: false`). Engine surface within the unreleased 0.12.0: `CompactedRun.cost_micros` is `Option<i64>`, `CompactedRun.pricing_known`, `RunView::priced()`.
+
 > **Unreleased — upgrade hand-over fix (hekma-engine 0.12.0).** `hekma serve --upgrade` now hands the new host every agent released to its Shim, including one the old host had adopted after a restart (it was skipped and left unwatched). The new host's `took over` notice counts and names only the agents it holds, and names any it did not reconnect. `HostRecovery` gains `skipped`.
 
 > **Unreleased — what a detached agent survives (hekma-engine 0.12.0).** `hekma agent start --detach` now says that a detached agent survives a crash or a kill of the host, and that a normal host stop ends it unless it runs in its own Shim with Handoff Mode on (an in-place upgrade ends it unless it runs in its own Shim). A Run held by its parent names the real remedy, `hekma release <run-id>`. Doc corrections: which Control API errors carry `error.code`, what a refused or stalled upgrade points at, and when the bypass provider-host list is re-composed.

@@ -296,8 +296,14 @@ past the [retention window](#retention) answers `410 Gone` with code
 `run-compacted` and a message naming compaction, and the kept summary (the
 document `hekma run show --json` prints) rides in the error body, beside
 `error`, under `compacted_run`:
-`{"schema_version": 1, "error": {"kind": "not_found", "code": "run-compacted", "message": "…"}, "compacted_run": {"run_id", "input_tokens", "output_tokens", "cached_tokens", "cost_micros", "labels", "end_cause", "control_depth", "created_at", "ended_at", "compacted_at"}}`.
-The totals include the Run's descendants. An id never stored is
+`{"schema_version": 1, "error": {"kind": "not_found", "code": "run-compacted", "message": "…"}, "compacted_run": {"run_id", "input_tokens", "output_tokens", "cached_tokens", "cost_micros", "pricing_known", "labels", "end_cause", "control_depth", "created_at", "ended_at", "compacted_at"}}`.
+The totals include the Run's descendants. `cost_micros` is `null` when the Run
+was unpriced (no cost and no Rate). This differs from the live `run` document,
+whose `usage.cost_micros` is `0` for an unpriced Run; read its `policy.rate` there
+to tell an unpriced Run from a free one. `pricing_known` is `false` when the
+summary cannot tell: it was compacted before schema 31 with no cost, or the
+Run's Policy resolution could not be read when it was compacted. Its zero may be
+an unpriced Run. An id never stored is
 `404 run-not-found`, and a store failure reading the summary is the usual
 store error (`500`, code `store`), never a `404`. Besides this read, only
 [reconciliation](#reconciliation) answers a compacted Run (its stored
