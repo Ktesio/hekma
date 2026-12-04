@@ -223,7 +223,7 @@ pub struct Engine {
     /// [`Engine::drop`] so the background poll stops with the engine. `None`
     /// for a read-only engine (story 21-4), which runs no reaper.
     reaper: Option<tokio::task::AbortHandle>,
-    /// The retention task's abort handle: the pass that compacts ended Runs
+    /// The retention task (its loop and the pass in progress): the pass that compacts ended Runs
     /// and deletes old calls files at start and then daily, whether or not
     /// a Metering Proxy is serving. Aborted on [`Engine::drop`]. `None` for
     /// a read-only engine, which owns no writer.
@@ -5604,13 +5604,12 @@ mod tests {
         tmp
     }
 
-    /// An engine opened WITHOUT its Metering Proxy (story 23-2). The proxy's
-    /// Lease sweeper queues one writer job as it starts and one more on every
-    /// sweep interval, so a test that counts the store writer's jobs opens
-    /// the engine this way: the counter then sees only the calls under test.
     /// Stop the engine's background writers — the crash-detection reaper
     /// and the retention task with any pass in progress — and wait until
-    /// neither can queue another writer job, so a test can count jobs.
+    /// both tasks have ended, so a test can count jobs. A reaper poll still
+    /// running on a blocking thread is not waited for: a test takes the
+    /// registry lock (or queues a barrier job) after this, which lets it
+    /// finish first.
     fn quiesce_background(engine: &Engine) {
         // Cites int-39yf3a#ac2.
         let reaper = engine
@@ -5633,6 +5632,10 @@ mod tests {
             .stop_and_wait();
     }
 
+    /// An engine opened WITHOUT its Metering Proxy (story 23-2). The proxy's
+    /// Lease sweeper queues one writer job as it starts and one more on every
+    /// sweep interval, so a test that counts the store writer's jobs opens
+    /// the engine this way: the counter then sees only the calls under test.
     fn engine_without_proxy(base: Option<PathBuf>) -> Engine {
         Engine::open_with_options(
             base,

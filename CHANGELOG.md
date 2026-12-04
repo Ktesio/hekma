@@ -4,12 +4,9 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
-> **Unreleased — a shutdown stops a retention pass in progress (hekma-engine 0.12.0).**
->
-> - **Fixed: stopping the retention task left a pass already running.** Each pass runs as its own task, and stopping the task cancelled only the loop around it, so a pass in progress at shutdown went on queueing writes while the shutdown drained. Stopping the task now cancels the pass too (a write it already queued still completes).
-
 > **Unreleased — retention and compaction corrections (hekma-engine 0.12.0).**
 >
+> - **Fixed: stopping the retention task left a pass already running.** Each pass runs as its own task, and stopping the task cancelled only the loop around it, so a pass in progress at shutdown went on queueing writes while the shutdown drained. Stopping the task now cancels the pass too (a write it already queued still completes), and each batch of compacted Runs is counted in its own transaction, so `hekma run retention` still counts a pass cut short. The per-call files such a pass deleted may go uncounted.
 > - **`GET /v0/runs/{id}` on a compacted Run answers `410 Gone`, code `run-compacted`,** with the summary `hekma run show --json` prints in the error body under `compacted_run` (a `200` is still always a `run` document), instead of `404 run-not-found`. A Run never stored is still a `404`; a store failure reading the summary is a `500`, not a `404` (the CLI says so too); every other route on a compacted Run's id is still a `404`.
 > - **The retention pass runs wherever the engine runs.** It ran only inside the metering proxy's sweeper, so an engine with the proxy off (or one that failed to bind) never compacted a Run or deleted a calls file. It now runs once at start and then about daily (while the host is awake) on its own, and stops at shutdown. Its failures (unreadable windows, unrecordable totals, an unlistable calls directory, a panic) now reach the diagnostic sink. A window you change waits for the next pass; the Run listing follows it at once.
 > - **`PUT /v0/retention` refusals carry `error.code` `invalid-retention`** for every refused body: a negative or non-integer window, a wrong type, an unknown field (all `422`), malformed JSON (`400`) and a missing content type (`415`), as `0` already did (`400`).

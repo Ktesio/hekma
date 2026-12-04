@@ -160,8 +160,16 @@ pub(crate) async fn retention_pass(
         let (cutoff, from, at) = (cutoff.clone(), key.clone(), at.clone());
         let step = writer
             .call_async(move |ctx| {
-                ctx.store()
-                    .compact_ended_runs(&cutoff, &from, retention::COMPACTION_BATCH, &at)
+                // The batch's count joins the total in the same
+                // transaction: a pass cut short still counts what it did.
+                let step = ctx.store().compact_ended_runs(
+                    &cutoff,
+                    &from,
+                    retention::COMPACTION_BATCH,
+                    &at,
+                )?;
+                ctx.store().add_compacted_runs(step.compacted)?;
+                Ok(step)
             })
             .await;
         match step {
@@ -225,7 +233,9 @@ pub(crate) async fn retention_pass(
     }
     let noted = at.clone();
     if let Err(err) = writer
-        .call_async(move |ctx| ctx.store().note_compaction(runs, files, &noted))
+        // The Runs were counted batch by batch; this notes the files and
+        // the pass's time.
+        .call_async(move |ctx| ctx.store().note_compaction(0, files, &noted))
         .await
     {
         diagnostics(format!(
@@ -442,6 +452,12 @@ mod tests {
             // Let the pass reach the writer, where it waits (up to the
             // writer's one-second ack bound) behind the busy job.
             std::thread::sleep(std::time::Duration::from_millis(100));
+            // Still waiting (a runner stalled past the writer's bound would
+            // make this test pass without proving anything).
+            assert!(
+                task.current_pass().is_some_and(|pass| !pass.is_finished()),
+                "the pass is still waiting on the writer"
+            );
             let stopping = std::time::Instant::now();
             task.stop_and_wait();
             assert!(task.is_finished(), "the loop and its pass both stopped");
