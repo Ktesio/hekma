@@ -1076,6 +1076,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 
 ## From the docs-port findings, items 25–26 (Websites & Content re-run at 284afd81) — 2026-12-03
 
+- **Stopping the retention task leaves a pass already running.**
+  source_spec: docs-port findings items 25–26 (found while landing the fixes, 2026-12-03)
+  summary: `store/retention_task.rs` ran each pass as its own `tokio::spawn` inside the outer task; `Engine::stop_retention` aborted only the outer task, and dropping the inner handle detached the pass, so a pass in flight at shutdown kept submitting writer jobs. The writer-job-counting engine tests aborted the task and then counted, so they flaked (and the crash-detection reaper's poll, stopped only after the count, added a job of its own).
+  evidence: `a_policy_change_naming_no_policy_is_refused_before_the_supervisor_lock` failed in CI on macOS 3 of 3 retries and locally about 1 run in 3.
+  resolved: `RetentionTask` cancels the pass with the loop (an abort-on-drop guard plus a direct abort); the job-counting tests stop the reaper and the retention task (`quiesce_background`) before counting; test `stopping_the_task_also_stops_a_pass_in_progress` (fails without the fix: the pass ran on to the writer's one-second bound); the policy test passed 25 of 25 runs 2026-12-04
 - **An in-place upgrade dropped an agent the old host had adopted, and its notice counted it as reconnected.**
   source_spec: docs-port findings item 26 (bug 1)
   summary: the old host's release (`Registry::release_spawn_owner`) cleared the spawn record's owner but not its adoption lease, so the successor (which opens while the old host is alive) skipped an agent the old host had adopted after a restart: it ran on in its Shim with no host watching it, and the next upgrade or stop ended it. The successor's `took over ... N agent(s) reconnected` counted Fleet rows, so it counted the skipped agent too.
