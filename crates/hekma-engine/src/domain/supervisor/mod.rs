@@ -908,6 +908,9 @@ pub struct Supervisor {
     adopted_names: Vec<InstanceName>,
     /// Story 24-3: the detached starts the latest adoption pass took over.
     adopted_detached: Vec<InstanceName>,
+    /// The instances the latest adoption pass left to another LIVE engine
+    /// (it supervises or leases them; this engine holds no handle).
+    skipped_live: Vec<InstanceName>,
     /// Story 24-3: the instances whose recorded Shim was gone when the
     /// latest adoption pass looked for it.
     shims_lost: Vec<InstanceName>,
@@ -1189,6 +1192,12 @@ impl Supervisor {
         std::mem::take(&mut self.adopted_detached)
     }
 
+    /// The instances the latest adoption pass left to another live engine
+    /// (no handle held here), once.
+    pub(crate) fn take_skipped_live(&mut self) -> Vec<InstanceName> {
+        std::mem::take(&mut self.skipped_live)
+    }
+
     /// Story 24-3: the instances whose Shim the latest adoption pass found
     /// gone, once.
     pub(crate) fn take_shims_lost(&mut self) -> Vec<InstanceName> {
@@ -1229,15 +1238,17 @@ impl Supervisor {
             .map(|(name, _)| name.clone())
             .collect();
         names.sort();
+        let me = self.shared.backend.self_fingerprint();
         for name in &names {
             self.instances.running.remove(name);
             // The record no longer names this engine as its supervisor, so
             // the next engine adopts at once — even while this one is still
             // alive (an in-place upgrade's successor opens before it exits).
-            if let Err(err) = registry.release_spawn_owner(name) {
+            if let Err(err) = registry.release_spawn_owner(name, me) {
                 self.emit_diagnostic(&format!(
-                    "{}: released, but its record still names this engine ({err}); the next \
-                     engine adopts it once this one exits",
+                    "{}: released, but its record still names this engine ({err}); an engine \
+                     that opens while this one runs (an in-place upgrade's successor) skips \
+                     it, and the first engine to open after this one exits adopts it",
                     name.as_str()
                 ));
             }
@@ -1322,6 +1333,7 @@ impl Supervisor {
             },
             bypass_feed: None,
             adopted_names: Vec::new(),
+            skipped_live: Vec::new(),
             adopted_detached: Vec::new(),
             shims_lost: Vec::new(),
             crash_cleanup: false,
@@ -1384,6 +1396,7 @@ impl Supervisor {
             },
             bypass_feed: None,
             adopted_names: Vec::new(),
+            skipped_live: Vec::new(),
             adopted_detached: Vec::new(),
             shims_lost: Vec::new(),
             crash_cleanup: false,
@@ -1445,6 +1458,7 @@ impl Supervisor {
             },
             bypass_feed: None,
             adopted_names: Vec::new(),
+            skipped_live: Vec::new(),
             adopted_detached: Vec::new(),
             shims_lost: Vec::new(),
             crash_cleanup: false,

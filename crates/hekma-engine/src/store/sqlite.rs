@@ -1487,6 +1487,40 @@ impl StateStore for SqliteStore {
         Ok(rows == 1)
     }
 
+    fn release_spawn_hold(
+        &self,
+        name: &InstanceName,
+        releaser: Option<ProcessFingerprint>,
+        owner_too: bool,
+    ) -> Result<(), StoreError> {
+        // One UPDATE (every SET expression reads the row as it was): the
+        // owner goes when asked, and the lease only while it still names
+        // the releaser, so a lease another engine took between this
+        // engine's last read and now is kept.
+        let Some(id) = self.instance_id(name)? else {
+            return Ok(());
+        };
+        self.conn
+            .execute(
+                "UPDATE agent_runtime SET \
+                 owner_pid = CASE WHEN ?4 THEN NULL ELSE owner_pid END, \
+                 owner_start_time = CASE WHEN ?4 THEN NULL ELSE owner_start_time END, \
+                 lease_pid = CASE WHEN lease_pid IS ?2 AND lease_start_time IS ?3 \
+                     THEN NULL ELSE lease_pid END, \
+                 lease_start_time = CASE WHEN lease_pid IS ?2 AND lease_start_time IS ?3 \
+                     THEN NULL ELSE lease_start_time END \
+                 WHERE instance_id = ?1",
+                rusqlite::params![
+                    id,
+                    releaser.map(|fp| fp.pid as i64),
+                    releaser.map(|fp| fp.start_time as i64),
+                    owner_too,
+                ],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
     fn settle_spawn_record(&self, name: &InstanceName) -> Result<bool, StoreError> {
         // The story-14-2 settle: clear the live record (a clean stop, a crash
         // reconcile, a terminal settle — the supervision facts die with the

@@ -2075,17 +2075,33 @@ impl Registry {
     }
 
     /// Story 24-2: clear the supervising owner on an instance's spawn record
-    /// (its process was released to its Shim), so the next engine adopts it
-    /// at once. One writer job; nothing to do without a record or an owner.
-    pub(crate) fn release_spawn_owner(&self, name: &InstanceName) -> Result<(), RegistryError> {
+    /// (its process was released to its Shim), and the adoption lease when
+    /// it names `releaser` (this engine), so the next engine adopts it at
+    /// once — even while this engine is still alive (an in-place upgrade's
+    /// successor opens before it exits). An engine that ADOPTED the process
+    /// holds it through the lease, not the owner: clearing only the owner
+    /// left the lease naming this live engine, and the successor skipped the
+    /// record. A lease naming another engine is kept. One writer job.
+    pub(crate) fn release_spawn_owner(
+        &self,
+        name: &InstanceName,
+        releaser: Option<crate::ports::ProcessFingerprint>,
+    ) -> Result<(), RegistryError> {
         let name = name.clone();
-        self.write(move |store| match store.get_spawn_record(&name)? {
-            Some(mut record) if record.owner.is_some() => {
-                record.owner = None;
-                store.upsert_spawn_record(&record)
-            }
-            _ => Ok(()),
-        })?;
+        self.write(move |store| store.release_spawn_hold(&name, releaser, true))?;
+        Ok(())
+    }
+
+    /// Give back an adoption lease this engine stamped but could not use
+    /// (its Shim stayed busy): the owner is untouched, and a lease that no
+    /// longer names `holder` is kept.
+    pub(crate) fn give_back_adoption_lease(
+        &self,
+        name: &InstanceName,
+        holder: crate::ports::ProcessFingerprint,
+    ) -> Result<(), RegistryError> {
+        let name = name.clone();
+        self.write(move |store| store.release_spawn_hold(&name, Some(holder), false))?;
         Ok(())
     }
 
@@ -3549,6 +3565,71 @@ mod tests {
         assert_eq!(reg.spawn_record(&name).unwrap(), Some(record));
 
         reg.clear_spawn_record(&name).unwrap();
+        assert!(reg.spawn_record(&name).unwrap().is_none());
+    }
+
+    #[test]
+    fn release_clears_the_owner_and_the_adoption_lease() {
+        // Cites int-gdcjjk#ac1.
+        // An in-place upgrade's successor opens while the releasing engine is
+        // still alive. An engine that ADOPTED the process holds it through
+        // the lease: a release that cleared only the owner left the lease
+        // naming the live engine, and the successor skipped the record.
+        let (_tmp, reg) = open_temp();
+        reg.register("demo", "mock").unwrap();
+        let name = InstanceName::new("demo").unwrap();
+        let held = |owner, lease| SpawnRecord {
+            name: name.clone(),
+            fingerprint: crate::ports::ProcessFingerprint::new(4321, 987_654),
+            restart_policy: RestartPolicy::OnFailure,
+            restart_count: 0,
+            last_known_cause: None,
+            detach: false,
+            acp_session_id: None,
+            run_id: None,
+            owner,
+            lease,
+            shim: None,
+        };
+        let me = crate::ports::ProcessFingerprint::new(777, 1_000);
+        let dead = crate::ports::ProcessFingerprint::new(555, 2_000);
+        let other = crate::ports::ProcessFingerprint::new(888, 3_000);
+        for (owner, lease) in [
+            (Some(dead), Some(me)), // adopted after a crash
+            (None, Some(me)),       // adopted, owner already cleared
+            (Some(me), None),       // started here
+        ] {
+            reg.write_spawn_record(&held(owner, lease)).unwrap();
+            reg.release_spawn_owner(&name, Some(me)).unwrap();
+            let record = reg.spawn_record(&name).unwrap().expect("kept");
+            assert_eq!(
+                (record.owner, record.lease),
+                (None, None),
+                "{owner:?}/{lease:?}"
+            );
+            assert_eq!(record.fingerprint, held(None, None).fingerprint);
+        }
+        // A lease another engine took meanwhile is kept; the owner goes.
+        reg.write_spawn_record(&held(Some(me), Some(other)))
+            .unwrap();
+        reg.release_spawn_owner(&name, Some(me)).unwrap();
+        let record = reg.spawn_record(&name).unwrap().unwrap();
+        assert_eq!((record.owner, record.lease), (None, Some(other)));
+        // Without its own fingerprint an engine clears no lease.
+        reg.write_spawn_record(&held(Some(me), Some(me))).unwrap();
+        reg.release_spawn_owner(&name, None).unwrap();
+        let record = reg.spawn_record(&name).unwrap().unwrap();
+        assert_eq!((record.owner, record.lease), (None, Some(me)));
+        // Giving a lease back keeps the owner, and only takes this engine's.
+        reg.write_spawn_record(&held(Some(dead), Some(me))).unwrap();
+        reg.give_back_adoption_lease(&name, other).unwrap();
+        assert_eq!(reg.spawn_record(&name).unwrap().unwrap().lease, Some(me));
+        reg.give_back_adoption_lease(&name, me).unwrap();
+        let record = reg.spawn_record(&name).unwrap().unwrap();
+        assert_eq!((record.owner, record.lease), (Some(dead), None));
+        // No record: a no-op.
+        reg.clear_spawn_record(&name).unwrap();
+        reg.release_spawn_owner(&name, Some(me)).unwrap();
         assert!(reg.spawn_record(&name).unwrap().is_none());
     }
 
