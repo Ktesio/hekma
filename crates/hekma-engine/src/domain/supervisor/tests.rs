@@ -1578,6 +1578,12 @@ fn adopt_orphans_skips_a_record_whose_lease_is_held_by_a_live_engine_elsewhere()
         after, leased_elsewhere,
         "the record is byte-unchanged (no lease write, no reconcile, no clear)"
     );
+    assert_eq!(
+        sup2.take_skipped_live(),
+        vec![name.clone()],
+        "the skip is named"
+    );
+    assert!(sup2.take_skipped_live().is_empty(), "taken once");
     drop(sup2);
     adopt_and_stop_orphan(&registry, "leased");
 }
@@ -7211,6 +7217,11 @@ fn adoption_lease_lost_race_skips_the_record_and_says_so() {
         registry.spawn_record(&name).unwrap().is_some(),
         "the record is left for the winning adopter"
     );
+    assert_eq!(
+        sup2.take_skipped_live(),
+        vec![name.clone()],
+        "the skip is named"
+    );
     // No handle was re-held, so there is nothing to tear down: the short
     // --linger child self-exits and the test process's exit releases it.
 }
@@ -7241,6 +7252,11 @@ fn adoption_lease_persist_failure_leaves_the_record_and_says_so() {
         "the note names the record's fate: {text}"
     );
     assert!(registry.spawn_record(&name).unwrap().is_some());
+    assert_eq!(
+        sup2.take_skipped_live(),
+        vec![name.clone()],
+        "the skip is named"
+    );
 }
 
 #[test]

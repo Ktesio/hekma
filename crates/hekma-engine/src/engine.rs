@@ -400,6 +400,12 @@ pub struct HostRecovery {
     pub detached: Vec<String>,
     /// The agents whose recorded Shim was gone at adoption, sorted.
     pub shims_lost: Vec<String>,
+    /// The agents this open found running but did not reconnect to, sorted:
+    /// another live engine supervises or leases them, another engine won the
+    /// adoption lease, the lease could not be written, or their Shim stayed
+    /// busy. This engine holds no handle for them, so they are not counted
+    /// as reconnected (an in-place upgrade's notice names them).
+    pub skipped: Vec<String>,
     /// Proxied calls left open that this open closed as `crash`.
     pub calls_closed_crash: u64,
     /// Proxied calls left open that this open closed as `recovered`.
@@ -850,6 +856,12 @@ impl Engine {
                 .map(|name| name.as_str().to_string())
                 .collect();
             shims_lost.sort();
+            let mut skipped: Vec<String> = supervisor
+                .take_skipped_live()
+                .into_iter()
+                .map(|name| name.as_str().to_string())
+                .collect();
+            skipped.sort();
             if let Some(previous) = previous {
                 let (calls_closed_crash, calls_closed_recovered) = registry.closed_calls;
                 let found = HostRecovery {
@@ -857,6 +869,7 @@ impl Engine {
                     adopted,
                     detached,
                     shims_lost,
+                    skipped,
                     calls_closed_crash,
                     calls_closed_recovered,
                 };

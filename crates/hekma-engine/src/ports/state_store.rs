@@ -373,6 +373,41 @@ pub trait StateStore {
         ))
     }
 
+    /// Let go of an instance's spawn record (Handoff Mode, an in-place
+    /// upgrade, or an adoption that could not re-hold the process): clear
+    /// the supervising owner when `owner_too`, and the adoption lease only
+    /// when it is empty or names `releaser` — so a lease another engine
+    /// took in the meantime is never wiped. Nothing to do without a record.
+    ///
+    /// DEFAULTED: a read, then a write back (not atomic against another
+    /// process). A store that can do it in one statement should override it.
+    fn release_spawn_hold(
+        &self,
+        name: &InstanceName,
+        releaser: Option<ProcessFingerprint>,
+        owner_too: bool,
+    ) -> Result<(), StoreError> {
+        let Some(mut record) = self.get_spawn_record(name)? else {
+            return Ok(());
+        };
+        let lease_mine = match (record.lease, releaser) {
+            (None, _) => false,
+            (Some(held), Some(me)) => me.matches(&held),
+            (Some(_), None) => false,
+        };
+        let clear_owner = owner_too && record.owner.is_some();
+        if !clear_owner && !lease_mine {
+            return Ok(());
+        }
+        if clear_owner {
+            record.owner = None;
+        }
+        if lease_mine {
+            record.lease = None;
+        }
+        self.upsert_spawn_record(&record)
+    }
+
     /// Settle the write-ahead spawn record (story 14-2): clear the live
     /// record — a clean stop, a crash reconcile, a terminal settle — while
     /// RETAINING an established acp session id for the next start's resume
