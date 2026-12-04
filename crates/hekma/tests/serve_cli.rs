@@ -474,7 +474,10 @@ fn serve_option_refusals_exit_by_the_frozen_classes() {
         "the remediation is named in stderr"
     );
 
-    let blocker = ctx_dir().join("hekma-serve-state-blocker");
+    // Unique per process: two test runs sharing the temp dir must not race
+    // on one path (one run's clean-up let the other's `serve` create a
+    // real state directory there).
+    let blocker = ctx_dir().join(format!("hekma-serve-state-blocker-{}", std::process::id()));
     std::fs::write(&blocker, b"not a directory").unwrap();
     let startup = run_hekma_agent(["serve"].as_slice(), &ctx_dir(), &blocker);
     assert_eq!(

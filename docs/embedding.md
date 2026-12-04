@@ -112,7 +112,7 @@ surface `hekma` uses. The capabilities you will reach for first:
 | `harden_host_memory()` | A free function: on Linux, mark the process non-dumpable with a core-dump limit of 0 (it holds custodied keys in memory); elsewhere, nothing. `hekma serve` calls it at start; an embedding host may call it too. |
 | `start` / `stop` / `pause` / `resume` | Drive the lifecycle; `stop` takes a graceful-shutdown window and kills the whole process group. |
 | `shutdown` / `Blocking::shutdown` | Stop EVERY live agent through the same bounded ladder in one call — the graceful half of the embedder contract (below). |
-| `start_detached` / `Blocking::start_detached` | Spawn an instance that outlives your engine handle; refused with `EngineError::DetachRefused` for engine-observed instances. See the host duty below. |
+| `start_detached` / `Blocking::start_detached` | Spawn an instance that outlives your engine handle when it is dropped without a shutdown (a crash); `shutdown` stops it like any other; refused with `EngineError::DetachRefused` for engine-observed instances. See the host duty below. |
 | `subscribe` / `Blocking::subscribe` | Receive the event stream (below). |
 | `resync_events` / `Blocking::resync_events` | Backfill the committed events a subscriber missed (below). |
 | `with_diagnostics` / `Blocking::with_diagnostics` | Route the engine's two stderr diagnostics into your own writer (below). |
@@ -139,10 +139,11 @@ state directory.
 
 ### The detached-start host duty
 
-`start_detached` spawns a supervised agent whose handle is **disarmed**: your
-engine's exit — and the exit of every later engine that re-adopts it from the
-write-ahead record — leaves the process alive, until an explicit
-`stop`. That survival is the feature, and it has a cost the engine states but
+`start_detached` spawns a supervised agent whose handle is **disarmed**: an
+engine dropped without `shutdown`, or a crashed process — yours, or any later
+engine that re-adopts it from the write-ahead record — leaves the process
+alive. `shutdown` stops it like any other agent, and `shutdown_for_handoff`
+releases it only when it runs in its own Shim. That survival is the feature, and it has a cost the engine states but
 cannot itself cover: **between engine lifetimes there is no crash detection, no
 budget enforcement, and no event delivery** — supervision is command-scoped.
 A host that starts agents detached owes its operators the same honesty: keep

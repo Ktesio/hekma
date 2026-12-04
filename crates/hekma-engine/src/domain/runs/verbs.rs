@@ -382,10 +382,7 @@ pub(crate) fn held_by_parent(
                 (
                     named,
                     "held",
-                    format!(
-                        "release it (`hekma run release {}`)",
-                        ancestor.run_id.as_str()
-                    ),
+                    format!("release it (`hekma release {}`)", ancestor.run_id.as_str()),
                 )
             }
         }
@@ -647,6 +644,7 @@ mod tests {
 
     #[test]
     fn the_held_by_parent_refusal_names_the_verb_asked_and_the_ancestor() {
+        // Cites int-cag008#ac6.
         let kid = child("run_KID", Some("run_TOP"));
         let mut owner = child("run_TOP", None);
         owner.process_owner = true;
@@ -666,7 +664,7 @@ mod tests {
             let text = held_by_parent(&kid, Some(&wire_top), verb).to_string();
             assert!(
                 text.contains("parent Run `run_TOP` is held")
-                    && text.contains("hekma run release run_TOP"),
+                    && text.contains("hekma release run_TOP"),
                 "{text}"
             );
             // Not the direct parent: an ancestor.
