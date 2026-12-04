@@ -663,6 +663,22 @@ pub struct RunView {
     pub bypass: Option<listing::BypassView>,
 }
 
+impl RunView {
+    /// Whether the Run is priced: it has a cost, or its stored Policy
+    /// resolution resolved a Rate. An unpriced Run shows the honest `—` for
+    /// its dollars, never a fabricated `$0.00`; a zero beside a resolved
+    /// Rate is a true one. Compaction records the same fact, by the same
+    /// rule, in the Run's compacted summary.
+    pub fn priced(&self) -> bool {
+        priced(self.usage.cost_micros.0, self.policy.as_ref())
+    }
+}
+
+/// The priced rule [`RunView::priced`] and compaction share.
+pub(crate) fn priced(cost_micros: i64, policy: Option<&PolicyResolution>) -> bool {
+    cost_micros > 0 || policy.is_some_and(|resolution| resolution.rate.is_some())
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }

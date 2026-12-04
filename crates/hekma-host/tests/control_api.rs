@@ -6572,7 +6572,14 @@ fn a_compacted_run_answers_410_with_its_summary_where_the_cli_shows_it() {
                  VALUES ('run_OLD', 'team', 'red', 'caller'); \
              INSERT INTO usage_rollup_run (run_id, events, input_tokens, output_tokens, \
                  cached_tokens, cached_unknown, cost_micros) \
-                 VALUES ('run_OLD', 2, 100, 20, 3, 0, 1500);",
+                 VALUES ('run_OLD', 2, 100, 20, 3, 0, 1500); \
+             INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, end_cause, created_at, updated_at, ended_at) VALUES \
+             ('run_UNPRICED', 'announced', 0, 'ended', '', 0, 'closed', '2020-01-01T00:00:00Z', \
+              '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z'); \
+             INSERT INTO usage_rollup_run (run_id, events, input_tokens, output_tokens, \
+                 cached_tokens, cached_unknown, cost_micros) \
+                 VALUES ('run_UNPRICED', 1, 50, 5, 0, 0, 0);",
         )
         .unwrap();
     }
@@ -6623,6 +6630,32 @@ fn a_compacted_run_answers_410_with_its_summary_where_the_cli_shows_it() {
     assert_eq!(summary["end_cause"], "closed", "{shown}");
     assert_eq!(summary["labels"][0]["key"], "team", "{shown}");
     assert!(summary["compacted_at"].is_string(), "{shown}");
+    assert_eq!(summary["pricing_known"], true, "{shown}");
+
+    // A Run with no cost and no Rate was unpriced: its summary carries no
+    // cost (null), never a fabricated zero.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let unpriced = loop {
+        let mut response = get("run_UNPRICED");
+        let body = json_body(&mut response);
+        if body.get("compacted_run").is_some() {
+            break body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never compacted: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        unpriced["compacted_run"]["cost_micros"].is_null(),
+        "{unpriced}"
+    );
+    assert_eq!(
+        unpriced["compacted_run"]["pricing_known"], true,
+        "{unpriced}"
+    );
+    assert_eq!(unpriced["compacted_run"]["input_tokens"], 50, "{unpriced}");
 
     let mut response = get("run_LIVE");
     assert_eq!(response.status(), StatusCode::OK);

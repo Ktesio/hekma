@@ -22,6 +22,12 @@ fn no_proxy() -> EngineOptions {
 
 /// An ended Run, `ended` as its end instant, with a one-row rollup.
 fn seed_ended(state: &Path, run_id: &str, ended: &str) {
+    seed_ended_costing(state, run_id, ended, 100);
+}
+
+/// An ended Run with a one-row rollup costing `cost` micro-dollars (and no
+/// Policy resolution, so a zero cost is an unpriced Run).
+fn seed_ended_costing(state: &Path, run_id: &str, ended: &str, cost: i64) {
     let conn = rusqlite::Connection::open(state.join("state.db")).unwrap();
     conn.execute(
         "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
@@ -32,8 +38,8 @@ fn seed_ended(state: &Path, run_id: &str, ended: &str) {
     .unwrap();
     conn.execute(
         "INSERT INTO usage_rollup_run (run_id, events, input_tokens, output_tokens, \
-         cached_tokens, cached_unknown, cost_micros) VALUES (?1, 1, 7, 3, 0, 0, 100)",
-        [run_id],
+         cached_tokens, cached_unknown, cost_micros) VALUES (?1, 1, 7, 3, 0, 0, ?2)",
+        rusqlite::params![run_id, cost],
     )
     .unwrap();
 }
@@ -136,4 +142,34 @@ fn a_changed_window_is_picked_up_by_the_next_start() {
             .unwrap()
             .is_some()
     });
+}
+
+#[test]
+fn a_compacted_unpriced_run_keeps_no_cost_and_a_priced_one_keeps_its_cost() {
+    // The live view shows `—` for a Run with no cost and no Rate; its
+    // compacted summary must not turn that into a `$0.00`: its cost is
+    // null. A Run with a cost keeps it.
+    let state = TempDir::new().unwrap();
+    drop(Engine::open_with_options(Some(state.path().to_path_buf()), no_proxy()).unwrap());
+    seed_ended_costing(state.path(), "run_UNPRICED", "2020-01-01T00:00:00Z", 0);
+    seed_ended_costing(state.path(), "run_PRICED", "2020-01-01T00:00:00Z", 2500);
+
+    let engine = Engine::open_with_options(Some(state.path().to_path_buf()), no_proxy()).unwrap();
+    let summary = |id: &str| {
+        engine
+            .blocking()
+            .compacted_run(id)
+            .unwrap()
+            .map(|run| serde_json::to_value(run).unwrap())
+    };
+    wait_for("both Runs are compacted", || {
+        summary("run_UNPRICED").is_some() && summary("run_PRICED").is_some()
+    });
+    let unpriced = summary("run_UNPRICED").unwrap();
+    assert!(unpriced["cost_micros"].is_null(), "{unpriced}");
+    assert_eq!(unpriced["pricing_known"], true, "{unpriced}");
+    assert_eq!(unpriced["input_tokens"], 7, "{unpriced}");
+    let priced = summary("run_PRICED").unwrap();
+    assert_eq!(priced["cost_micros"], 2500, "{priced}");
+    assert_eq!(priced["pricing_known"], true, "{priced}");
 }

@@ -4,6 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).**
+>
+> - **Fixed: a compacted unpriced Run no longer shows a made-up `$0.00`.** A Run with no cost and no Rate shows `—` for its dollars while live. Once compacted, `hekma run show` printed `$0.00 (estimated)` for it, and its JSON and the Control API's `410` `compacted_run` body said `cost_micros: 0`. Compaction now records whether the Run was priced, by the same rule the live view uses (a cost above zero, or a Rate resolved for the Run). An unpriced summary shows `—` and its `cost_micros` is `null`; a priced Run with no cost keeps a true `$0.00`. A Run whose stored Policy resolution cannot be read is still compacted: a cost prices it, and a zero says its pricing is not known; the pass names such Runs in a diagnostic. The live Run document is unchanged: its `usage.cost_micros` is still `0` for an unpriced Run.
+> - **One-way upgrade: `state.db` migrates to schema 31,** which adds the priced flag to compacted summaries. A summary compacted before it with a cost is marked priced. One with no cost cannot be told apart, so it keeps its cost, `hekma run show` adds a line saying it may be an unpriced Run, and its JSON carries `pricing_known: false`.
+> - **Engine surface (breaking within the unreleased 0.12.0):** `CompactedRun.cost_micros` is now `Option<i64>` (`None` when unpriced), and `CompactedRun` gains `pricing_known: bool`. `RunView::priced()` is new: the rule both the live view and compaction use.
+
 > **Unreleased — an in-place upgrade keeps the agents the old host adopted (hekma-engine 0.12.0).**
 >
 > - **Fixed: `hekma serve --upgrade` dropped an agent the old host had adopted** (after a crash or a restart) rather than started. The old host's release cleared the agent's owner but not its adoption lease, so the new host, which opens while the old one is still alive, skipped it as held by another live engine. The agent kept running in its Shim with no host watching it, and the next upgrade or stop ended it. The release now clears both, and the new host reconnects to it.

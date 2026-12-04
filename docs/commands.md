@@ -525,7 +525,11 @@ the Run owns a process, `2` for a malformed flag, more than 8 levels of
 nesting, or a Breach Action the child cannot execute. A Run compacted past
 the [retention window](#hekma-run-retention---runs-days---calls-days---json) is not found by `close`, but
 `show` answers its summary: its usage totals, labels, end cause, depth and
-timestamps (`--json`: `{"schema_version": 1, "compacted_run": {…}}`). `close` also takes
+timestamps (`--json`: `{"schema_version": 1, "compacted_run": {…}}`). An unpriced
+Run (no cost and no Rate) shows `—` for its dollars and a `null` `cost_micros`;
+a summary that cannot tell (compacted before schema 31 with no cost, or with an
+unreadable Policy resolution) keeps its `$0.00` and says it may be an unpriced
+Run (`pricing_known: false`). `close` also takes
 `--selector`, `--dry-run`, `--yes` and `--json` like the
 [lifecycle verbs](#selectors-on-the-lifecycle-verbs); a Run that owns an
 agent's process is that Run's refusal.
