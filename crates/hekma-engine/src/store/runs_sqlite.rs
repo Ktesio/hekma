@@ -618,6 +618,61 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
      WHERE status <> 'ended' AND process_owner = 0 AND last_activity_at < ?1 \
      AND status = 'silent' AND updated_at < ?1 ORDER BY last_activity_at LIMIT ?2";
 
+/// The Runs the sweep spares: open `active` or `silent` Runs whose model
+/// calls are parked, because they or a Run above them hold an Operator's
+/// `hold` reason or a breach latched under `pause` (on a Run that owns no
+/// process: a process-owning Run's own `pause` acts on its process, as the
+/// snapshot's `disposition_over` reads it), or sit beneath a paused agent
+/// (a `held` process-owning Run). The stands are few and each arm reads a
+/// small table or a partial index (`idx_runs_open_owner`, named and its
+/// predicate repeated literally: left alone the planner walks every open
+/// Run instead); the walk down reads `idx_runs_parent` through open Runs
+/// only, as the snapshot's chain stops at a Run that is not open, and the
+/// last read looks each found Run up by id (`CROSS JOIN` keeps that order:
+/// left alone the planner scans the whole table).
+/// `held` Runs are left out: the sweep never reads them. So are Runs that
+/// can never send a call through the metering proxy ([`REACHES_PROXY_SQL`]:
+/// no wire path, no Lease and no active Run Key): nothing of theirs is
+/// parked, so they are swept as usual, though the walk goes on through them
+/// to the Runs beneath. An endpoint-announced Run stays in: it is
+/// `observed` with no wire path until its first call closes, but its Run
+/// Key reaches the proxy and that first call can be the one parked.
+pub(crate) const PARKED_RUNS_SQL: &str = "WITH RECURSIVE \
+     stands(id) AS ( \
+         SELECT d.run_id FROM run_dispositions d JOIN runs r ON r.run_id = d.run_id \
+         WHERE d.reason = 'hold' AND r.status <> 'ended' \
+         UNION SELECT l.run_id FROM run_latches l JOIN runs r ON r.run_id = l.run_id \
+         WHERE l.action = 'pause' AND r.process_owner = 0 AND r.status <> 'ended' \
+         UNION SELECT run_id FROM runs INDEXED BY idx_runs_open_owner \
+         WHERE process_owner = 1 AND status <> 'ended' AND status = 'held'), \
+     beneath(id, depth) AS ( \
+         SELECT id, 0 FROM stands \
+         UNION SELECT c.run_id, b.depth + 1 FROM runs c JOIN beneath b \
+         ON c.parent_run_id = b.id WHERE b.depth < ?1 AND c.status <> 'ended') \
+     SELECT DISTINCT r.run_id FROM beneath b CROSS JOIN runs r ON r.run_id = b.id \
+     WHERE r.status IN ('active', 'silent') AND (r.wire_path = 1 \
+     OR r.lease_expires_at IS NOT NULL OR EXISTS (SELECT 1 FROM tokens t \
+     WHERE t.run_id = r.run_id AND t.class = 'run' AND t.state = 'active'))";
+
+/// Whether a Run (`r`) can send a call through the metering proxy, so a
+/// hold or a `pause` above it can park one: a wire path, a Lease (an
+/// endpoint announce, or telemetry), or an active Run Key. The same test is
+/// written literally at the end of [`PARKED_RUNS_SQL`] (a test keeps the
+/// two equal).
+pub(crate) const REACHES_PROXY_SQL: &str = "(r.wire_path = 1 \
+     OR r.lease_expires_at IS NOT NULL OR EXISTS (SELECT 1 FROM tokens t \
+     WHERE t.run_id = r.run_id AND t.class = 'run' AND t.state = 'active'))";
+
+/// Every open Run beneath `?1` (any instance), through open Runs only,
+/// nearest first, at most `?2` levels down.
+const OPEN_DESCENDANTS_SQL: &str = "WHERE r.run_id IN ( \
+     WITH RECURSIVE beneath(id, depth) AS ( \
+         SELECT run_id, 1 FROM runs WHERE parent_run_id = ?1 AND status <> 'ended' \
+         UNION ALL SELECT c.run_id, b.depth + 1 FROM runs c JOIN beneath b \
+         ON c.parent_run_id = b.id WHERE b.depth < ?2 AND c.status <> 'ended') \
+     SELECT id FROM beneath) \
+     ORDER BY r.created_at, r.run_id";
+
 /// Undo v20 on a fully migrated store, for the older upgrade tests.
 #[cfg(test)]
 pub(crate) const UNDO_V20_FOR_TEST: &str = "\
@@ -645,6 +700,12 @@ pub(crate) struct DispositionRow {
 }
 
 impl SqliteStore {
+    /// Set the Lease term a lift renews a lapsed Lease for (the engine's
+    /// `LeaseOptions::lease_secs`), on the writer's store.
+    pub(crate) fn set_lease_term(&self, secs: u64) {
+        self.lease_term.set(secs);
+    }
+
     /// A Run's verb disposition reasons (story 23-4), by reason.
     pub(crate) fn run_dispositions(
         &self,
@@ -1913,6 +1974,40 @@ impl RunRecords for SqliteStore {
             .map_err(backend)?;
         rows.map(|row| row.map(RunId::from_wire).map_err(backend))
             .collect()
+    }
+
+    fn parked_runs(&self) -> Result<std::collections::HashSet<RunId>, StoreError> {
+        let mut stmt = self.conn().prepare(PARKED_RUNS_SQL).map_err(backend)?;
+        let rows = stmt
+            .query_map([crate::domain::MAX_RUN_NESTING as i64], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(backend)?;
+        rows.map(|row| row.map(RunId::from_wire).map_err(backend))
+            .collect()
+    }
+
+    fn reaches_proxy(&self, run_id: &RunId) -> Result<bool, StoreError> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {REACHES_PROXY_SQL} FROM runs r WHERE r.run_id = ?1"),
+                [run_id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|reaches| reaches.unwrap_or(false))
+            .map_err(backend)
+    }
+
+    fn lease_term_secs(&self) -> u64 {
+        self.lease_term.get()
+    }
+
+    fn open_descendant_runs(&self, root: &RunId) -> Result<Vec<RunRecord>, StoreError> {
+        self.records(
+            OPEN_DESCENDANTS_SQL,
+            rusqlite::params![root.as_str(), crate::domain::MAX_RUN_NESTING as i64],
+        )
     }
 
     fn set_run_created_by(&self, run_id: &RunId, hash: &[u8]) -> Result<(), StoreError> {

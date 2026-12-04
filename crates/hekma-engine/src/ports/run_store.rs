@@ -472,6 +472,25 @@ pub(crate) trait RunRecords: PolicyRecords {
     fn silent_runs_past(&self, silent_before: &str, limit: usize)
         -> Result<Vec<RunId>, StoreError>;
 
+    /// The open `active` or `silent` Runs whose model calls are parked: an
+    /// Operator's hold, or a breach latched under `pause` on a Run that owns
+    /// no process, on them or on a Run above them, or a paused agent above
+    /// them. The sweep spares them.
+    fn parked_runs(&self) -> Result<std::collections::HashSet<RunId>, StoreError>;
+
+    /// Every open Run beneath `root`, of any instance, through open Runs
+    /// only, at most [`crate::domain::MAX_RUN_NESTING`] levels down.
+    fn open_descendant_runs(&self, root: &RunId) -> Result<Vec<RunRecord>, StoreError>;
+
+    /// Whether a Run can send a call through the metering proxy (a wire
+    /// path, a Lease, or an active Run Key), so a hold or a `pause` above it
+    /// can park one. `false` for a Run with no row.
+    fn reaches_proxy(&self, run_id: &RunId) -> Result<bool, StoreError>;
+
+    /// The Lease term, in seconds, a lift renews a lapsed Lease for (the
+    /// engine's `LeaseOptions::lease_secs`).
+    fn lease_term_secs(&self) -> u64;
+
     /// Record which announce credential created a Run (story 23-2), by its
     /// token hash.
     fn set_run_created_by(&self, run_id: &RunId, hash: &[u8]) -> Result<(), StoreError>;

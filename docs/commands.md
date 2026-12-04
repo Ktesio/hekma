@@ -738,6 +738,7 @@ hekma reject run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --json
 ```
 
 - Each verb sets or clears only its own reason, and prints the reasons standing afterwards. `release` leaves a reroute or a reject in place; a reject lasts until the Run ends.
+- A hold applies to every Run beneath the one you name: `hold` sets those Runs `held` too, and `release` sets them back to `active` unless something else still holds them. A held Run is never swept, and a released one starts a fresh idle window ([held Runs](announce.md#held-runs)).
 - `reroute` takes exactly one of `--via <binding>/<route>` (a route stored with `hekma binding route add`) or `--off`.
 - Held calls are released in the order they arrived, each checked again first. Each Run holds at most 32; past that, calls get a retryable `503 hekma_hold_full`.
 - `--selector`, `--dry-run`, `--yes` and `--json` work as for every set-taking verb: the set is listed and confirmed when it holds more than one Run, and each Run reports its own result.

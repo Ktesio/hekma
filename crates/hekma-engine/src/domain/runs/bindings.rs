@@ -818,6 +818,12 @@ pub(crate) fn delete(
         });
     }
     let mut changes = RunChanges::default();
+    // Every Run listed here is top-level (a binding's Run, its splits and
+    // its endpoint-announced Runs are created with no parent), so no Run
+    // this loop ends is beneath another it ends, and its order does not
+    // matter: ending one frees only the Runs beneath it, which the delete
+    // leaves open (hint children, announced children), never a Run it is
+    // about to end.
     for run in store.binding_open_runs(name)? {
         if let Some(record) = store.run_record(&run)? {
             if !record.is_ended() {

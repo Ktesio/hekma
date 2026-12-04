@@ -119,7 +119,15 @@ fn check_route_key(
 
 /// The writer job for one verb on one Run (see the module docs). Holding
 /// a Run that owns no process flips it to `held`; releasing it flips it
-/// back to `active`.
+/// back to `active` (unless a Run above it is still held).
+///
+/// A hold applies to every Run beneath its Run, so it cascades as an
+/// agent's pause does (`parent-paused`): every open `active` or `silent`
+/// Run beneath that owns no process is set `held`, and the sweep never
+/// takes one. A release cascades back (`parent-resumed`) to every `held`
+/// Run beneath that nothing else holds (a hold of its own, or a Run above
+/// it still held), and the freed Runs restart their idle window from the
+/// release.
 pub(crate) fn apply(
     store: &SqliteStore,
     run_id: &RunId,
@@ -134,6 +142,13 @@ pub(crate) fn apply(
             run_id: run_id.as_str().to_string(),
         })?;
     gate(&record, verb)?;
+    // A release may free the Run and the Runs beneath it: read which are
+    // parked or held now, so only they restart their idle window.
+    let lifted = if *verb == DispositionVerb::Release {
+        super::lease::parked_from(store, run_id)?
+    } else {
+        Vec::new()
+    };
     let before = store.run_dispositions(run_id)?;
     let has = |reason: &str| before.iter().any(|row| row.reason == reason);
     // A release of a Run held by nothing now: only its status moves.
@@ -203,7 +218,9 @@ pub(crate) fn apply(
                 _ => None,
             },
             DispositionVerb::Release if !current.process_owner => {
-                (current.status == RunStatus::Held).then_some(RunStatus::Active)
+                let free = current.status == RunStatus::Held
+                    && super::verbs::held_ancestor(store, &current)?.is_none();
+                free.then_some(RunStatus::Active)
             }
             _ => None,
         };
@@ -232,6 +249,14 @@ pub(crate) fn apply(
                 format!("{cause} by {set_by}"),
             )?;
         }
+        match verb {
+            DispositionVerb::Hold => hold_beneath(store, &mut changes, run_id, at)?,
+            DispositionVerb::Release => {
+                ops::free_below_ended(store, &mut changes, run_id, at)?;
+                super::lease::restart_idle(store, &lifted, at)?;
+            }
+            _ => {}
+        }
     }
     let reasons = store
         .run_dispositions(run_id)?
@@ -249,6 +274,40 @@ pub(crate) fn apply(
         },
         changes,
     ))
+}
+
+/// A new hold on `run_id` holds the open Runs already beneath it whose
+/// calls it can park: those that own no process and can send a call
+/// through the metering proxy ([`crate::ports::RunRecords::reaches_proxy`],
+/// the same test the sweep's parked read uses, so a Run labelled `held` is
+/// exactly a Run the sweep spares). A Run that can never reach the proxy
+/// (no wire path, no Lease, no Run Key) keeps its status and is swept as
+/// usual. A child opened later starts `held` under a holding ancestor.
+fn hold_beneath(
+    store: &SqliteStore,
+    changes: &mut RunChanges,
+    run_id: &RunId,
+    at: &str,
+) -> Result<(), RunError> {
+    for child in store.open_descendant_runs(run_id)? {
+        if child.process_owner
+            || !matches!(child.status, RunStatus::Active | RunStatus::Silent)
+            || !store.reaches_proxy(&child.run_id)?
+        {
+            continue;
+        }
+        let anomalies = child.anomalies.clone();
+        ops::move_to(
+            store,
+            changes,
+            child,
+            RunStatus::Held,
+            anomalies,
+            Some("parent-paused".to_string()),
+            at,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

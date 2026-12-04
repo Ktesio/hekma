@@ -1821,6 +1821,60 @@ fn the_sweep_statements_read_only_their_partial_indexes() {
 }
 
 #[test]
+fn the_parked_runs_read_ends_with_the_reaches_proxy_test_verbatim() {
+    let parked = crate::store::runs_sqlite::PARKED_RUNS_SQL;
+    let reaches = crate::store::runs_sqlite::REACHES_PROXY_SQL;
+    assert!(
+        parked.ends_with(&format!("AND {reaches}")),
+        "{parked}\n{reaches}"
+    );
+}
+
+#[test]
+fn the_parked_runs_read_walks_small_tables_and_partial_indexes() {
+    // The sweep reads the parked Runs every tick: the paused-agent arm
+    // rides `idx_runs_open_owner` and the walk down rides `idx_runs_parent`,
+    // never a scan of the whole `runs` table.
+    let (_tmp, store) = store();
+    let mut stmt = store
+        .conn()
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::store::runs_sqlite::PARKED_RUNS_SQL
+        ))
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(rusqlite::params![8], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter().any(|line| line.contains("idx_runs_open_owner")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| line.contains("idx_runs_parent")),
+        "{plan:?}"
+    );
+    // Every scan is of a small table (`d`, `l`), a CTE, or the open-owner
+    // index; the `runs` rows (`r`, `c`, `runs`) are only ever searched.
+    let scans: Vec<&String> = plan
+        .iter()
+        .filter(|line| line.starts_with("SCAN "))
+        .collect();
+    assert!(
+        scans.iter().all(|line| {
+            line.starts_with("SCAN d ")
+                || line.starts_with("SCAN l ")
+                || *line == "SCAN stands"
+                || *line == "SCAN b"
+                || line.contains("idx_runs_open_owner")
+        }),
+        "a scan of the Run table: {plan:?}"
+    );
+}
+
+#[test]
 fn the_sweep_silences_expired_and_idle_runs_ends_long_silent_ones_and_never_touches_a_process() {
     use crate::domain::runs::lease::{note_activity, sweep, LeaseOptions, SweepScope};
     use crate::domain::runs::ops::RunChanges;

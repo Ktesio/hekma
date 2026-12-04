@@ -220,6 +220,19 @@ mod tests {
                 14,
                 transition("running", "paused", json!({"kind": "pause-cooperative"})),
             ),
+            // A hold cascades `held` to the Runs beneath its Run, and a
+            // release (or the held Run's end) frees them: consequences of
+            // the one hold above (seq 10), never actions of their own.
+            (
+                15,
+                json!({"kind": "run", "change": "status-changed", "run_id": "kid",
+                        "status": "held", "cause": "parent-paused"}),
+            ),
+            (
+                16,
+                json!({"kind": "run", "change": "status-changed", "run_id": "kid",
+                        "status": "active", "cause": "parent-resumed"}),
+            ),
         ];
         let actions = audit(&events);
         let seqs: Vec<i64> = actions.iter().map(|a| a.seq).collect();
