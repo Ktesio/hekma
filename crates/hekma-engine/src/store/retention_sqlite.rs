@@ -242,6 +242,24 @@ impl super::SqliteStore {
         Ok(())
     }
 
+    /// Add one batch's compacted Runs to the running total, in the batch's
+    /// own transaction, so a pass cut short (a shutdown) still counts what it
+    /// compacted. The pass's time and files are noted at its end.
+    pub(crate) fn add_compacted_runs(&self, runs: u64) -> Result<(), StoreError> {
+        if runs == 0 {
+            return Ok(());
+        }
+        self.conn()
+            .execute(
+                "INSERT INTO compaction_state (id, runs_compacted) VALUES (1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                 runs_compacted = compaction_state.runs_compacted + excluded.runs_compacted",
+                rusqlite::params![runs.min(i64::MAX as u64) as i64],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
     /// A compacted Run's summary, when `run_id` was compacted.
     pub(crate) fn compacted_run(&self, run_id: &str) -> Result<Option<CompactedRun>, StoreError> {
         let row = self
@@ -590,6 +608,21 @@ mod tests {
         let state = store.compaction_state().unwrap();
         assert_eq!((state.runs_compacted, state.segments_dropped), (5, 1));
         assert_eq!(state.last_pass_at.as_deref(), Some("2026-11-15T00:00:00Z"));
+        // A batch's count joins the total without touching the pass time;
+        // nothing compacted writes nothing.
+        store.add_compacted_runs(4).unwrap();
+        store.add_compacted_runs(0).unwrap();
+        let state = store.compaction_state().unwrap();
+        assert_eq!(state.runs_compacted, 9);
+        assert_eq!(state.last_pass_at.as_deref(), Some("2026-11-15T00:00:00Z"));
+    }
+
+    #[test]
+    fn a_batch_count_on_a_fresh_state_starts_the_total() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.add_compacted_runs(2).unwrap();
+        let state = store.compaction_state().unwrap();
+        assert_eq!((state.runs_compacted, state.last_pass_at), (2, None));
     }
 
     #[test]

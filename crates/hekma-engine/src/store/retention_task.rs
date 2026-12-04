@@ -11,15 +11,84 @@ use std::time::Duration;
 
 use crate::store::writer::WriterHandle;
 
+/// The running retention task: its loop, and the pass the loop runs now.
+#[derive(Clone)]
+pub(crate) struct RetentionTask {
+    /// The loop.
+    outer: tokio::task::AbortHandle,
+    /// The latest pass the loop started (stored before the loop awaits it).
+    pass: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
+}
+
+impl RetentionTask {
+    /// Stop the loop and the pass it is running (idempotent). The pass is
+    /// its own task, and dropping its handle would only detach it: it would
+    /// go on queueing writer jobs after a shutdown began. Cancelling the
+    /// loop drops its guard, which cancels the pass at its next await; the
+    /// pass is also cancelled here directly. A writer job the pass already
+    /// queued still runs.
+    pub(crate) fn abort(&self) {
+        self.outer.abort();
+        if let Some(pass) = self.current_pass() {
+            pass.abort();
+        }
+    }
+
+    fn current_pass(&self) -> Option<tokio::task::AbortHandle> {
+        self.pass
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether neither the loop nor a pass is running.
+    #[cfg(test)]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.outer.is_finished() && self.current_pass().is_none_or(|pass| pass.is_finished())
+    }
+
+    /// Stop it and wait (bounded) until neither the loop nor its pass can
+    /// queue another writer job: the loop first, since it stores each pass
+    /// before awaiting it.
+    #[cfg(test)]
+    pub(crate) fn stop_and_wait(&self) {
+        self.abort();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let wait = |done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the retention task did not stop"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&|| self.outer.is_finished());
+        wait(&|| self.current_pass().is_none_or(|pass| pass.is_finished()));
+    }
+}
+
+/// Cancels a pass when the loop awaiting it is cancelled.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Run a retention pass at start and then every
 /// [`COMPACTION_INTERVAL_SECS`](crate::domain::runs::retention::COMPACTION_INTERVAL_SECS)
-/// on `handle`; the task ends with the runtime (or when aborted).
+/// on `handle`; the task ends with the runtime (or when aborted, which also
+/// stops a pass in progress).
 pub(crate) fn spawn(
     handle: &tokio::runtime::Handle,
     writer: WriterHandle,
     calls_dir: Option<std::path::PathBuf>,
     diagnostics: Arc<dyn Fn(String) + Send + Sync>,
-) -> tokio::task::AbortHandle {
+) -> RetentionTask {
+    let current: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
+    let slot = Arc::clone(&current);
     let task = handle.spawn(async move {
         let every = Duration::from_secs(crate::domain::runs::retention::COMPACTION_INTERVAL_SECS);
         loop {
@@ -32,6 +101,10 @@ pub(crate) fn spawn(
                     retention_pass(&writer, calls_dir.as_deref(), &diagnostics).await
                 })
             };
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pass.abort_handle());
+            let _cancel_with_the_loop = AbortOnDrop(pass.abort_handle());
             if let Err(err) = pass.await {
                 if err.is_panic() {
                     diagnostics(
@@ -45,7 +118,10 @@ pub(crate) fn spawn(
             tokio::time::sleep(every).await;
         }
     });
-    task.abort_handle()
+    RetentionTask {
+        outer: task.abort_handle(),
+        pass: current,
+    }
 }
 
 /// One retention pass: compact the ended Runs past the Run
@@ -85,8 +161,16 @@ pub(crate) async fn retention_pass(
         let (cutoff, from, at) = (cutoff.clone(), key.clone(), at.clone());
         let step = writer
             .call_async(move |ctx| {
-                ctx.store()
-                    .compact_ended_runs(&cutoff, &from, retention::COMPACTION_BATCH, &at)
+                // The batch's count joins the total in the same
+                // transaction: a pass cut short still counts what it did.
+                let step = ctx.store().compact_ended_runs(
+                    &cutoff,
+                    &from,
+                    retention::COMPACTION_BATCH,
+                    &at,
+                )?;
+                ctx.store().add_compacted_runs(step.compacted)?;
+                Ok(step)
             })
             .await;
         match step {
@@ -151,7 +235,9 @@ pub(crate) async fn retention_pass(
     }
     let noted = at.clone();
     if let Err(err) = writer
-        .call_async(move |ctx| ctx.store().note_compaction(runs, files, &noted))
+        // The Runs were counted batch by batch; this notes the files and
+        // the pass's time.
+        .call_async(move |ctx| ctx.store().note_compaction(0, files, &noted))
         .await
     {
         diagnostics(format!(
@@ -371,5 +457,62 @@ mod tests {
         let lines = pass(&writer, None);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(state(&writer), "the next pass compacts it");
+    }
+
+    #[test]
+    fn stopping_the_task_also_stops_a_pass_in_progress() {
+        // Cites int-39yf3a#ac1 (and the CHANGELOG entry it backs, int-39yf3a#ac3).
+        // A pass waiting on a busy writer: stopping the task must cancel it,
+        // not leave it detached to queue more jobs after a shutdown began.
+        let (_dir, writer) = seeded("");
+        let handle = writer.handle().unwrap();
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let writer = &writer;
+            let blocker = scope.spawn(move || {
+                writer
+                    .call(move |_| {
+                        busy_tx.send(()).unwrap();
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            busy_rx.recv().unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let diagnostics: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+            let task = super::spawn(rt.handle(), handle, None, diagnostics);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while task.current_pass().is_none() {
+                assert!(std::time::Instant::now() < deadline, "no pass started");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Let the pass reach the writer, where it waits (up to the
+            // writer's one-second ack bound) behind the busy job.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Still waiting (a runner stalled past the writer's bound would
+            // make this test pass without proving anything).
+            assert!(
+                task.current_pass().is_some_and(|pass| !pass.is_finished()),
+                "the pass is still waiting on the writer"
+            );
+            let stopping = std::time::Instant::now();
+            task.stop_and_wait();
+            assert!(task.is_finished(), "the loop and its pass both stopped");
+            // A detached pass would only end when its wait gives up (the
+            // one-second bound); a cancelled one ends at once.
+            assert!(
+                stopping.elapsed() < std::time::Duration::from_millis(500),
+                "the pass in progress was cancelled, not left to run: {:?}",
+                stopping.elapsed()
+            );
+            release_tx.send(()).unwrap();
+            blocker.join().unwrap();
+        });
     }
 }
