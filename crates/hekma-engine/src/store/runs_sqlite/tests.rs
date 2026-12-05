@@ -1833,10 +1833,8 @@ fn the_parked_runs_read_ends_with_the_reaches_proxy_test_verbatim() {
 #[test]
 fn the_parked_runs_read_walks_small_tables_and_partial_indexes() {
     // The sweep reads the parked Runs every tick: the paused-agent arm
-    // rides `idx_runs_open_owner` and the walk down rides `idx_runs_parent`
-    // (through ended Runs too beneath a paused agent), never a scan of the
-    // whole `runs` table.
-    // Cites int-jdp8bh#ac3.
+    // rides `idx_runs_open_owner` and the walk down rides `idx_runs_parent`,
+    // never a scan of the whole `runs` table.
     let (_tmp, store) = store();
     let mut stmt = store
         .conn()

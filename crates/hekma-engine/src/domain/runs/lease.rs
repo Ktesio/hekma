@@ -442,22 +442,18 @@ pub(crate) fn parked_below<S: RunRecords + ?Sized>(
 }
 
 /// The Runs an agent's resume may free, for its process-owning Run `root`:
-/// every open Run beneath it that owns no process and that its pause held
-/// (`held`) or parked (one that can send a call through the metering
-/// proxy), read through ended Runs too (its pause holds every Run it
-/// started, even past one that has ended). Read once the agent's Run is
-/// back to `active`, when [`RunRecords::parked_runs`] no longer names the
-/// Runs only the pause parked.
+/// [`parked_below`], plus the `held` Runs inside the agent beneath an ended
+/// Run, which [`parked_below`]'s walk through open Runs misses (the pause
+/// holds every Run the agent started, even past one that has ended; the
+/// pause cascade reads them the same way). Read before the cascade frees
+/// them.
 pub(crate) fn parked_under_agent<S: RunRecords + ?Sized>(
     store: &S,
     root: &RunId,
 ) -> Result<Vec<RunId>, StoreError> {
-    let mut lifted = Vec::new();
-    for run in store.open_runs_under_agent(root)? {
-        if run.process_owner {
-            continue;
-        }
-        if run.status == RunStatus::Held || store.reaches_proxy(&run.run_id)? {
+    let mut lifted = parked_below(store, root)?;
+    for run in store.open_in_process_descendants(root)? {
+        if run.status == RunStatus::Held && !lifted.contains(&run.run_id) {
             lifted.push(run.run_id);
         }
     }

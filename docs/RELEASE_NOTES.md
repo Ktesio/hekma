@@ -9,7 +9,7 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
-> **Unreleased — an agent's pause holds every Run it started (hekma-engine 0.12.0).** Closing a Run inside a paused agent no longer frees the Runs beneath it: they stay `held`, are not swept, and a release of one is refused, naming the paused agent, until the agent resumes. An Operator's hold, or a breach latched under `pause`, on a Run that ends still frees the Runs beneath it.
+> **Unreleased — an agent's pause holds every Run it started (hekma-engine 0.12.0).** Closing a Run inside a paused agent no longer frees the Runs beneath it: they stay `held`, are not swept, and a release of one is refused, naming the paused agent, until the agent resumes. An Operator's hold, or a breach latched under `pause`, on a Run that ends still frees the Runs beneath it. An agent's pause does not park its Runs' calls at the metering proxy yet.
 
 > **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).** A compacted Run that had no cost and no Rate now shows `—` in `hekma run show`, with a `null` `cost_micros` in JSON and in the `410` `compacted_run` body, instead of `$0.00 (estimated)`. `state.db` migrates one way to schema 31; an older compacted summary with a zero cost keeps `$0.00` and says it may be an unpriced Run (`pricing_known: false`). Engine surface within the unreleased 0.12.0: `CompactedRun.cost_micros` is `Option<i64>`, `CompactedRun.pricing_known`, `RunView::priced()`.
 

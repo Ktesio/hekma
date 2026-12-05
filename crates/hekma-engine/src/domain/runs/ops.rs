@@ -225,7 +225,9 @@ fn bound_only(labels: &[Label]) -> Vec<Label> {
 /// beneath it (the snapshot's chain and the sweep's parked read stop at an
 /// ended Run): the `held` Runs beneath that nothing else holds go back to
 /// `active` (`parent-resumed`), and every Run it freed restarts its idle
-/// window ([`super::lease::restart_idle`]).
+/// window ([`super::lease::restart_idle`]). A paused agent above it still
+/// holds them: its pause holds every Run the agent started, even past an
+/// ended Run ([`free_below_ended`]).
 pub(crate) fn move_to<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,

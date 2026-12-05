@@ -186,6 +186,30 @@ fn failed_cause_detail(cause: &TransitionCause) -> Option<String> {
     }
 }
 
+/// A `resume` of a `held` Run that owns no process, refused naming the
+/// ancestor that really holds it (a paused agent, even past an ended Run),
+/// before the verb table's refusal, which reads only the Run's own row and
+/// would name its parent (perhaps ended). Nothing when no ancestor holds it.
+fn refuse_resume_under_held_ancestor(
+    registry: &Registry,
+    verb: RunLifecycleVerb,
+    record: &RunRecord,
+) -> Result<(), RunError> {
+    if verb == RunLifecycleVerb::Resume
+        && record.status == crate::domain::RunStatus::Held
+        && !record.process_owner
+    {
+        if let Some(ancestor) = registry.held_ancestor(record)? {
+            return Err(crate::domain::runs::verbs::held_by_parent(
+                record,
+                Some(&ancestor),
+                "resume",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Map a [`Supervisor::stop`] failure encountered during [`Engine::remove`]'s
 /// live-instance teardown (AI-11) into a [`RegistryError`], since `remove` speaks
 /// the registry error type. A store failure passes through as
@@ -3246,6 +3270,7 @@ impl Engine {
                 })?;
             // Story 23-4: on a wire Run the verb maps to a disposition.
             if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
+                refuse_resume_under_held_ancestor(&registry, verb, &record)?;
                 crate::domain::runs::verbs::run_verb_target(verb, &record)?;
             } else if verb == RunLifecycleVerb::Resume
                 && record.status == crate::domain::RunStatus::Held
@@ -3292,6 +3317,7 @@ impl Engine {
                 .ok_or_else(|| RunError::NotFound {
                     run_id: run_id.as_str().to_string(),
                 })?;
+            refuse_resume_under_held_ancestor(&registry, verb, &record)?;
             let instance = crate::domain::runs::verbs::run_verb_target(verb, &record)?;
             act(&registry, &mut supervisor, &instance).map_err(RunVerbError::Engine)
         })
@@ -6262,6 +6288,83 @@ mod tests {
             facade.run("run_none"),
             Err(RunError::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn a_resume_of_a_child_held_past_an_ended_parent_names_the_paused_agent() {
+        // Cites int-eyz7kc#ac7.
+        // A paused agent `demo` (no wire path) with child B and grandchild
+        // C; B closes while the agent is paused. `resume` on C used to say
+        // "its parent Run `B` is paused", though B had ended: it now names
+        // the agent's Run and `hekma agent resume demo`, through the plan
+        // and through the act.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        facade.register("demo", "mock").unwrap();
+        let owner = RunId::mint();
+        {
+            let registry = engine.inner.registry.critical();
+            registry
+                .ensure_supervised_run(crate::domain::runs::ops::SupervisedRun {
+                    instance: InstanceName::new("demo").unwrap(),
+                    run_id: owner.clone(),
+                    wire_path: false,
+                    labels: Vec::new(),
+                    fresh: true,
+                    inputs: None,
+                    upstream: None,
+                    custody: None,
+                })
+                .unwrap();
+        }
+        let open_under = |parent: &RunId| {
+            facade
+                .open_child_run(ChildRunRequest::under(crate::domain::RunParent::Run(
+                    parent.clone(),
+                )))
+                .unwrap()
+                .record
+                .run_id
+        };
+        let child = open_under(&owner);
+        let grandchild = open_under(&child);
+        {
+            let registry = engine.inner.registry.critical();
+            registry
+                .run_job(|store| {
+                    let changes = crate::domain::runs::ops::project_transition(
+                        store,
+                        &InstanceName::new("demo").unwrap(),
+                        crate::domain::LifecycleState::Paused,
+                        crate::domain::runs::ops::RunFate::Terminal,
+                        "pause",
+                        "2026-12-05T10:00:00Z",
+                    )?;
+                    Ok(((), changes))
+                })
+                .unwrap();
+        }
+        facade.close_run(child.as_str()).unwrap();
+        let held = facade.run(grandchild.as_str()).unwrap().record;
+        assert_eq!(held.status, crate::domain::RunStatus::Held);
+        assert!(!held.wire_path);
+        let planned = facade
+            .plan_run_verb(grandchild.as_str(), RunLifecycleVerb::Resume)
+            .unwrap_err()
+            .to_string();
+        let acted = match facade.resume_run(grandchild.as_str()) {
+            Err(RunVerbError::Run(err)) => err.to_string(),
+            other => panic!("{other:?}"),
+        };
+        for text in [planned, acted] {
+            assert!(
+                text.contains(&format!("ancestor Run `{owner}` is paused"))
+                    && text.contains("hekma agent resume demo")
+                    && !text.contains(&format!("`{child}`")),
+                "{text}"
+            );
+        }
     }
 
     #[test]

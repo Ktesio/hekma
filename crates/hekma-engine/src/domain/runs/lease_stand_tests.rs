@@ -733,8 +733,8 @@ fn assert_held_by_the_paused_agent(store: &SqliteStore, grandchild: &RunId) {
 
 #[test]
 fn a_paused_agent_holds_a_grandchild_when_the_run_between_ends() {
-    // Cites int-jdp8bh#ac1 (and the docs and gates it backs, int-jdp8bh#ac5,
-    // int-jdp8bh#ac6).
+    // Cites int-eyz7kc#ac1 (and the docs and gates it backs, int-eyz7kc#ac5,
+    // int-eyz7kc#ac6).
     // Pause agent A with child B and grandchild C inside it, then B closes
     // while A is paused. C used to go back to `active` (`parent-resumed`):
     // the sweep silenced and ended it, and a release of C was accepted,
@@ -769,7 +769,7 @@ fn a_paused_agent_holds_a_grandchild_when_the_run_between_ends() {
 
 #[test]
 fn pausing_an_agent_holds_a_grandchild_whose_parent_already_ended() {
-    // Cites int-jdp8bh#ac2.
+    // Cites int-eyz7kc#ac2.
     // B ended before the pause: the pause cascade holds C, and the hold
     // walk must find the paused agent above the ended B.
     let store = store();
@@ -783,51 +783,80 @@ fn pausing_an_agent_holds_a_grandchild_whose_parent_already_ended() {
 }
 
 #[test]
-fn the_parked_read_and_the_hold_walk_see_a_paused_agent_through_an_ended_run() {
-    // Cites int-jdp8bh#ac3.
-    // A Run of another agent beneath C is not set `held` by the pause
-    // cascade (it is not inside the paused agent), but its calls are
-    // parked by the pause above it: the sweep spares it, through the ended
-    // B, and the hold walk names the paused agent.
+fn every_run_inside_a_paused_agent_stays_held_past_an_ended_run() {
+    // Cites int-eyz7kc#ac3.
+    // Deeper than ac1: C's own child D, inside the agent too (a child
+    // copies its parent's instance), two levels below the ended B. The
+    // pause cascade holds D (it walks through ended Runs), the hold walk
+    // names the agent for it, the sweep never reads it (held Runs are not
+    // in the parked read, which need not walk ended history), and the
+    // resume frees it from a fresh idle window.
     let store = store();
-    store.execute_batch_for_test(
-        "INSERT INTO agent_instances (name, kind, state, agent_home, created_at, updated_at) \
-         VALUES ('helper', 'mock', 'running', '/h2', 't', 't')",
-    );
-    let (owner, child, _) = agent_with_grandchild(&store);
-    let other = run(&store, "run_D", Some("run_C"), RunStatus::Active, false);
-    host_in(&store, &other, "helper");
-    agent_to(&store, LifecycleState::Paused, LONG_AGO);
-    assert_eq!(status_of(&store, &other), RunStatus::Active, "not cascaded");
-    assert!(store.parked_runs().unwrap().contains(&other));
+    let (owner, child, grandchild) = agent_with_grandchild(&store);
+    let deeper = run(&store, "run_D", Some("run_C"), RunStatus::Active, false);
+    host_in(&store, &deeper, "coder");
     ops::close(&store, &child, LONG_AGO).unwrap();
-    assert!(
-        store.parked_runs().unwrap().contains(&other),
-        "parked through the ended B"
-    );
-    let record = store.run_record(&other).unwrap().unwrap();
-    assert_eq!(
-        crate::domain::runs::verbs::held_ancestor(&store, &record)
-            .unwrap()
-            .map(|ancestor| ancestor.run_id),
-        Some(owner)
-    );
+    agent_to(&store, LifecycleState::Paused, LONG_AGO);
+    for id in [&grandchild, &deeper] {
+        assert_eq!(status_of(&store, id), RunStatus::Held, "{id}");
+        let record = store.run_record(id).unwrap().unwrap();
+        assert_eq!(
+            crate::domain::runs::verbs::held_ancestor(&store, &record)
+                .unwrap()
+                .map(|ancestor| ancestor.run_id),
+            Some(owner.clone()),
+            "{id}"
+        );
+        assert!(!store.parked_runs().unwrap().contains(id), "{id}");
+    }
     for at in [NOW, "2026-12-03T20:00:00Z"] {
         assert!(sweep_children_at(&store, at).events.is_empty(), "{at}");
     }
-    assert_eq!(status_of(&store, &other), RunStatus::Active);
-    // The resume lifts it: swept again from a fresh idle window.
     agent_to(&store, LifecycleState::Running, NOW);
-    assert!(!store.parked_runs().unwrap().contains(&other));
+    for id in [&grandchild, &deeper] {
+        assert_eq!(status_of(&store, id), RunStatus::Active, "{id}");
+        assert_eq!(store.run_lease(id).unwrap().1.as_deref(), Some(NOW), "{id}");
+    }
     let early = sweep_children_at(&store, "2026-12-03T12:14:00Z");
     assert!(early.events.is_empty(), "{:?}", early.events);
     sweep_children_at(&store, "2026-12-03T12:15:01Z");
-    assert_eq!(status_of(&store, &other), RunStatus::Silent);
+    assert_eq!(status_of(&store, &deeper), RunStatus::Silent);
+}
+
+#[test]
+fn stopping_a_paused_agent_ends_a_run_held_past_an_ended_run() {
+    // Cites int-eyz7kc#ac8.
+    // The stop cascade reaches C beneath the ended B: it ends
+    // (`parent-stopped`) and its Run Key is revoked.
+    let store = store();
+    let (_, child, grandchild) = agent_with_grandchild(&store);
+    agent_to(&store, LifecycleState::Paused, LONG_AGO);
+    ops::close(&store, &child, LONG_AGO).unwrap();
+    assert_eq!(status_of(&store, &grandchild), RunStatus::Held);
+    ops::project_transition(
+        &store,
+        &InstanceName::new("coder").unwrap(),
+        LifecycleState::Stopped,
+        RunFate::Terminal,
+        "stop",
+        NOW,
+    )
+    .unwrap();
+    let ended = store.run_record(&grandchild).unwrap().unwrap();
+    assert_eq!(ended.status, RunStatus::Ended);
+    assert_eq!(ended.end_cause.as_deref(), Some("parent-stopped"));
+    let keys = store.run_tokens(&grandchild).unwrap();
+    assert!(!keys.is_empty());
+    assert!(
+        keys.iter()
+            .all(|key| key.state == crate::domain::credential::TokenState::Revoked),
+        "{keys:?}"
+    );
 }
 
 #[test]
 fn an_operator_hold_still_stops_at_a_run_that_ends() {
-    // Cites int-jdp8bh#ac4.
+    // Cites int-eyz7kc#ac4.
     // Only an agent's pause sees through an ended Run. An Operator's hold
     // on a Run that ends frees the Runs beneath it, inside a running agent
     // as on the wire; a hold above an ended Run does not reach the Runs

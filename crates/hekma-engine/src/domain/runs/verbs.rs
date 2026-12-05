@@ -333,9 +333,10 @@ pub fn disposition_for(
 /// hold it was opened under has since been released) and releases for real.
 /// Past an ancestor that has ended, only a paused agent still counts (the
 /// ruling of 2026-12-05: an agent's pause holds every Run the agent
-/// started, even when a Run between has ended). A `hold` row on an ended
-/// Run, or above one, no longer holds anything beneath it, as the
-/// snapshot's chain and the sweep's parked read (`PARKED_RUNS_SQL`) agree.
+/// started, even when a Run between has ended; its pause cascade sets them
+/// `held` through ended Runs too). A `hold` row on an ended Run, or above
+/// one, no longer holds anything beneath it, as the snapshot's chain and
+/// the sweep's parked read (`PARKED_RUNS_SQL`) agree.
 pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
     store: &S,
     record: &super::RunRecord,
