@@ -1,9 +1,10 @@
 //! The per-Run hold queues (story 23-4, spine AD-26).
 //!
-//! A call whose Run (or an ancestor) holds a hold-class reason takes a
-//! ticket in its Run's queue and waits. A parked call re-reads the
-//! published snapshot on a short tick — the snapshot is the truth; there
-//! is no separate wake path to miss — and leaves only when the Run is no
+//! A call whose Run (or an ancestor) holds a hold-class reason, or whose
+//! agent is paused, takes a ticket in its Run's queue and waits. A parked
+//! call re-reads the published snapshot on a short tick — the snapshot is
+//! the truth; there is no separate wake path to miss — and leaves only
+//! when the Run is no
 //! longer held AND its ticket is at the front, so released calls leave the
 //! queue in arrival order. They are then forwarded concurrently, so the
 //! upstream may receive them in any order: Hekma promises queue order,
