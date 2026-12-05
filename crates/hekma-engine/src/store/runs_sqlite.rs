@@ -627,9 +627,14 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 /// small table or a partial index (`idx_runs_open_owner`, named and its
 /// predicate repeated literally: left alone the planner walks every open
 /// Run instead); the walk down reads `idx_runs_parent` through open Runs
-/// only, as the snapshot's chain stops at a Run that is not open, and the
-/// last read looks each found Run up by id (`CROSS JOIN` keeps that order:
-/// left alone the planner scans the whole table).
+/// only, as the snapshot's chain stops at a Run that is not open, except
+/// from a paused agent (`agent` 1), whose walk goes on through ended Runs
+/// too (the ruling of 2026-12-05: an agent's pause holds every Run the
+/// agent started, even when a Run between has ended; a hold or a `pause`
+/// latch stops at an ended Run, as [`crate::domain::runs::verbs`]'s
+/// `held_ancestor` reads it). The last read looks each found Run up by id
+/// (`CROSS JOIN` keeps that order: left alone the planner scans the whole
+/// table), so the ended Runs the walk passes are left out there.
 /// `held` Runs are left out: the sweep never reads them. So are Runs that
 /// can never send a call through the metering proxy ([`REACHES_PROXY_SQL`]:
 /// no wire path, no Lease and no active Run Key): nothing of theirs is
@@ -638,17 +643,18 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 /// `observed` with no wire path until its first call closes, but its Run
 /// Key reaches the proxy and that first call can be the one parked.
 pub(crate) const PARKED_RUNS_SQL: &str = "WITH RECURSIVE \
-     stands(id) AS ( \
-         SELECT d.run_id FROM run_dispositions d JOIN runs r ON r.run_id = d.run_id \
+     stands(id, agent) AS ( \
+         SELECT d.run_id, 0 FROM run_dispositions d JOIN runs r ON r.run_id = d.run_id \
          WHERE d.reason = 'hold' AND r.status <> 'ended' \
-         UNION SELECT l.run_id FROM run_latches l JOIN runs r ON r.run_id = l.run_id \
+         UNION SELECT l.run_id, 0 FROM run_latches l JOIN runs r ON r.run_id = l.run_id \
          WHERE l.action = 'pause' AND r.process_owner = 0 AND r.status <> 'ended' \
-         UNION SELECT run_id FROM runs INDEXED BY idx_runs_open_owner \
+         UNION SELECT run_id, 1 FROM runs INDEXED BY idx_runs_open_owner \
          WHERE process_owner = 1 AND status <> 'ended' AND status = 'held'), \
-     beneath(id, depth) AS ( \
-         SELECT id, 0 FROM stands \
-         UNION SELECT c.run_id, b.depth + 1 FROM runs c JOIN beneath b \
-         ON c.parent_run_id = b.id WHERE b.depth < ?1 AND c.status <> 'ended') \
+     beneath(id, agent, depth) AS ( \
+         SELECT id, agent, 0 FROM stands \
+         UNION SELECT c.run_id, b.agent, b.depth + 1 FROM runs c JOIN beneath b \
+         ON c.parent_run_id = b.id WHERE b.depth < ?1 \
+         AND (b.agent = 1 OR c.status <> 'ended')) \
      SELECT DISTINCT r.run_id FROM beneath b CROSS JOIN runs r ON r.run_id = b.id \
      WHERE r.status IN ('active', 'silent') AND (r.wire_path = 1 \
      OR r.lease_expires_at IS NOT NULL OR EXISTS (SELECT 1 FROM tokens t \
@@ -671,6 +677,16 @@ const OPEN_DESCENDANTS_SQL: &str = "WHERE r.run_id IN ( \
          UNION ALL SELECT c.run_id, b.depth + 1 FROM runs c JOIN beneath b \
          ON c.parent_run_id = b.id WHERE b.depth < ?2 AND c.status <> 'ended') \
      SELECT id FROM beneath) \
+     ORDER BY r.created_at, r.run_id";
+
+/// Every open Run beneath `?1` (any instance), through ended Runs too,
+/// nearest first, at most `?2` levels down: the Runs a paused agent holds.
+const OPEN_UNDER_AGENT_SQL: &str = "WHERE r.run_id IN ( \
+     WITH RECURSIVE beneath(id, depth) AS ( \
+         SELECT run_id, 1 FROM runs WHERE parent_run_id = ?1 \
+         UNION ALL SELECT c.run_id, b.depth + 1 FROM runs c JOIN beneath b \
+         ON c.parent_run_id = b.id WHERE b.depth < ?2) \
+     SELECT id FROM beneath) AND r.status <> 'ended' \
      ORDER BY r.created_at, r.run_id";
 
 /// Undo v20 on a fully migrated store, for the older upgrade tests.
@@ -2006,6 +2022,13 @@ impl RunRecords for SqliteStore {
     fn open_descendant_runs(&self, root: &RunId) -> Result<Vec<RunRecord>, StoreError> {
         self.records(
             OPEN_DESCENDANTS_SQL,
+            rusqlite::params![root.as_str(), crate::domain::MAX_RUN_NESTING as i64],
+        )
+    }
+
+    fn open_runs_under_agent(&self, root: &RunId) -> Result<Vec<RunRecord>, StoreError> {
+        self.records(
+            OPEN_UNDER_AGENT_SQL,
             rusqlite::params![root.as_str(), crate::domain::MAX_RUN_NESTING as i64],
         )
     }

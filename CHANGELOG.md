@@ -4,6 +4,10 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — an agent's pause holds every Run it started (hekma-engine 0.12.0).**
+>
+> - **Fixed: closing a Run inside a paused agent freed the Runs beneath it.** Pause an agent whose child Run has a child of its own, then close the child: the grandchild went back to `active` while the agent was still paused. The sweep could then mark it silent and end it, revoking its Run Key, and `hekma release` on it was accepted. The same happened when the child had ended before the pause. An agent's pause now holds every Run the agent started until the agent resumes, even when a Run between them has ended: such a Run stays `held`, is not swept, and a release of it is refused, naming the paused agent and `hekma agent resume`. An Operator's hold, or a breach latched under `pause`, on a Run that ends still frees the Runs beneath it, as before.
+
 > **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).**
 >
 > - **Fixed: a compacted unpriced Run no longer shows a made-up `$0.00`.** A Run with no cost and no Rate shows `—` for its dollars while live. Once compacted, `hekma run show` printed `$0.00 (estimated)` for it, and its JSON and the Control API's `410` `compacted_run` body said `cost_micros: 0`. Compaction now records whether the Run was priced, by the same rule the live view uses (a cost above zero, or a Rate resolved for the Run). An unpriced summary shows `—` and its `cost_micros` is `null`; a priced Run with no cost keeps a true `$0.00`. A Run whose stored Policy resolution cannot be read is still compacted: a cost prices it, and a zero says its pricing is not known; the pass names such Runs in a diagnostic. The live Run document is unchanged: its `usage.cost_micros` is still `0` for an unpriced Run.

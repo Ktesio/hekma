@@ -482,6 +482,12 @@ pub(crate) trait RunRecords: PolicyRecords {
     /// only, at most [`crate::domain::MAX_RUN_NESTING`] levels down.
     fn open_descendant_runs(&self, root: &RunId) -> Result<Vec<RunRecord>, StoreError>;
 
+    /// Every open Run beneath `root`, of any instance, through ended Runs
+    /// too, at most [`crate::domain::MAX_RUN_NESTING`] levels down: the Runs
+    /// a paused agent holds (its pause holds every Run it started, even
+    /// past one that has ended).
+    fn open_runs_under_agent(&self, root: &RunId) -> Result<Vec<RunRecord>, StoreError>;
+
     /// Whether a Run can send a call through the metering proxy (a wire
     /// path, a Lease, or an active Run Key), so a hold or a `pause` above it
     /// can park one. `false` for a Run with no row.

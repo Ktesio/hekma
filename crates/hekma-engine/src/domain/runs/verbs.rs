@@ -331,23 +331,28 @@ pub fn disposition_for(
 /// either, and the walk goes on to the one that holds it. `None` when nothing
 /// above the Run holds it, so a `held` Run is then holding only itself (a
 /// hold it was opened under has since been released) and releases for real.
-/// The walk stops at the first ancestor that has ended, as the snapshot's
-/// chain and the sweep's parked read do: an ended Run's hold row no longer
-/// parks anything beneath it.
+/// Past an ancestor that has ended, only a paused agent still counts (the
+/// ruling of 2026-12-05: an agent's pause holds every Run the agent
+/// started, even when a Run between has ended). A `hold` row on an ended
+/// Run, or above one, no longer holds anything beneath it, as the
+/// snapshot's chain and the sweep's parked read (`PARKED_RUNS_SQL`) agree.
 pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
     store: &S,
     record: &super::RunRecord,
 ) -> Result<Option<super::RunRecord>, crate::ports::StoreError> {
+    let mut past_ended = false;
     for ancestor in store.run_chain(&record.run_id)?.into_iter().skip(1) {
         if ancestor.is_ended() {
-            break;
+            past_ended = true;
+            continue;
         }
         let paused_owner = ancestor.process_owner && ancestor.status == super::RunStatus::Held;
         if paused_owner
-            || store
-                .run_disposition_reasons(&ancestor.run_id)?
-                .iter()
-                .any(|reason| reason == "hold")
+            || (!past_ended
+                && store
+                    .run_disposition_reasons(&ancestor.run_id)?
+                    .iter()
+                    .any(|reason| reason == "hold"))
         {
             return Ok(Some(ancestor));
         }
