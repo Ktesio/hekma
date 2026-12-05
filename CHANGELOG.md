@@ -4,6 +4,14 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — pausing an agent parks its calls at the metering proxy (hekma-engine 0.12.0).**
+>
+> - **Fixed: a paused agent could keep spending.** Pausing an agent stopped its process and marked its Runs `held`, but the metering proxy still forwarded their calls, and the provider billed them. On Windows the pause is best-effort and the process keeps running, so the paused agent itself went on calling the model. On every system, a helper the agent started outside its paused process group, or another tool given one of its Run Keys, could too. The proxy now parks every call made for a paused agent's Runs, the same as under `hekma hold`, until `hekma agent resume` releases them in the order they arrived. That covers the agent's own Run and every Run inside it, even one beneath a Run that has ended, whichever pause it was: `hekma agent pause`, a budget's `pause`, or the adapter's own pause command. The hold's rules apply: at most 32 parked calls per Run (then a retryable `503 hekma_hold_full`), `GET`, `HEAD` and `OPTIONS` pass, and `hekma ps` and the call records show the parked calls as held calls. Stopping a paused agent refuses its parked calls with `401 hekma_credential_revoked`; none is forwarded.
+
+> **Unreleased — an agent's pause holds every Run it started (hekma-engine 0.12.0).**
+>
+> - **Fixed: closing a Run inside a paused agent freed the Runs beneath it.** Pause an agent whose child Run has a child of its own, then close the child: the grandchild went back to `active` while the agent was still paused. The sweep could then mark it silent and end it, revoking its Run Key, and `hekma release` on it was accepted. When the child had ended before the pause, the grandchild was held, but `hekma release` on it was still accepted. An agent's pause now holds every Run the agent started until the agent resumes, even when a Run between them has ended: such a Run stays `held`, is not swept, and a release of it is refused, naming the paused agent and `hekma agent resume`. An Operator's hold, or a breach latched under `pause`, on a Run that ends still frees the Runs beneath it, as before. `resume` on such a Run names the paused agent, not its ended parent.
+
 > **Unreleased — doc corrections (hekma-engine 0.12.0).**
 >
 > - **Fixed: `hekma run retention` hid the Runs a cut-short first pass compacted.** A pass stopped by a shutdown counts its Runs but never records its end, so the text said `no pass yet` though Runs were already compacted. It now says no pass has finished yet and shows the count. `--json` and `GET /v0/retention` always carried it.

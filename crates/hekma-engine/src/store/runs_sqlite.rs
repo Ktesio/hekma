@@ -627,7 +627,10 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 /// small table or a partial index (`idx_runs_open_owner`, named and its
 /// predicate repeated literally: left alone the planner walks every open
 /// Run instead); the walk down reads `idx_runs_parent` through open Runs
-/// only, as the snapshot's chain stops at a Run that is not open, and the
+/// only, as the snapshot's chain stops at a Run that is not open. (A
+/// paused agent holds the Runs inside it past an ended Run too, but those
+/// are all `held` by its pause cascade, which walks through ended Runs, and
+/// so are left out here anyway: the walk need not read ended history.) The
 /// last read looks each found Run up by id (`CROSS JOIN` keeps that order:
 /// left alone the planner scans the whole table).
 /// `held` Runs are left out: the sweep never reads them. So are Runs that

@@ -117,7 +117,8 @@ pub(crate) struct RerouteTarget {
 pub(crate) enum Effective<'a> {
     /// Refused: a verb reject, or a breach latched under `block` or `stop`.
     Reject,
-    /// Parked: a verb hold, or a breach latched under `pause`.
+    /// Parked: a verb hold, a breach latched under `pause`, or the Run's
+    /// agent paused.
     Hold,
     /// Forwarded to the route.
     Reroute(&'a RerouteTarget),
@@ -148,6 +149,11 @@ pub(crate) struct Disposition {
     pub verb_reject: bool,
     /// An Operator's reroute (story 23-4).
     pub reroute: Option<Arc<RerouteTarget>>,
+    /// The Run's agent is paused (ruling of 2026-12-05): its process-owning
+    /// Run is `held`. Never stored on an entry: [`RunSnapshot::disposition_over`]
+    /// reads it per call from the owner's live entry, so a pause or resume
+    /// binds every Run inside the agent at the owner's publish.
+    pub agent_paused: bool,
 }
 
 impl Disposition {
@@ -198,11 +204,12 @@ impl Disposition {
     }
 
     /// What the proxy does with a call (AD-25's precedence: reject and
-    /// breach `block`/`stop` > hold and breach `pause` > reroute > pass).
+    /// breach `block`/`stop` > hold, breach `pause` and a paused agent >
+    /// reroute > pass).
     pub(crate) fn effective(&self) -> Effective<'_> {
         if self.verb_reject || self.refusing_breaches() != 0 {
             Effective::Reject
-        } else if self.verb_hold || self.breach_pause != 0 {
+        } else if self.verb_hold || self.breach_pause != 0 || self.agent_paused {
             Effective::Hold
         } else if let Some(target) = &self.reroute {
             Effective::Reroute(target)
@@ -494,9 +501,22 @@ impl RunSnapshot {
 
     /// The `block` reasons over a Run's whole ancestor chain, and the
     /// latched reasons of any action (story 23-1).
+    ///
+    /// A Run inside a paused agent is held too (ruling of 2026-12-05: an
+    /// agent's pause parks its Runs' calls, like an Operator hold, whatever
+    /// paused the process or whether it could). Every Run inside an agent
+    /// carries the agent's instance, so one owner lookup answers it, even
+    /// for a Run beneath an ended Run, where the chain stops: the agent's
+    /// pause holds every Run it started (the hold walk agrees). The owner's
+    /// own entry is read live, so its resume releases them all at once.
     pub(crate) fn disposition_over(&self, run_id: &RunId) -> Disposition {
         let mut over = Disposition::default();
         let chain = self.chain(run_id);
+        over.agent_paused = chain
+            .first()
+            .and_then(|entry| entry.record.instance.as_deref())
+            .and_then(|instance| self.owner_of(instance))
+            .is_some_and(|owner| owner.record.status == super::RunStatus::Held);
         for entry in &chain {
             over.breach_block |= entry.disposition.breach_block;
             over.breach_latched |= entry.disposition.breach_latched;
@@ -924,6 +944,71 @@ mod tests {
                 .scent_over(&RunId::from_wire("ghost")),
             M::Off
         );
+    }
+
+    // Cites int-q30kcv#ac2
+    // Cites int-q30kcv#ac5
+    #[test]
+    fn every_run_inside_a_paused_agent_is_held_even_beneath_an_ended_run() {
+        let with_parent = |id: &str, parent: Option<&str>, instance: Option<&str>| {
+            let mut e = entry(id, instance, parent.is_none(), RunStatus::Active);
+            e.record.parent_run_id = parent.map(RunId::from_wire);
+            e
+        };
+        let publisher = SnapshotPublisher::default();
+        publisher.publish(vec![
+            with_parent("owner", None, Some("a")),
+            with_parent("child", Some("owner"), Some("a")),
+            // Its parent has ended: the chain stops at it.
+            with_parent("orphan", Some("gone"), Some("a")),
+            // Another agent's Run, and a Run with no agent.
+            with_parent("other", None, Some("b")),
+            {
+                let mut e = with_parent("wire", None, None);
+                e.record.process_owner = false;
+                e
+            },
+        ]);
+        let held = |snapshot: &RunSnapshot, id: &str| {
+            let over = snapshot.disposition_over(&RunId::from_wire(id));
+            (
+                over.agent_paused,
+                matches!(over.effective(), Effective::Hold),
+            )
+        };
+        let running = publisher.current();
+        for id in ["owner", "child", "orphan", "other", "wire"] {
+            assert_eq!(held(&running, id), (false, false), "{id} while running");
+        }
+        // The pause republishes the owner `held` (the cascade's children
+        // too, but the owner's own entry is what every Run reads).
+        let mut paused = with_parent("owner", None, Some("a"));
+        paused.record.status = RunStatus::Held;
+        publisher.publish(vec![paused]);
+        let now = publisher.current();
+        for id in ["owner", "child", "orphan"] {
+            assert_eq!(held(&now, id), (true, true), "{id} inside the paused agent");
+        }
+        for id in ["other", "wire", "unknown"] {
+            assert_eq!(held(&now, id), (false, false), "{id} outside it");
+        }
+        // A reject still refuses first.
+        let mut rejected = with_parent("child", Some("owner"), Some("a"));
+        rejected.disposition.verb_reject = true;
+        publisher.publish(vec![rejected]);
+        assert_eq!(
+            publisher
+                .current()
+                .disposition_over(&RunId::from_wire("child"))
+                .effective(),
+            Effective::Reject
+        );
+        // The resume releases them all with the owner's one entry.
+        publisher.publish(vec![with_parent("owner", None, Some("a"))]);
+        let resumed = publisher.current();
+        for id in ["owner", "orphan"] {
+            assert_eq!(held(&resumed, id), (false, false), "{id} after the resume");
+        }
     }
 
     #[test]
