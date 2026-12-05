@@ -1418,6 +1418,12 @@ pub(crate) struct PolicyApplied {
     pub run_events: Vec<CommittedRunEvent>,
 }
 
+/// The key, in a Policy job's per-instance contexts, of the entry that says
+/// whether this engine serves the metering proxy (`supervised`): no agent
+/// is named the empty string, so it never collides. A lowered ceiling on a
+/// Run with no agent breaches at once only on that engine.
+pub(crate) const PROXY_OWNER: &str = "";
+
 /// The re-resolution pass shared by create, change and delete: every
 /// non-ended Run matching one of `selectors` (every non-ended Run when
 /// `None` = the `default` Policy) resolves under the store's current policy
@@ -1545,7 +1551,7 @@ fn re_resolve_matched(
                 if let Ok(name) = InstanceName::new(instance) {
                     crate::domain::runs::limits::re_arm(
                         store,
-                        &name,
+                        Some(&name),
                         run,
                         &resolution,
                         &context,
@@ -1556,6 +1562,26 @@ fn re_resolve_matched(
                         &mut notes,
                     )?;
                 }
+            } else {
+                // A Run with no agent (a binding's Run): its latch is the
+                // proxy's own, so a raise or a clear lifts it here, and a
+                // lowering breaches at once when this engine serves the
+                // metering proxy (the entry under PROXY_OWNER says so).
+                let serves_proxy = contexts
+                    .get(PROXY_OWNER)
+                    .is_some_and(|context| context.supervised);
+                crate::domain::runs::limits::re_arm(
+                    store,
+                    None,
+                    run,
+                    &resolution,
+                    &InstanceContext::default(),
+                    serves_proxy,
+                    ctx,
+                    &mut breaches,
+                    &mut changes,
+                    &mut notes,
+                )?;
             }
         }
     }
