@@ -2601,9 +2601,14 @@ fn adopting_a_stranded_paused_detached_row_keeps_it_paused_and_names_it() {
         sink.contains("adoption never auto-resumes"),
         "the note must state the stays-paused contract: {sink}"
     );
+    // Cites int-02fxwp#ac6.
     assert!(
-        sink.contains("resumed (SIGCONT) and the row moves to running"),
+        sink.contains("wakes a signal-paused child (SIGCONT) and moves the row to running"),
         "the detached variant must name the release-at-exit semantics: {sink}"
+    );
+    assert!(
+        sink.contains("a normal stop of its host stops it"),
+        "the detached variant must name what a host stop does: {sink}"
     );
     // The OPERATOR variant must NOT read as the breach freeze (review round
     // 1's distinction, pinned both ways across the e2e pair).

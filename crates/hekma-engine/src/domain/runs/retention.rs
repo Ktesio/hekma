@@ -57,7 +57,8 @@ impl Default for RetentionSettings {
 /// What the compaction passes have done so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionState {
-    /// When the last pass finished; `None` before the first.
+    /// When the last pass finished; `None` until one has (a pass cut short
+    /// still counts its Runs in `runs_compacted`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pass_at: Option<String>,
     /// Ended Runs compacted, all passes together.

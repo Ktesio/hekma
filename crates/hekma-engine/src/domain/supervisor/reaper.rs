@@ -2049,8 +2049,9 @@ impl Supervisor {
                         },
                     );
                     adopted += 1;
-                    // Story 24-3: a detached start was asked to outlive any
-                    // host, so it is never an orphan to clean up.
+                    // Story 24-3: a detached start survives a crash or kill
+                    // of its host by design, so it is never an orphan to
+                    // clean up.
                     if record.detach {
                         self.adopted_detached.push(name.clone());
                     } else {
@@ -2135,15 +2136,15 @@ impl Supervisor {
                     // unsaid: a paused row whose previous engine died mid-pause
                     // looks exactly like a healthy operator pause on every
                     // surface. Name it, and name the way out. For a DETACHED
-                    // row the note also states the release semantics — which
-                    // REVIEW ROUND 1 now splits by pause kind (the release
-                    // pass's classifier, shared here): an OPERATOR pause is
-                    // healed at the releasing session's exit, while a
-                    // BUDGET-BREACH pause deliberately holds into the
-                    // enforcement-free between-commands window (resuming it
-                    // would run the agent unsupervised while the seeded latch
-                    // suppresses re-enforcement — un-doing AI-44's
-                    // spend-stop).
+                    // row the note also states what ends the pause, split by
+                    // pause kind (the release pass's classifier, shared here):
+                    // a normal host stop drains it either way (unless the host
+                    // releases it to its own Shim, still paused); only an
+                    // engine dropped without a shutdown runs the release pass,
+                    // which wakes an OPERATOR pause, while a BUDGET-BREACH
+                    // pause deliberately stays frozen (resuming it would run
+                    // the agent unsupervised while the seeded latch suppresses
+                    // re-enforcement — un-doing AI-44's spend-stop).
                     if registry
                         .lookup(&name)
                         .map(|inst| inst.state)
@@ -2153,16 +2154,19 @@ impl Supervisor {
                             if super::lifecycle::classify_pause_kind(registry, &name)
                                 == super::lifecycle::PauseKind::Breach
                             {
-                                "it was paused by a BUDGET BREACH, so the freeze holds \
-                                 between commands too — this engine's exit does NOT resume it \
-                                 (the between-commands window is enforcement-free; resuming it \
-                                 there would run it unsupervised past its ceiling); it stays \
-                                 suspended until a later command resumes or stops it"
+                                "it was paused by a BUDGET BREACH and stays suspended until \
+                                 it is resumed or stopped — nothing resumes it unasked (with no \
+                                 engine holding it there is no budget enforcement, so it would \
+                                 run unsupervised past its ceiling); a normal stop of its host \
+                                 stops it, unless the host releases it to its own Shim \
+                                 (Handoff Mode, or an in-place upgrade), still suspended"
                             } else {
-                                "it stays paused only while THIS engine session holds \
-                                 it; on this session's exit the child is resumed \
-                                 (SIGCONT) and the row moves to running — never left \
-                                 frozen and unsupervised"
+                                "it stays paused until it is resumed or stopped; a normal \
+                                 stop of its host stops it, unless the host releases it to \
+                                 its own Shim (Handoff Mode, or an in-place upgrade), still \
+                                 paused; only an engine dropped without a shutdown (a program \
+                                 embedding it) wakes a signal-paused child (SIGCONT) and \
+                                 moves the row to running"
                             }
                         } else {
                             "it stays paused until an engine session resumes or \

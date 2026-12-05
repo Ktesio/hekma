@@ -282,7 +282,9 @@ pub(crate) fn apply(
 /// the same test the sweep's parked read uses, so a Run labelled `held` is
 /// exactly a Run the sweep spares). A Run that can never reach the proxy
 /// (no wire path, no Lease, no Run Key) keeps its status and is swept as
-/// usual. A child opened later starts `held` under a holding ancestor.
+/// usual. A child opened later under a `held` parent starts `held` (a child
+/// of a Run the hold left `active` starts `active`, its calls parked all the
+/// same).
 fn hold_beneath(
     store: &SqliteStore,
     changes: &mut RunChanges,
