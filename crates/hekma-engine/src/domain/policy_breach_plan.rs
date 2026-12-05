@@ -6,40 +6,43 @@
 //! (on a delete) a lower one the deleted Policy was hiding. The write's own
 //! dry run ([`crate::PolicyOutcome`]) counts the matched Runs; this plan
 //! names the ones that would breach, each with what would fire. It reads
-//! only, and it applies the same rule the `budget set` dry run plans with:
-//! [`governance::rearm`] over the Run's own level, against its committed
-//! totals and its latches, under the resolution the planned Policy set
-//! produces. A child Run's dollar ceiling is priced by its own
-//! Policy-sourced Rate, else by its agent's process-owning Run's Rate, as
-//! the write's evaluation prices it.
+//! only, and it uses the write's own pieces: the matched set
+//! ([`SelectorSet`], [`policy_matched_runs`]), the planned Policy set
+//! ([`Registry::planned_policy_set`]), the resolver, and the re-arm rule
+//! the `budget set` dry run plans with — [`governance::rearm`] over the
+//! Run's own level ([`level_arms`], [`level_action`]), against its
+//! committed totals and its latches, its dollar arm priced as the write's
+//! evaluation prices it ([`level_rate`]: a child's own Policy-sourced Rate,
+//! else its agent's).
 //!
-//! Like the write, the plan checks only Runs that belong to an agent,
-//! skips an agent whose configuration cannot be read, and skips a child
-//! whose agent has no open process-owning Run with a stored resolution.
-//! What it cannot see, it plans as a breach — so it can warn where the
-//! write fires nothing at once, never the other way round:
+//! Like the write, the plan skips an agent whose configuration cannot be
+//! read and a child whose agent has no open process-owning Run with a
+//! stored resolution, and it checks a Run with no agent of its own (a
+//! binding's Run) on its own level. What it cannot see it plans as a
+//! breach, so it can warn where the write fires nothing at once:
 //!
-//! * **an agent this engine does not supervise.** The write breaches at
-//!   once only on an engine that supervises the agent (the local Service
-//!   Host supervises the agents it started); another engine leaves the
-//!   breach to the supervising engine's next evaluation, which fires it
-//!   then. The plan cannot tell which engine will take the write.
+//! * **an agent another engine supervises.** The write breaches at once
+//!   only on the engine that supervises the agent (the local Service Host
+//!   supervises the agents it started); another engine leaves the breach to
+//!   the supervising engine's next evaluation, which fires it then.
+//! * **a Run with no agent on an engine that does not serve the metering
+//!   proxy.** Such a Run breaches at once only on the engine serving the
+//!   proxy (the local Service Host does); another engine leaves it to the
+//!   proxy's next call.
 //! * **the write's own moment.** The plan reads the usage, the latches and
-//!   the Policy set before the write; anything that changes in between
-//!   (more usage, another write) is the write's, not the plan's.
+//!   the Policy set before the write; whatever changes in between is the
+//!   write's, not the plan's.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::domain::budget::BreachAction;
 use crate::domain::cost::Rate;
 use crate::domain::governance::{self, GovernanceDecision, LatchedReason, RearmInput};
 use crate::domain::name::InstanceName;
-use crate::domain::runs::limits::{level_arms, level_totals};
+use crate::domain::registry_policy::{policy_matched_runs, SelectorSet};
+use crate::domain::runs::limits::{level_action, level_arms, level_rate, level_totals};
 use crate::domain::runs::policy::{self, PolicyRecord, ResolveInputs, DEFAULT_POLICY_NAME};
-use crate::domain::runs::{
-    ops, LimitSource, PolicyResolution, RunError, RunLimits, RunRecord, Selector, SelectorScope,
-};
+use crate::domain::runs::{PolicyResolution, RunError, RunLimits, RunRecord, Selector};
 use crate::domain::usage::RunId;
 use crate::domain::{PolicyChange, Registry};
 use crate::ports::{PolicyRecords, RunRecords, RunStore, StoreError};
@@ -49,26 +52,34 @@ use crate::ports::{PolicyRecords, RunRecords, RunStore, StoreError};
 pub struct PolicyBreachAtOnce {
     /// The Run.
     pub run_id: RunId,
-    /// The agent the Run belongs to (always set today: the plan, like the
-    /// write, breach-checks only Runs that belong to an agent).
+    /// The agent the Run belongs to; `None` for a Run with no agent of its
+    /// own (a binding's Run, an announced or wire Run).
     pub instance: Option<String>,
     /// What would fire, token before dollar (each names its dimension,
     /// scope, ceiling, the usage that reached it and the Breach Action).
     pub fired: Vec<GovernanceDecision>,
 }
 
-/// Which open Runs a write re-resolves.
+/// Which open Runs a write re-resolves (owned form of [`SelectorSet`]).
 enum Matched {
-    /// Every open Run (the `default` Policy, or a corrupt row's delete).
     EveryRun,
-    /// The open Runs any of these Selectors matches by bound label.
     Selectors(Vec<Selector>),
+}
+
+impl Matched {
+    fn as_set(&self) -> SelectorSet<'_> {
+        match self {
+            Matched::EveryRun => SelectorSet::EveryRun,
+            Matched::Selectors(selectors) => SelectorSet::Matching(selectors),
+        }
+    }
 }
 
 /// One matched Run's facts, read in one snapshot.
 struct RunFacts {
     record: RunRecord,
-    instance: String,
+    /// The Run's agent (`None`: a Run with no agent of its own).
+    instance: Option<String>,
     labels: Vec<(String, String)>,
     run_limits: RunLimits,
     caller_limits: RunLimits,
@@ -79,6 +90,10 @@ struct RunFacts {
     owner: Option<(RunId, Option<Rate>)>,
 }
 
+/// How the plan reads an agent's explicit limits (the write's caller-side
+/// inputs): fresh from its configuration, `Err` when it cannot be read.
+type InputsFor<'a> = dyn Fn(&str) -> Result<ResolveInputs, String> + 'a;
+
 impl Registry {
     /// Plan which open Runs `change` (a create or a change) would breach at
     /// once (reads only). The change is validated and merged exactly as the
@@ -86,6 +101,14 @@ impl Registry {
     pub(crate) fn plan_policy_breaches(
         &self,
         change: &PolicyChange,
+    ) -> Result<Vec<PolicyBreachAtOnce>, RunError> {
+        self.plan_policy_breaches_with(change, &|instance| self.try_resolve_inputs_for(instance))
+    }
+
+    fn plan_policy_breaches_with(
+        &self,
+        change: &PolicyChange,
+        inputs_for: &InputsFor<'_>,
     ) -> Result<Vec<PolicyBreachAtOnce>, RunError> {
         let existing = match self.policy(&change.name) {
             Ok(existing) => existing,
@@ -114,16 +137,8 @@ impl Registry {
                     .collect(),
             )
         };
-        let mut policies = self.cached_policies();
-        match policies
-            .iter()
-            .position(|policy| policy.name == record.name)
-        {
-            Some(at) => policies[at] = record,
-            None => policies.push(record),
-        }
-        policies.sort_by(|a, b| a.name.cmp(&b.name));
-        self.plan_over(matched, &policies)
+        let policies = self.planned_policy_set(&record)?;
+        self.plan_over(&matched, &policies, inputs_for)
     }
 
     /// Plan which open Runs deleting the Policy `name` would breach at once
@@ -134,6 +149,16 @@ impl Registry {
     pub(crate) fn plan_policy_delete_breaches(
         &self,
         name: &str,
+    ) -> Result<Vec<PolicyBreachAtOnce>, RunError> {
+        self.plan_policy_delete_breaches_with(name, &|instance| {
+            self.try_resolve_inputs_for(instance)
+        })
+    }
+
+    fn plan_policy_delete_breaches_with(
+        &self,
+        name: &str,
+        inputs_for: &InputsFor<'_>,
     ) -> Result<Vec<PolicyBreachAtOnce>, RunError> {
         if name == DEFAULT_POLICY_NAME {
             return Err(RunError::PolicyDefault {
@@ -153,35 +178,35 @@ impl Registry {
             Err(StoreError::CorruptRow { .. }) => Matched::EveryRun,
             Err(other) => return Err(RunError::Store(other)),
         };
-        let mut policies = self.cached_policies();
-        policies.retain(|policy| policy.name != name);
-        self.plan_over(matched, &policies)
-    }
-
-    /// The cached Policy set (the last good one while degraded — the set
-    /// the write plans against).
-    fn cached_policies(&self) -> Vec<PolicyRecord> {
         let (set, _degraded) = self.policies.current_or_last_good();
-        set.as_ref().clone()
+        let mut policies = set.as_ref().clone();
+        policies.retain(|policy| policy.name != name);
+        self.plan_over(&matched, &policies, inputs_for)
     }
 
     /// Plan the matched Runs under `policies`.
     fn plan_over(
         &self,
-        matched: Matched,
+        matched: &Matched,
         policies: &[PolicyRecord],
+        inputs_for: &InputsFor<'_>,
     ) -> Result<Vec<PolicyBreachAtOnce>, RunError> {
         let facts = self
             .store
-            .snapshot(|store| matched_facts(store, &matched))
+            .snapshot(|store| matched_facts(store, matched.as_set()))
             .map_err(RunError::Store)?;
         let mut resolved = Vec::new();
         for facts in facts {
-            // An agent whose configuration cannot be read is skipped, as the
-            // write skips it (resolving it as "nothing set" would let a
-            // Policy fill a limit the agent set itself).
-            let Ok(inputs) = self.try_resolve_inputs_for(&facts.instance) else {
-                continue;
+            let inputs = match &facts.instance {
+                // An agent whose configuration cannot be read is skipped, as
+                // the write skips it (resolving it as "nothing set" would let
+                // a Policy fill a limit the agent set itself).
+                Some(instance) => match inputs_for(instance) {
+                    Ok(inputs) => inputs,
+                    Err(_) => continue,
+                },
+                // A Run with no agent has no agent-level inputs.
+                None => ResolveInputs::default(),
             };
             let resolution = resolve(&facts, inputs, policies);
             resolved.push((facts, resolution));
@@ -195,15 +220,15 @@ impl Registry {
             .collect();
         let mut plan = Vec::new();
         for (facts, resolution) in resolved {
-            let owner_rate = match &facts.owner {
-                Some((owner, stored)) => owner_rates.get(owner).copied().unwrap_or(*stored),
-                None => resolution.rate,
-            };
+            let owner_rate = facts
+                .owner
+                .as_ref()
+                .and_then(|(owner, stored)| owner_rates.get(owner).copied().unwrap_or(*stored));
             let fired = planned_fired(&facts, &resolution, owner_rate);
             if !fired.is_empty() {
                 plan.push(PolicyBreachAtOnce {
                     run_id: facts.record.run_id.clone(),
-                    instance: Some(facts.instance),
+                    instance: facts.instance,
                     fired,
                 });
             }
@@ -212,52 +237,52 @@ impl Registry {
     }
 }
 
-/// The open Runs the write re-resolves that it would breach-check (an
-/// agent's, and a child only when its agent has an open process-owning Run
-/// with a stored resolution), with the facts the plan needs.
+/// The open Runs the write re-resolves that it would breach-check (a child
+/// of an agent only when the agent has an open process-owning Run with a
+/// stored resolution), with the facts the plan needs.
 fn matched_facts(
     store: &crate::store::SqliteStore,
-    matched: &Matched,
+    matched: SelectorSet<'_>,
 ) -> Result<Vec<RunFacts>, StoreError> {
-    let mut runs: Vec<RunRecord> = Vec::new();
-    match matched {
-        Matched::EveryRun => runs = store.open_runs()?,
-        Matched::Selectors(selectors) => {
+    let runs: Vec<RunRecord> = match matched {
+        SelectorSet::EveryRun => store.open_runs()?,
+        SelectorSet::Matching(selectors) => {
+            let mut runs: Vec<RunRecord> = Vec::new();
             for selector in selectors {
-                for run in store.select_runs(selector, usize::MAX)? {
-                    let labels = store.run_labels(&run.run_id)?;
-                    if selector.matches(&labels, SelectorScope::BoundOnly)
-                        && !runs.iter().any(|seen| seen.run_id == run.run_id)
-                    {
+                for run in policy_matched_runs(store, selector)? {
+                    if !runs.iter().any(|seen| seen.run_id == run.run_id) {
                         runs.push(run);
                     }
                 }
             }
+            runs
         }
-    }
+    };
     let mut facts = Vec::new();
     for run in runs {
         if run.is_ended() {
             continue;
         }
-        let Some(instance) = run.instance.clone() else {
-            continue;
+        let name = match run.instance.as_deref() {
+            None => None,
+            Some(instance) => match InstanceName::new(instance) {
+                Ok(name) => Some(name),
+                Err(_) => continue,
+            },
         };
-        let Ok(name) = InstanceName::new(&instance) else {
-            continue;
-        };
-        let owner = if run.process_owner {
-            None
-        } else {
-            // The write's evaluation arms the process level from the
-            // owner's stored resolution; with none, it checks nothing.
-            let Some(owner) = store.open_process_run(&name)? else {
-                continue;
-            };
-            let Some(row) = store.run_policy(&owner.run_id)? else {
-                continue;
-            };
-            Some((owner.run_id, row.resolution.rate))
+        let owner = match (&name, run.process_owner) {
+            (Some(name), false) => {
+                // The write's evaluation arms the process level from the
+                // owner's stored resolution; with none, it checks nothing.
+                let Some(owner) = store.open_process_run(name)? else {
+                    continue;
+                };
+                let Some(row) = store.run_policy(&owner.run_id)? else {
+                    continue;
+                };
+                Some((owner.run_id, row.resolution.rate))
+            }
+            _ => None,
         };
         let labels = store
             .run_labels(&run.run_id)?
@@ -265,7 +290,7 @@ fn matched_facts(
             .filter(|label| label.is_bound())
             .map(|label| (label.key.clone(), label.value.clone()))
             .collect();
-        let totals = level_totals(store, Some(&name), &run).map_err(|err| match err {
+        let totals = level_totals(store, name.as_ref(), &run).map_err(|err| match err {
             RunError::Store(err) => err,
             other => StoreError::Backend(other.to_string()),
         })?;
@@ -274,12 +299,16 @@ fn matched_facts(
             .into_iter()
             .map(|(reason, action)| LatchedReason { reason, action })
             .collect();
+        let kept_on_pause = match &run.instance {
+            Some(instance) => store.breach_default_kept(instance)?,
+            None => false,
+        };
         facts.push(RunFacts {
             run_limits: store.run_limits(&run.run_id)?,
             caller_limits: store.run_caller_limits(&run.run_id)?,
-            kept_on_pause: store.breach_default_kept(&instance)?,
+            kept_on_pause,
+            instance: run.instance.clone(),
             record: run,
-            instance,
             labels,
             totals,
             latched,
@@ -303,72 +332,31 @@ fn resolve(facts: &RunFacts, inputs: ResolveInputs, policies: &[PolicyRecord]) -
     })
 }
 
-/// What the write would fire on one Run's own level. The level's dollar
-/// arm is priced as the write's evaluation prices it: the process-owning
-/// Run by its own Rate; a child by its Policy-, default- or Caller-sourced
-/// Rate, else its agent's process-owning Run's (`owner_rate`).
+/// What the write would fire on one Run's own level (`owner_rate`: the
+/// Rate of a child's agent's process-owning Run).
 fn planned_fired(
     facts: &RunFacts,
     resolution: &PolicyResolution,
     owner_rate: Option<Rate>,
 ) -> Vec<GovernanceDecision> {
-    let priced = if facts.record.process_owner {
-        resolution.rate.is_some()
-    } else {
-        let own = matches!(
-            resolution.sources.rate,
-            LimitSource::Policy(_) | LimitSource::Default | LimitSource::Caller
-        )
-        .then_some(resolution.rate)
-        .flatten();
-        own.or(owner_rate).is_some()
-    };
     governance::rearm(&RearmInput {
         arms: level_arms(&facts.record, resolution),
         action: level_action(&facts.record, resolution, &facts.run_limits),
-        priced,
+        priced: level_rate(&facts.record, resolution, owner_rate).is_some(),
         totals: facts.totals,
         latched: facts.latched.clone(),
     })
     .fired
 }
 
-/// The action a Run's own level executes (the pipeline's rule, as the
-/// `budget set` plan applies it): the process-owning Run's effective
-/// action; a child's Policy- or default-sourced action after its depth
-/// fallback, else its own — `warn` when its depth cannot execute it.
-fn level_action(
-    record: &RunRecord,
-    resolution: &PolicyResolution,
-    limits: &RunLimits,
-) -> BreachAction {
-    if record.process_owner
-        || matches!(
-            resolution.sources.breach_action,
-            LimitSource::Policy(_) | LimitSource::Default
-        )
-    {
-        return resolution.effective_action;
-    }
-    let action = if resolution.sources.breach_action == LimitSource::Caller {
-        resolution.action
-    } else {
-        limits.action()
-    };
-    if ops::action_refusal(action, record.control_depth, record.wire_path).is_some() {
-        BreachAction::Warn
-    } else {
-        action
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::budget::BreachScope;
+    use crate::domain::budget::{BreachAction, BreachScope};
     use crate::domain::event::BreachDimension;
     use crate::domain::governance::LatchKey;
     use crate::domain::runs::ControlDepth;
+    use crate::domain::runs::LimitSource;
 
     fn owner() -> RunRecord {
         RunRecord {
@@ -403,7 +391,7 @@ mod tests {
     fn facts(tokens: u64, latched: Vec<LatchedReason>) -> RunFacts {
         RunFacts {
             record: owner(),
-            instance: "capped".to_string(),
+            instance: Some("capped".to_string()),
             labels: vec![("team".to_string(), "gov".to_string())],
             run_limits: RunLimits::default(),
             caller_limits: RunLimits::default(),
@@ -552,5 +540,397 @@ mod tests {
             level_action(&child, &resolution, &limits),
             BreachAction::Warn
         );
+    }
+
+    /// PARITY: the plan, then the real Policy write over the same state,
+    /// name the same breaches (Run and decision) — over an owner, a child
+    /// under each action source, a cumulative scope, flat-Rate dollars, a
+    /// latch under another action, a child priced by its agent's Rate, and
+    /// a Run with no agent. The write runs as the local Service Host runs
+    /// it: supervising the agent and serving the metering proxy.
+    mod parity {
+        use super::*;
+        use crate::domain::registry_policy::{InstanceContext, PROXY_OWNER};
+        use crate::domain::runs::{Label, RunStatus};
+        use crate::ports::{LimitSlot, NewRun};
+        use std::collections::BTreeMap;
+
+        struct Fleet {
+            state: tempfile::TempDir,
+            registry: Registry,
+        }
+
+        /// One seeded Run.
+        struct Seed<'a> {
+            id: &'a str,
+            owner: bool,
+            parent: Option<&'a str>,
+            agent: bool,
+            labels: Vec<Label>,
+            tokens: u64,
+            rate: Option<Rate>,
+            limits: RunLimits,
+            caller: RunLimits,
+            latched: Vec<(LatchKey, BreachAction)>,
+        }
+
+        impl Default for Seed<'_> {
+            fn default() -> Self {
+                Self {
+                    id: "run_0001_owner",
+                    owner: true,
+                    parent: None,
+                    agent: true,
+                    labels: vec![Label::bound("team", "core")],
+                    tokens: 300,
+                    rate: None,
+                    limits: RunLimits::default(),
+                    caller: RunLimits::default(),
+                    latched: Vec::new(),
+                }
+            }
+        }
+
+        fn fleet(seeds: Vec<Seed<'static>>) -> Fleet {
+            let state = tempfile::TempDir::new().unwrap();
+            let registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+            registry
+                .writer
+                .call(move |ctx| {
+                    let store = ctx.store();
+                    store.execute_batch_for_test(
+                        "INSERT INTO agent_instances (id, name, kind, state, agent_home, \
+                         created_at, updated_at) VALUES (1, 'money', 'mock', 'running', '/h', \
+                         't', 't')",
+                    );
+                    for (at, seed) in seeds.into_iter().enumerate() {
+                        let run_id = RunId::from_wire(seed.id);
+                        store.insert_run(&NewRun {
+                            record: RunRecord {
+                                run_id: run_id.clone(),
+                                control_depth: if seed.owner {
+                                    ControlDepth::Supervised
+                                } else {
+                                    ControlDepth::Announced
+                                },
+                                wire_path: true,
+                                status: RunStatus::Active,
+                                anomalies: Vec::new(),
+                                parent_run_id: seed.parent.map(RunId::from_wire),
+                                instance: seed.agent.then(|| "money".to_string()),
+                                process_owner: seed.owner,
+                                end_cause: None,
+                                created_at: "t".to_string(),
+                                updated_at: "t".to_string(),
+                                ended_at: None,
+                            },
+                            labels: seed.labels,
+                            limits: seed.limits,
+                            identity: None,
+                        })?;
+                        if seed.caller.is_any_set() {
+                            store.replace_run_limits(
+                                &run_id,
+                                LimitSlot::Caller,
+                                &seed.caller,
+                                "caller",
+                                "t",
+                            )?;
+                        }
+                        store.insert_usage(
+                            &crate::domain::usage::UsageEvent {
+                                instance: seed.agent.then(|| "money".to_string()),
+                                call_id: (!seed.agent).then(|| format!("call_{at}")),
+                                run_id: run_id.clone(),
+                                input_tokens: seed.tokens / 2,
+                                output_tokens: seed.tokens / 2,
+                                cached_tokens: Some(0),
+                                metering_source: "self-reported".to_string(),
+                                sequence: at as u64 + 1,
+                                occurred_at: "t".to_string(),
+                            },
+                            seed.rate,
+                            1,
+                        )?;
+                        for (key, action) in seed.latched {
+                            store.latch(&run_id, key, action, "t")?;
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            // Reopen: the open sweep stores every open Run's resolution (a
+            // child's evaluation arms its agent's level from it).
+            drop(registry);
+            let registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+            Fleet { state, registry }
+        }
+
+        fn contexts(inputs: &ResolveInputs) -> HashMap<String, InstanceContext> {
+            HashMap::from([
+                (
+                    "money".to_string(),
+                    InstanceContext {
+                        metering_source: "self-reported".to_string(),
+                        supervised: true,
+                        inputs: Some(Ok(inputs.clone())),
+                    },
+                ),
+                (
+                    PROXY_OWNER.to_string(),
+                    InstanceContext {
+                        metering_source: String::new(),
+                        supervised: true,
+                        inputs: None,
+                    },
+                ),
+            ])
+        }
+
+        fn key(run: &str, decision: &GovernanceDecision) -> String {
+            format!("{run} {decision:?}")
+        }
+
+        /// Plan `change`, apply it, and assert both name the same breaches;
+        /// returns them.
+        fn parity(fleet: &Fleet, change: PolicyChange, inputs: ResolveInputs) -> Vec<String> {
+            let _ = &fleet.state;
+            let planned_inputs = inputs.clone();
+            let plan = fleet
+                .registry
+                .plan_policy_breaches_with(&change, &move |_| Ok(planned_inputs.clone()))
+                .unwrap();
+            let mut planned: Vec<String> = plan
+                .iter()
+                .flat_map(|run| run.fired.iter().map(|d| key(run.run_id.as_str(), d)))
+                .collect();
+            let existing = fleet.registry.policy(&change.name).unwrap();
+            let applied = fleet
+                .registry
+                .apply_policy_change(existing, change, contexts(&inputs))
+                .unwrap();
+            let mut fired: Vec<String> = applied
+                .breaches
+                .iter()
+                .map(|breach| key(&breach.event.run_id, &breach.decision))
+                .collect();
+            planned.sort();
+            fired.sort();
+            assert_eq!(planned, fired, "the plan and the write disagree");
+            planned
+        }
+
+        fn change(selector: &str, set: policy::PolicyLimits) -> PolicyChange {
+            PolicyChange {
+                name: "cap".to_string(),
+                selector: Some(selector.parse().unwrap()),
+                set,
+                clear: Vec::new(),
+                rates: BTreeMap::new(),
+            }
+        }
+
+        fn tokens(per_run: u64, action: BreachAction) -> policy::PolicyLimits {
+            policy::PolicyLimits {
+                tokens_per_run: Some(per_run),
+                breach_action: Some(action),
+                ..policy::PolicyLimits::default()
+            }
+        }
+
+        fn child(id: &'static str, label: &'static str) -> Seed<'static> {
+            Seed {
+                id,
+                owner: false,
+                parent: Some("run_0001_owner"),
+                labels: vec![Label::bound("flow", label)],
+                tokens: 120,
+                ..Seed::default()
+            }
+        }
+
+        #[test]
+        fn an_owner_breaches_per_run_and_cumulative_as_planned() {
+            // Cites int-9er2nz#ac5
+            let fleet = fleet(vec![Seed::default()]);
+            let got = parity(
+                &fleet,
+                change("team=core", tokens(100, BreachAction::Pause)),
+                ResolveInputs::default(),
+            );
+            assert_eq!(got.len(), 1, "{got:?}");
+            let fleet2 = fleet_cumulative();
+            let got = parity(
+                &fleet2,
+                change(
+                    "team=core",
+                    policy::PolicyLimits {
+                        tokens_cumulative: Some(200),
+                        breach_action: Some(BreachAction::Warn),
+                        ..policy::PolicyLimits::default()
+                    },
+                ),
+                ResolveInputs::default(),
+            );
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert!(got[0].contains("Cumulative"), "{got:?}");
+        }
+
+        fn fleet_cumulative() -> Fleet {
+            fleet(vec![Seed::default()])
+        }
+
+        #[test]
+        fn a_flat_rate_dollar_cap_breaches_as_planned() {
+            // Cites int-9er2nz#ac5
+            let fleet = fleet(vec![Seed {
+                rate: Some(Rate::new(1_000_000, 1_000_000)),
+                ..Seed::default()
+            }]);
+            let got = parity(
+                &fleet,
+                change(
+                    "team=core",
+                    policy::PolicyLimits {
+                        dollars_per_run_micros: Some(100),
+                        rate: Some(Rate::new(1_000_000, 1_000_000)),
+                        breach_action: Some(BreachAction::Pause),
+                        ..policy::PolicyLimits::default()
+                    },
+                ),
+                ResolveInputs::default(),
+            );
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert!(got[0].contains("Dollars"), "{got:?}");
+        }
+
+        #[test]
+        fn a_latch_under_another_action_fires_again_and_one_under_the_same_does_not() {
+            // Cites int-9er2nz#ac5
+            let latched = vec![(
+                LatchKey::new(BreachDimension::Tokens, BreachScope::PerRun),
+                BreachAction::Warn,
+            )];
+            let fleet = fleet(vec![Seed {
+                latched: latched.clone(),
+                ..Seed::default()
+            }]);
+            let got = parity(
+                &fleet,
+                change("team=core", tokens(100, BreachAction::Warn)),
+                ResolveInputs::default(),
+            );
+            assert!(got.is_empty(), "{got:?}");
+            let fleet = fleet_with_latch(latched);
+            let got = parity(
+                &fleet,
+                change("team=core", tokens(100, BreachAction::Pause)),
+                ResolveInputs::default(),
+            );
+            assert_eq!(got.len(), 1, "{got:?}");
+        }
+
+        fn fleet_with_latch(latched: Vec<(LatchKey, BreachAction)>) -> Fleet {
+            fleet(vec![Seed {
+                latched,
+                ..Seed::default()
+            }])
+        }
+
+        #[test]
+        fn children_breach_under_their_policy_caller_and_run_actions_as_planned() {
+            // Cites int-9er2nz#ac5
+            let fleet = fleet(vec![
+                Seed {
+                    labels: Vec::new(),
+                    ..Seed::default()
+                },
+                child("run_0002_policy", "a"),
+                Seed {
+                    caller: RunLimits {
+                        breach_action: Some(BreachAction::Pause),
+                        ..RunLimits::default()
+                    },
+                    ..child("run_0003_caller", "a")
+                },
+                Seed {
+                    limits: RunLimits {
+                        breach_action: Some(BreachAction::Block),
+                        ..RunLimits::default()
+                    },
+                    ..child("run_0004_run", "a")
+                },
+            ]);
+            let got = parity(
+                &fleet,
+                change("flow=a", tokens(100, BreachAction::Warn)),
+                ResolveInputs::default(),
+            );
+            assert_eq!(got.len(), 3, "{got:?}");
+        }
+
+        #[test]
+        fn a_childs_dollar_cap_priced_by_its_agents_rate_breaches_as_planned() {
+            // Cites int-9er2nz#ac5
+            let rate = Rate::new(1_000_000, 1_000_000);
+            // The owner is matched too: the write re-resolves it first (its
+            // Rate comes from the agent's configuration), then prices the
+            // child's rows with it.
+            let fleet = fleet(vec![
+                Seed {
+                    labels: vec![Label::bound("flow", "a")],
+                    rate: Some(rate),
+                    ..Seed::default()
+                },
+                Seed {
+                    rate: Some(rate),
+                    ..child("run_0002_child", "a")
+                },
+            ]);
+            let inputs = ResolveInputs {
+                explicit: policy::PolicyLimits {
+                    rate: Some(rate),
+                    ..policy::PolicyLimits::default()
+                },
+                ..ResolveInputs::default()
+            };
+            let got = parity(
+                &fleet,
+                change(
+                    "flow=a",
+                    policy::PolicyLimits {
+                        dollars_per_run_micros: Some(50),
+                        breach_action: Some(BreachAction::Warn),
+                        ..policy::PolicyLimits::default()
+                    },
+                ),
+                inputs,
+            );
+            assert_eq!(got.len(), 2, "{got:?}");
+            assert!(
+                got.iter()
+                    .any(|row| row.starts_with("run_0002_child") && row.contains("Dollars")),
+                "{got:?}"
+            );
+        }
+
+        #[test]
+        fn a_run_with_no_agent_breaches_as_planned() {
+            // Cites int-9er2nz#ac5
+            let fleet = fleet(vec![Seed {
+                id: "run_0005_wire",
+                owner: false,
+                agent: false,
+                labels: vec![Label::bound("team", "wire")],
+                ..Seed::default()
+            }]);
+            let got = parity(
+                &fleet,
+                change("team=wire", tokens(100, BreachAction::Block)),
+                ResolveInputs::default(),
+            );
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert!(got[0].starts_with("run_0005_wire"), "{got:?}");
+        }
     }
 }

@@ -15,8 +15,9 @@
 //!
 //! Writes route to the local Service Host (`PATCH /v0/runs/{id}/limits`,
 //! or one `POST /v0/runs/limits` over a selected set); `--dry-run` plans on
-//! the read-only engine and starts no host. Before a write, the change is
-//! planned the same way: when a lowering would breach at once, the CLI
+//! the read-only engine and starts no host. Before a write, the host plans
+//! the change (its own dry run, so a Run with no agent is planned as the
+//! host that serves the metering proxy acts): when it would breach at once, the CLI
 //! shows what fires and asks on a terminal (`--yes` skips the question; with
 //! no terminal it warns on stderr and goes ahead — see `breach_confirm`).
 
@@ -235,11 +236,13 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
     let answered = if flags.dry_run {
         plan_one(&engine, &run_id, &change)
     } else {
-        // Plan first: a lowering that breaches at once is shown (and asked
-        // on a terminal) before the write. A planned refusal shows nothing:
-        // the write below refuses with the host's own answer.
+        // Plan first, on the host the write goes to: a lowering that
+        // breaches at once is shown (and asked on a terminal) before the
+        // write. A planned refusal shows nothing: the write below refuses
+        // with the host's own answer.
+        drop(engine);
         let mut plan = breach_confirm::Plan::default();
-        match planned_fired(&engine, &run_id, &change) {
+        match planned_fired(&run_id, &change) {
             Ok(fired) => plan.runs.push(FiredRun {
                 run_id: run_id.clone(),
                 agent,
@@ -247,7 +250,6 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
             }),
             Err(reason) => plan.unchecked.push(reason),
         }
-        drop(engine);
         if !breach_confirm::confirm(&plan, flags.yes)? {
             return declined(flags, 1);
         }
@@ -276,16 +278,12 @@ fn declined(flags: FanoutFlags, matched: usize) -> Result<(), Box<dyn std::error
 }
 
 /// Plan the change on each Run of a selected set (the host's minted set).
-/// A state directory that will not open, or a Run whose plan cannot be
-/// read, is kept as unchecked — never as "nothing fires".
+/// A Run whose plan cannot be read is kept as unchecked — never as
+/// "nothing fires".
 fn plan_set(runs: &[RunRecord], change: &RunLimitChange) -> breach_confirm::Plan {
-    let engine = match open_read_only_engine() {
-        Ok(engine) => engine,
-        Err(err) => return breach_confirm::Plan::unchecked(err),
-    };
     let mut plan = breach_confirm::Plan::default();
     for run in runs {
-        match planned_fired(&engine, run.run_id.as_str(), change) {
+        match planned_fired(run.run_id.as_str(), change) {
             Ok(fired) if fired.is_empty() => {}
             Ok(fired) => plan.runs.push(FiredRun {
                 run_id: run.run_id.to_string(),
@@ -298,20 +296,42 @@ fn plan_set(runs: &[RunRecord], change: &RunLimitChange) -> breach_confirm::Plan
     plan
 }
 
-/// What the change would fire on one Run, from its dry run. A refusal
-/// fires nothing (the write reports it); `Err` names a plan that could not
-/// be read (a store error), so the caller says so and asks.
+/// What the change would fire on one Run: the local Service Host's own
+/// dry run (`PATCH /v0/runs/{id}/limits` with `dry_run`), so the plan is
+/// made where the write is — the host knows whether it serves the metering
+/// proxy, which decides whether a Run with no agent breaches at once. A
+/// refusal fires nothing (the write reports it); `Err` names a plan that
+/// could not be read (the host could not be reached, or failed), so the
+/// caller says so and asks.
 fn planned_fired(
-    engine: &Engine,
     run_id: &str,
     change: &RunLimitChange,
 ) -> Result<Vec<hekma_engine::GovernanceDecision>, String> {
-    match plan_outcome(engine, run_id, change) {
-        Ok(outcome) => Ok(outcome.fired),
-        Err(refusal) if refusal.code == "store" => {
-            Err(format!("Run {run_id}: {}", refusal.message))
+    let mut body = change_body(change);
+    body["dry_run"] = json!(true);
+    match route(
+        "PATCH",
+        &format!("/v0/runs/{}/limits", segment(run_id)),
+        Some(body),
+    ) {
+        Ok(routed) => routed
+            .value
+            .and_then(|document| serde_json::from_value::<RunLimitsOutcome>(document).ok())
+            .map(|outcome| outcome.fired)
+            .ok_or_else(|| {
+                format!(
+                    "Run {run_id}: the local Service Host (pid {}) sent no plan",
+                    routed.host_pid
+                )
+            }),
+        Err(err) => {
+            let refusal = Refusal::from_routed(err);
+            if matches!(refusal.code.as_str(), "store" | "internal" | "service-host") {
+                Err(format!("Run {run_id}: {}", refusal.message))
+            } else {
+                Ok(Vec::new())
+            }
         }
-        Err(_) => Ok(Vec::new()),
     }
 }
 
