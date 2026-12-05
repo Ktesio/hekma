@@ -2178,3 +2178,215 @@ fn a_raise_that_lifts_a_wire_pause_restarts_the_idle_window_beneath_it() {
     }
     assert_eq!(last(&held).as_deref(), Some(long_ago), "still held");
 }
+
+/// A binding's Run: wire, no agent of its own, with committed usage.
+fn seed_agentless(tokens: u64) -> Seeded {
+    let state = tempfile::TempDir::new().unwrap();
+    let registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+    let run = RunId::mint();
+    let mut row = record(&run, false, true, None);
+    row.instance = None;
+    row.control_depth = ControlDepth::Wire;
+    let usage_run = run.clone();
+    registry
+        .writer
+        .call(move |ctx| {
+            let store = ctx.store();
+            store.insert_run(&crate::ports::NewRun {
+                record: row,
+                labels: vec![crate::domain::runs::Label::bound("team", "core")],
+                limits: Default::default(),
+                identity: None,
+            })?;
+            store.insert_usage(
+                &crate::domain::usage::UsageEvent {
+                    instance: None,
+                    call_id: Some("call_SEED".into()),
+                    run_id: usage_run,
+                    input_tokens: tokens,
+                    output_tokens: 0,
+                    cached_tokens: Some(0),
+                    metering_source: "engine-observed".to_string(),
+                    sequence: 1,
+                    occurred_at: "t".to_string(),
+                },
+                None,
+                1,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    Seeded {
+        state,
+        registry,
+        run,
+    }
+}
+
+#[test]
+fn a_raise_or_clear_lifts_the_latch_on_a_run_with_no_agent() {
+    // Cites int-w0h567#ac1.
+    // A binding's Run latched under `pause` or `block` (the proxy's own
+    // breach): raising its ceiling above the usage, or clearing it, must
+    // lift the latch — the re-arm pass once ran only for a Run with an
+    // agent, so the latch stayed and the calls stayed held or refused.
+    use crate::domain::BreachScope;
+    let key = LatchKey::new(BreachDimension::Tokens, BreachScope::PerRun);
+    for action in [BreachAction::Pause, BreachAction::Block] {
+        let seeded = seed_agentless(1_000);
+        let run = seeded.run.clone();
+        // The proxy latched the breach under a ceiling of 500.
+        set(
+            &seeded.registry,
+            &seeded.run,
+            limits(RunLimits {
+                token_per_run: Some(500),
+                breach_action: Some(action),
+                ..RunLimits::default()
+            }),
+            LimitActor::Operator,
+            InstanceContext::default(),
+        )
+        .unwrap();
+        seeded
+            .registry
+            .writer
+            .call(move |ctx| ctx.store().latch(&run, key, action, "t"))
+            .unwrap();
+        assert_eq!(latched(&seeded.registry, &seeded.run), vec![(key, action)]);
+
+        // The dry run says the raise will lift the latch (and fires nothing).
+        let dry = seeded
+            .registry
+            .plan_run_limits(
+                &seeded.run,
+                &limits(RunLimits {
+                    token_per_run: Some(100_000),
+                    ..RunLimits::default()
+                }),
+                LimitActor::Operator,
+                Some(&InstanceContext::default()),
+            )
+            .unwrap();
+        assert_eq!(dry.re_armed, vec![key], "{action:?} dry run");
+        assert!(dry.fired.is_empty(), "{action:?} dry run");
+        assert_eq!(
+            latched(&seeded.registry, &seeded.run),
+            vec![(key, action)],
+            "dry"
+        );
+
+        // Raised above the usage: the latch lifts.
+        let outcome = set(
+            &seeded.registry,
+            &seeded.run,
+            limits(RunLimits {
+                token_per_run: Some(100_000),
+                ..RunLimits::default()
+            }),
+            LimitActor::Operator,
+            InstanceContext::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.re_armed, vec![key], "{action:?}");
+        assert!(
+            latched(&seeded.registry, &seeded.run).is_empty(),
+            "{action:?}"
+        );
+
+        // Latched again, then the ceiling cleared: the latch lifts too.
+        let run = seeded.run.clone();
+        seeded
+            .registry
+            .writer
+            .call(move |ctx| ctx.store().latch(&run, key, action, "t"))
+            .unwrap();
+        let outcome = seeded
+            .registry
+            .apply_run_limits(
+                &seeded.run,
+                &RunLimitChange {
+                    set: RunLimits::default(),
+                    clear: vec![RunLimitField::TokensPerRun, RunLimitField::BreachAction],
+                },
+                LimitActor::Operator,
+                Some(InstanceContext::default()),
+            )
+            .unwrap()
+            .outcome
+            .unwrap();
+        assert_eq!(outcome.re_armed, vec![key], "{action:?} cleared");
+        assert!(
+            latched(&seeded.registry, &seeded.run).is_empty(),
+            "{action:?} cleared"
+        );
+
+        // A lowering breaches at once on a Run with no agent too, on the
+        // engine that serves the metering proxy (its dry run says so first),
+        // latching under its Breach Action; a further lowering does not
+        // fire again. Another engine leaves it to the proxy, and says so.
+        // Cites int-w0h567#ac5.
+        let serves_proxy = InstanceContext {
+            supervised: true,
+            ..InstanceContext::default()
+        };
+        let lowered = |tokens| {
+            limits(RunLimits {
+                token_per_run: Some(tokens),
+                breach_action: Some(action),
+                ..RunLimits::default()
+            })
+        };
+        let elsewhere = set(
+            &seeded.registry,
+            &seeded.run,
+            lowered(20),
+            LimitActor::Operator,
+            InstanceContext::default(),
+        )
+        .unwrap();
+        assert!(
+            elsewhere.fired.is_empty(),
+            "{action:?} not the proxy's engine"
+        );
+        assert!(
+            elsewhere
+                .notes
+                .iter()
+                .any(|note| note.contains("breaches at the proxy's next call")),
+            "{:?}",
+            elsewhere.notes
+        );
+        let dry = seeded
+            .registry
+            .plan_run_limits(
+                &seeded.run,
+                &lowered(10),
+                LimitActor::Operator,
+                Some(&serves_proxy),
+            )
+            .unwrap();
+        assert_eq!(dry.fired.len(), 1, "{action:?} dry run of the lowering");
+        let outcome = set(
+            &seeded.registry,
+            &seeded.run,
+            lowered(10),
+            LimitActor::Operator,
+            serves_proxy.clone(),
+        )
+        .unwrap();
+        assert_eq!(outcome.fired.len(), 1, "{action:?} lowered: {outcome:?}");
+        assert_eq!(latched(&seeded.registry, &seeded.run), vec![(key, action)]);
+        assert!(anomalies(&seeded.registry, &seeded.run).contains(&Anomaly::Breach));
+        let again = set(
+            &seeded.registry,
+            &seeded.run,
+            lowered(5),
+            LimitActor::Operator,
+            serves_proxy,
+        )
+        .unwrap();
+        assert!(again.fired.is_empty(), "{action:?} no second fire");
+        assert_eq!(latched(&seeded.registry, &seeded.run), vec![(key, action)]);
+    }
+}
