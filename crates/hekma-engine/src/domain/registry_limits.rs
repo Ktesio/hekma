@@ -185,7 +185,7 @@ impl Registry {
                 let supervised = context.supervised;
                 limits::re_arm(
                     store,
-                    &instance,
+                    Some(&instance),
                     &open,
                     &resolution,
                     &context,
