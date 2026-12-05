@@ -865,8 +865,9 @@ fn inputs_for<S: RunRecords + ?Sized>(
 /// The action a Run's OWN level executes under `resolution` (the
 /// pipeline's rule): the process-owning Run's effective action; a child's
 /// Policy-sourced action after its depth fallback, else its own action —
-/// `warn` when its depth cannot execute it.
-fn level_action(
+/// `warn` when its depth cannot execute it. Shared with the Policy write's
+/// breach plan (`domain::policy_breach_plan`).
+pub(crate) fn level_action(
     record: &RunRecord,
     resolution: &PolicyResolution,
     limits: &RunLimits,
@@ -890,6 +891,42 @@ fn level_action(
     } else {
         action
     }
+}
+
+/// The Rate that prices a Run's OWN level's dollar arm (the pipeline's
+/// rule, `pipeline::level_input`): the process-owning Run's resolved Rate;
+/// a child's (or an agentless Run's) Policy-, default- or Caller-sourced
+/// Rate, else `owner_rate` — its agent's process-owning Run's Rate, which
+/// prices its rows (`None` for a Run with no agent).
+pub(crate) fn level_rate(
+    record: &RunRecord,
+    resolution: &PolicyResolution,
+    owner_rate: Option<crate::domain::cost::Rate>,
+) -> Option<crate::domain::cost::Rate> {
+    if record.process_owner {
+        return resolution.rate;
+    }
+    matches!(
+        resolution.sources.rate,
+        LimitSource::Policy(_) | LimitSource::Default | LimitSource::Caller
+    )
+    .then_some(resolution.rate)
+    .flatten()
+    .or(owner_rate)
+}
+
+/// The stored Rate of `instance`'s open process-owning Run (what prices a
+/// child's rows), if it has one.
+pub(crate) fn owner_rate(
+    store: &crate::store::SqliteStore,
+    instance: &InstanceName,
+) -> Result<Option<crate::domain::cost::Rate>, RunError> {
+    let Some(owner) = store.open_process_run(instance)? else {
+        return Ok(None);
+    };
+    Ok(store
+        .run_policy(&owner.run_id)?
+        .and_then(|row| row.resolution.rate))
 }
 
 /// Plan a change on one Run: every refusal (not found, ended, scope,
@@ -1041,6 +1078,12 @@ pub(crate) fn plan_limits(
     // rule): what a dry run reports, subject to the act.
     let plan_for = |name: Option<&InstanceName>| -> Result<governance::RearmOutcome, RunError> {
         let totals = level_totals(store, name, &record)?;
+        // A child's dollar arm is priced as the evaluation prices it: its
+        // own Policy-sourced Rate, else its agent's.
+        let owner = match (name, record.process_owner) {
+            (Some(name), false) => owner_rate(store, name)?,
+            _ => None,
+        };
         let latched = store
             .latches(run_id)?
             .into_iter()
@@ -1049,7 +1092,7 @@ pub(crate) fn plan_limits(
         Ok(governance::rearm(&governance::RearmInput {
             arms: level_arms(&record, &resolution),
             action: level_action(&record, &resolution, &run_after),
-            priced: resolution.rate.is_some(),
+            priced: level_rate(&record, &resolution, owner).is_some(),
             totals,
             latched,
         }))

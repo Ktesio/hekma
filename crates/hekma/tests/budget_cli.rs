@@ -3,12 +3,14 @@
 //! — a limit set on an agent's open Run says it is Run-scoped (human line
 //! and `--json`), outranks the configuration, and is gone from the fresh
 //! Run a stop and start mints. A Selector's `--dry-run` plans each open Run
-//! through the read-only engine and writes nothing.
+//! through the read-only engine and writes nothing. A lowering that
+//! breaches at once is shown first: with no terminal the warning goes to
+//! stderr and the change proceeds.
 
 mod helpers;
 
 use hekma_conformance::test_support::ManifestFixture;
-use helpers::{run_hekma_agent, stop_host, TestContext};
+use helpers::{run_hekma_agent, seed_usage, stop_host, TestContext};
 
 const UNKNOWN_RUN: &str = "run_01JZ6Q9G3S8V2X7K4M1N5P0R2T";
 
@@ -492,4 +494,160 @@ fn a_selector_dry_run_plans_each_open_run_and_writes_nothing_unix() {
             "instance"
         );
     }
+}
+
+#[test]
+fn a_lowering_below_the_usage_is_shown_first_and_a_script_proceeds_unix() {
+    if hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+        // A detached agent dies with the command's job on Windows; the
+        // decision and the message are unit-tested in the CLI.
+        return;
+    }
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+    let _cleanup = Cleanup {
+        ctx: &ctx.project_dir,
+        state: state_dir,
+        agent: "capped",
+    };
+    let manifest = ctx.project_dir.join("manifest");
+    std::fs::create_dir_all(&manifest).unwrap();
+    ManifestFixture::new("capped", &["--linger-ms", "600000"])
+        .guaranteed_on_all_oses("interaction")
+        .write(&manifest);
+    let run = hekma(&[
+        "agent",
+        "register",
+        "capped",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    let run = hekma(&["agent", "config", "set", "capped", "labels.team", "capped"]);
+    assert!(run.success, "{}", run.stderr);
+    let run = hekma(&["agent", "start", "capped", "--detach"]);
+    assert!(run.success, "{}", run.stderr);
+    let run_id = seed_usage(state_dir, "capped", 300);
+
+    // Cites int-9er2nz#ac4: a dry run of the lowering asks nothing and
+    // warns nothing; its own line says what would breach.
+    let run = hekma(&[
+        "budget",
+        "set",
+        "capped",
+        "--tokens-per-run",
+        "100",
+        "--breach-action",
+        "warn",
+        "--dry-run",
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.stdout.contains("would breach"), "{}", run.stdout);
+    assert!(!run.stderr.contains("breaches at once"), "{}", run.stderr);
+    assert!(!run.stderr.contains("Continue?"), "{}", run.stderr);
+
+    // Cites int-9er2nz#ac1, int-9er2nz#ac7: no terminal (the test's stdin
+    // is not one) — the warning names the Run, its agent, the dimension
+    // and scope, the usage against the new ceiling and the Breach Action's
+    // effect on the next call, then the change goes ahead.
+    let run = hekma(&[
+        "budget",
+        "set",
+        "capped",
+        "--tokens-per-run",
+        "100",
+        "--breach-action",
+        "warn",
+    ]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for needle in [
+        "This change breaches at once",
+        run_id.as_str(),
+        "(agent capped)",
+        "tokens per-run",
+        "300 used against the new ceiling 100",
+        "Breach Action warn",
+        "the next call is served, with a warning",
+        "no terminal to confirm on",
+    ] {
+        assert!(run.stderr.contains(needle), "{needle}: {}", run.stderr);
+    }
+    assert!(!run.stderr.contains("Continue?"), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("breach: tokens per-run"),
+        "{}",
+        run.stdout
+    );
+    let run = hekma(&["budget", "show", "capped", "--json"]);
+    let item = &json(&run.stdout)["items"][0];
+    assert_eq!(
+        item["limits"]["token_per_run"], 100,
+        "the change was written: {item}"
+    );
+    assert_eq!(item["latched"][0]["action"], "warn", "it breached: {item}");
+
+    // Cites int-9er2nz#ac2: --yes still warns on stderr, asks nothing and
+    // says nothing about a terminal.
+    let run = hekma(&[
+        "budget",
+        "set",
+        &run_id,
+        "--tokens-per-run",
+        "50",
+        "--breach-action",
+        "pause",
+        "--yes",
+    ]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for needle in [
+        "This change breaches at once",
+        "300 used against the new ceiling 50",
+        "Breach Action pause",
+        "the next call is parked",
+    ] {
+        assert!(run.stderr.contains(needle), "{needle}: {}", run.stderr);
+    }
+    assert!(!run.stderr.contains("Continue?"), "{}", run.stderr);
+    assert!(!run.stderr.contains("no terminal"), "{}", run.stderr);
+
+    // Cites int-9er2nz#ac3: a raise above the usage and a lowering that
+    // stays above it warn nothing.
+    for tokens in ["1000000", "500000"] {
+        let run = hekma(&["budget", "set", "capped", "--tokens-per-run", tokens]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(!run.stderr.contains("breaches at once"), "{}", run.stderr);
+        assert!(!run.stderr.contains("Continue?"), "{}", run.stderr);
+    }
+    let run = hekma(&["budget", "set", "capped", "--clear", "tokens-per-run"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(!run.stderr.contains("breaches at once"), "{}", run.stderr);
+
+    // Cites int-9er2nz#ac1: over a Selector the same — the one matched Run
+    // that would breach is shown, and with no terminal the change goes
+    // ahead.
+    let run = hekma(&[
+        "budget",
+        "set",
+        "--selector",
+        "team=capped",
+        "--tokens-per-run",
+        "200",
+        "--breach-action",
+        "warn",
+        "--json",
+    ]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for needle in [
+        "This change breaches at once",
+        run_id.as_str(),
+        "300 used against the new ceiling 200",
+        "no terminal to confirm on",
+    ] {
+        assert!(run.stderr.contains(needle), "{needle}: {}", run.stderr);
+    }
+    let doc = json(&run.stdout);
+    assert_eq!(doc["matched"], 1, "{doc}");
+    assert_eq!(doc["results"][0]["limits"]["limits"]["token_per_run"], 200);
 }

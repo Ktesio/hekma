@@ -31,6 +31,7 @@ pub(crate) mod liveness;
 mod name;
 mod outbox;
 pub(crate) mod pipeline;
+mod policy_breach_plan;
 /// The shared per-attempt probe evaluators (contract `1.1.0`): the exact
 /// `http-get` / file-fresh code BOTH declared polls run — the readiness gate
 /// and the liveness check. Private to the crate.
@@ -113,6 +114,7 @@ pub use outbox::{
     ExportBatch, OutboxCursor, OutboxEntry, BELOW_FLOOR_SENTENCE, EXPORT_BATCH_DEFAULT_MAX,
     EXPORT_BATCH_MAX_CAP, OUTBOX_MAX_BYTES, OUTBOX_SCHEMA_VERSION, PAST_TAIL_SENTENCE,
 };
+pub use policy_breach_plan::PolicyBreachAtOnce;
 pub(crate) use registry::delete_home;
 pub use registry::{Registry, RemoveDisposition};
 pub use registry_policy::{PolicyChange, PolicyOutcome};
