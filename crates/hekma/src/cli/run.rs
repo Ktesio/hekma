@@ -599,6 +599,15 @@ fn render_retention_text(view: &hekma_engine::RetentionView) -> String {
              far\n",
             view.compaction.runs_compacted, view.compaction.segments_dropped
         )),
+        // A pass cut short (a shutdown) counts its Runs batch by batch but
+        // never notes its end: show the count, never "no pass yet".
+        None if view.compaction.runs_compacted > 0 || view.compaction.segments_dropped > 0 => out
+            .push_str(&format!(
+                "compaction        no pass has finished yet; {} Run(s) compacted and {} file(s) \
+                 deleted so far (a pass was cut short; the Service Host runs one when it \
+                 starts, then daily)\n",
+                view.compaction.runs_compacted, view.compaction.segments_dropped
+            )),
         None => out.push_str(
             "compaction        no pass yet (the Service Host runs one when it starts, then \
              daily)\n",
