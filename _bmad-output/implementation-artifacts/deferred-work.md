@@ -1209,6 +1209,27 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: `policy_breach_plan.rs` repeats `level_action` (`runs/limits.rs`), the bound-label match of `policy_matched_runs` and the planned Policy set of `planned_policy_set` (`registry_policy.rs`), because those files were held for another change. An edit to one side without the other would let the plan say nothing fires where the write breaches.
   evidence: `crates/hekma-engine/src/domain/policy_breach_plan.rs` (`level_action`, `matched_facts`, the set merge in `plan_policy_breaches`). Trigger: the next change to either file; make those helpers `pub(crate)` and call them from the plan.
   resolved: `level_action`, `planned_policy_set`, `SelectorSet` and `policy_matched_runs` are `pub(crate)` and the plan calls them; `level_rate` prices a child's dollar arm with its agent's Rate in both the Policy plan and the `budget set` plan; the `policy_breach_plan::tests::parity` tests run the plan and then the real Policy write over an owner, children under Policy, Caller and Run actions, a cumulative scope, flat-Rate dollars, a latch under another action, a child priced by its agent's Rate and a Run with no agent, and assert the same breaches 2026-12-05
+- **`hekma run retention` hid the Runs a cut-short first pass compacted.**
+  source_spec: docs-port findings item 27 (item 3)
+  summary: a pass stopped by a shutdown counts each batch (`add_compacted_runs`) but never reaches `note_compaction`, so `last_pass_at` stays NULL while `runs_compacted` is above zero. `render_retention_text` in `crates/hekma/src/cli/run.rs` matched only on `last_pass_at` and printed `no pass yet`, dropping the count. `--json` and `GET /v0/retention` always carried it.
+  evidence: test `a_first_pass_cut_short_still_shows_the_runs_it_compacted` (`crates/hekma/tests/retention_cli.rs`) failed before the fix with `compaction        no pass yet (...)`.
+  resolved: the text says no pass has finished yet and shows the count; control-api.md and the `CompactionState` doc say a cut-short pass still counts its Runs 2026-12-05
+- **Doc slips about holds, agent pauses and parent Runs.**
+  source_spec: docs-port findings item 27 (items 1, 2, 4, R2, R3)
+  summary: announce.md applied the "cannot reach the proxy" exception to an agent pause (it holds every open Run inside the agent); commands.md and metering-proxy.md said a hold covers "every Run beneath" (it stops at an ended Run, and a Run that cannot reach the proxy is not held and is swept); runs.md's "Parent Runs" paragraph said a verb reaches children only through a Selector; runs.md and announce.md said a child ends when its parent ends (only inside an agent); announce.md said a paused Run's end frees its children (a paused agent's stop ends them); a dispositions.rs comment said a child starts held under any holding ancestor (only under a held parent).
+  evidence: `dispositions.rs` `hold_beneath`, `ops.rs` `cascade`/`open`/`close`, `snapshot.rs` `chain`, `runs_sqlite.rs` `OPEN_DESCENDANTS_SQL`/`REACHES_PROXY_SQL`.
+  resolved: docs and the comment corrected 2026-12-05
+- **"A detached start outlives any host" remained in docs and comments; the paused-detached story described a per-command release.**
+  source_spec: docs-port findings item 27 (items 5, 6; ruling dec-frg4th)
+  summary: hosting.md, commands.md and comments in hekma-host, engine.rs, recovery.rs, the supervisor and the CLI said a detached start was asked to outlive any host. commands.md and the adopted-paused notice said a paused detached agent is woken and released when its holding session exits; a normal host stop drains it (SIGCONT first only so the stop lands), a Handoff or upgrade release keeps a Shim-held one paused, and the wake-and-release pass runs only for an engine dropped without a shutdown.
+  evidence: `shutdown.rs` `drain_plan`/`release_and_drain`, `lifecycle.rs` stop and `release_detached_paused`, `reaper.rs` adopted-paused note.
+  resolved: docs, comments and the notice corrected; tests in `supervisor/tests.rs` and `tests/adoption.rs` pin the notice 2026-12-05
+- **The getting-started pages described command-scoped supervision.**
+  source_spec: docs-port findings item 27 (R4; ruling dec-8papnm)
+  summary: troubleshooting.md, get-started.md, agents-in-ci.md and the `start_detached` comment said an agent is supervised only while the `hekma` command that started it runs. On main the local Service Host supervises it after the command exits.
+  evidence: docs/commands.md "Agents outlive the terminal".
+  resolved: the pages describe main (Islam's ruling 2026-12-05) 2026-12-05
+
 - **A breach latched on a Run with no agent was never lifted by a raise, a clear or a Policy change.**
   source_spec: docs-port findings item 27 (bug)
   summary: the re-arm pass ran only for a Run with an agent (`if let Some(instance)` in `domain/runs/limits.rs` `apply_limits` and the Policy job in `domain/registry_policy.rs`), so a binding's Run latched under `pause` or `block` kept its `run_latches` row after `hekma budget set` raised the ceiling, after `--clear`, and after a Policy raise: new calls stayed parked (timing out) or refused `402` until the Run ended. The code predates the sweep change that now spares paused Runs, which made it stick for the Run's whole life.

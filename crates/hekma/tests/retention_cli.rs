@@ -405,3 +405,40 @@ fn a_compacted_priced_run_with_no_cost_keeps_a_true_zero() {
     assert_eq!(shown["compacted_run"]["cost_micros"], 0, "{shown}");
     assert_eq!(shown["compacted_run"]["pricing_known"], true, "{shown}");
 }
+
+#[test]
+fn a_first_pass_cut_short_still_shows_the_runs_it_compacted() {
+    // Cites int-02fxwp#ac3.
+    // A pass stopped mid-way (a host shutdown) counts each batch as it
+    // commits but never notes its end, so `last_pass_at` stays empty while
+    // Runs were compacted. The text must show that count, not "no pass yet".
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state_dir.join("state.db")).unwrap();
+        conn.execute(
+            "INSERT INTO compaction_state (id, last_pass_at, runs_compacted, segments_dropped) \
+             VALUES (1, NULL, 3, 0) ON CONFLICT(id) DO UPDATE SET last_pass_at = NULL, \
+             runs_compacted = 3, segments_dropped = 0",
+            [],
+        )
+        .unwrap();
+    }
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+
+    let run = hekma(&["run", "retention"]);
+    assert!(run.success, "{}", both(&run));
+    let line = run
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("compaction"))
+        .unwrap_or_else(|| panic!("no compaction line: {}", run.stdout));
+    assert!(line.contains("no pass has finished yet"), "{line}");
+    assert!(line.contains("3 Run(s) compacted"), "{line}");
+    assert!(!line.contains("no pass yet"), "{line}");
+    let shown = json(&hekma(&["run", "retention", "--json"]));
+    assert_eq!(shown["compaction"]["runs_compacted"], 3, "{shown}");
+    assert!(shown["compaction"].get("last_pass_at").is_none(), "{shown}");
+}

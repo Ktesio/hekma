@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — doc corrections (hekma-engine 0.12.0).** `hekma run retention` shows the Runs a cut-short first pass compacted instead of `no pass yet`. The docs now say what a hold and an agent pause cover, when a child Run ends, what a host stop, an upgrade and a crash do to a detached agent (paused or not), and that the Service Host supervises an agent after the command that started it exits.
+
 > **Unreleased — the CLI asks before a limit change that bites at once (hekma-engine 0.12.0).** Before `hekma budget set` or `hekma policy create|change|delete` leaves a ceiling at or below a Run's usage, the CLI shows each Run that would breach, the usage against the new ceiling and what the Breach Action does to the next call, and asks `Continue? [y/N]` on a terminal. `--yes` skips the question; with no terminal the warning goes to stderr and the change goes ahead. `--dry-run` and the Control API never ask; a Policy `--dry-run` lists the Runs it would breach. `Engine::plan_policy_breaches` and `plan_policy_delete_breaches` are new.
 
 > **Unreleased — budget changes act at once on a Run with no agent (hekma-engine 0.12.0).** On a binding's Run, or any Run with no agent of its own, raising or clearing the ceiling now lifts a `pause` or `block` breach and the next call is served (the calls stayed parked or refused until the Run ended), and lowering it below the usage breaches at once instead of after one more billed call.

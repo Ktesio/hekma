@@ -7454,6 +7454,26 @@ fn adopted_paused_detached_child_notes_the_session_hold_recovery() {
         text.contains("resume") || text.contains("stop"),
         "the note names the explicit path: {text}"
     );
+    // Cites int-02fxwp#ac6 (and the docs it backs, checked by check_docs and
+    // review: int-02fxwp#ac1, int-02fxwp#ac2, int-02fxwp#ac4, int-02fxwp#ac5,
+    // int-02fxwp#ac7, int-02fxwp#ac8, int-02fxwp#ac9).
+    // A normal host stop drains it; a Shim release keeps it paused; only an
+    // engine dropped without a shutdown wakes it.
+    assert!(
+        text.contains(
+            "a normal stop of its host stops it, unless the host releases it to its own \
+             Shim (Handoff Mode, or an in-place upgrade), still paused"
+        ),
+        "the note says what a host stop and a release do: {text}"
+    );
+    assert!(
+        text.contains("only an engine dropped without a shutdown"),
+        "the note scopes the wake-and-release pass: {text}"
+    );
+    assert!(
+        !text.contains("only while THIS engine session holds"),
+        "the note no longer claims a session exit resumes it: {text}"
+    );
     // Cleanup (see the zombie note on runmint): the adopted handle is
     // DISARMED (a detached record), so nothing needs the ladder's outcome.
     let _ = sup2.stop(&registry, name.as_str(), Some(Duration::from_millis(250)));
@@ -7501,6 +7521,11 @@ fn adopted_breach_paused_child_notes_the_between_commands_freeze() {
     assert!(
         text.contains("BUDGET BREACH"),
         "the breach freeze must be named at adoption: {text}"
+    );
+    // Cites int-02fxwp#ac6.
+    assert!(
+        text.contains("a normal stop of its host stops it") && text.contains("still suspended"),
+        "the breach note says what a host stop and a release do: {text}"
     );
     // The freeze HELD: the row still reads paused after adoption.
     assert_eq!(state_of(&registry, "adopbrz"), LifecycleState::Paused);
@@ -11288,7 +11313,7 @@ fn adopted_paused_attached_child_notes_it_stays_paused_until_a_session_acts() {
         "the attached arm names who ends the pause: {text}"
     );
     assert!(
-        !text.contains("on this session's exit the child is resumed"),
+        !text.contains("wakes a signal-paused child"),
         "an attached record has no session-exit resume: {text}"
     );
     assert_eq!(state_of(&registry, "adoppatt"), LifecycleState::Paused);

@@ -1454,7 +1454,9 @@ fn render_usage_instance(entry: &FleetEntry) {
 /// host's pid and the stop command.
 ///
 /// DETACHED START (`--detach`, story 12-1): the child's handle is disarmed at
-/// spawn, so the agent also survives the HOST's exit; while the host runs it
+/// spawn, so the agent also survives the HOST's crash or kill (a normal host
+/// stop drains it unless its Shim is released in Handoff Mode, and an in-place
+/// upgrade stops it unless it runs in its own Shim); while the host runs it
 /// is supervised, and a later host re-adopts it. An `engine-observed`
 /// instance is still refused before any side effect (its metering listener
 /// lives in the host and a host exit would strand it —

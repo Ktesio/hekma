@@ -395,8 +395,11 @@ pub struct HostRecovery {
     /// The agents this engine's open took over (still running), sorted.
     pub adopted: Vec<String>,
     /// The detached starts this engine's open took over (still running),
-    /// sorted. They were asked to outlive any host, so they are kept and
-    /// never cleaned up, whatever Handoff Mode the previous owner ran.
+    /// sorted. A detached start survives a crash or kill of its host (a
+    /// normal stop drains it unless its Shim is released: Handoff Mode, or an
+    /// in-place upgrade), so the
+    /// ones found here are kept and never cleaned up, whatever Handoff Mode
+    /// the previous owner ran.
     pub detached: Vec<String>,
     /// The agents whose recorded Shim was gone at adoption, sorted.
     pub shims_lost: Vec<String>,

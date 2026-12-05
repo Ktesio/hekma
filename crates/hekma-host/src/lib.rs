@@ -1602,8 +1602,11 @@ fn recovery_note(
 ) -> Option<String> {
     use hekma_engine::PreviousHost;
     let base = recovery_note_for_adopted(recovery, cleaned, failed);
-    // Detached starts were asked to outlive any host: kept, never cleaned
-    // up, and said so (a start that adopted only these is not silent).
+    // Detached starts survive a crash or kill of their host (a normal stop
+    // drains them unless their Shim is released: Handoff Mode, or an in-place
+    // upgrade): reconnected,
+    // never cleaned up, and said so (a start that adopted only these is not
+    // silent).
     if recovery.detached.is_empty() || matches!(recovery.previous, PreviousHost::Live) {
         return base;
     }

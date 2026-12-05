@@ -143,12 +143,13 @@ then `stop` it.
 hekma agent start review-bot --detach
 ```
 
-One supervision fact to design around: the CLI supervises an agent only while
-some `hekma` command is running. A detached agent keeps running between
-commands, but nothing meters it or enforces its budget in that window — the
-next command re-adopts it and supervision resumes. Structure the job so every
-check happens inside a live command session (the poll loops below), and end
-the agent explicitly:
+One supervision fact to design around: the agent runs under the local Service
+Host, which the first `hekma` command starts in the background. The host keeps
+supervising the agent (metering, budget enforcement, events) after each command
+exits, until the agent is stopped. `--detach` also keeps the agent through a
+crash or kill of the host, but nothing meters it or enforces its budget until
+the next host re-adopts it. Poll for the state you expect (the loops below),
+and end the agent explicitly:
 
 ```bash
 hekma agent stop review-bot --timeout 0
@@ -156,9 +157,9 @@ hekma agent stop review-bot --timeout 0
 
 `--timeout 0` skips the graceful window and force-kills immediately — right
 for CI, where a suspended (breach-paused) process cannot act on a graceful
-signal anyway. A budget-breach pause is deliberately **not** lifted between
-commands: a paused agent stays frozen until a later command resumes or stops
-it, so a capped agent cannot run unsupervised past its ceiling.
+signal anyway. A budget-breach pause is never lifted on its own: a paused
+agent stays frozen until you resume or stop it (or its host stops), so a
+capped agent cannot run past its ceiling.
 
 ## 4. Render the job summary from the JSON
 
