@@ -572,4 +572,48 @@ fn a_policy_that_breaches_at_once_is_shown_first_and_a_script_proceeds_unix() {
     }
     assert!(!run.stderr.contains("Continue?"), "{}", run.stderr);
     assert!(!run.stderr.contains("no terminal"), "{}", run.stderr);
+
+    // Cites int-9er2nz#ac5: a delete can breach at once too — the Run
+    // falls to the default Policy's lower ceiling. Its dry run names it;
+    // the delete itself is shown first and, with no terminal, goes ahead.
+    let run = hekma(&[
+        "policy",
+        "change",
+        "default",
+        "--tokens-per-run",
+        "100",
+        "--yes",
+    ]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        !run.stderr.contains("breaches at once"),
+        "the Run still resolves the tighter Policy: {}",
+        run.stderr
+    );
+    let run = hekma(&["policy", "delete", "tight", "--dry-run"]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.contains(&format!(
+            "Run {run_id} (agent governed) would breach at once: tokens per-run at 300 \
+             (ceiling 100, warn)"
+        )),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stderr.contains("breaches at once"), "{}", run.stderr);
+    let run = hekma(&["policy", "delete", "tight"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for needle in [
+        "This change breaches at once",
+        "300 used against the new ceiling 100",
+        "Breach Action warn",
+        "no terminal to confirm on",
+    ] {
+        assert!(run.stderr.contains(needle), "{needle}: {}", run.stderr);
+    }
+    assert!(
+        run.stdout.contains("deleted Policy `tight`"),
+        "{}",
+        run.stdout
+    );
 }

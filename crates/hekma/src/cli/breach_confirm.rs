@@ -95,22 +95,54 @@ pub(crate) fn warning(runs: &[FiredRun]) -> String {
 pub(crate) const NO_TERMINAL_NOTE: &str = "There is no terminal to confirm on, so the change goes \
      ahead; pass --dry-run to see a change before making it.";
 
-/// Whether the change goes ahead. Nothing fires: yes, and nothing is
-/// written to `out`. Otherwise the warning goes to `out`; then `--yes`
-/// goes ahead, no terminal goes ahead with [`NO_TERMINAL_NOTE`] (stdin is
-/// never read), and a terminal is asked `Continue? [y/N]` — only `y` or
-/// `yes` goes ahead.
+/// What the plan before a write found: the Runs that would breach at once,
+/// and why any part of it could not be read (a state directory that
+/// would not open, a store error, an unreadable Run). An unread plan is
+/// never taken as "nothing fires".
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Plan {
+    pub runs: Vec<FiredRun>,
+    pub unchecked: Vec<String>,
+}
+
+impl Plan {
+    /// A plan that could not be read at all.
+    pub(crate) fn unchecked(reason: impl std::fmt::Display) -> Self {
+        Self {
+            runs: Vec::new(),
+            unchecked: vec![reason.to_string()],
+        }
+    }
+}
+
+/// The line for a plan that could not be read.
+pub(crate) fn unchecked_line(reason: &str) -> String {
+    format!("Could not check whether this change breaches at once ({reason}).")
+}
+
+/// Whether the change goes ahead. Nothing fires and everything was
+/// checked: yes, and nothing is written to `out`. Otherwise the warning
+/// (and a line for each part that could not be checked) goes to `out`;
+/// then `--yes` goes ahead, no terminal goes ahead with
+/// [`NO_TERMINAL_NOTE`] (stdin is never read), and a terminal is asked
+/// `Continue? [y/N]` — only `y` or `yes` goes ahead.
 pub(crate) fn go_ahead(
-    runs: &[FiredRun],
+    plan: &Plan,
     yes: bool,
     is_terminal: bool,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> std::io::Result<bool> {
-    if runs.iter().all(|run| run.fired.is_empty()) {
+    let fires = plan.runs.iter().any(|run| !run.fired.is_empty());
+    if !fires && plan.unchecked.is_empty() {
         return Ok(true);
     }
-    write!(out, "{}", warning(runs))?;
+    if fires {
+        write!(out, "{}", warning(&plan.runs))?;
+    }
+    for reason in &plan.unchecked {
+        writeln!(out, "{}", unchecked_line(reason))?;
+    }
     if yes {
         out.flush()?;
         return Ok(true);
@@ -123,13 +155,14 @@ pub(crate) fn go_ahead(
     fanout::ask("Continue? [y/N] ", input, out)
 }
 
-/// [`go_ahead`] on the process's own stdin (its terminal check, the one
-/// the Selector question uses) and stderr.
-pub(crate) fn confirm(runs: &[FiredRun], yes: bool) -> Result<bool, Box<dyn std::error::Error>> {
+/// [`go_ahead`] on the process's own stdin and stderr. It asks only when
+/// BOTH are a terminal: the question goes to stderr, so a `2>file` run is
+/// never left waiting on a prompt nobody sees.
+pub(crate) fn confirm(plan: &Plan, yes: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let stdin = std::io::stdin();
-    let terminal = stdin.is_terminal();
+    let terminal = stdin.is_terminal() && std::io::stderr().is_terminal();
     Ok(go_ahead(
-        runs,
+        plan,
         yes,
         terminal,
         &mut stdin.lock(),
@@ -173,9 +206,17 @@ mod tests {
     }
 
     fn answer(runs: &[FiredRun], yes: bool, terminal: bool, typed: &str) -> (bool, String, usize) {
+        let plan = Plan {
+            runs: runs.to_vec(),
+            unchecked: Vec::new(),
+        };
+        answer_plan(&plan, yes, terminal, typed)
+    }
+
+    fn answer_plan(plan: &Plan, yes: bool, terminal: bool, typed: &str) -> (bool, String, usize) {
         let mut input = std::io::Cursor::new(typed.as_bytes().to_vec());
         let mut out = Vec::new();
-        let go = go_ahead(runs, yes, terminal, &mut input, &mut out).unwrap();
+        let go = go_ahead(plan, yes, terminal, &mut input, &mut out).unwrap();
         (
             go,
             String::from_utf8(out).unwrap(),
@@ -296,6 +337,38 @@ mod tests {
         assert!(shown.ends_with(&format!("{NO_TERMINAL_NOTE}\n")), "{shown}");
         assert!(!shown.contains("Continue?"), "{shown}");
         assert_eq!(read, 0, "a pipe is never read");
+    }
+
+    #[test]
+    fn a_plan_that_could_not_be_read_is_said_and_asked_like_a_breach() {
+        // Cites int-9er2nz#ac6
+        let plan = Plan::unchecked("the store is locked");
+        let (go, shown, _) = answer_plan(&plan, false, true, "n\n");
+        assert!(!go, "a terminal answering no changes nothing");
+        assert!(
+            shown.contains(
+                "Could not check whether this change breaches at once (the store is locked)."
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("This change breaches"), "{shown}");
+        assert!(shown.ends_with("Continue? [y/N] "), "{shown}");
+        let (go, _, _) = answer_plan(&plan, false, true, "y\n");
+        assert!(go);
+        // Cites int-9er2nz#ac1: no terminal says so and goes ahead.
+        let (go, shown, read) = answer_plan(&plan, false, false, "n\n");
+        assert!(go);
+        assert!(shown.contains("Could not check"), "{shown}");
+        assert!(shown.ends_with(&format!("{NO_TERMINAL_NOTE}\n")), "{shown}");
+        assert_eq!(read, 0);
+        // A breach and an unread part are both shown.
+        let both = Plan {
+            runs: vec![tokens(BreachAction::Block)],
+            unchecked: vec!["Run run_x: unreadable".to_string()],
+        };
+        let (_, shown, _) = answer_plan(&both, true, true, "");
+        assert!(shown.contains("This change breaches at once"), "{shown}");
+        assert!(shown.contains("(Run run_x: unreadable)"), "{shown}");
     }
 
     #[test]

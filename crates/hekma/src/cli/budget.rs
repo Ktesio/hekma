@@ -201,15 +201,15 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
         json: args.json,
     };
     if let Target::Selector(selector) = &target {
-        if !flags.dry_run {
-            let (go, matched) = confirm_selected(selector, &change, flags.yes)?;
-            if !go {
-                return declined(flags, matched);
-            }
-        }
         let planned = change.clone();
         let plan =
             move |engine: &Engine, run: &RunRecord| plan_one(engine, run.run_id.as_str(), &planned);
+        // The breach-at-once question runs over the exact set the host
+        // minted, before the "these N Runs?" question.
+        let yes = flags.yes;
+        let breach_check = |runs: &[RunRecord]| -> Result<bool, Box<dyn std::error::Error>> {
+            breach_confirm::confirm(&plan_set(runs, &change), yes)
+        };
         return fanout::run_selector(
             selector,
             &WORDS,
@@ -226,6 +226,7 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
                     row.fields
                         .insert("note".to_string(), json!(RUN_SCOPED_NOTE));
                 },
+                before_act: Some(&breach_check),
             },
         );
     }
@@ -237,14 +238,17 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
         // Plan first: a lowering that breaches at once is shown (and asked
         // on a terminal) before the write. A planned refusal shows nothing:
         // the write below refuses with the host's own answer.
-        let fired = planned_fired(&engine, &run_id, &change);
+        let mut plan = breach_confirm::Plan::default();
+        match planned_fired(&engine, &run_id, &change) {
+            Ok(fired) => plan.runs.push(FiredRun {
+                run_id: run_id.clone(),
+                agent,
+                fired,
+            }),
+            Err(reason) => plan.unchecked.push(reason),
+        }
         drop(engine);
-        let runs = [FiredRun {
-            run_id: run_id.clone(),
-            agent,
-            fired,
-        }];
-        if !breach_confirm::confirm(&runs, flags.yes)? {
+        if !breach_confirm::confirm(&plan, flags.yes)? {
             return declined(flags, 1);
         }
         apply(&run_id, &change)
@@ -271,63 +275,43 @@ fn declined(flags: FanoutFlags, matched: usize) -> Result<(), Box<dyn std::error
     fanout::finish(&WORDS, flags, matched, Vec::new(), None, &render_set)
 }
 
-/// Plan the change on every open Run `selector` matches and confirm it
-/// when any would breach at once: whether to go ahead, and how many Runs
-/// matched. Several Runs with no terminal and no `--yes` are refused by
-/// the fan-out before anything is written, so nothing is planned for them
-/// here. A Selector that cannot be read is noted, and the fan-out reports
-/// it.
-fn confirm_selected(
-    selector: &hekma_engine::Selector,
-    change: &RunLimitChange,
-    yes: bool,
-) -> Result<(bool, usize), Box<dyn std::error::Error>> {
-    use std::io::IsTerminal;
-    let engine = open_read_only_engine()?;
-    let runs = match engine.blocking().select_runs(selector) {
-        Ok(runs) => runs,
-        Err(err) => {
-            ui::note(format!(
-                "Could not check whether this change breaches at once ({err})."
-            ));
-            return Ok((true, 0));
-        }
+/// Plan the change on each Run of a selected set (the host's minted set).
+/// A state directory that will not open, or a Run whose plan cannot be
+/// read, is kept as unchecked — never as "nothing fires".
+fn plan_set(runs: &[RunRecord], change: &RunLimitChange) -> breach_confirm::Plan {
+    let engine = match open_read_only_engine() {
+        Ok(engine) => engine,
+        Err(err) => return breach_confirm::Plan::unchecked(err),
     };
-    if runs.len() > 1 && !yes && !std::io::stdin().is_terminal() {
-        return Ok((true, runs.len()));
+    let mut plan = breach_confirm::Plan::default();
+    for run in runs {
+        match planned_fired(&engine, run.run_id.as_str(), change) {
+            Ok(fired) if fired.is_empty() => {}
+            Ok(fired) => plan.runs.push(FiredRun {
+                run_id: run.run_id.to_string(),
+                agent: run.instance.clone(),
+                fired,
+            }),
+            Err(reason) => plan.unchecked.push(reason),
+        }
     }
-    let fired: Vec<FiredRun> = runs
-        .iter()
-        .map(|run| FiredRun {
-            run_id: run.run_id.to_string(),
-            agent: run.instance.clone(),
-            fired: planned_fired(&engine, run.run_id.as_str(), change),
-        })
-        .filter(|run| !run.fired.is_empty())
-        .collect();
-    drop(engine);
-    Ok((breach_confirm::confirm(&fired, yes)?, runs.len()))
+    plan
 }
 
 /// What the change would fire on one Run, from its dry run. A refusal
-/// fires nothing (the write reports it); a plan that could not be read is
-/// noted, so a change that may breach never goes ahead unannounced.
+/// fires nothing (the write reports it); `Err` names a plan that could not
+/// be read (a store error), so the caller says so and asks.
 fn planned_fired(
     engine: &Engine,
     run_id: &str,
     change: &RunLimitChange,
-) -> Vec<hekma_engine::GovernanceDecision> {
+) -> Result<Vec<hekma_engine::GovernanceDecision>, String> {
     match plan_outcome(engine, run_id, change) {
-        Ok(outcome) => outcome.fired,
-        Err(refusal) => {
-            if refusal.code == "store" {
-                ui::note(format!(
-                    "Could not check whether this change breaches Run {run_id} at once ({}).",
-                    refusal.message
-                ));
-            }
-            Vec::new()
+        Ok(outcome) => Ok(outcome.fired),
+        Err(refusal) if refusal.code == "store" => {
+            Err(format!("Run {run_id}: {}", refusal.message))
         }
+        Err(_) => Ok(Vec::new()),
     }
 }
 

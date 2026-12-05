@@ -13,7 +13,9 @@
 //! 3. **confirm** — only when more than one Run matched, and only on a
 //!    terminal stdin: a pipe is never read; without a terminal the request
 //!    is refused (exit `2`) naming `--yes` and `--dry-run`, before any host
-//!    starts.
+//!    starts. A verb's own check over the set the host mints in step 4
+//!    (the budget verb's breach-at-once question, [`SetAct::before_act`])
+//!    runs just before that question.
 //! 4. **select on the host** — `POST /v0/runs/select` mints a set token for
 //!    the exact Runs it matched; that set is what is shown, confirmed and
 //!    acted on.
@@ -275,7 +277,15 @@ pub(crate) struct SetAct<'a> {
     /// Completes a successful answer's row with the verb's own fields
     /// (the budget verb's Run-scoped note).
     pub decorate: &'a dyn Fn(&mut ActResult),
+    /// The verb's own question before acting, over the EXACT set the host
+    /// minted (the budget verb's breach-at-once check): `false` acts on
+    /// nothing. It runs before the "these N Runs?" question.
+    pub before_act: Option<&'a SetCheck<'a>>,
 }
+
+/// A verb's own check over the selected set ([`SetAct::before_act`]).
+pub(crate) type SetCheck<'a> =
+    dyn Fn(&[RunRecord]) -> Result<bool, Box<dyn std::error::Error>> + 'a;
 
 /// The no-op [`SetAct::decorate`].
 pub(crate) fn as_answered(_: &mut ActResult) {}
@@ -431,6 +441,12 @@ pub(crate) fn run_selector(
             words.past
         ));
         return finish(words, flags, 0, Vec::new(), None, act.render);
+    }
+    if let Some(check) = act.before_act {
+        if !check(&runs)? {
+            ui::note(format!("Nothing was {}.", words.past));
+            return finish(words, flags, runs.len(), Vec::new(), None, act.render);
+        }
     }
     if !go_ahead(
         &runs,

@@ -248,6 +248,23 @@ Examples:
   hekma budget set my-agent --tokens-per-run 500000
   hekma budget set run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --dollars-per-run 3.00 --breach-action pause
   hekma budget set --selector team=core --clear tokens-per-run --yes";
+const POLICY_AFTER_HELP: &str = "\
+Details:
+  A Policy sets limits for every open Run its Selector matches by bound
+  label; the default Policy fills what nothing else sets. A create, change
+  or delete applies to every matched open Run at once: a ceiling that ends
+  up at or below a Run's usage breaches it now. Before such a write, the
+  command shows each Run that would breach, the usage against the new
+  ceiling and what the Breach Action does to the next call, and asks
+  Continue? [y/N] on a terminal; --yes skips the question, and with no
+  terminal the warning goes to stderr and the write goes ahead. --dry-run
+  writes nothing and lists the Runs the write would breach.
+
+Examples:
+  hekma policy create nightly --selector team=research --tokens-per-run 2000000
+  hekma policy change nightly --tokens-per-run 500000 --dry-run
+  hekma policy change default --rate-for gpt-4.1 --rate-input 2.00 --rate-output 8.00
+  hekma policy delete nightly --yes";
 const PS_AFTER_HELP: &str = "\
 Details:
   The Runs that need you, newest first. The default view lists a Run iff it
@@ -333,7 +350,10 @@ enum Commands {
         command: BudgetCommands,
     },
     /// Set limits for the Runs a Selector matches
-    #[command(about = "Set limits for the Runs a Selector matches")]
+    #[command(
+        about = "Set limits for the Runs a Selector matches",
+        after_help = POLICY_AFTER_HELP
+    )]
     Policy {
         #[command(subcommand)]
         command: PolicyCommands,
@@ -1159,6 +1179,9 @@ enum PolicyCommands {
         /// Show what it would re-resolve and write nothing
         #[arg(long)]
         dry_run: bool,
+        /// Do not ask before a delete that breaches a Run at once
+        #[arg(long)]
+        yes: bool,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -1903,8 +1926,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             PolicyCommands::Delete {
                 name,
                 dry_run,
+                yes,
                 json,
-            } => cli::policy::delete(&name, dry_run, json),
+            } => cli::policy::delete(&name, dry_run, yes, json),
         },
         Some(Commands::Hold {
             target,

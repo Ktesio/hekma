@@ -401,50 +401,93 @@ fn outcome_from(document: Option<Value>) -> PolicyOutcome {
     }
 }
 
-/// The open Runs the write would breach at once, planned read-only
-/// (`create` plans a create; otherwise a change). A write its own dry run
-/// refuses plans nothing: the write reports the refusal. `Err` says why
-/// the plan could not be read.
-fn planned_breaches(change: &PolicyChange, create: bool) -> Result<Vec<FiredRun>, String> {
-    let engine = open_read_only_engine().map_err(|err| err.to_string())?;
-    let facade = engine.blocking();
-    let dry = if create {
-        facade.create_policy(change.clone(), true)
-    } else {
-        facade.change_policy(change.clone(), true)
-    };
-    match dry {
-        Ok(_) => {}
-        Err(err @ RunError::Store(_)) => return Err(err.to_string()),
-        Err(_) => return Ok(Vec::new()),
-    }
-    let planned = facade
-        .plan_policy_breaches(change.clone())
-        .map_err(|err| err.to_string())?;
-    Ok(planned
-        .into_iter()
-        .map(|run| FiredRun {
-            run_id: run.run_id.to_string(),
-            agent: run.instance,
-            fired: run.fired,
-        })
-        .collect())
+/// The Policy write a plan is for.
+#[derive(Clone, Copy)]
+enum Write<'a> {
+    Create(&'a PolicyChange),
+    Change(&'a PolicyChange),
+    Delete(&'a str),
 }
 
-/// Confirm the write when it would breach a matched Run at once. A plan
-/// that cannot be read is noted, and the write goes ahead.
+/// The open Runs `write` would breach at once, planned read-only. A write
+/// its own dry run refuses plans nothing: the write reports the refusal.
+/// A plan that cannot be read (a state directory that will not open, a
+/// store error) is kept as unchecked, never as "nothing fires".
+fn plan_write(write: Write<'_>) -> breach_confirm::Plan {
+    let engine = match open_read_only_engine() {
+        Ok(engine) => engine,
+        Err(err) => return breach_confirm::Plan::unchecked(err),
+    };
+    let facade = engine.blocking();
+    let dry = match write {
+        Write::Create(change) => facade.create_policy(change.clone(), true).map(drop),
+        Write::Change(change) => facade.change_policy(change.clone(), true).map(drop),
+        Write::Delete(name) => facade.delete_policy(name, true).map(drop),
+    };
+    match dry {
+        Ok(()) => {}
+        Err(err @ RunError::Store(_)) => return breach_confirm::Plan::unchecked(err),
+        Err(_) => return breach_confirm::Plan::default(),
+    }
+    let planned = match write {
+        Write::Create(change) | Write::Change(change) => {
+            facade.plan_policy_breaches(change.clone())
+        }
+        Write::Delete(name) => facade.plan_policy_delete_breaches(name),
+    };
+    match planned {
+        Ok(planned) => breach_confirm::Plan {
+            runs: planned
+                .into_iter()
+                .map(|run| FiredRun {
+                    run_id: run.run_id.to_string(),
+                    agent: run.instance,
+                    fired: run.fired,
+                })
+                .collect(),
+            unchecked: Vec::new(),
+        },
+        Err(err) => breach_confirm::Plan::unchecked(err),
+    }
+}
+
+/// Confirm `write` when it would breach a matched Run at once (or its
+/// plan could not be read). `false`: the question was answered no, and
+/// the declined result is printed.
 fn confirm_write(
-    change: &PolicyChange,
-    create: bool,
+    write: Write<'_>,
+    verb: &str,
+    name: &str,
     yes: bool,
+    json: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let fired = planned_breaches(change, create).unwrap_or_else(|reason| {
-        crate::ui::note(format!(
-            "Could not check whether this change breaches at once ({reason})."
-        ));
-        Vec::new()
-    });
-    breach_confirm::confirm(&fired, yes)
+    if breach_confirm::confirm(&plan_write(write), yes)? {
+        return Ok(true);
+    }
+    crate::ui::note("Nothing was changed.");
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&declined_document(verb, name))?
+        );
+    }
+    Ok(false)
+}
+
+/// The `--json` document of a write the question declined: nothing was
+/// written, so `policy` is null and nothing matched.
+fn declined_document(verb: &str, name: &str) -> Value {
+    json!({
+        "schema_version": POLICY_DOCUMENT_SCHEMA_VERSION,
+        "verb": verb,
+        "name": name,
+        "declined": true,
+        "policy": Value::Null,
+        "matched": 0,
+        "fallbacks": 0,
+        "notes": [],
+        "dry_run": false,
+    })
 }
 
 /// `hekma policy create <name> --selector ...`.
@@ -456,8 +499,15 @@ pub fn create(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     let change = change_from(&args, true)?;
-    if !args.dry_run && !confirm_write(&change, true, args.yes)? {
-        crate::ui::note("Nothing was changed.");
+    if !args.dry_run
+        && !confirm_write(
+            Write::Create(&change),
+            "create",
+            &args.name,
+            args.yes,
+            args.json,
+        )?
+    {
         return Ok(());
     }
     let (outcome, breaches) = if args.dry_run {
@@ -500,8 +550,15 @@ pub fn create(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
 /// `hekma policy change <name> ...`.
 pub fn change(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
     let change = change_from(&args, false)?;
-    if !args.dry_run && !confirm_write(&change, false, args.yes)? {
-        crate::ui::note("Nothing was changed.");
+    if !args.dry_run
+        && !confirm_write(
+            Write::Change(&change),
+            "change",
+            &args.name,
+            args.yes,
+            args.json,
+        )?
+    {
         return Ok(());
     }
     let (outcome, breaches) = if args.dry_run {
@@ -562,23 +619,37 @@ pub fn change(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
     )
 }
 
-/// `hekma policy delete <name>`.
-pub fn delete(name: &str, dry_run: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let outcome = if dry_run {
+/// `hekma policy delete <name>` (a delete can breach at once too: the
+/// Runs it governed fall to a lower ceiling).
+pub fn delete(
+    name: &str,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !dry_run && !confirm_write(Write::Delete(name), "delete", name, yes, json)? {
+        return Ok(());
+    }
+    let (outcome, breaches) = if dry_run {
         let engine = open_read_only_engine()?;
-        engine
+        let outcome = engine
             .blocking()
             .delete_policy(name, true)
-            .map_err(engine_error)?
+            .map_err(engine_error)?;
+        let breaches = engine
+            .blocking()
+            .plan_policy_delete_breaches(name)
+            .map_err(engine_error)?;
+        (outcome, breaches)
     } else {
         route("DELETE", &format!("/v0/policies/{}", segment(name)), None).map_err(routed_error)?;
-        PolicyOutcome::default()
+        (PolicyOutcome::default(), Vec::new())
     };
     if !dry_run && !json {
         println!("deleted Policy `{name}`");
         return Ok(());
     }
-    print_outcome("delete", name, &outcome, &[], dry_run, json)
+    print_outcome("delete", name, &outcome, &breaches, dry_run, json)
 }
 
 #[cfg(test)]
@@ -769,6 +840,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("--clear"), "{err}");
+    }
+
+    #[test]
+    fn a_declined_write_has_a_json_document_that_says_so() {
+        // Cites int-9er2nz#ac6
+        let document = declined_document("change", "cap");
+        assert_eq!(document["declined"], true);
+        assert_eq!(document["verb"], "change");
+        assert_eq!(document["name"], "cap");
+        assert!(document["policy"].is_null());
+        assert_eq!(document["matched"], 0);
+        assert_eq!(document["dry_run"], false);
+        assert_eq!(document["schema_version"], POLICY_DOCUMENT_SCHEMA_VERSION);
     }
 
     #[test]
