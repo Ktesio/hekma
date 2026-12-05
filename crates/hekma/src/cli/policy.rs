@@ -10,7 +10,7 @@
 //! and refusals to stderr (AD-12). Reads and `--dry-run` open `state.db`
 //! read-only and start no Service Host; each write is one `/v0/policies`
 //! call routed to the state root's local Service Host (AD-20). Before a
-//! create or change, the write is planned read-only: when it would breach a
+//! create, change or delete, the write is planned read-only: when it would breach a
 //! matched Run at once, the CLI shows what fires and asks on a terminal
 //! (`--yes` skips the question; with no terminal it warns on stderr and
 //! goes ahead — see `breach_confirm`).

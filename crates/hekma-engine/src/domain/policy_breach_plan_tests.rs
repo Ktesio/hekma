@@ -583,4 +583,77 @@ mod parity {
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(got[0].starts_with("run_0005_wire"), "{got:?}");
     }
+
+    /// Plan deleting `name`, apply the delete, and assert both name the
+    /// same breaches; returns them.
+    fn parity_delete(fleet: &Fleet, name: &str, inputs: ResolveInputs) -> Vec<String> {
+        let planned_inputs = inputs.clone();
+        let plan = fleet
+            .registry
+            .plan_policy_delete_breaches_with(name, &move |_| Ok(planned_inputs.clone()))
+            .unwrap();
+        let mut planned: Vec<String> = plan
+            .iter()
+            .flat_map(|run| run.fired.iter().map(|d| key(run.run_id.as_str(), d)))
+            .collect();
+        let prior = fleet.registry.policy(name).unwrap();
+        let raw = prior
+            .as_ref()
+            .and_then(|prior| prior.selector.as_ref())
+            .map(|selector| selector.to_string());
+        let applied = fleet
+            .registry
+            .apply_policy_delete(name, prior, raw, contexts(&inputs))
+            .unwrap();
+        let mut fired: Vec<String> = applied
+            .breaches
+            .iter()
+            .map(|breach| key(&breach.event.run_id, &breach.decision))
+            .collect();
+        planned.sort();
+        fired.sort();
+        assert_eq!(planned, fired, "the delete plan and the delete disagree");
+        planned
+    }
+
+    /// Write `change` for real (the setup a delete undoes).
+    fn write(fleet: &Fleet, change: PolicyChange) {
+        let existing = fleet.registry.policy(&change.name).unwrap();
+        fleet
+            .registry
+            .apply_policy_change(existing, change, contexts(&ResolveInputs::default()))
+            .unwrap();
+    }
+
+    #[test]
+    fn deleting_a_policy_that_hid_a_lower_ceiling_breaches_as_planned() {
+        // Cites int-9er2nz#ac5
+        // A loose Policy (1,000,000) outranks the default's 100: nothing
+        // breaches while it stands. Deleting it hands the Run the default's
+        // 100, below its 300 — the delete breaches at once, as planned.
+        let fleet = fleet(vec![Seed::default()]);
+        write(
+            &fleet,
+            change("team=core", tokens(1_000_000, BreachAction::Pause)),
+        );
+        let mut default = change("team=core", tokens(100, BreachAction::Warn));
+        default.name = DEFAULT_POLICY_NAME.to_string();
+        default.selector = None;
+        write(&fleet, default);
+        let got = parity_delete(&fleet, "cap", ResolveInputs::default());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("run_0001_owner"), "{got:?}");
+
+        // A default above the usage: the delete breaches nothing.
+        let fleet = fleet_with_latch(Vec::new());
+        write(
+            &fleet,
+            change("team=core", tokens(1_000_000, BreachAction::Pause)),
+        );
+        let mut default = change("team=core", tokens(5_000, BreachAction::Warn));
+        default.name = DEFAULT_POLICY_NAME.to_string();
+        default.selector = None;
+        write(&fleet, default);
+        assert!(parity_delete(&fleet, "cap", ResolveInputs::default()).is_empty());
+    }
 }

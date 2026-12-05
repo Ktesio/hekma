@@ -273,8 +273,7 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 /// The question was answered no: nothing was written.
 fn declined(flags: FanoutFlags, matched: usize) -> Result<(), Box<dyn std::error::Error>> {
-    ui::note("Nothing was changed.");
-    fanout::finish(&WORDS, flags, matched, Vec::new(), None, &render_set)
+    fanout::declined(&WORDS, flags, matched)
 }
 
 /// Plan the change on each Run of a selected set (the host's minted set).

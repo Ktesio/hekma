@@ -1,5 +1,5 @@
 //! The question before a limit change that breaches at once (`hekma budget
-//! set`, `hekma policy create|change`).
+//! set`, `hekma policy create|change|delete`).
 //!
 //! A ceiling lowered to or below a Run's usage breaches in the same write,
 //! and the Breach Action applies to the Run's next call at once. Before

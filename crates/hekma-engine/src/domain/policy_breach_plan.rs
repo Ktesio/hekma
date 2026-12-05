@@ -213,6 +213,10 @@ impl Registry {
         }
         // A matched process-owning Run's PLANNED Rate prices its children
         // (the write re-resolves it in the same job); else its stored one.
+        // This assumes the write handles the owner before its child: it
+        // visits Runs in run-id order, and a ULID minted later sorts later,
+        // so only a child minted in the same millisecond as its owner with
+        // a smaller id would see the owner's previous Rate in the write.
         let owner_rates: HashMap<RunId, Option<Rate>> = resolved
             .iter()
             .filter(|(facts, _)| facts.record.process_owner)
