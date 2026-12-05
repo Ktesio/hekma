@@ -105,12 +105,25 @@ pub(crate) fn level_arms(run: &RunRecord, resolution: &PolicyResolution) -> Leve
 /// totals for the per-run scopes, the INSTANCE's lifetime totals for the
 /// cumulative ones (the same read the pipeline's cumulative arm uses — a
 /// multi-Run instance over its cumulative cap must not unlatch on a per-Run
-/// comparison).
+/// comparison). A Run with no agent (a binding's Run) has no cumulative
+/// level ([`level_arms`] arms per-run scopes only for a Run that owns no
+/// process), so its cumulative totals read zero.
 pub(crate) fn level_totals<S: RunStore + ?Sized>(
     store: &S,
-    instance: &InstanceName,
+    instance: Option<&InstanceName>,
     run: &RunRecord,
 ) -> Result<LevelTotals, RunError> {
+    let Some(instance) = instance else {
+        let usage = store
+            .run_rollup_by_id(&run.run_id)
+            .map_err(RunError::Store)?;
+        return Ok(LevelTotals {
+            run_tokens: usage.totals.total_tokens(),
+            cumulative_tokens: 0,
+            run_cost_micros: usage.cost.get().max(0) as u64,
+            cumulative_cost_micros: 0,
+        });
+    };
     let usage = store
         .run_rollup(instance, &run.run_id)
         .map_err(RunError::Store)?;
@@ -138,7 +151,9 @@ pub(crate) fn level_totals<S: RunStore + ?Sized>(
 ///   NOW (breach row, latch, outbox, `breach` Anomaly; the decision's
 ///   process action returns to the caller to apply), ONLY on an instance
 ///   this engine supervises (the latch must be executable by the engine
-///   that records it).
+///   that records it). A Run with no agent (`instance` `None`: a binding's
+///   Run) re-arms and breaches here like any other: its latch is the
+///   metering proxy's own, so no supervising engine is needed.
 ///
 /// The evaluation's Run changes fold into `changes` (the caller's ONE
 /// commit publishes the post-breach entries last — the pre-breach entry
@@ -146,7 +161,7 @@ pub(crate) fn level_totals<S: RunStore + ?Sized>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn re_arm(
     store: &crate::store::SqliteStore,
-    instance: &InstanceName,
+    instance: Option<&InstanceName>,
     run: &RunRecord,
     resolution: &PolicyResolution,
     context: &InstanceContext,
@@ -224,6 +239,67 @@ pub(crate) fn re_arm(
     // Run's resolution — the matched Run's own when it IS the owner; the
     // owner's STORED resolution when the match is a child, whose own arms
     // ride its own level inside the evaluation).
+    let Some(instance) = instance else {
+        // A Run with no agent (a binding's Run): its latch is the metering
+        // proxy's own and needs no supervising engine, and its levels arm
+        // from their own resolutions (no process level). The lowering
+        // breaches now, exactly as its next proxied call's commit would.
+        let armed = resolution.tokens.per_run.is_some()
+            || (resolution.rate.is_some() && resolution.dollars.per_run.is_some());
+        // Only the engine that serves the metering proxy breaches it here:
+        // another engine's latch would reach the shared store but not the
+        // proxy's own snapshot, and the proxy would go on forwarding.
+        if armed && !supervised {
+            let arms = level_arms(run, resolution);
+            let at_or_below = arms
+                .tokens_per_run
+                .is_some_and(|limit| totals.run_tokens >= limit)
+                || arms
+                    .dollars_per_run_micros
+                    .is_some_and(|limit| totals.run_cost_micros >= limit);
+            if at_or_below {
+                notes.push(format!(
+                    "Run `{}` has no agent of its own and this engine does not serve the \
+                     metering proxy: its ceiling at or below its usage breaches at the proxy's \
+                     next call",
+                    run.run_id.as_str(),
+                ));
+            }
+        }
+        if armed && supervised {
+            let input = EvalInput {
+                name: None,
+                run_id: run.run_id.clone(),
+                metering_source: if run.wire_path {
+                    "engine-observed"
+                } else {
+                    "telemetry-reported"
+                }
+                .to_string(),
+                token_budget: Default::default(),
+                token_action: BreachAction::Warn,
+                rate: None,
+                cost_cap: Default::default(),
+                cost_action: BreachAction::Warn,
+                supervised: true,
+                runs: None,
+                #[cfg(test)]
+                totals_fault: false,
+            };
+            let mut evaluation = pipeline::evaluate(ctx, &input).map_err(RunError::Store)?;
+            report.fired.extend(
+                evaluation
+                    .breaches
+                    .iter()
+                    .filter(|breach| breach.event.run_id == run.run_id.as_str())
+                    .map(|breach| breach.decision),
+            );
+            breaches.extend(std::mem::take(&mut evaluation.breaches));
+            notes.extend(std::mem::take(&mut evaluation.degraded_reads));
+            changes.extend(evaluation.take_run_changes());
+        }
+        return Ok(report);
+    };
     if !supervised {
         return Ok(report);
     }
@@ -963,23 +1039,35 @@ pub(crate) fn plan_limits(
     };
     // The planned re-arm over the Run's own level (pure, the vectors'
     // rule): what a dry run reports, subject to the act.
-    let planned = match record.instance.as_deref().map(InstanceName::new) {
-        Some(Ok(name)) => {
-            let totals = level_totals(store, &name, &record)?;
-            let latched = store
-                .latches(run_id)?
-                .into_iter()
-                .map(|(reason, action)| governance::LatchedReason { reason, action })
-                .collect();
-            governance::rearm(&governance::RearmInput {
-                arms: level_arms(&record, &resolution),
-                action: level_action(&record, &resolution, &run_after),
-                priced: resolution.rate.is_some(),
-                totals,
-                latched,
-            })
+    let plan_for = |name: Option<&InstanceName>| -> Result<governance::RearmOutcome, RunError> {
+        let totals = level_totals(store, name, &record)?;
+        let latched = store
+            .latches(run_id)?
+            .into_iter()
+            .map(|(reason, action)| governance::LatchedReason { reason, action })
+            .collect();
+        Ok(governance::rearm(&governance::RearmInput {
+            arms: level_arms(&record, &resolution),
+            action: level_action(&record, &resolution, &run_after),
+            priced: resolution.rate.is_some(),
+            totals,
+            latched,
+        }))
+    };
+    let planned = match record.instance.as_deref() {
+        Some(instance) => match InstanceName::new(instance) {
+            Ok(name) => plan_for(Some(&name))?,
+            Err(_) => governance::RearmOutcome::default(),
+        },
+        // A Run with no agent re-arms like any other, and breaches at once
+        // when this engine serves the metering proxy.
+        None => {
+            let mut planned = plan_for(None)?;
+            if !context.is_some_and(|context| context.supervised) {
+                planned.fired.clear();
+            }
+            planned
         }
-        _ => governance::RearmOutcome::default(),
     };
     Ok(LimitsPlan {
         record,
@@ -1103,38 +1191,55 @@ pub(crate) fn apply_limits(
         },
         at,
     )?;
-    if let Some(instance) = record.instance.as_deref() {
-        if let Ok(name) = InstanceName::new(instance) {
-            let context = context.cloned().unwrap_or_default();
-            let supervised = context.supervised;
-            if !supervised {
+    // A Run with an agent re-arms against that agent (and breaches at once
+    // when this engine supervises it); a Run with no agent (a binding's
+    // Run) re-arms too: its latch is the proxy's own, and a raise or a
+    // clear must lift it.
+    let name = match record.instance.as_deref() {
+        None => Some(None),
+        Some(instance) => match InstanceName::new(instance) {
+            Ok(name) => Some(Some(name)),
+            Err(_) => {
                 notes.push(format!(
-                    "Run `{}` (agent `{instance}`) was not breach-checked here: this engine does \
-                     not supervise the agent. A raise or clear still re-arms its latch (done \
-                     here); a lowering waits for the supervising engine's next evaluation",
+                    "Run `{}` names agent `{instance}`, which is not a valid agent name: its \
+                     breach latch was not re-armed here",
                     run_id.as_str(),
                 ));
+                None
             }
-            let report = re_arm(
-                store,
-                &name,
-                &record,
-                &plan.resolution,
-                &context,
-                supervised,
-                ctx,
-                &mut breaches,
-                &mut changes,
-                &mut notes,
-            )?;
-            for (key, _) in &report.unlatched {
-                if !outcome.re_armed.contains(key) {
-                    outcome.re_armed.push(*key);
-                }
-            }
-            outcome.fence_cleared = report.fence_cleared;
-            outcome.fired = report.fired;
+        },
+    };
+    if let Some(name) = name {
+        let context = context.cloned().unwrap_or_default();
+        let supervised = context.supervised;
+        if let (Some(instance), false) = (&name, supervised) {
+            notes.push(format!(
+                "Run `{}` (agent `{}`) was not breach-checked here: this engine does not \
+                 supervise the agent. A raise or clear still re-arms its latch (done here); a \
+                 lowering waits for the supervising engine's next evaluation",
+                run_id.as_str(),
+                instance.as_str(),
+            ));
         }
+        let report = re_arm(
+            store,
+            name.as_ref(),
+            &record,
+            &plan.resolution,
+            &context,
+            supervised,
+            ctx,
+            &mut breaches,
+            &mut changes,
+            &mut notes,
+        )?;
+        for (key, _) in &report.unlatched {
+            if !outcome.re_armed.contains(key) {
+                outcome.re_armed.push(*key);
+            }
+        }
+        outcome.fence_cleared = report.fence_cleared;
+        outcome.fired = report.fired;
     }
     outcome.notes = notes;
     Ok((outcome, changes, breaches))

@@ -1191,3 +1191,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings items 25–26 (a full workspace run on a loaded machine, 2026-12-03)
   summary: it reads the compaction counts right after the compacted Run appears, so on a loaded machine it can read them before the pass records them; it passed 3 of 3 alone.
   evidence: `crates/hekma-engine/tests/retention_pass.rs`. Trigger: the next change to the retention pass's recording; wait for the counts (or the pass's diagnostic) instead of the compacted row.
+
+## From the docs-port findings, item 27 (Websites & Content, ktesio.dev#110, checked at 6b29bddd) — 2026-12-05
+
+- **A breach latched on a Run with no agent was never lifted by a raise, a clear or a Policy change.**
+  source_spec: docs-port findings item 27 (bug)
+  summary: the re-arm pass ran only for a Run with an agent (`if let Some(instance)` in `domain/runs/limits.rs` `apply_limits` and the Policy job in `domain/registry_policy.rs`), so a binding's Run latched under `pause` or `block` kept its `run_latches` row after `hekma budget set` raised the ceiling, after `--clear`, and after a Policy raise: new calls stayed parked (timing out) or refused `402` until the Run ended. The code predates the sweep change that now spares paused Runs, which made it stick for the Run's whole life.
+  evidence: `registry_limits_tests::a_raise_or_clear_lifts_the_latch_on_a_run_with_no_agent`, `metering_proxy::block_refuses_a_wire_runs_next_call_and_lets_safe_methods_pass` (Policy raise), `metering_proxy::raising_a_bindings_run_ceiling_lifts_its_pause_and_the_next_call_is_served`, each failing before the fix.
+  resolved: `re_arm` and `level_totals` take an optional agent (a Run with no agent reads its own rollup; it has no cumulative level); both callers re-arm a Run with no agent; a dry run reports the re-arm; on Islam's ruling (2026-12-05) a lowering on such a Run now breaches at once too (the same pipeline evaluation its next proxied call would run), tests `lowering_a_bindings_run_ceiling_below_its_usage_refuses_the_next_call` and the extended unit test 2026-12-05

@@ -4,6 +4,11 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — budget changes act at once on a Run with no agent (hekma-engine 0.12.0).**
+>
+> - **Fixed: a breach latched under `pause` or `block` on a Run with no agent of its own (a binding's Run, an announced or wire Run) was never lifted.** Raising its ceiling (`hekma budget set`), clearing the ceiling (`--clear`), or a Policy change that raised or removed it, all left the latch in place, so new calls stayed parked under `pause` until they timed out, or were refused `402` under `block`. The Run stayed stuck until it ended. A raise or a clear now lifts the latch, as it always did for a Run with an agent; the next call is served.
+> - **Fixed: a ceiling lowered to or below such a Run's usage fired only after its next call.** That call was forwarded and billed before the Run was paused or blocked. The lowering now breaches at once, as it does for a Run with an agent, and its dry run says so.
+
 > **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).**
 >
 > - **Fixed: a compacted unpriced Run no longer shows a made-up `$0.00`.** A Run with no cost and no Rate shows `—` for its dollars while live. Once compacted, `hekma run show` printed `$0.00 (estimated)` for it, and its JSON and the Control API's `410` `compacted_run` body said `cost_micros: 0`. Compaction now records whether the Run was priced, by the same rule the live view uses (a cost above zero, or a Rate resolved for the Run). An unpriced summary shows `—` and its `cost_micros` is `null`; a priced Run with no cost keeps a true `$0.00`. A Run whose stored Policy resolution cannot be read is still compacted: a cost prices it, and a zero says its pricing is not known; the pass names such Runs in a diagnostic. The live Run document is unchanged: its `usage.cost_micros` is still `0` for an unpriced Run.
