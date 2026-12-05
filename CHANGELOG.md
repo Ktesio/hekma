@@ -4,10 +4,10 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
-> **Unreleased — doc corrections from the site's port (hekma-engine 0.12.0).**
+> **Unreleased — doc corrections (hekma-engine 0.12.0).**
 >
 > - **Fixed: `hekma run retention` hid the Runs a cut-short first pass compacted.** A pass stopped by a shutdown counts its Runs but never records its end, so the text said `no pass yet` though Runs were already compacted. It now says no pass has finished yet and shows the count. `--json` and `GET /v0/retention` always carried it.
-> - **Holds and pauses.** A Run that can never reach the metering proxy is left alone only by a hold. Pausing an agent holds every open Run inside it. A hold reaches the open Runs beneath, down to the first ended Run. Stopping a paused agent ends the Runs inside it. A child Run ends with its parent only inside an agent.
+> - **Holds and pauses.** A hold leaves alone a Run beneath it that can never reach the metering proxy; an agent's pause holds it anyway. A hold reaches the open Runs beneath, down to the first ended Run. Stopping a paused agent ends the Runs inside it. A child Run ends with its parent only inside an agent.
 > - **Detached agents.** A detached agent survives a crash or a kill of its host. A normal host stop stops it, unless it runs in its own Shim with Handoff Mode on. An in-place upgrade stops it unless it runs in its own Shim. The docs, code comments and the adopted-paused notice now say so, and say what happens to a paused detached agent in each case.
 > - **Supervision after the command exits.** The troubleshooting, getting-started and CI pages said an agent is supervised only while the command that started it runs. The local Service Host supervises it after that command exits.
 

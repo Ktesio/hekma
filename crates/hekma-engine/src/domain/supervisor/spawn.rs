@@ -55,9 +55,10 @@ impl Supervisor {
     ///   names why + the remediation (start without `--detach`).
     /// * A detached self-reported instance is supervised while an engine
     ///   holds it (for the CLI, the local Service Host, after the command that
-    ///   started it exits). Only after that engine crashes or is killed, until
-    ///   the next one adopts it, is there NO crash detection, NO budget
-    ///   enforcement, and NO event delivery. The caller (the CLI) must state
+    ///   started it exits). Whenever no engine holds it (after a crash or
+    ///   kill, a release to its Shim, or an embedded engine dropped without a
+    ///   shutdown), until the next one adopts it, there is NO crash detection,
+    ///   NO budget enforcement, and NO event delivery. The caller (the CLI) must state
     ///   that window on `--help` and in its stderr notice.
     /// * The child is spawned with stdin NULL regardless of the declared
     ///   interaction level (a pipe's write end would die with this engine — an
