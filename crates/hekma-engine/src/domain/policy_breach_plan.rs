@@ -265,7 +265,7 @@ fn matched_facts(
             .filter(|label| label.is_bound())
             .map(|label| (label.key.clone(), label.value.clone()))
             .collect();
-        let totals = level_totals(store, &name, &run).map_err(|err| match err {
+        let totals = level_totals(store, Some(&name), &run).map_err(|err| match err {
             RunError::Store(err) => err,
             other => StoreError::Backend(other.to_string()),
         })?;

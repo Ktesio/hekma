@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hekma_engine::{
-    BindingSpec, BreachAction, CallView, CallsQuery, Engine, EngineOptions, ListRunsQuery,
-    ListingView, MeteringProxyOptions, PolicyChange, PolicyLimits, RunSummary,
+    BindingSpec, BreachAction, CallView, CallsQuery, Engine, EngineOptions, LimitActor,
+    ListRunsQuery, ListingView, MeteringProxyOptions, PolicyChange, PolicyLimits, RunLimitChange,
+    RunLimits, RunSummary,
 };
 use tempfile::TempDir;
 
@@ -602,6 +603,199 @@ fn block_refuses_a_wire_runs_next_call_and_lets_safe_methods_pass() {
         listing.headers
     );
     assert_eq!(upstream.served().len(), served_at_block + 1);
+
+    // Raising the ceiling lifts the latch on this Run with no agent of its
+    // own (a binding's Run): the next call is served again.
+    // Cites int-w0h567#ac2.
+    engine
+        .blocking()
+        .change_policy(
+            PolicyChange {
+                name: "core-cap".to_string(),
+                selector: Some("team=core".parse().unwrap()),
+                set: PolicyLimits {
+                    tokens_per_run: Some(1_000_000),
+                    ..PolicyLimits::default()
+                },
+                ..PolicyChange::default()
+            },
+            false,
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let answer = post(port, "/openai/chat", &[]);
+        if answer.status == 200 {
+            break;
+        }
+        assert_eq!(answer.status, 402, "{}", answer.body);
+        assert!(
+            Instant::now() < deadline,
+            "the raised ceiling never lifted the block"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A `pause` latched on a binding's Run (it has no agent of its own) lifts
+/// when the Run's own ceiling is raised: the next call is served at once
+/// instead of being parked until it times out.
+#[test]
+fn raising_a_bindings_run_ceiling_lifts_its_pause_and_the_next_call_is_served() {
+    // Cites int-w0h567#ac3.
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let run = wait_for_usage(&engine, ("binding", "openai"), 10);
+    let run_id = run.record.run_id.as_str().to_string();
+    let limit = |tokens: u64, action: Option<BreachAction>| RunLimitChange {
+        set: RunLimits {
+            token_per_run: Some(tokens),
+            breach_action: action,
+            ..RunLimits::default()
+        },
+        clear: Vec::new(),
+    };
+    engine
+        .blocking()
+        .set_run_limits(
+            vec![run_id.clone()],
+            limit(10, Some(BreachAction::Pause)),
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+    // The lowering below the usage latched `pause` at once.
+    assert!(
+        runs(&engine)
+            .iter()
+            .any(|summary| summary.record.run_id.as_str() == run_id && !summary.latched.is_empty()),
+        "the lowering latched the breach"
+    );
+    // Raised: the latch lifts and the next call is served, not parked.
+    engine
+        .blocking()
+        .set_run_limits(
+            vec![run_id.clone()],
+            limit(1_000_000, None),
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+    assert!(
+        runs(&engine)
+            .iter()
+            .any(|summary| summary.record.run_id.as_str() == run_id && summary.latched.is_empty()),
+        "the raise lifted the latch"
+    );
+    let started = Instant::now();
+    let answer = post(port, "/openai/chat", &[]);
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the call was parked: {:?}",
+        started.elapsed()
+    );
+}
+
+/// Lowering a binding's Run ceiling below its usage under `block` refuses
+/// its very next call: the breach fires with the change, not after one more
+/// billed call.
+#[test]
+fn lowering_a_bindings_run_ceiling_below_its_usage_refuses_the_next_call() {
+    // Cites int-w0h567#ac5.
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let run = wait_for_usage(&engine, ("binding", "openai"), 10);
+    let results = engine
+        .blocking()
+        .set_run_limits(
+            vec![run.record.run_id.as_str().to_string()],
+            RunLimitChange {
+                set: RunLimits {
+                    token_per_run: Some(10),
+                    breach_action: Some(BreachAction::Block),
+                    ..RunLimits::default()
+                },
+                clear: Vec::new(),
+            },
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+    let fired: usize = results
+        .iter()
+        .map(|(_, outcome)| outcome.as_ref().unwrap().fired.len())
+        .sum();
+    assert_eq!(fired, 1, "the lowering breached at once");
+    let served = upstream.served().len();
+    let answer = post(port, "/openai/chat", &[]);
+    assert_eq!(answer.status, 402, "{}", answer.body);
+    assert_eq!(
+        upstream.served().len(),
+        served,
+        "nothing more reached the upstream"
+    );
+}
+
+/// A Policy that lowers a binding's Run ceiling below its usage under
+/// `block` refuses the Run's very next call.
+#[test]
+fn a_policy_lowering_below_a_bindings_run_usage_refuses_the_next_call() {
+    // Cites int-w0h567#ac5.
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    wait_for_usage(&engine, ("binding", "openai"), 10);
+    engine
+        .blocking()
+        .create_policy(
+            PolicyChange {
+                name: "core-cap".to_string(),
+                selector: Some("team=core".parse().unwrap()),
+                set: PolicyLimits {
+                    tokens_per_run: Some(10),
+                    breach_action: Some(BreachAction::Block),
+                    ..PolicyLimits::default()
+                },
+                ..PolicyChange::default()
+            },
+            false,
+        )
+        .unwrap();
+    let served = upstream.served().len();
+    let answer = post(port, "/openai/chat", &[]);
+    assert_eq!(answer.status, 402, "{}", answer.body);
+    assert_eq!(
+        upstream.served().len(),
+        served,
+        "nothing more reached the upstream"
+    );
 }
 
 #[test]

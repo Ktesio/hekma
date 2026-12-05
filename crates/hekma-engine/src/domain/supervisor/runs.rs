@@ -232,11 +232,18 @@ impl Supervisor {
         let mut results = Vec::with_capacity(run_ids.len());
         for run_id in run_ids {
             let context = match registry.run_record(run_id) {
-                Ok(Some(record)) => record
-                    .instance
-                    .as_deref()
-                    .and_then(|instance| InstanceName::new(instance).ok())
-                    .map(|name| self.instance_context(registry, &name)),
+                Ok(Some(record)) => match record.instance.as_deref() {
+                    Some(instance) => InstanceName::new(instance)
+                        .ok()
+                        .map(|name| self.instance_context(registry, &name)),
+                    // A Run with no agent: this engine breaches it at once
+                    // only when it serves the metering proxy.
+                    None => Some(crate::domain::registry_policy::InstanceContext {
+                        metering_source: String::new(),
+                        supervised: self.proxy_url.is_some(),
+                        inputs: None,
+                    }),
+                },
                 Ok(None) => None,
                 Err(err) => {
                     results.push((run_id.clone(), Err(err)));
@@ -304,6 +311,16 @@ impl Supervisor {
         // fence and `supervised: false` — its money half never runs here
         // (the supervising engine owns the latch), but its re-resolve is
         // as true as any other's.
+        // Whether this engine serves the metering proxy, for the matched Runs
+        // with no agent (keyed by a name no agent can have).
+        contexts.insert(
+            crate::domain::registry_policy::PROXY_OWNER.to_string(),
+            crate::domain::registry_policy::InstanceContext {
+                metering_source: String::new(),
+                supervised: self.proxy_url.is_some(),
+                inputs: None,
+            },
+        );
         if let Ok(open_runs) = registry.open_runs() {
             for record in open_runs {
                 if let Some(instance) = record.instance.as_deref() {
