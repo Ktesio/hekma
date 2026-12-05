@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — an agent's pause holds every Run it started (hekma-engine 0.12.0).** Closing a Run inside a paused agent no longer frees the Runs beneath it: they stay `held`, are not swept, and a release of one is refused, naming the paused agent, until the agent resumes. An Operator's hold, or a breach latched under `pause`, on a Run that ends still frees the Runs beneath it. An agent's pause does not park its Runs' calls at the metering proxy yet.
+
 > **Unreleased — doc corrections (hekma-engine 0.12.0).** `hekma run retention` shows the Runs a cut-short first pass compacted instead of `no pass yet`. The docs now say what a hold and an agent pause cover, when a child Run ends, what a host stop, an upgrade and a crash do to a detached agent (paused or not), and that the Service Host supervises an agent after the command that started it exits.
 
 > **Unreleased — budget changes act at once on a Run with no agent (hekma-engine 0.12.0).** On a binding's Run, or any Run with no agent of its own, raising or clearing the ceiling now lifts a `pause` or `block` breach and the next call is served (the calls stayed parked or refused until the Run ended), and lowering it below the usage breaches at once instead of after one more billed call.
