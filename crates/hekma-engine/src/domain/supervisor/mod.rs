@@ -1186,8 +1186,9 @@ impl Supervisor {
         std::mem::take(&mut self.adopted_names)
     }
 
-    /// The detached starts the latest adoption pass took over, once. They
-    /// were asked to outlive any host, so they are kept, never cleaned up.
+    /// The detached starts the latest adoption pass took over, once. A
+    /// detached start survives a crash or kill of its host, so a crash
+    /// cleanup never stops it.
     pub(crate) fn take_adopted_detached(&mut self) -> Vec<InstanceName> {
         std::mem::take(&mut self.adopted_detached)
     }

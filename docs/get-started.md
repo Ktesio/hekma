@@ -132,7 +132,7 @@ hekma agent stop my-agent --timeout 10
 
 `pause` is honest per-OS: a guaranteed pause suspends the process, a best-effort pause proceeds cooperatively and prints a visible note, and an unsupported pause fails fast quoting the Capability Declaration. `stop` requests a graceful shutdown and escalates to a forced kill after the window (`--timeout`, default 30s).
 
-> **Supervision boundary:** a standalone `hekma agent start` supervises the process only for that command's lifetime and stops it when the command exits. To keep the agent running across commands, start it with `hekma agent start --detach` — the agent survives the command's exit and the next `hekma` command re-adopts it; between commands it is *not* supervised (no crash detection, no budget enforcement, no usage/event delivery — supervision is command-scoped). If the engine crashes with a surviving process, the next engine open re-adopts it, detects crashes, and applies the Restart Policy.
+> **Supervision boundary:** `hekma agent start` runs the agent under the local Service Host, which a `hekma` command starts in the background when none is running. The agent keeps running, supervised (crash detection, budget enforcement, usage and event delivery), after the command and its terminal exit, until `hekma agent stop` or the host's own stop. If the host crashes with a surviving process, the next host re-adopts it, detects crashes, and applies the Restart Policy. `hekma agent start --detach` also keeps the agent through a crash or kill of its host; until the next host adopts it, nothing supervises it.
 
 ## Manage secrets
 

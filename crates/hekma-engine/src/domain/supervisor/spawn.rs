@@ -49,15 +49,18 @@ impl Supervisor {
     /// enforcement-window honesty is a hard AC, not a nicety):
     /// * An `engine-observed` instance is refused BEFORE any side effect (no
     ///   transition, no listener, no spawn): the loopback forward listener
-    ///   would die with this command, stranding the agent's model traffic on a
-    ///   dead port — the same loud strand adoption already surfaces. The error
+    ///   would die with this engine (for the CLI, the host), stranding the
+    ///   agent's model traffic on a dead port — the same loud strand adoption
+    ///   already surfaces. The error
     ///   names why + the remediation (start without `--detach`).
-    /// * A detached self-reported instance is supervised ONLY while THIS
-    ///   command runs: between commands there is NO crash detection, NO budget
+    /// * A detached self-reported instance is supervised while an engine
+    ///   holds it (for the CLI, the local Service Host, after the command that
+    ///   started it exits). Only after that engine crashes or is killed, until
+    ///   the next one adopts it, is there NO crash detection, NO budget
     ///   enforcement, and NO event delivery. The caller (the CLI) must state
     ///   that window on `--help` and in its stderr notice.
     /// * The child is spawned with stdin NULL regardless of the declared
-    ///   interaction level (a pipe's write end would die with this CLI — an
+    ///   interaction level (a pipe's write end would die with this engine — an
     ///   EPIPE strand); after re-adoption `send` fails with the ordinary
     ///   adopted-instance interaction error.
     pub fn start_detached(

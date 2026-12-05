@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — doc corrections from the site's port (hekma-engine 0.12.0).** `hekma run retention` shows the Runs a cut-short first pass compacted instead of `no pass yet`. The docs now say what a hold and an agent pause cover, when a child Run ends, what a host stop, an upgrade and a crash do to a detached agent (paused or not), and that the Service Host supervises an agent after the command that started it exits.
+
 > **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).** A compacted Run that had no cost and no Rate now shows `—` in `hekma run show`, with a `null` `cost_micros` in JSON and in the `410` `compacted_run` body, instead of `$0.00 (estimated)`. `state.db` migrates one way to schema 31; an older compacted summary with a zero cost keeps `$0.00` and says it may be an unpriced Run (`pricing_known: false`). Engine surface within the unreleased 0.12.0: `CompactedRun.cost_micros` is `Option<i64>`, `CompactedRun.pricing_known`, `RunView::priced()`.
 
 > **Unreleased — upgrade hand-over fix (hekma-engine 0.12.0).** `hekma serve --upgrade` now hands the new host every agent released to its Shim, including one the old host had adopted after a restart (it was skipped and left unwatched). The new host's `took over` notice counts and names only the agents it holds, and names any it did not reconnect. `HostRecovery` gains `skipped`.

@@ -1267,7 +1267,12 @@ impl Supervisor {
     /// session holds the instance; at that session's exit the child is
     /// resumed and the row moves to `running`, both surfaced through the
     /// note. A breach pause instead holds INTO the between-commands window
-    /// until a later command explicitly resumes or stops the instance. A
+    /// until a later command explicitly resumes or stops the instance. The
+    /// Service Host's normal stop drains (stops) every paused instance before
+    /// its engine drops, and its Handoff or upgrade release hands a Shim-held
+    /// one over still paused, so for the host this pass only meets a
+    /// straggler the drain could not stop; it is the whole story only for a
+    /// program that drops an embedded engine without a shutdown. A
     /// NON-detached paused handle is untouched here — its drop already kills
     /// the group (the story 1-6 no-survivor guarantee), so there is nothing
     /// to strand. Best-effort per instance: a resume-signal failure is

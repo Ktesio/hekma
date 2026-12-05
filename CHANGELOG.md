@@ -4,6 +4,13 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — doc corrections from the site's port (hekma-engine 0.12.0).**
+>
+> - **Fixed: `hekma run retention` hid the Runs a cut-short first pass compacted.** A pass stopped by a shutdown counts its Runs but never records its end, so the text said `no pass yet` though Runs were already compacted. It now says no pass has finished yet and shows the count. `--json` and `GET /v0/retention` always carried it.
+> - **Holds and pauses.** A Run that can never reach the metering proxy is left alone only by a hold. Pausing an agent holds every open Run inside it. A hold reaches the open Runs beneath, down to the first ended Run. Stopping a paused agent ends the Runs inside it. A child Run ends with its parent only inside an agent.
+> - **Detached agents.** A detached agent survives a crash or a kill of its host. A normal host stop stops it, unless it runs in its own Shim with Handoff Mode on. An in-place upgrade stops it unless it runs in its own Shim. The docs, code comments and the adopted-paused notice now say so, and say what happens to a paused detached agent in each case.
+> - **Supervision after the command exits.** The troubleshooting, getting-started and CI pages said an agent is supervised only while the command that started it runs. The local Service Host supervises it after that command exits.
+
 > **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).**
 >
 > - **Fixed: a compacted unpriced Run no longer shows a made-up `$0.00`.** A Run with no cost and no Rate shows `—` for its dollars while live. Once compacted, `hekma run show` printed `$0.00 (estimated)` for it, and its JSON and the Control API's `410` `compacted_run` body said `cost_micros: 0`. Compaction now records whether the Run was priced, by the same rule the live view uses (a cost above zero, or a Rate resolved for the Run). An unpriced summary shows `—` and its `cost_micros` is `null`; a priced Run with no cost keeps a true `$0.00`. A Run whose stored Policy resolution cannot be read is still compacted: a cost prices it, and a zero says its pricing is not known; the pass names such Runs in a diagnostic. The live Run document is unchanged: its `usage.cost_micros` is still `0` for an unpriced Run.

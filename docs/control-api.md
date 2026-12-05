@@ -665,7 +665,8 @@ unknown field) keeps the extractor's status, `422` (`400` for malformed
 JSON, `415` for a missing content type, `413` for an oversized body), and carries the same code
 `invalid-retention` with `kind` `invalid_body`, so one code names every
 refused change. `updated_at` is absent until a window is first set, and
-`last_pass_at` until the first pass. The Run window is the listing's
+`last_pass_at` until a pass first finishes (a pass cut short still adds the
+Runs it compacted to `runs_compacted`). The Run window is the listing's
 ended-Run window and the compaction cutoff (see [Runs](runs.md#retention)).
 A changed Run window moves the listing at once; compaction and the deletion
 of calls files act on a changed window at the next pass, which runs when the

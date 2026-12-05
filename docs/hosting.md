@@ -253,7 +253,7 @@ what the dead one recorded:
 | The crashed host ran | Its agents in their Shims (or detached) |
 |---|---|
 | `--handoff` (or `HEKMA_HANDOFF=on`) | Kept: the next host reconnects to each and says how many. |
-| `--no-handoff` (or `HEKMA_HANDOFF=off`) | Cleaned up: the next host stops each one the ordinary way (the graceful signal, then the forced kill after the stop window), its Run ends with cause `engine-crash`, and the started notice names them. An agent that outlasts the stop window is force-killed and its Run ends `stop-forced` instead, with the cleanup named in the detail. A detached start is never cleaned up: it was asked to outlive any host. |
+| `--no-handoff` (or `HEKMA_HANDOFF=off`) | Cleaned up: the next host stops each one the ordinary way (the graceful signal, then the forced kill after the stop window), its Run ends with cause `engine-crash`, and the started notice names them. An agent that outlasts the stop window is force-killed and its Run ends `stop-forced` instead, with the cleanup named in the detail. A detached start is never cleaned up: it is meant to survive a crash or a kill of its host, so the next host reconnects to it. |
 | No mode chosen (the default), or a state directory from before this record | Kept: an unknown wish never stops anything, and the notice says so. |
 
 Agents held directly die with the host only if the operating system takes
@@ -268,9 +268,9 @@ a crash cleanup never stops them), the agents whose Shim was gone
 Reconnecting to detached starts is work of its own: it records the event even
 when nothing else happened, and the started notice names them (`reconnected
 to N detached agent(s) left running by the previous host: ...`); after an
-in-place upgrade the new host's `took over` notice names them instead. So a host
-restarted while a detached agent runs records one `recovery` event each time
-it starts. A start that found nothing to adopt, reconnect to, clean up or
+in-place upgrade the new host's `took over` notice names them instead. So each time a
+detached agent survives its host (a crash or a kill, or a release to its own
+Shim in Handoff Mode), the next host records one `recovery` event. A start that found nothing to adopt, reconnect to, clean up or
 close records none, and so does an in-place upgrade. `GET /v0/host`
 carries the event this start recorded as `recovery`, in the event's own shape
 with its `kind` (or `null`). It is on `GET /v0/events` and in the export like
@@ -282,9 +282,8 @@ After a **normal Handoff Mode stop** the next start finds the released agents
 the same way: it reconnects to them, says "the previous host ran in Handoff
 Mode" in its started notice, and records the `recovery` event with posture
 `on`. A host that stopped normally without Handoff Mode left no agent running,
-so there is nothing to reconcile (a detached start is the exception: the
-next host reconnects to it, names it in its notice and records the `recovery`
-event).
+detached starts included (its drain stops them), so there is nothing to
+reconcile.
 
 **What a crash can lose.** Everything a command or the Control API changes
 (a Run, a label, a limit, a Policy, a hold, a Lease, a revocation) is
@@ -457,8 +456,8 @@ The rules:
   holds until a raise or reset re-arms it, even if the configured action
   changed meanwhile.
 - **It covers the Runs beneath.** A Run's call is refused while the Run or any
-  Run above it holds a latched `block`, so a breach on a parent fences the
-  child Runs its agent opens.
+  open Run above it holds a latched `block` (an ended Run in between cuts the
+  chain), so a breach on a parent fences the child Runs its agent opens.
 - **Safe methods pass.** `GET`, `HEAD` and `OPTIONS` requests (model listings,
   probes) are forwarded. They carry no billable completion.
 - **It is cooperative.** The fence refuses calls that go through the
