@@ -320,7 +320,23 @@ pub(crate) fn confirm(
         return Err(non_terminal_refusal(runs.len(), words));
     }
     let count = runs.len();
-    write!(out, "{} these {count} Runs? [y/N] ", words.question)?;
+    Ok(ask(
+        &format!("{} these {count} Runs? [y/N] ", words.question),
+        input,
+        out,
+    )?)
+}
+
+/// Ask `question` (it ends `[y/N] `) and read one line: only `y` or `yes`
+/// (any case, surrounding space ignored) is a yes; anything else, an empty
+/// line or the end of input is a no. Every confirmation the CLI asks goes
+/// through here, so they all read an answer the same way.
+pub(crate) fn ask(
+    question: &str,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> std::io::Result<bool> {
+    write!(out, "{question}")?;
     out.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;

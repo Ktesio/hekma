@@ -1191,3 +1191,19 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings items 25–26 (a full workspace run on a loaded machine, 2026-12-03)
   summary: it reads the compaction counts right after the compacted Run appears, so on a loaded machine it can read them before the pass records them; it passed 3 of 3 alone.
   evidence: `crates/hekma-engine/tests/retention_pass.rs`. Trigger: the next change to the retention pass's recording; wait for the counts (or the pass's diagnostic) instead of the compacted row.
+
+## From the docs-port findings, item 27 (Websites & Content, ktesio.dev#110, checked at 6b29bddd) — 2026-12-05
+
+- **A limit change that breaches at once gave the operator no warning first.**
+  source_spec: docs-port findings item 27 (ruling dec-svksnr, intent int-9er2nz)
+  summary: `hekma budget set` and `hekma policy create|change` apply a ceiling lowered to or below a Run's usage in the same write, so the Breach Action hits the Run's next call at once (`block` refuses it with 402). An operator lowering a running agent's cap below its spend learned it only from the result line, after the fact. The Policy write's dry run counted matched Runs but never said which would breach.
+  evidence: `crates/hekma/src/cli/budget.rs` (`set` wrote straight after reading the target), `crates/hekma/src/cli/policy.rs` (`create`/`change`); `crates/hekma/tests/budget_cli.rs` `a_lowering_below_the_usage_is_shown_first_and_a_script_proceeds_unix` failed on main 6dd5d1f0 (stderr empty where the warning belongs).
+  resolved: the CLI plans the write first and, when anything would fire, shows each Run, the limit, the usage against the new ceiling and the Breach Action's effect on the next call, then asks `Continue? [y/N]` on a terminal; `--yes` skips the question (new on `policy create|change`); with no terminal the warning goes to stderr and the change proceeds; `--dry-run` and the Control API never ask. `Engine::plan_policy_breaches` plans a Policy write's breaches read-only with the `budget set` dry run's re-arm rule. Tests `a_lowering_below_the_usage_is_shown_first_and_a_script_proceeds_unix`, `a_policy_that_breaches_at_once_is_shown_first_and_a_script_proceeds_unix`, the `breach_confirm` unit tests and the `policy_breach_plan` unit tests 2026-12-05
+- **The Policy breach plan follows today's write: Runs with no agent are not planned.**
+  source_spec: docs-port findings item 27 (found while landing it, 2026-12-05)
+  summary: `Engine::plan_policy_breaches` breach-checks only Runs that belong to an agent, as the Policy write does on main. A change that makes the write breach Runs with no agent of their own must extend the plan the same way, or the CLI will not warn about those Runs.
+  evidence: `crates/hekma-engine/src/domain/policy_breach_plan.rs` (`matched_facts` skips Runs with no instance). Trigger: the change that breach-checks Runs with no agent.
+- **The Policy breach plan copies three pieces of the write's logic.**
+  source_spec: docs-port findings item 27 (review, 2026-12-05)
+  summary: `policy_breach_plan.rs` repeats `level_action` (`runs/limits.rs`), the bound-label match of `policy_matched_runs` and the planned Policy set of `planned_policy_set` (`registry_policy.rs`), because those files were held for another change. An edit to one side without the other would let the plan say nothing fires where the write breaches.
+  evidence: `crates/hekma-engine/src/domain/policy_breach_plan.rs` (`level_action`, `matched_facts`, the set merge in `plan_policy_breaches`). Trigger: the next change to either file; make those helpers `pub(crate)` and call them from the plan.

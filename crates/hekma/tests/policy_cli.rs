@@ -2,11 +2,14 @@
 //! the documented exit codes on every OS with no agent process and no
 //! stdin read, and a full create → change → dry-run → delete round trip
 //! runs through the local Service Host (the 21-9 label harness pattern),
-//! including the default Policy's Rate table and its reserved shape.
+//! including the default Policy's Rate table and its reserved shape. A
+//! Policy write that breaches a matched Run at once is shown first: with no
+//! terminal the warning goes to stderr and the write proceeds.
 
 mod helpers;
 
-use helpers::{run_hekma_agent, TestContext};
+use hekma_conformance::test_support::ManifestFixture;
+use helpers::{run_hekma_agent, seed_usage, stop_host, TestContext};
 
 fn json(stdout: &str) -> serde_json::Value {
     serde_json::from_str(stdout).unwrap_or_else(|err| panic!("{err}: {stdout}"))
@@ -425,4 +428,148 @@ fn a_policy_takes_every_scent_check_mode_and_refuses_an_unknown_one() {
     assert!(json(&show.stdout)["policy"]["limits"]
         .get("scent_check")
         .is_none());
+}
+
+struct Cleanup<'a> {
+    ctx: &'a std::path::Path,
+    state: &'a std::path::Path,
+    agent: &'a str,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let _ = run_hekma_agent(
+            &["agent", "stop", self.agent, "--timeout", "2"],
+            self.ctx,
+            self.state,
+        );
+        stop_host(self.state);
+    }
+}
+
+#[test]
+fn a_policy_that_breaches_at_once_is_shown_first_and_a_script_proceeds_unix() {
+    if hekma_conformance::test_support::current_os_key() == "windows" {
+        // A detached agent dies with the command's job on Windows; the
+        // decision and the message are unit-tested in the CLI.
+        return;
+    }
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+    let _cleanup = Cleanup {
+        ctx: &ctx.project_dir,
+        state: state_dir,
+        agent: "governed",
+    };
+    let manifest = ctx.project_dir.join("manifest");
+    std::fs::create_dir_all(&manifest).unwrap();
+    ManifestFixture::new("governed", &["--linger-ms", "600000"])
+        .guaranteed_on_all_oses("interaction")
+        .write(&manifest);
+    let run = hekma(&[
+        "agent",
+        "register",
+        "governed",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    let run = hekma(&["agent", "config", "set", "governed", "labels.team", "gov"]);
+    assert!(run.success, "{}", run.stderr);
+    let run = hekma(&["agent", "start", "governed", "--detach"]);
+    assert!(run.success, "{}", run.stderr);
+    let run_id = seed_usage(state_dir, "governed", 300);
+
+    // Cites int-9er2nz#ac4: the dry run asks and warns nothing.
+    let create = [
+        "policy",
+        "create",
+        "tight",
+        "--selector",
+        "team=gov",
+        "--tokens-per-run",
+        "100",
+        "--breach-action",
+        "warn",
+    ];
+    let mut dry = create.to_vec();
+    dry.push("--dry-run");
+    let run = hekma(&dry);
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.stdout.contains("would create"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains(&format!(
+            "Run {run_id} (agent governed) would breach at once: tokens per-run at 300 \
+             (ceiling 100, warn)"
+        )),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stderr.contains("breaches at once"), "{}", run.stderr);
+    dry.push("--json");
+    let run = hekma(&dry);
+    assert!(run.success, "{}", run.stderr);
+    let breaches = &json(&run.stdout)["breaches"];
+    assert_eq!(breaches[0]["run_id"], run_id.as_str(), "{breaches}");
+    assert_eq!(breaches[0]["fired"][0]["observed"], 300, "{breaches}");
+    assert!(!run.stderr.contains("Continue?"), "{}", run.stderr);
+
+    // Cites int-9er2nz#ac5, int-9er2nz#ac1: the create breaches the matched
+    // Run at once — shown on stderr, and with no terminal it goes ahead.
+    let run = hekma(&create);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for needle in [
+        "This change breaches at once",
+        run_id.as_str(),
+        "(agent governed)",
+        "tokens per-run",
+        "300 used against the new ceiling 100",
+        "Breach Action warn",
+        "the next call is served, with a warning",
+        "no terminal to confirm on",
+    ] {
+        assert!(run.stderr.contains(needle), "{needle}: {}", run.stderr);
+    }
+    assert!(!run.stderr.contains("Continue?"), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("created Policy `tight`"),
+        "{}",
+        run.stdout
+    );
+    let run = hekma(&["policy", "show", "tight", "--json"]);
+    assert_eq!(json(&run.stdout)["policy"]["limits"]["tokens_per_run"], 100);
+    // The write breached as the warning said: the Run carries the latch.
+    let run = hekma(&["budget", "show", "governed", "--json"]);
+    let latched = &json(&run.stdout)["items"][0]["latched"];
+    assert_eq!(latched[0]["action"], "warn", "{latched}");
+
+    // Cites int-9er2nz#ac3: a raise warns nothing.
+    let run = hekma(&["policy", "change", "tight", "--tokens-per-run", "1000000"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(!run.stderr.contains("breaches at once"), "{}", run.stderr);
+
+    // Cites int-9er2nz#ac2, int-9er2nz#ac5: a change with --yes warns on
+    // stderr and asks nothing.
+    let run = hekma(&[
+        "policy",
+        "change",
+        "tight",
+        "--tokens-per-run",
+        "50",
+        "--breach-action",
+        "pause",
+        "--yes",
+    ]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for needle in [
+        "This change breaches at once",
+        "300 used against the new ceiling 50",
+        "Breach Action pause",
+    ] {
+        assert!(run.stderr.contains(needle), "{needle}: {}", run.stderr);
+    }
+    assert!(!run.stderr.contains("Continue?"), "{}", run.stderr);
+    assert!(!run.stderr.contains("no terminal"), "{}", run.stderr);
 }
