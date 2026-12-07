@@ -2392,7 +2392,10 @@ impl RunRecords for SqliteStore {
         // Story 23-4: the verb reasons join the latch-derived ones; a
         // reroute row resolves to its binding route's target.
         let mut disposition = crate::domain::runs::snapshot::Disposition::of_latches(&latches);
-        disposition.apply_pause_outcomes(&self.pause_outcomes(run_id)?);
+        // Read only for a Run with a `pause` latch (most have none).
+        if disposition.breach_pause != 0 {
+            disposition.apply_pause_outcomes(&self.pause_outcomes(run_id)?);
+        }
         for row in self.run_dispositions(run_id)? {
             match row.reason.as_str() {
                 "hold" => disposition.verb_hold = true,

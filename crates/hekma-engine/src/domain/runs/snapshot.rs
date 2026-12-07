@@ -544,28 +544,29 @@ impl RunSnapshot {
     /// stops: the agent's pause holds every Run it started (the hold walk
     /// agrees). The owner's own entry is read live, so its resume (or the
     /// ceiling's raise) releases them all at once.
+    ///
+    /// Read on every proxied call: for a Run with no agent the agent half
+    /// is one `None` check, with no lookup and no allocation; for a Run
+    /// inside an agent it is a bounded number of map lookups.
     pub(crate) fn disposition_over(&self, run_id: &RunId) -> Disposition {
-        let marks = self
-            .run(run_id)
-            .and_then(|entry| entry.record.instance.as_deref())
-            .and_then(|instance| self.unparked.get(instance))
-            .copied()
-            .unwrap_or_default();
-        self.disposition_marked(run_id, marks)
+        self.disposition_marked(run_id, None)
     }
 
-    /// [`Self::disposition_over`] with these un-park marks on its agent. A
-    /// resume overrides the agent's own budget `pause` (ruling of
-    /// 2026-12-07), so while its command runs only one that never paused
-    /// the agent parks; a drain lifts the paused state alone.
-    fn disposition_marked(&self, run_id: &RunId, marks: UnparkMarks) -> Disposition {
+    /// [`Self::disposition_over`] with `as_marked` in place of the agent's
+    /// own un-park marks. A resume overrides the agent's own budget `pause`
+    /// (ruling of 2026-12-07), so while its command runs only one that
+    /// never paused the agent parks; a drain lifts the paused state alone.
+    fn disposition_marked(&self, run_id: &RunId, as_marked: Option<UnparkMarks>) -> Disposition {
         let mut over = Disposition::default();
         let chain = self.chain(run_id);
-        if let Some(owner) = chain
+        if let Some((instance, owner)) = chain
             .first()
             .and_then(|entry| entry.record.instance.as_deref())
-            .and_then(|instance| self.owner_of(instance))
+            .and_then(|instance| Some((instance, self.owner_of(instance)?)))
         {
+            let marks = as_marked
+                .or_else(|| self.unparked.get(instance).copied())
+                .unwrap_or_default();
             over.agent_paused =
                 owner.record.status == super::RunStatus::Held && marks == UnparkMarks::default();
             over.breach_pause |= if marks.resume > 0 {
@@ -623,7 +624,7 @@ impl RunSnapshot {
                 resume: 1,
                 ..UnparkMarks::default()
             };
-            self.disposition_marked(run_id, resumed).breach_pause != 0
+            self.disposition_marked(run_id, Some(resumed)).breach_pause != 0
         } else {
             over.breach_pause != 0
         };
