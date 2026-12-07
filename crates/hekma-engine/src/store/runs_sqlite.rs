@@ -620,10 +620,10 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 
 /// The Runs the sweep spares: open `active` or `silent` Runs whose model
 /// calls are parked, because they or a Run above them hold an Operator's
-/// `hold` reason or a breach latched under `pause` (on a Run that owns no
-/// process: a process-owning Run's own `pause` acts on its process, as the
-/// snapshot's `disposition_over` reads it), or sit beneath a paused agent
-/// (a `held` process-owning Run). The stands are few and each arm reads a
+/// `hold` reason or a breach latched under `pause`, or sit beneath a paused
+/// agent (a `held` process-owning Run), or run inside an agent whose own Run
+/// latched a `pause` (as the snapshot's `disposition_over` reads it: every
+/// Run of that agent's instance, even beneath an ended Run). The stands are few and each arm reads a
 /// small table or a partial index (`idx_runs_open_owner`, named and its
 /// predicate repeated literally: left alone the planner walks every open
 /// Run instead); the walk down reads `idx_runs_parent` through open Runs
@@ -646,6 +646,10 @@ pub(crate) const PARKED_RUNS_SQL: &str = "WITH RECURSIVE \
          WHERE d.reason = 'hold' AND r.status <> 'ended' \
          UNION SELECT l.run_id FROM run_latches l JOIN runs r ON r.run_id = l.run_id \
          WHERE l.action = 'pause' AND r.process_owner = 0 AND r.status <> 'ended' \
+         UNION SELECT c.run_id FROM run_latches l CROSS JOIN runs o ON o.run_id = l.run_id \
+         CROSS JOIN runs c ON c.instance_id = o.instance_id \
+         WHERE l.action = 'pause' AND o.process_owner = 1 AND o.status <> 'ended' \
+         AND c.status IN ('active', 'silent') \
          UNION SELECT run_id FROM runs INDEXED BY idx_runs_open_owner \
          WHERE process_owner = 1 AND status <> 'ended' AND status = 'held'), \
      beneath(id, depth) AS ( \

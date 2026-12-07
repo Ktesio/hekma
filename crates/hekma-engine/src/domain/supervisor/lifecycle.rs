@@ -1059,6 +1059,13 @@ impl Supervisor {
         let rendered = render_command(&launch);
         let direction = command.as_str().to_string();
 
+        // Ruling of 2026-12-07: the resume command may need a model call, so
+        // the proxy stops parking before it runs. The agent is not recorded
+        // running until it succeeds; on failure the parking is back as this
+        // returns.
+        let _unparked = (command == LifecycleCommand::Resume)
+            .then(|| registry.run_publisher().unpark(name.as_str()));
+
         // Run the command bounded by the STANDALONE cap (inside a drain the
         // command shares the drain's bound instead — see `drain`). A failed
         // or overran command rejects the verb: the lifecycle change NEVER

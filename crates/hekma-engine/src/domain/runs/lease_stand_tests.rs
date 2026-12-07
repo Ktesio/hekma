@@ -167,19 +167,39 @@ fn a_breach_latched_under_pause_keeps_its_run_and_the_runs_beneath_it_from_the_s
 }
 
 #[test]
-fn a_process_owners_own_pause_latch_acts_on_its_process_not_on_the_sweep() {
-    // The proxy reads a process-owning Run's `pause` latch as acting on its
-    // process (the agent is paused: the Run is `held`), never on its calls.
-    // An Operator who resumed the agent lifted that pause: its wire child is
-    // swept as usual. While the agent is paused, it is not.
+fn a_process_owners_own_pause_latch_parks_its_agents_calls_so_the_sweep_spares_them() {
+    // Cites int-gmt9p5#ac3.
+    // A budget `pause` latched on the agent's own Run parks the calls of
+    // every Run inside the agent, whether or not the process could be
+    // paused (ruled 2026-12-07), so none of them is swept, even one beneath
+    // an ended Run; once the latch lifts they get a fresh idle window.
     let store = store();
-    let owner = run(&store, "own_A", None, RunStatus::Active, true);
-    let child = run(&store, "run_HINT", Some("own_A"), RunStatus::Active, false);
+    let (owner, child, grandchild) = agent_with_grandchild(&store);
+    let hint = run(&store, "run_HINT", Some("own_A"), RunStatus::Active, false);
+    ops::close(&store, &child, LONG_AGO).unwrap();
     store
         .latch(&owner, pause_latch(), BreachAction::Pause, LONG_AGO)
         .unwrap();
-    sweep_at(&store, NOW);
-    assert_eq!(status_of(&store, &child), RunStatus::Silent);
+    let parked = store.parked_runs().unwrap();
+    assert!(
+        parked.contains(&hint) && parked.contains(&grandchild),
+        "{parked:?}"
+    );
+    assert!(sweep_children_at(&store, NOW).events.is_empty());
+    let lifted = parked_under_agent(&store, &owner).unwrap();
+    assert!(
+        lifted.contains(&hint) && lifted.contains(&grandchild),
+        "{lifted:?}"
+    );
+    store
+        .unlatch(&owner, pause_latch(), BreachAction::Pause)
+        .unwrap();
+    restart_idle(&store, &lifted, NOW).unwrap();
+    for id in [&hint, &grandchild] {
+        assert_eq!(store.run_lease(id).unwrap().1.as_deref(), Some(NOW), "{id}");
+    }
+    sweep_children_at(&store, "2026-12-03T12:15:01Z");
+    assert_eq!(status_of(&store, &grandchild), RunStatus::Silent);
 }
 
 #[test]

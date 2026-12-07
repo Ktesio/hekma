@@ -823,10 +823,16 @@ impl Supervisor {
     ) -> Result<crate::domain::DispositionOutcome, RunError> {
         let id = run_id.clone();
         let set_by = set_by.to_string();
-        let (outcome, events) = registry.run_job(move |store| {
+        let releases = verb == crate::domain::DispositionVerb::Release;
+        let (mut outcome, events) = registry.run_job(move |store| {
             runs::dispositions::apply(store, &id, &verb, &set_by, &crate::time::now_rfc3339())
         })?;
         self.publish_run_events(events);
+        // Read from the snapshot the job just published: a release that
+        // leaves the calls parked says so (AI-18).
+        if releases {
+            outcome.still_parked = registry.run_publisher().current().still_parked(run_id);
+        }
         Ok(outcome)
     }
 

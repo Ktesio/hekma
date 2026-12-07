@@ -117,7 +117,11 @@ fn render(result: &ActResult) -> Option<String> {
     if let Some(verb) = result.outcome.strip_prefix("would-") {
         return Some(format!("Run {} would {verb}", result.run_id));
     }
-    Some(format!("Run {} {}", result.run_id, result.outcome))
+    let mut line = format!("Run {} {}", result.run_id, result.outcome);
+    if let Some(why) = result.field("still_parked").and_then(Value::as_str) {
+        line.push_str(&format!(" ({why})"));
+    }
+    Some(line)
 }
 
 fn body(verb: HoldVerb, args: &HoldArgs) -> Result<Value, Box<dyn std::error::Error>> {
@@ -230,12 +234,18 @@ fn single(
         })
         .unwrap_or_default();
     let outcome = if changed { words.past } else { "unchanged" };
-    let row = ActResult::ok(run_id, outcome).with("reasons", json!(reasons));
+    // A release that leaves the calls parked says so, with the way out.
+    let still_parked = document["still_parked"].as_str();
+    let row = ActResult::ok(run_id, outcome)
+        .with("reasons", json!(reasons))
+        .with("still_parked", json!(still_parked));
     if flags.json {
         return fanout::finish(words, flags, 1, vec![row], None, &render);
     }
     if changed {
         ui::success(format!("Run {run_id} {}", words.past));
+    } else if still_parked.is_some() {
+        ui::note(format!("Run {run_id} has no hold to release"));
     } else {
         ui::note(format!(
             "Run {run_id} was already {}; nothing changed",
@@ -250,6 +260,9 @@ fn single(
             reasons.join(", ")
         }
     );
+    if let Some(why) = still_parked {
+        ui::note(format!("Run {run_id}: {why}"));
+    }
     ui::note(NOTE);
     Ok(())
 }

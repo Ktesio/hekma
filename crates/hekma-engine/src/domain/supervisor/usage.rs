@@ -1213,11 +1213,19 @@ impl Supervisor {
             Err(e) => {
                 // Honest surface (AD-12): pause could not be honored (unsupported /
                 // not running / backend hiccup). The breach is ALREADY recorded; log
-                // and move on — no fake pause, no escalation.
+                // and move on — no fake pause, no escalation. Its latch holds the
+                // agent's calls at the metering proxy all the same, which is the
+                // whole pause where the adapter cannot pause: say so there.
+                let parked = if matches!(e, EngineError::CapabilityUnsupported { .. }) {
+                    "; its calls through the metering proxy are parked until the ceiling is \
+                     raised or cleared"
+                } else {
+                    ""
+                };
                 self.log_enforcement_diagnostic(
                     registry,
                     name,
-                    &format!("budget breach pause could not be honored: {e}"),
+                    &format!("budget breach pause could not be honored: {e}{parked}"),
                 );
             }
         }

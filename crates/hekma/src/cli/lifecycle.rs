@@ -19,7 +19,8 @@ use hekma_engine::{Engine, RunLifecycleVerb, RunRecord};
 use serde_json::{json, Value};
 
 use super::agent::{
-    map_engine_error, note_if_best_effort, open_read_only_engine, route, RoutedError,
+    map_engine_error, note_if_best_effort, note_if_budget_parked, open_read_only_engine, route,
+    RoutedError,
 };
 use super::fanout::{self, ActResult, FanoutFlags, Refusal, SetAct, Target, VerbWords};
 use super::host_client::{segment, CallError};
@@ -255,7 +256,10 @@ fn single(
     // Story 23-4: on a wire Run the verb acted on its model calls at the
     // metering proxy — qualified, never a process verb.
     if let Some(disposition) = hekma_engine::disposition_for(verb, &record) {
-        let row = ActResult::ok(run_id, words.past).with("acts_on", json!("calls"));
+        let still_parked = document["still_parked"].as_str();
+        let row = ActResult::ok(run_id, words.past)
+            .with("acts_on", json!("calls"))
+            .with("still_parked", json!(still_parked));
         if flags.json {
             return fanout::finish(words, flags, 1, vec![row], None, &render);
         }
@@ -270,6 +274,9 @@ fn single(
                 _ => "rejects",
             }
         ));
+        if let Some(why) = still_parked {
+            ui::note(format!("Run {run_id}: {why}"));
+        }
         return Ok(());
     }
     let instance = document.get("instance").cloned().ok_or_else(|| {
@@ -303,8 +310,10 @@ fn single(
     ));
     println!("{state}");
     match verb {
-        RunLifecycleVerb::Pause | RunLifecycleVerb::Resume => {
-            note_if_best_effort(&name, verb.as_str())
+        RunLifecycleVerb::Pause => note_if_best_effort(&name, verb.as_str()),
+        RunLifecycleVerb::Resume => {
+            note_if_best_effort(&name, verb.as_str());
+            note_if_budget_parked(&name);
         }
         RunLifecycleVerb::Drain if document["completed"].as_bool() == Some(false) => {
             ui::note(format!(

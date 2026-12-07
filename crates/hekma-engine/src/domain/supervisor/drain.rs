@@ -521,6 +521,10 @@ impl Supervisor {
         let started = Instant::now();
         let deadline = started.checked_add(bound).unwrap_or(started);
 
+        // Ruling of 2026-12-07: a drain stops new work and lets the work in
+        // hand finish, model calls included, so its pause parks nothing at
+        // the metering proxy while the drain runs (through the stop).
+        let mut _unparked = None;
         let mut timed_out = false;
         // A3 (review round 1): set when the AGENT process ends on its own
         // while the wait runs — the declared idle wait never completed (the
@@ -550,6 +554,8 @@ impl Supervisor {
                     // ledger refused) — the same post-commit honesty the
                     // signal path carries.
                     self.ensure_log_dir(registry, &name)?;
+                    // Marked before the commit publishes the Run `held`.
+                    _unparked = Some(registry.run_publisher().unpark(name.as_str()));
                     if let Err(err) = self.transition(
                         registry,
                         &name,
