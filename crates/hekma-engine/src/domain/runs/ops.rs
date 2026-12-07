@@ -225,7 +225,9 @@ fn bound_only(labels: &[Label]) -> Vec<Label> {
 /// beneath it (the snapshot's chain and the sweep's parked read stop at an
 /// ended Run): the `held` Runs beneath that nothing else holds go back to
 /// `active` (`parent-resumed`), and every Run it freed restarts its idle
-/// window ([`super::lease::restart_idle`]).
+/// window ([`super::lease::restart_idle`]). A paused agent above it still
+/// holds them: its pause holds every Run the agent started, even past an
+/// ended Run ([`free_below_ended`]).
 pub(crate) fn move_to<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,
@@ -300,6 +302,9 @@ fn move_to_with<S: RunRecords + ?Sized>(
 /// The `held` Runs beneath `root` that own no process and that nothing
 /// holds any more (no hold of their own, no held Run above them) go back to
 /// `active` (`parent-resumed`): a release of `root`'s hold, or `root`'s end.
+/// A paused agent above `root` still holds them when `root` ends: its pause
+/// holds every Run the agent started ([`super::verbs::held_ancestor`] sees
+/// through the ended Run).
 pub(crate) fn free_below_ended<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,
@@ -346,7 +351,7 @@ fn cascade<S: RunRecords + ?Sized>(
     }
     let resuming = from == RunStatus::Held && to == RunStatus::Active;
     let lifted = if resuming {
-        super::lease::parked_below(store, owner)?
+        super::lease::parked_under_agent(store, owner)?
     } else {
         Vec::new()
     };
