@@ -220,3 +220,40 @@ pub fn kill_host(state_dir: &Path) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+/// Seed `tokens` of committed usage on `agent`'s open process-owning Run
+/// (its Run rollup and its agent's lifetime rollup), straight into
+/// `state.db`: a usage commit fires nothing on its own here, so a limit
+/// change afterwards is what meets the usage — the shape of an operator
+/// lowering a running agent's cap below what it already spent. Returns the
+/// Run's id.
+#[allow(dead_code)]
+pub fn seed_usage(state_dir: &Path, agent: &str, tokens: u64) -> String {
+    let conn = rusqlite::Connection::open(state_dir.join("state.db")).expect("open state.db");
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .expect("busy timeout");
+    let (instance, run_id): (i64, String) = conn
+        .query_row(
+            "SELECT a.id, r.run_id FROM runs r JOIN agent_instances a ON a.id = r.instance_id \
+             WHERE a.name = ?1 AND r.process_owner = 1 AND r.ended_at IS NULL",
+            [agent],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the agent's open Run");
+    let tokens = tokens as i64;
+    conn.execute(
+        "INSERT OR REPLACE INTO usage_rollup_run (instance_id, run_id, events, input_tokens, \
+         output_tokens, cached_tokens, cached_unknown, cost_micros) \
+         VALUES (?1, ?2, 1, ?3, 0, 0, 0, 0)",
+        rusqlite::params![instance, run_id, tokens],
+    )
+    .expect("seed the Run's rollup");
+    conn.execute(
+        "INSERT OR REPLACE INTO usage_rollup_instance (instance_id, events, input_tokens, \
+         output_tokens, cached_tokens, cached_unknown, cost_micros) \
+         VALUES (?1, 1, ?2, 0, 0, 0, 0)",
+        rusqlite::params![instance, tokens],
+    )
+    .expect("seed the agent's rollup");
+    run_id
+}

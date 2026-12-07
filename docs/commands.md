@@ -276,7 +276,7 @@ One interaction with detach is worth knowing — **what happens to a paused deta
 | `--yes` | Do not ask before acting on several Runs |
 | `--json` | Print `{"schema_version": 1, "verb", "dry_run", "matched", "results": [{"run_id", "outcome", "instance", "error"}]}` |
 
-When a Selector matches more than one Run, the set is listed (run id, CONTROL, STATUS, agent) and you are asked to confirm, for example `Stop these 3 Runs? [y/N]`. Only a terminal is asked: without one the command is refused (exit 2) unless `--yes` is given, and stdin is never read. A Run that owns no process acts on its model calls (a child Run, a binding's Run, an announced client): `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and end the Run. A Run whose calls skip the metering proxy, or an `observed` Run, is refused (exit 4) and the others still act; a child held only because an ancestor is held or paused has nothing of its own to release: `resume` on it is refused (exit 4), naming that ancestor, and the Run stays held until that ancestor resumes (once nothing above holds it, `resume` releases it). Each Run reports its own result, and the exit code is the first failure's (`3` not found, `4` refused by the Run's state or depth, `2` an invalid request), with the count in its message. A Selector that matches nothing is a success with a note. A set is acted on in one call carrying a set token, so exactly the listed Runs act; a Run that ended in between is its own `run-ended` refusal. Stops and drains on a set wait out their windows one after another; the command waits at most 10 seconds plus each Run's bound (capped at 10 minutes), then says it stopped waiting while the acts may still be committing. `start` and `send` take no Selector: a Selector matches open Runs, so there is nothing to start, and `send` carries text to one agent.
+When a Selector matches more than one Run, the set is listed (run id, CONTROL, STATUS, agent) and you are asked to confirm, for example `Stop these 3 Runs? [y/N]`; answering no changes nothing (exit 0), and `--json` then prints the act document with no results and `"declined": true`. Only a terminal is asked: without one the command is refused (exit 2) unless `--yes` is given, and stdin is never read. A Run that owns no process acts on its model calls (a child Run, a binding's Run, an announced client): `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and end the Run. A Run whose calls skip the metering proxy, or an `observed` Run, is refused (exit 4) and the others still act; a child held only because an ancestor is held or paused has nothing of its own to release: `resume` on it is refused (exit 4), naming that ancestor, and the Run stays held until that ancestor resumes (once nothing above holds it, `resume` releases it). Each Run reports its own result, and the exit code is the first failure's (`3` not found, `4` refused by the Run's state or depth, `2` an invalid request), with the count in its message. A Selector that matches nothing is a success with a note. A set is acted on in one call carrying a set token, so exactly the listed Runs act; a Run that ended in between is its own `run-ended` refusal. Stops and drains on a set wait out their windows one after another; the command waits at most 10 seconds plus each Run's bound (capped at 10 minutes), then says it stopped waiting while the acts may still be committing. `start` and `send` take no Selector: a Selector matches open Runs, so there is nothing to start, and `send` carries text to one agent.
 
 ## `hekma agent send <name> <text>`
 
@@ -723,7 +723,22 @@ hekma label remove --selector team=core tier --yes
 
 A label set here is bound with origin `label-verb`: it outranks the agent's
 `labels.<key>` configuration and any caller label on the key, and stays with
-the Run across a relaunch.
+the Run across a relaunch. `remove` takes back such a label; when the
+configuration binds the same key, its value returns. Removing a label that
+comes from configuration is refused, naming the `labels.<key>` key to change
+with `hekma agent config set`; removing a caller label is refused; removing an
+absent key changes nothing. When a Selector matches more than one Run, the set
+is listed and you are asked to confirm; without a terminal the command is
+refused unless `--yes` is given. Each Run prints one line (`labeled`,
+`unchanged`, `would label`, or its refusal on stderr) and a refusal does not
+stop the others. No match exits `0` with a note. The target and the Selector
+are read from the state directory, and so is a `--dry-run`, which starts
+nothing; each change goes through the local Service Host, started if none is
+running, like every other write. Exit codes are the first failure's: `3` when
+no Run has the id or no agent has the name, `4` when the agent has no open Run,
+the Run has ended or the label cannot be removed, `2` for a malformed label
+or Selector, a Selector matching more than 1000 Runs, or several matches with
+no terminal and no `--yes`.
 
 ## `hekma hold|release|reject <run-id|--selector <selector>>` / `hekma reroute <run-id|--selector <selector>> --via <binding>/<route>|--off` `[--dry-run] [--yes] [--json]`
 
@@ -770,9 +785,11 @@ hekma budget set --selector team=core --clear tokens-per-run,breach-action --yes
 
 A limit set here outranks the agent's `budget.*` configuration and every Policy for that limit, and it **belongs to the Run**: a crash relaunch keeps it, it ends with the Run, and a new `start` opens a new Run without it — every result says so. For limits every future Run should carry, use the agent's `budget.*` configuration or a [Policy](policies.md). A ceiling raised above the usage re-arms its breach and lifts a matching `block` fence at once; one lowered to or below the usage breaches at once and applies the Breach Action. Over a Selector, the command waits up to 45 seconds per Run (capped at 10 minutes), enough for a breach whose `stop` runs the default 30-second ladder inside the act. Refusals: a cumulative ceiling on a child Run (`scope-unavailable`, exit 2); a Breach Action the Run cannot execute, such as `block` with no wire path (naming the Metering Source), or `pause`, `stop` or `block` on a child Run whose calls skip the metering proxy (exit 2); an ended Run (exit 4); no such Run or agent (exit 3).
 
+**A change that breaches at once is shown first.** Before writing, `set` plans the change. When it would lower a ceiling to or below a Run's usage, it prints on stderr each Run that would breach (with its agent), the limit (`tokens per-run`, `dollars cumulative`, …), the usage against the new ceiling, and the Breach Action with what it does to the Run's next call: `warn` serves it with a warning, `pause` parks it, `stop` stops the Run, `block` refuses it with HTTP 402. On a terminal (stdin and stderr both) it then asks `Continue? [y/N]`; only `y` or `yes` goes ahead, and any other answer changes nothing (exit 0, "Nothing was changed."; with `--json`, the act document with no results and `"declined": true`). The plan is the local Service Host's own dry run; when it cannot be read (the host cannot be started or reached, or it fails), the command says so (`Could not check whether this change breaches at once (…)`) and asks just the same. A state directory that will not open stops the command before any question, as it always has. `--yes` skips the question; the warning still goes to stderr. With no terminal (a script, a pipe, or stderr sent to a file), the warning goes to stderr and the change goes ahead, so existing scripts keep working. A change that fires nothing (a raise above the usage, a lowering that stays above it, most clears) never asks, and neither does `--dry-run`; a `--clear` that hands a limit to a lower ceiling, or a new Breach Action on a ceiling already at the usage, can fire and is asked like a lowering. Over a Selector the plan covers the exact set the host selected, and this question comes before the one about acting on several Runs. The Control API does not ask: plan with `dry_run` and read `fired`.
+
 `show` prints, per Run, each ceiling with its source (`run`, `instance`, `policy:<name>`, `default`, or `caller` where a Caller's tighter limit applies), its usage and headroom, the Breach Action, the latched breaches and the limits set on the Run itself. With `--selector`, or with no target at all, `show` lists Runs the way [`hekma ps --all`](#hekma-ps---selector-sel---all---limit-n---cursor-c---json) does — every open Run and those that ended in the last seven days, newest first — and pages with `--limit` (default 50, at most 1000) and `--cursor <cursor>` (the next page's cursor is printed on stderr, and is `next_cursor` in `--json`). `show` only reads and starts no Service Host.
 
-## `hekma policy list|show|create|change|delete <name> [flags] [--dry-run] [--json]`
+## `hekma policy list|show|create|change|delete <name> [flags] [--dry-run] [--yes] [--json]`
 
 Manage Policies — standing limits that apply to every Run their Selector
 matches (see [Policies and the warn default](policies.md)).
@@ -797,31 +814,25 @@ hekma policy delete nightly-research
 | `--rate-input $X --rate-output $X [--rate-cached $X]` | A flat Rate for the Policy's matched Runs |
 | `change <name> ...` | Set limits (a set field wins), `--clear <limit>[,<limit>]` removes one (`tokens-per-run`, `dollars-per-run`, `breach-action`, `rate`, …) |
 | `change default --rate-for <model> ...` | Price a model in the default Policy's Rate table; `--clear rate:<model>` removes the entry |
-| `--dry-run` | Report what the change would match (and how many matched Runs fall back to `warn` at their depth); write nothing |
+| `--dry-run` | Report what the write would match (and how many matched Runs fall back to `warn` at their depth) and each Run it would breach at once, one `Run <id> (agent <name>) would breach at once: tokens per-run at 300 (ceiling 100, warn)` line each; write nothing. In `--json`, `breaches` lists them as `{"run_id", "instance", "fired": [{"dimension", "scope", "action", "limit", "observed"}]}` (`limit` and `observed` in tokens, or micro-dollars for `dollars`). The Control API's Policy `dry_run` has no `breaches` |
+| `--yes` | On `create`, `change` and `delete`: do not ask before a write that breaches a Run at once (the warning still goes to stderr) |
 | `--json` | The versioned documents `show`/`list`/the write answers render |
 
 Every change applies at once to every matched open Run: a ceiling lowered to
 or below a Run's usage breaches it now, and raising one re-arms the breach so
-the next crossing fires again. The `default` Policy — no ceilings, Breach
+the next crossing fires again; a delete hands its Runs whatever ceiling
+remains, which may be lower. Before a `create`, `change` or `delete` that
+would breach a matched Run at once, the CLI shows each such Run, the limit,
+the usage against the new ceiling and what the Breach Action does to the next
+call, and asks `Continue? [y/N]` on a terminal, exactly as `hekma budget set`
+does; `--yes` skips the question, and with no terminal the warning goes to
+stderr and the write goes ahead. A declined write prints "Nothing was
+changed." and exits 0; with `--json` it prints the usual document with
+`"declined": true`, `policy` null and nothing matched. The `default` Policy — no ceilings, Breach
 Action `warn`, an empty Rate table you can fill — cannot be deleted or given
 a Selector; change it instead. Exit codes: `3` when no Policy has the name,
 `2` for a malformed request, a taken name, or the default Policy's reserved
-shape. Writes route through the local Service Host like every write. `remove` takes back such a label; when the
-configuration binds the same key, its value returns. Removing a label that
-comes from configuration is refused, naming the `labels.<key>` key to change
-with `hekma agent config set`; removing a caller label is refused; removing an
-absent key changes nothing. When a Selector matches more than one Run, the set
-is listed and you are asked to confirm; without a terminal the command is
-refused unless `--yes` is given. Each Run prints one line (`labeled`,
-`unchanged`, `would label`, or its refusal on stderr) and a refusal does not
-stop the others. No match exits `0` with a note. The target and the Selector
-are read from the state directory, and so is a `--dry-run`, which starts
-nothing; each change goes through the local Service Host, started if none is
-running, like every other write. Exit codes are the first failure's: `3` when
-no Run has the id or no agent has the name, `4` when the agent has no open Run,
-the Run has ended or the label cannot be removed, `2` for a malformed label
-or Selector, a Selector matching more than 1000 Runs, or several matches with
-no terminal and no `--yes`.
+shape. Writes route through the local Service Host like every write.
 
 ## `hekma calls list|show`
 

@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod binding;
+pub(crate) mod breach_confirm;
 pub mod budget;
 pub mod calls;
 pub(crate) mod fanout;

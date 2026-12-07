@@ -13,7 +13,9 @@
 //! 3. **confirm** — only when more than one Run matched, and only on a
 //!    terminal stdin: a pipe is never read; without a terminal the request
 //!    is refused (exit `2`) naming `--yes` and `--dry-run`, before any host
-//!    starts.
+//!    starts. A verb's own check over the set the host mints in step 4
+//!    (the budget verb's breach-at-once question, [`SetAct::before_act`])
+//!    runs just before that question.
 //! 4. **select on the host** — `POST /v0/runs/select` mints a set token for
 //!    the exact Runs it matched; that set is what is shown, confirmed and
 //!    acted on.
@@ -167,6 +169,10 @@ pub(crate) struct ActDocument<'a> {
     pub dry_run: bool,
     pub matched: usize,
     pub results: &'a [ActResult],
+    /// `true` when a question was answered no and nothing was written
+    /// (absent otherwise).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub declined: bool,
 }
 
 /// Why one Run's act failed: the engine's refusal (planned locally, or
@@ -275,7 +281,15 @@ pub(crate) struct SetAct<'a> {
     /// Completes a successful answer's row with the verb's own fields
     /// (the budget verb's Run-scoped note).
     pub decorate: &'a dyn Fn(&mut ActResult),
+    /// The verb's own question before acting, over the EXACT set the host
+    /// minted (the budget verb's breach-at-once check): `false` acts on
+    /// nothing. It runs before the "these N Runs?" question.
+    pub before_act: Option<&'a SetCheck<'a>>,
 }
+
+/// A verb's own check over the selected set ([`SetAct::before_act`]).
+pub(crate) type SetCheck<'a> =
+    dyn Fn(&[RunRecord]) -> Result<bool, Box<dyn std::error::Error>> + 'a;
 
 /// The no-op [`SetAct::decorate`].
 pub(crate) fn as_answered(_: &mut ActResult) {}
@@ -320,7 +334,23 @@ pub(crate) fn confirm(
         return Err(non_terminal_refusal(runs.len(), words));
     }
     let count = runs.len();
-    write!(out, "{} these {count} Runs? [y/N] ", words.question)?;
+    Ok(ask(
+        &format!("{} these {count} Runs? [y/N] ", words.question),
+        input,
+        out,
+    )?)
+}
+
+/// Ask `question` (it ends `[y/N] `) and read one line: only `y` or `yes`
+/// (any case, surrounding space ignored) is a yes; anything else, an empty
+/// line or the end of input is a no. Every confirmation the CLI asks goes
+/// through here, so they all read an answer the same way.
+pub(crate) fn ask(
+    question: &str,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> std::io::Result<bool> {
+    write!(out, "{question}")?;
     out.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
@@ -416,6 +446,11 @@ pub(crate) fn run_selector(
         ));
         return finish(words, flags, 0, Vec::new(), None, act.render);
     }
+    if let Some(check) = act.before_act {
+        if !check(&runs)? {
+            return declined(words, flags, runs.len());
+        }
+    }
     if !go_ahead(
         &runs,
         words,
@@ -424,8 +459,7 @@ pub(crate) fn run_selector(
         &mut stdin.lock(),
         &mut std::io::stderr(),
     )? {
-        ui::note(format!("Nothing was {}.", words.past));
-        return finish(words, flags, runs.len(), Vec::new(), None, act.render);
+        return declined(words, flags, runs.len());
     }
     let mut body = act.body.clone();
     body["set_token"] = json!(token);
@@ -577,6 +611,37 @@ pub(crate) fn reclassed(
     }
 }
 
+/// A question was answered no: say so, and with `--json` print the act
+/// document with no results and `"declined": true`. Nothing was written,
+/// so it succeeds (exit 0).
+pub(crate) fn declined(
+    words: &VerbWords,
+    flags: FanoutFlags,
+    matched: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    ui::note(format!("Nothing was {}.", words.past));
+    if flags.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&declined_document(words, flags, matched))?
+        );
+    }
+    Ok(())
+}
+
+/// The `--json` document of a declined act.
+fn declined_document(words: &VerbWords, flags: FanoutFlags, matched: usize) -> Value {
+    serde_json::to_value(ActDocument {
+        schema_version: ACT_DOCUMENT_SCHEMA_VERSION,
+        verb: words.verb,
+        dry_run: flags.dry_run,
+        matched,
+        results: &[],
+        declined: true,
+    })
+    .unwrap_or(Value::Null)
+}
+
 /// Print the results (one human line per Run, or the one `--json`
 /// document) and return the first failure, if any.
 pub(crate) fn finish(
@@ -594,6 +659,7 @@ pub(crate) fn finish(
             dry_run: flags.dry_run,
             matched,
             results: &results,
+            declined: false,
         };
         println!("{}", serde_json::to_string_pretty(&document)?);
     } else {
@@ -627,6 +693,32 @@ pub(crate) fn invalid(message: String) -> Box<dyn std::error::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declined_act_document_says_so_and_a_normal_one_does_not() {
+        // Cites int-9er2nz#ac6
+        let words = VerbWords {
+            verb: "budget",
+            past: "changed",
+            question: "Change the limits of",
+            imperative: "change",
+        };
+        let document = declined_document(&words, FanoutFlags::default(), 1);
+        assert_eq!(document["declined"], true);
+        assert_eq!(document["verb"], "budget");
+        assert_eq!(document["matched"], 1);
+        assert_eq!(document["results"], serde_json::json!([]));
+        let normal = serde_json::to_value(ActDocument {
+            schema_version: ACT_DOCUMENT_SCHEMA_VERSION,
+            verb: "budget",
+            dry_run: false,
+            matched: 0,
+            results: &[],
+            declined: false,
+        })
+        .unwrap();
+        assert!(normal.get("declined").is_none(), "{normal}");
+    }
 
     #[test]
     fn a_set_act_answer_without_results_is_an_error_not_an_empty_success() {
@@ -912,6 +1004,7 @@ mod tests {
             dry_run: false,
             matched: 2,
             results: &rows,
+            declined: false,
         };
         let value = serde_json::to_value(&document).unwrap();
         assert_eq!(value["verb"], "stop");
