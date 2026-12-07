@@ -26,11 +26,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hekma_engine::{
-    render_dollars, render_dollars_bare, BreachAction, BudgetView, Capability, ConfigError,
-    ConfigLayer, EffectiveCapabilities, EffectiveConfig, Engine, EngineError, EstimateLabel,
-    FleetEntry, FleetListing, FleetTotals, GuaranteeLevel, LifecycleState, ListRunsQuery,
-    ListingView, LogLine, MemoryBackingKind, Micros, RegistryError, RemoveDisposition,
-    SupportLevel, UsageView, FLEET_SCHEMA_VERSION,
+    render_dollars, render_dollars_bare, BudgetView, Capability, ConfigError, ConfigLayer,
+    EffectiveCapabilities, EffectiveConfig, Engine, EngineError, EstimateLabel, FleetEntry,
+    FleetListing, FleetTotals, GuaranteeLevel, LifecycleState, LogLine, MemoryBackingKind, Micros,
+    RegistryError, RemoveDisposition, SupportLevel, UsageView, FLEET_SCHEMA_VERSION,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -1607,7 +1606,15 @@ pub fn resume(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Command result to stdout: the new Lifecycle State.
     println!("{}", entry.state);
     note_if_best_effort(name, "resume");
-    note_if_budget_parked(name);
+    // A budget `pause` that could not pause the agent still holds its calls
+    // (AI-18): the host says so.
+    if let Some(why) = routed
+        .value
+        .as_ref()
+        .and_then(|v| v["still_parked"].as_str())
+    {
+        ui::note(format!("'{name}' resumed, but {why}"));
+    }
     Ok(())
 }
 
@@ -2225,44 +2232,6 @@ pub(crate) fn note_if_best_effort(name: &str, op: &str) {
             os = caps.os,
         ));
     }
-}
-
-/// After a `resume`: a budget `pause` latched on the agent's own Run still
-/// parks its calls at the metering proxy until the ceiling is raised or
-/// cleared, so say so (AI-18). A read-back failure is swallowed, as in
-/// [`note_if_best_effort`].
-pub(crate) fn note_if_budget_parked(name: &str) {
-    if let Some(note) = budget_parked_note(name) {
-        ui::note(note);
-    }
-}
-
-fn budget_parked_note(name: &str) -> Option<String> {
-    let engine = open_read_only_engine().ok()?;
-    let listing = engine
-        .blocking()
-        .list_runs(ListRunsQuery {
-            view: ListingView::All,
-            limit: 0,
-            ..ListRunsQuery::default()
-        })
-        .ok()?;
-    let paused = listing.items.iter().any(|run| {
-        run.record.process_owner
-            && !run.record.is_ended()
-            && run.record.instance.as_deref() == Some(name)
-            && run
-                .latched
-                .iter()
-                .any(|latch| latch.action == BreachAction::Pause)
-    });
-    paused.then(|| {
-        format!(
-            "'{name}' resumed, but its calls stay parked at the metering proxy: a budget `pause` \
-             breach holds them until the ceiling is raised or cleared (`hekma budget set {name} \
-             …`)"
-        )
-    })
 }
 
 /// `hekma agent config set <name> <key> <value>` — write one key to the Agent
@@ -6532,34 +6501,6 @@ mod tests {
             Err(RoutedError::Diagnostic(err)) => panic!("{err}"),
             Ok(_) => panic!("no host can have served the call"),
         }
-    }
-
-    // Cites int-gmt9p5#ac3
-    #[test]
-    fn a_resume_notes_a_budget_pause_that_still_parks_the_calls() {
-        let _lock = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::TempDir::new().unwrap();
-        drop(hekma_engine::Engine::open(Some(tmp.path().to_path_buf())).unwrap());
-        rusqlite::Connection::open(tmp.path().join("state.db"))
-            .unwrap()
-            .execute_batch(
-                "INSERT INTO agent_instances (name, kind, state, agent_home, created_at, \
-                 updated_at) VALUES ('demo', 'mock', 'registered', '/h', 't', 't'); \
-                 INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
-                 instance_id, process_owner, created_at, updated_at) \
-                 VALUES ('run_A', 'supervised', 1, 'active', '', \
-                 (SELECT id FROM agent_instances WHERE name = 'demo'), 1, 't', 't'); \
-                 INSERT INTO run_latches VALUES ('run_A', 'tokens', 'per-run', 'pause', 't');",
-            )
-            .unwrap();
-        let _env = StateDirEnv::set(tmp.path());
-        let note = budget_parked_note("demo").expect("the latch parks the calls");
-        assert!(
-            note.contains("stay parked") && note.contains("hekma budget set demo"),
-            "{note}"
-        );
-        assert_eq!(budget_parked_note("ghost"), None);
-        note_if_budget_parked("demo");
     }
 
     #[test]

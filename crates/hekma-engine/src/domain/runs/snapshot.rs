@@ -136,8 +136,12 @@ pub(crate) struct Disposition {
     /// descendants') non-safe calls while any is set.
     pub breach_block: u8,
     /// Reasons latched under `pause` at a depth with a wire path (story
-    /// 23-4): the Run's calls are held.
+    /// 23-4): the Run's calls are held. On an agent's own Run, one an
+    /// Operator's resume lifted is not here.
     pub breach_pause: u8,
+    /// Those of [`Self::breach_pause`] whose budget `pause` could not pause
+    /// the agent: no resume lifts them.
+    pub breach_pause_unpaused: u8,
     /// Reasons latched under `stop` at a depth with a wire path (story
     /// 23-4): the Run's calls are refused, as under `block`.
     pub breach_stop: u8,
@@ -199,6 +203,22 @@ impl Disposition {
             }
         }
         disposition
+    }
+
+    /// Apply what became of an agent's own `pause` latches: one a resume
+    /// lifted parks nothing; one that never paused the agent is marked.
+    pub(crate) fn apply_pause_outcomes(
+        &mut self,
+        outcomes: &[(crate::domain::LatchKey, crate::ports::PauseOutcome)],
+    ) {
+        for (key, outcome) in outcomes {
+            match outcome {
+                crate::ports::PauseOutcome::Resumed => self.breach_pause &= !Self::bit(*key),
+                crate::ports::PauseOutcome::Unpaused => {
+                    self.breach_pause_unpaused |= Self::bit(*key)
+                }
+            }
+        }
     }
 
     /// The breach reasons that refuse a call (`block`, and `stop`).
@@ -456,10 +476,11 @@ pub(crate) struct RunSnapshot {
     /// (rulings of 2026-12-07): a drain's cooperative pause stops new work
     /// but lets the work in hand finish, and a cooperative resume command
     /// may itself need a model call before the agent is recorded running.
-    /// This engine's own in-memory marks ([`SnapshotPublisher::unpark`]):
-    /// a host that dies mid-drain or mid-resume leaves none, so the next
-    /// one parks the paused agent's calls.
-    pub unparked: Arc<std::collections::HashSet<String>>,
+    /// This engine's own in-memory marks, counted per agent
+    /// ([`SnapshotPublisher::unpark`]): a host that dies mid-drain or
+    /// mid-resume leaves none, so the next one parks the paused agent's
+    /// calls.
+    pub unparked: Arc<HashMap<String, UnparkMarks>>,
 }
 
 // The data path's reads: the Metering Proxy consumes them once it reads the
@@ -524,17 +545,35 @@ impl RunSnapshot {
     /// agrees). The owner's own entry is read live, so its resume (or the
     /// ceiling's raise) releases them all at once.
     pub(crate) fn disposition_over(&self, run_id: &RunId) -> Disposition {
+        let marks = self
+            .run(run_id)
+            .and_then(|entry| entry.record.instance.as_deref())
+            .and_then(|instance| self.unparked.get(instance))
+            .copied()
+            .unwrap_or_default();
+        self.disposition_marked(run_id, marks)
+    }
+
+    /// [`Self::disposition_over`] with these un-park marks on its agent. A
+    /// resume overrides the agent's own budget `pause` (ruling of
+    /// 2026-12-07), so while its command runs only one that never paused
+    /// the agent parks; a drain lifts the paused state alone.
+    fn disposition_marked(&self, run_id: &RunId, marks: UnparkMarks) -> Disposition {
         let mut over = Disposition::default();
         let chain = self.chain(run_id);
-        if let Some(instance) = chain
+        if let Some(owner) = chain
             .first()
             .and_then(|entry| entry.record.instance.as_deref())
+            .and_then(|instance| self.owner_of(instance))
         {
-            if let Some(owner) = self.owner_of(instance) {
-                over.agent_paused = owner.record.status == super::RunStatus::Held
-                    && !self.unparked.contains(instance);
-                over.breach_pause |= owner.disposition.breach_pause;
-            }
+            over.agent_paused =
+                owner.record.status == super::RunStatus::Held && marks == UnparkMarks::default();
+            over.breach_pause |= if marks.resume > 0 {
+                owner.disposition.breach_pause_unpaused
+            } else {
+                owner.disposition.breach_pause
+            };
+            over.breach_pause_unpaused |= owner.disposition.breach_pause_unpaused;
         }
         for entry in &chain {
             over.breach_block |= entry.disposition.breach_block;
@@ -542,10 +581,10 @@ impl RunSnapshot {
             // Story 23-4: the hold, reject and reroute reasons apply
             // beneath their Run too; the nearest reroute wins.
             // A process-owning Run's own breach `stop` acts on its process
-            // (the supervisor's ladder), not on its calls; its `pause`
-            // holds the calls too.
-            over.breach_pause |= entry.disposition.breach_pause;
+            // (the supervisor's ladder), not on its calls; its `pause` is
+            // read from the owner above.
             if !entry.record.process_owner {
+                over.breach_pause |= entry.disposition.breach_pause;
                 over.breach_stop |= entry.disposition.breach_stop;
             }
             over.verb_hold |= entry.disposition.verb_hold;
@@ -577,6 +616,17 @@ impl RunSnapshot {
             .run(run_id)
             .and_then(|entry| entry.record.instance.clone())
             .unwrap_or_default();
+        // A paused agent's own budget `pause` is named only when resuming
+        // would not lift it.
+        let budget = if over.agent_paused {
+            let resumed = UnparkMarks {
+                resume: 1,
+                ..UnparkMarks::default()
+            };
+            self.disposition_marked(run_id, resumed).breach_pause != 0
+        } else {
+            over.breach_pause != 0
+        };
         let mut why = Vec::new();
         if over.agent_paused {
             why.push(format!(
@@ -584,7 +634,7 @@ impl RunSnapshot {
                  {agent}`)"
             ));
         }
-        if over.breach_pause != 0 {
+        if budget {
             why.push(
                 "a budget `pause` breach holds them (until the ceiling is raised or cleared: \
                  `hekma budget set`)"
@@ -788,12 +838,30 @@ pub(crate) fn subject_labels(
 pub(crate) struct Unparked {
     publisher: Arc<SnapshotPublisher>,
     instance: String,
+    why: UnparkFor,
 }
 
 impl Drop for Unparked {
     fn drop(&mut self) {
-        self.publisher.mark_unparked(&self.instance, false);
+        self.publisher
+            .mark_unparked(&self.instance, self.why, false);
     }
+}
+
+/// Why an agent's paused state is not parking its calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnparkFor {
+    /// A drain: the work in hand finishes.
+    Drain,
+    /// A cooperative resume command is running.
+    Resume,
+}
+
+/// How many of each un-park mark one agent holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnparkMarks {
+    pub drain: u32,
+    pub resume: u32,
 }
 
 /// Holds the current snapshot; only store-writer post-commit hooks publish.
@@ -848,26 +916,35 @@ impl SnapshotPublisher {
     /// Stop parking the calls of `instance`'s paused state until the
     /// returned guard drops (see [`RunSnapshot::unparked`]). A reason of
     /// another kind (a hold, a budget `pause`) still parks.
-    pub(crate) fn unpark(self: &Arc<Self>, instance: &str) -> Unparked {
-        self.mark_unparked(instance, true);
+    pub(crate) fn unpark(self: &Arc<Self>, instance: &str, why: UnparkFor) -> Unparked {
+        self.mark_unparked(instance, why, true);
         Unparked {
             publisher: Arc::clone(self),
             instance: instance.to_string(),
+            why,
         }
     }
 
-    fn mark_unparked(&self, instance: &str, unparked: bool) {
+    fn mark_unparked(&self, instance: &str, why: UnparkFor, add: bool) {
         let mut guard = match self.current.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         let mut next = (**guard).clone();
         next.generation = next.generation.wrapping_add(1);
-        let marks = Arc::make_mut(&mut next.unparked);
-        if unparked {
-            marks.insert(instance.to_string());
+        let all = Arc::make_mut(&mut next.unparked);
+        let marks = all.entry(instance.to_string()).or_default();
+        let count = match why {
+            UnparkFor::Drain => &mut marks.drain,
+            UnparkFor::Resume => &mut marks.resume,
+        };
+        *count = if add {
+            count.saturating_add(1)
         } else {
-            marks.remove(instance);
+            count.saturating_sub(1)
+        };
+        if *marks == UnparkMarks::default() {
+            all.remove(instance);
         }
         *guard = Arc::new(next);
     }
@@ -1040,8 +1117,8 @@ mod tests {
         );
     }
 
-    // Cites int-gmt9p5#ac1
-    // Cites int-gmt9p5#ac8
+    // Cites int-n2jn9c#ac1
+    // Cites int-n2jn9c#ac8
     #[test]
     fn every_run_inside_a_paused_agent_is_held_even_beneath_an_ended_run() {
         let with_parent = |id: &str, parent: Option<&str>, instance: Option<&str>| {
@@ -1097,43 +1174,60 @@ mod tests {
                 .effective(),
             Effective::Reject
         );
-        // A drain or a running resume command unparks the paused state, and
-        // only that: a `pause` latched on the owner holds all the same.
+        // A drain unparks the paused state alone; a running resume command
+        // overrides the owner's own budget `pause` too, unless that never
+        // paused the agent.
         publisher.publish(vec![with_parent("child", Some("owner"), Some("a"))]);
         let publisher = Arc::new(publisher);
-        let unparked = publisher.unpark("a");
-        for id in ["owner", "child", "orphan"] {
-            assert_eq!(
-                held(&publisher.current(), id),
-                (false, false),
-                "{id} unparked"
-            );
-        }
-        let mut latched = with_parent("owner", None, Some("a"));
-        latched.record.status = RunStatus::Held;
-        latched.disposition.breach_pause = 1;
-        publisher.publish(vec![latched]);
-        for id in ["owner", "orphan"] {
-            assert_eq!(
-                held(&publisher.current(), id),
-                (false, true),
-                "{id} under the budget pause"
-            );
-        }
-        let why = publisher
-            .current()
-            .still_parked(&RunId::from_wire("orphan"))
-            .unwrap();
-        assert!(
-            why.contains("budget") && !why.contains("is paused"),
-            "{why}"
+        let latched = |unpaused: u8| {
+            let mut e = with_parent("owner", None, Some("a"));
+            e.record.status = RunStatus::Held;
+            e.disposition.breach_pause = 1;
+            e.disposition.breach_pause_unpaused = unpaused;
+            e
+        };
+        let all = |publisher: &SnapshotPublisher, expected: (bool, bool), what: &str| {
+            for id in ["owner", "orphan"] {
+                assert_eq!(held(&publisher.current(), id), expected, "{id} {what}");
+            }
+        };
+        let first = publisher.unpark("a", UnparkFor::Drain);
+        let second = publisher.unpark("a", UnparkFor::Drain);
+        all(&publisher, (false, false), "draining");
+        // Marks are counted: one dropped leaves the other.
+        drop(first);
+        all(&publisher, (false, false), "still draining");
+        publisher.publish(vec![latched(0)]);
+        all(&publisher, (false, true), "under a budget pause, draining");
+        drop(second);
+        let resuming = publisher.unpark("a", UnparkFor::Resume);
+        all(&publisher, (false, false), "resuming");
+        publisher.publish(vec![latched(1)]);
+        all(
+            &publisher,
+            (false, true),
+            "resuming, never paused by the budget",
         );
-        drop(unparked);
-        let both = publisher
-            .current()
-            .still_parked(&RunId::from_wire("orphan"))
-            .unwrap();
-        assert!(both.contains("`a` is paused"), "{both}");
+        drop(resuming);
+        // A release names the budget pause only when a resume would not
+        // lift it.
+        let why = |publisher: &SnapshotPublisher| {
+            publisher
+                .current()
+                .still_parked(&RunId::from_wire("orphan"))
+                .unwrap()
+        };
+        let both = why(&publisher);
+        assert!(
+            both.contains("`a` is paused") && both.contains("budget"),
+            "{both}"
+        );
+        publisher.publish(vec![latched(0)]);
+        let paused_only = why(&publisher);
+        assert!(
+            paused_only.contains("`a` is paused") && !paused_only.contains("budget"),
+            "{paused_only}"
+        );
         // The resume releases them all with the owner's one entry.
         publisher.publish(vec![with_parent("owner", None, Some("a"))]);
         let resumed = publisher.current();

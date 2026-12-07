@@ -74,6 +74,7 @@ pub(crate) async fn show(
     Ok(Json(dto::ShowDocument {
         schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
         instance: entry,
+        still_parked: None,
     }))
 }
 
@@ -246,6 +247,7 @@ pub(crate) async fn register(
             Json(dto::ShowDocument {
                 schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
                 instance: entry,
+                still_parked: None,
             }),
         )
             .into_response()),
@@ -456,7 +458,9 @@ pub(crate) async fn resume(
     Path(name): Path<String>,
 ) -> ApiResult<Json<dto::ShowDocument>> {
     state.engine.resume(&name).await?;
-    read_back_show(&state, &name).await
+    let Json(mut document) = read_back_show(&state, &name).await?;
+    document.still_parked = state.engine.parked_after_resume(&name);
+    Ok(Json(document))
 }
 
 /// `POST /v0/instances/{name}/stop` — the optional `window_secs` body bounds
@@ -561,6 +565,7 @@ async fn read_back_show(state: &ApiState, name: &str) -> ApiResult<Json<dto::Sho
     Ok(Json(dto::ShowDocument {
         schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
         instance: entry,
+        still_parked: None,
     }))
 }
 
@@ -1663,11 +1668,18 @@ async fn act_one(
         .fleet_entry(instance.name.as_str())
         .await
         .map_err(ApiError::from);
-    Ok(acted(
-        run_id,
-        read_back,
-        drain.map(|outcome| (outcome.completed, outcome.waited_ms)),
-    ))
+    let still_parked = match verb {
+        Verb::Resume => state.engine.parked_after_resume(instance.name.as_str()),
+        _ => None,
+    };
+    Ok(dto::RunActDocument {
+        still_parked,
+        ..acted(
+            run_id,
+            read_back,
+            drain.map(|outcome| (outcome.completed, outcome.waited_ms)),
+        )
+    })
 }
 
 /// The answer for a verb that COMMITTED on `run_id`: its Fleet row read

@@ -110,6 +110,9 @@ pub(crate) struct ShowDocument {
     /// The instance's Fleet row (budget/usage/metering included — the v0
     /// usage/budget projection: no separate routes, the Fleet row IS it).
     pub instance: hekma_engine::FleetEntry,
+    /// `resume` only (additive): why the agent's calls are still parked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub still_parked: Option<String>,
 }
 
 /// `GET /v0/instances/{name}/status` — the runtime status read.
@@ -1187,7 +1190,7 @@ pub(crate) struct RunActDocument {
     /// `drain` only: the measured bounded phase, milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waited_ms: Option<u64>,
-    /// `resume` of a Run's calls only: why they are parked all the same.
+    /// `resume` only: why the Run's calls are parked all the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still_parked: Option<String>,
 }
@@ -1241,7 +1244,7 @@ pub(crate) struct ActResult {
     /// `limits` only: the budget job's outcome.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<hekma_engine::RunLimitsOutcome>,
-    /// A release of a Run's calls only: why they are parked all the same.
+    /// A release or a resume only: why the calls are parked all the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still_parked: Option<String>,
     /// A refusal: the error envelope's `error` object (`kind`, `code`,

@@ -978,6 +978,10 @@ mod tests {
             let store = SqliteStore::open(&db).unwrap();
             store
                 .conn()
+                .execute_batch(crate::store::runs_sqlite::UNDO_V32_FOR_TEST)
+                .unwrap();
+            store
+                .conn()
                 .execute_batch(UNDO_V31_FOR_TEST)
                 .expect("undo v31");
             store
@@ -997,7 +1001,7 @@ mod tests {
             .conn()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, crate::store::sqlite::SCHEMA_VERSION);
         let paid = summary(&store, "run_PAID");
         assert_eq!(paid["cost_micros"], 1500, "{paid}");
         assert_eq!(paid["pricing_known"], true, "{paid}");

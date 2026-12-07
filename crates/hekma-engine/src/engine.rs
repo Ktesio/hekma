@@ -3582,6 +3582,24 @@ impl Engine {
         .await
     }
 
+    /// Why `name`'s calls are still parked at the metering proxy after a
+    /// resume: a budget `pause` that could not pause the agent holds them
+    /// until the ceiling is raised or cleared (an Operator's resume
+    /// overrides only a cap that did pause it). `None` when nothing holds
+    /// them, or when the agent's calls do not pass through the proxy.
+    /// Reads the published snapshot only.
+    pub fn parked_after_resume(&self, name: &str) -> Option<String> {
+        let snapshot = self.inner.run_snapshot.current();
+        let owner = snapshot.owner_of(name)?;
+        (owner.record.wire_path && owner.disposition.breach_pause != 0).then(|| {
+            format!(
+                "its calls stay parked at the metering proxy: the budget `pause` could not \
+                 pause the agent, and holds them until the ceiling is raised or cleared \
+                 (`hekma budget set {name}`)"
+            )
+        })
+    }
+
     /// Hold, release, reroute or reject one Run's model calls at the shared
     /// Metering Proxy (story 23-4). Each verb sets or clears only its own
     /// reason; the proxy acts on the strongest over the Run's ancestor chain

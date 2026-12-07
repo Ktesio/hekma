@@ -3882,8 +3882,8 @@ fn wait_for_held(engine: &Engine, run_id: &str, count: u64) {
     }
 }
 
-// Cites int-gmt9p5#ac1
-// Cites int-gmt9p5#ac7
+// Cites int-n2jn9c#ac1
+// Cites int-n2jn9c#ac7
 #[test]
 fn pausing_an_agent_parks_its_runs_calls_and_its_resume_forwards_them() {
     let state = TempDir::new().unwrap();
@@ -4013,7 +4013,7 @@ fn pausing_an_agent_parks_its_runs_calls_and_its_resume_forwards_them() {
     facade.stop("parker", Some(Duration::from_secs(5))).unwrap();
 }
 
-// Cites int-gmt9p5#ac5
+// Cites int-n2jn9c#ac5
 #[test]
 fn stopping_a_paused_agent_answers_its_parked_calls_and_never_forwards_them() {
     let state = TempDir::new().unwrap();
@@ -4103,7 +4103,7 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-// Cites int-gmt9p5#ac2
+// Cites int-n2jn9c#ac2
 #[test]
 fn a_draining_agents_calls_are_served_so_the_drain_completes() {
     // A drain stops new work and lets the work in hand finish, model calls
@@ -4144,7 +4144,7 @@ fn a_draining_agents_calls_are_served_so_the_drain_completes() {
     });
 }
 
-// Cites int-gmt9p5#ac4
+// Cites int-n2jn9c#ac4
 #[test]
 fn a_cooperative_resume_lifts_the_parking_before_its_command_runs() {
     // The adapter's resume command may need a model call to finish.
@@ -4189,7 +4189,7 @@ fn a_cooperative_resume_lifts_the_parking_before_its_command_runs() {
         .unwrap();
 }
 
-// Cites int-gmt9p5#ac4
+// Cites int-n2jn9c#ac4
 #[test]
 fn a_failed_cooperative_resume_parks_the_calls_again() {
     let state = TempDir::new().unwrap();
@@ -4235,7 +4235,7 @@ fn a_failed_cooperative_resume_parks_the_calls_again() {
     );
 }
 
-// Cites int-gmt9p5#ac3
+// Cites int-n2jn9c#ac3
 #[test]
 fn a_budget_pause_on_an_agent_that_cannot_be_paused_parks_its_calls() {
     // No pause capability: the breach's `pause` cannot act on the process,
@@ -4313,4 +4313,61 @@ fn a_budget_pause_on_an_agent_that_cannot_be_paused_parks_its_calls() {
     facade
         .stop("spender", Some(Duration::from_secs(5)))
         .unwrap();
+}
+
+// Cites int-n2jn9c#ac3
+#[test]
+fn an_operators_resume_of_a_budget_paused_agent_lets_its_calls_through() {
+    // The budget's `pause` really paused this agent: the Operator's resume
+    // means "go ahead and spend", so the breach no longer parks its calls.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let owner = start_agent(
+        &engine,
+        port,
+        "capped",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    let facade = engine.blocking();
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    facade
+        .set_run_limits(
+            vec![owner.clone()],
+            RunLimitChange {
+                set: RunLimits {
+                    token_per_run: Some(10),
+                    breach_action: Some(BreachAction::Pause),
+                    ..RunLimits::default()
+                },
+                clear: Vec::new(),
+            },
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+    wait_until("the budget pauses the agent", || {
+        listed(&engine, &owner).record.status.as_str() == "held"
+    });
+    let route = format!("/_hekma/runs/{owner}/chat");
+    let parked = call_in_background(port, route.clone(), None);
+    wait_for_held(&engine, &owner, 1);
+
+    facade.resume("capped").unwrap();
+    let answer = parked
+        .recv_timeout(Duration::from_secs(5))
+        .expect("still parked after the Operator's resume");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let next = call_in_background(port, route, None)
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the next call was parked");
+    assert_eq!(next.status, 200, "{}", next.body);
+    // The breach stays on record; it just parks nothing now.
+    assert!(!listed(&engine, &owner).latched.is_empty());
+    facade.stop("capped", Some(Duration::from_secs(5))).unwrap();
 }

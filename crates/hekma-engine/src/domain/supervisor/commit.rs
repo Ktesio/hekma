@@ -9,14 +9,14 @@
 
 use crate::domain::bus::EngineEvent;
 use crate::domain::error::RegistryError;
-use crate::domain::event::TransitionEvent;
+use crate::domain::event::{TransitionCause, TransitionEvent};
 use crate::domain::lifecycle::LifecycleState;
 use crate::domain::name::InstanceName;
 use crate::domain::outbox::OUTBOX_MAX_BYTES;
 use crate::domain::registry::Registry;
 use crate::domain::runs;
 use crate::domain::runs::ops::{CommittedRunEvent, RunFate};
-use crate::ports::{MemoryBacking, OutboxAppend, RunStore, StateStore};
+use crate::ports::{MemoryBacking, OutboxAppend, RunRecords, RunStore, StateStore};
 
 /// How a transition writes the instance's state row.
 pub(super) enum StateWrite {
@@ -89,6 +89,24 @@ pub(super) fn commit_transition(
         // whole transition (it never fails open).
         let revoked = runs::ops::revoke_on_exit(store, &name, new, fate, &event.at)?;
         let mut run_events = runs::ops::commit(ctx, &publisher, revoked)?;
+        // Ruling of 2026-12-07: an Operator's resume overrides a budget cap,
+        // so the `pause` latches that paused the agent stop parking its
+        // calls, in the resume's own transaction. An engine releasing a
+        // detached agent awake is no Operator's resume.
+        if event.prior_state == LifecycleState::Paused
+            && new == LifecycleState::Running
+            && !matches!(event.cause, TransitionCause::DetachedResumed { .. })
+        {
+            if let Some(owner) = store.open_process_run(&name)? {
+                if store.resume_pause_latches(&owner.run_id)? {
+                    let mut lifted = runs::ops::RunChanges::default();
+                    lifted
+                        .entries
+                        .extend(runs::ops::refreshed_entry(store, &owner.run_id)?);
+                    run_events.extend(runs::ops::commit(ctx, &publisher, lifted)?);
+                }
+            }
+        }
         // The Run projection runs in its own savepoint: Run bookkeeping
         // never blocks a lifecycle transition (graceful degradation) — a
         // failure rolls back only the projection and is surfaced.

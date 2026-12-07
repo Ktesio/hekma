@@ -621,35 +621,37 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 /// The Runs the sweep spares: open `active` or `silent` Runs whose model
 /// calls are parked, because they or a Run above them hold an Operator's
 /// `hold` reason or a breach latched under `pause`, or sit beneath a paused
-/// agent (a `held` process-owning Run), or run inside an agent whose own Run
-/// latched a `pause` (as the snapshot's `disposition_over` reads it: every
-/// Run of that agent's instance, even beneath an ended Run). The stands are few and each arm reads a
-/// small table or a partial index (`idx_runs_open_owner`, named and its
-/// predicate repeated literally: left alone the planner walks every open
-/// Run instead); the walk down reads `idx_runs_parent` through open Runs
-/// only, as the snapshot's chain stops at a Run that is not open. (A
-/// paused agent holds the Runs inside it past an ended Run too, but those
-/// are all `held` by its pause cascade, which walks through ended Runs, and
-/// so are left out here anyway: the walk need not read ended history.) The
-/// last read looks each found Run up by id (`CROSS JOIN` keeps that order:
-/// left alone the planner scans the whole table).
-/// `held` Runs are left out: the sweep never reads them. So are Runs that
-/// can never send a call through the metering proxy ([`REACHES_PROXY_SQL`]:
-/// no wire path, no Lease and no active Run Key): nothing of theirs is
-/// parked, so they are swept as usual, though the walk goes on through them
-/// to the Runs beneath. An endpoint-announced Run stays in: it is
-/// `observed` with no wire path until its first call closes, but its Run
-/// Key reaches the proxy and that first call can be the one parked.
+/// agent (a `held` process-owning Run), or run inside an agent whose own
+/// Run latched a `pause` no Operator's resume has lifted (as the snapshot's
+/// `disposition_over` reads it: every Run of that agent's instance, even
+/// beneath an ended Run). The stands are few and each arm reads a small
+/// table or a partial index (`idx_runs_open_owner`, named and its predicate
+/// repeated literally: left alone the planner walks every open Run
+/// instead); the walk down reads `idx_runs_parent` through open Runs only,
+/// as the snapshot's chain stops at a Run that is not open. (A paused agent
+/// holds the Runs inside it past an ended Run too, but those are all `held`
+/// by its pause cascade, which walks through ended Runs, and so are left
+/// out here anyway: the walk need not read ended history.) The last read
+/// looks each found Run up by id (`CROSS JOIN` keeps that order: left alone
+/// the planner scans the whole table). `held` Runs are left out: the sweep
+/// never reads them. So are Runs that can never send a call through the
+/// metering proxy ([`REACHES_PROXY_SQL`]: no wire path, no Lease and no
+/// active Run Key): nothing of theirs is parked, so they are swept as
+/// usual, though the walk goes on through them to the Runs beneath. An
+/// endpoint-announced Run stays in: it is `observed` with no wire path
+/// until its first call closes, but its Run Key reaches the proxy and that
+/// first call can be the one parked.
 pub(crate) const PARKED_RUNS_SQL: &str = "WITH RECURSIVE \
      stands(id) AS ( \
          SELECT d.run_id FROM run_dispositions d JOIN runs r ON r.run_id = d.run_id \
          WHERE d.reason = 'hold' AND r.status <> 'ended' \
          UNION SELECT l.run_id FROM run_latches l JOIN runs r ON r.run_id = l.run_id \
          WHERE l.action = 'pause' AND r.process_owner = 0 AND r.status <> 'ended' \
-         UNION SELECT c.run_id FROM run_latches l CROSS JOIN runs o ON o.run_id = l.run_id \
+         UNION SELECT c.run_id FROM runs o INDEXED BY idx_runs_open_owner \
+         CROSS JOIN run_latches l ON l.run_id = o.run_id \
          CROSS JOIN runs c ON c.instance_id = o.instance_id \
-         WHERE l.action = 'pause' AND o.process_owner = 1 AND o.status <> 'ended' \
-         AND c.status IN ('active', 'silent') \
+         WHERE o.process_owner = 1 AND o.status <> 'ended' AND l.action = 'pause' \
+         AND l.pause_outcome IS NOT 'resumed' AND c.status IN ('active', 'silent') \
          UNION SELECT run_id FROM runs INDEXED BY idx_runs_open_owner \
          WHERE process_owner = 1 AND status <> 'ended' AND status = 'held'), \
      beneath(id, depth) AS ( \
@@ -978,6 +980,15 @@ pub(super) const V28_DDL: &str = "ALTER TABLE runs ADD COLUMN bypass_detection T
 pub(crate) const UNDO_V28_FOR_TEST: &str = "ALTER TABLE runs DROP COLUMN bypass_detection; \
      ALTER TABLE runs DROP COLUMN bypass_reason; \
      ALTER TABLE runs DROP COLUMN bypass_hosts;";
+
+/// Schema v32: what became of a `pause` latch on an agent's own Run
+/// ([`crate::ports::PauseOutcome`]); NULL until either happens.
+pub(super) const V32_DDL: &str = "ALTER TABLE run_latches ADD COLUMN pause_outcome TEXT \
+     CHECK (pause_outcome IN ('unpaused','resumed'));";
+
+/// Test-only: undo v32 (the upgrade tests rebuild older shapes).
+#[cfg(test)]
+pub(crate) const UNDO_V32_FOR_TEST: &str = "ALTER TABLE run_latches DROP COLUMN pause_outcome;";
 
 /// One crash-atomic runs-schema step: the DDL and its `user_version` stamp
 /// in one `BEGIN IMMEDIATE`, skipped when another process already ran it.
@@ -2381,6 +2392,7 @@ impl RunRecords for SqliteStore {
         // Story 23-4: the verb reasons join the latch-derived ones; a
         // reroute row resolves to its binding route's target.
         let mut disposition = crate::domain::runs::snapshot::Disposition::of_latches(&latches);
+        disposition.apply_pause_outcomes(&self.pause_outcomes(run_id)?);
         for row in self.run_dispositions(run_id)? {
             match row.reason.as_str() {
                 "hold" => disposition.verb_hold = true,

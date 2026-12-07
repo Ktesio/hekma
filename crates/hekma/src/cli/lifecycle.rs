@@ -19,8 +19,7 @@ use hekma_engine::{Engine, RunLifecycleVerb, RunRecord};
 use serde_json::{json, Value};
 
 use super::agent::{
-    map_engine_error, note_if_best_effort, note_if_budget_parked, open_read_only_engine, route,
-    RoutedError,
+    map_engine_error, note_if_best_effort, open_read_only_engine, route, RoutedError,
 };
 use super::fanout::{self, ActResult, FanoutFlags, Refusal, SetAct, Target, VerbWords};
 use super::host_client::{segment, CallError};
@@ -297,6 +296,10 @@ fn single(
         .with(
             "waited_ms",
             document.get("waited_ms").cloned().unwrap_or(Value::Null),
+        )
+        .with(
+            "still_parked",
+            document.get("still_parked").cloned().unwrap_or(Value::Null),
         );
     if flags.json {
         return fanout::finish(words, flags, 1, vec![row], None, &render);
@@ -313,7 +316,9 @@ fn single(
         RunLifecycleVerb::Pause => note_if_best_effort(&name, verb.as_str()),
         RunLifecycleVerb::Resume => {
             note_if_best_effort(&name, verb.as_str());
-            note_if_budget_parked(&name);
+            if let Some(why) = document["still_parked"].as_str() {
+                ui::note(format!("Run {run_id}: {why}"));
+            }
         }
         RunLifecycleVerb::Drain if document["completed"].as_bool() == Some(false) => {
             ui::note(format!(
@@ -357,8 +362,13 @@ fn render(result: &ActResult) -> Option<String> {
     } else {
         ""
     };
+    let parked = result
+        .field("still_parked")
+        .and_then(Value::as_str)
+        .map(|why| format!(" — but {why}"))
+        .unwrap_or_default();
     Some(ui::success_text(format!(
-        "Run {} {} (agent {name}: {state}){timed_out}",
+        "Run {} {} (agent {name}: {state}){timed_out}{parked}",
         result.run_id, result.outcome
     )))
 }

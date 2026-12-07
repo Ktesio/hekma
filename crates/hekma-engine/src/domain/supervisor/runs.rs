@@ -600,7 +600,12 @@ impl Supervisor {
             match decision.action {
                 // No lifecycle transition — the breach event is the whole guardrail.
                 crate::domain::BreachAction::Warn | crate::domain::BreachAction::Block => {}
-                crate::domain::BreachAction::Pause => self.enforce_pause(registry, name, cause),
+                crate::domain::BreachAction::Pause => self.enforce_pause(
+                    registry,
+                    name,
+                    cause,
+                    crate::domain::governance::LatchKey::new(decision.dimension, decision.scope),
+                ),
                 crate::domain::BreachAction::Stop => self.enforce_stop(registry, name, cause),
             }
         }

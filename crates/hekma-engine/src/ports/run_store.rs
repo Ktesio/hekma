@@ -101,6 +101,18 @@ impl Rollup {
     }
 }
 
+/// What became of a budget `pause` latched on an agent's own Run (ruling of
+/// 2026-12-07: an Operator's resume overrides the cap). A latch with neither
+/// parks the agent's calls until a resume lifts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseOutcome {
+    /// The pause could not pause the agent (unsupported, or it failed): the
+    /// calls stay parked until the ceiling is raised or cleared.
+    Unpaused,
+    /// An Operator resumed the agent: the latch parks nothing any more.
+    Resumed,
+}
+
 /// The Run-scale storage port (AD-27). See the module docs.
 pub(crate) trait RunStore {
     /// Insert one usage row stamped with its launch generation and the Rate
@@ -180,6 +192,17 @@ pub(crate) trait RunStore {
 
     /// Every latch recorded for a Run.
     fn latches(&self, run_id: &RunId) -> Result<Vec<(LatchKey, BreachAction)>, StoreError>;
+
+    /// What became of the Run's `pause` latches, for those it is known of.
+    fn pause_outcomes(&self, run_id: &RunId) -> Result<Vec<(LatchKey, PauseOutcome)>, StoreError>;
+
+    /// Record that the budget `pause` of this latch could not pause the
+    /// agent: it holds the calls until the ceiling is raised or cleared.
+    fn mark_unpaused(&self, run_id: &RunId, key: LatchKey) -> Result<(), StoreError>;
+
+    /// An Operator's resume lifts every `pause` latch of the Run that did
+    /// pause the agent. Returns whether any was lifted.
+    fn resume_pause_latches(&self, run_id: &RunId) -> Result<bool, StoreError>;
 
     /// Append one committed event to the outbox, evicting under `cap` first
     /// (acked prefix, then the oldest un-acked, never the last entry).

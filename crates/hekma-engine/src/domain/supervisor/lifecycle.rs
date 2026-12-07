@@ -1063,8 +1063,29 @@ impl Supervisor {
         // the proxy stops parking before it runs. The agent is not recorded
         // running until it succeeds; on failure the parking is back as this
         // returns.
-        let _unparked = (command == LifecycleCommand::Resume)
-            .then(|| registry.run_publisher().unpark(name.as_str()));
+        let _unparked = (command == LifecycleCommand::Resume).then(|| {
+            registry.run_publisher().unpark(
+                name.as_str(),
+                crate::domain::runs::snapshot::UnparkFor::Resume,
+            )
+        });
+        // A budget `pause` that never paused the agent is not the resume's
+        // to override: say so, or the command's model call just times out.
+        if command == LifecycleCommand::Resume
+            && registry
+                .run_publisher()
+                .current()
+                .owner_of(name.as_str())
+                .is_some_and(|owner| {
+                    owner.record.wire_path && owner.disposition.breach_pause_unpaused != 0
+                })
+        {
+            self.emit_diagnostic(&format!(
+                "{}: a budget `pause` that could not pause this agent still parks its model \
+                 calls, the resume command's included, until the ceiling is raised or cleared",
+                name.as_str(),
+            ));
+        }
 
         // Run the command bounded by the STANDALONE cap (inside a drain the
         // command shares the drain's bound instead — see `drain`). A failed

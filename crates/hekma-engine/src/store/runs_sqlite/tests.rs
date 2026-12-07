@@ -414,7 +414,8 @@ fn the_v13_step_backfills_live_and_historical_runs_and_references_latches() {
     assert_eq!(get("run-old").instance.as_deref(), Some("live"));
     // The latch table now references runs: an unknown run id is refused.
     let refused = store.conn().execute(
-        "INSERT INTO run_latches VALUES ('nobody', 'tokens', 'per-run', 'pause', 't')",
+        "INSERT INTO run_latches (run_id, dimension, scope, action, latched_at) \
+         VALUES ('nobody', 'tokens', 'per-run', 'pause', 't')",
         [],
     );
     assert!(refused.is_err());
@@ -1378,6 +1379,10 @@ fn a_v15_state_dir_migrates_to_v16_and_the_listing_reads_it() {
             .unwrap();
         store
             .conn()
+            .execute_batch(crate::store::runs_sqlite::UNDO_V32_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
             .execute_batch(crate::store::retention_sqlite::UNDO_V31_FOR_TEST)
             .unwrap();
         store
@@ -1687,6 +1692,10 @@ fn a_v16_state_dir_migrates_to_v17_and_a_live_run_keeps_running_without_a_key() 
         store
             .conn()
             .execute_batch(crate::store::runs_sqlite::UNDO_V28_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
+            .execute_batch(crate::store::runs_sqlite::UNDO_V32_FOR_TEST)
             .unwrap();
         store
             .conn()
@@ -2275,6 +2284,10 @@ fn v19_store_with(db: &std::path::Path, rows: &str) {
     store
         .conn()
         .execute_batch(crate::store::runs_sqlite::UNDO_V28_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch(crate::store::runs_sqlite::UNDO_V32_FOR_TEST)
         .unwrap();
     store
         .conn()

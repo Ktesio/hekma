@@ -193,7 +193,7 @@ fn the_hold_family_acts_on_a_wire_runs_calls_by_id_and_through_a_selector() {
     assert!(!run.success, "{}", both(&run));
 }
 
-// Cites int-gmt9p5#ac6
+// Cites int-n2jn9c#ac6
 #[test]
 fn releasing_a_paused_agents_own_run_says_its_calls_stay_parked() {
     let ctx = TestContext::new();
@@ -311,4 +311,134 @@ env = "OPENAI_BASE_URL"
     );
     let run = hekma(&["agent", "stop", "demo"]);
     assert!(run.success, "{}", both(&run));
+}
+
+/// A budget `pause` on an agent that cannot be paused: every resume path
+/// says its calls stay parked.
+// Cites int-n2jn9c#ac3
+// Cites int-n2jn9c#ac6
+#[test]
+fn resuming_an_agent_its_budget_could_not_pause_says_the_calls_stay_parked() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let exec = hekma_conformance::fake_agent_bin();
+    let exec = exec.to_string_lossy();
+    // No pause capability (the budget cannot pause it), but its own pause
+    // commands, so an Operator can still pause and resume it.
+    let manifest = ctx.project_dir.join("capped-adapter");
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::write(
+        manifest.join("adapter.toml"),
+        format!(
+            r#"
+contract_version = "1.1.0"
+
+[adapter]
+kind = "cappedcli"
+
+[lifecycle.start]
+exec = {exec:?}
+args = ["--linger-ms", "600000"]
+
+[lifecycle.pause]
+exec = {exec:?}
+args = ["--touch", "pause.sentinel"]
+
+[lifecycle.resume]
+exec = {exec:?}
+args = ["--touch", "resume.sentinel"]
+
+[capabilities.interaction]
+linux = "guaranteed"
+macos = "guaranteed"
+windows = "guaranteed"
+
+[metering]
+source = "engine-observed"
+
+[config."metering.base_url"]
+env = "OPENAI_BASE_URL"
+"#
+        ),
+    )
+    .unwrap();
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| {
+        let run = run_hekma_agent_with_env(
+            args,
+            &ctx.project_dir,
+            state_dir,
+            &[("HEKMA_TEST_PROVIDER_KEY", "sk-test-held-provider-key")],
+        );
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "agent",
+        "register",
+        "capped",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    for (key, value) in [
+        ("metering.upstream_base_url", "http://127.0.0.1:9/"),
+        ("provider.api_key", "secret:HEKMA_TEST_PROVIDER_KEY"),
+        ("provider.custody", "off"),
+        ("labels.team", "capped"),
+    ] {
+        hekma(&["agent", "config", "set", "capped", key, value]);
+    }
+    hekma(&["agent", "start", "capped"]);
+    // A ceiling of zero breaches at once; the pause cannot be honored.
+    hekma(&[
+        "budget",
+        "set",
+        "capped",
+        "--tokens-per-run",
+        "0",
+        "--breach-action",
+        "pause",
+    ]);
+    let listing = json(&hekma(&["ps", "--all", "--json"]));
+    let owner = listing["items"][0]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_string();
+    let says = |run: &KtRun| {
+        let out = both(run);
+        assert!(
+            out.contains("stay parked") && out.contains("hekma budget set capped"),
+            "{out}"
+        );
+    };
+    hekma(&["agent", "pause", "capped"]);
+    says(&hekma(&["agent", "resume", "capped"]));
+    hekma(&["agent", "pause", "capped"]);
+    says(&hekma(&["agent", "resume", &owner]));
+    hekma(&["agent", "pause", "capped"]);
+    says(&hekma(&[
+        "agent",
+        "resume",
+        "--selector",
+        "team=capped",
+        "--yes",
+    ]));
+    hekma(&["agent", "pause", "capped"]);
+    let document = json(&hekma(&[
+        "agent",
+        "resume",
+        "--selector",
+        "team=capped",
+        "--yes",
+        "--json",
+    ]));
+    assert!(
+        document["results"][0]["still_parked"]
+            .as_str()
+            .is_some_and(|why| why.contains("stay parked")),
+        "{document}"
+    );
+    hekma(&["agent", "stop", "capped"]);
 }

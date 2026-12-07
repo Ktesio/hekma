@@ -168,7 +168,7 @@ fn a_breach_latched_under_pause_keeps_its_run_and_the_runs_beneath_it_from_the_s
 
 #[test]
 fn a_process_owners_own_pause_latch_parks_its_agents_calls_so_the_sweep_spares_them() {
-    // Cites int-gmt9p5#ac3.
+    // Cites int-n2jn9c#ac3.
     // A budget `pause` latched on the agent's own Run parks the calls of
     // every Run inside the agent, whether or not the process could be
     // paused (ruled 2026-12-07), so none of them is swept, even one beneath
@@ -200,6 +200,53 @@ fn a_process_owners_own_pause_latch_parks_its_agents_calls_so_the_sweep_spares_t
     }
     sweep_children_at(&store, "2026-12-03T12:15:01Z");
     assert_eq!(status_of(&store, &grandchild), RunStatus::Silent);
+}
+
+#[test]
+fn an_operators_resume_lifts_a_process_owners_own_pause() {
+    // Cites int-n2jn9c#ac3.
+    // The budget's `pause` paused the agent and an Operator resumed it:
+    // that lifted the pause. Its wire child is swept as usual, and the
+    // published entry (what a host adopting the agent reads) parks nothing
+    // while the latch stays on record.
+    let store = store();
+    let owner = run(&store, "own_A", None, RunStatus::Active, true);
+    let child = run(&store, "run_HINT", Some("own_A"), RunStatus::Active, false);
+    store
+        .latch(&owner, pause_latch(), BreachAction::Pause, LONG_AGO)
+        .unwrap();
+    assert!(store.resume_pause_latches(&owner).unwrap());
+    assert!(store.parked_runs().unwrap().is_empty());
+    let entry = ops::refreshed_entry(&store, &owner).unwrap().unwrap();
+    assert_eq!(entry.disposition.breach_pause, 0);
+    assert_ne!(entry.disposition.breach_latched, 0);
+    sweep_at(&store, NOW);
+    assert_eq!(status_of(&store, &child), RunStatus::Silent);
+}
+
+#[test]
+fn a_resume_does_not_lift_a_pause_that_never_paused_the_agent() {
+    // Cites int-n2jn9c#ac3.
+    let store = store();
+    let owner = run(&store, "own_A", None, RunStatus::Active, true);
+    let child = run(&store, "run_HINT", Some("own_A"), RunStatus::Active, false);
+    store
+        .latch(&owner, pause_latch(), BreachAction::Pause, LONG_AGO)
+        .unwrap();
+    store.mark_unpaused(&owner, pause_latch()).unwrap();
+    assert!(!store.resume_pause_latches(&owner).unwrap());
+    assert!(store.parked_runs().unwrap().contains(&child));
+    let entry = ops::refreshed_entry(&store, &owner).unwrap().unwrap();
+    assert_ne!(entry.disposition.breach_pause, 0);
+    assert_eq!(
+        entry.disposition.breach_pause_unpaused,
+        entry.disposition.breach_pause
+    );
+    // A raise or clear removes the latch, and what became of it with it.
+    store
+        .unlatch(&owner, pause_latch(), BreachAction::Pause)
+        .unwrap();
+    assert!(store.pause_outcomes(&owner).unwrap().is_empty());
 }
 
 #[test]

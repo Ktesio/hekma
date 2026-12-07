@@ -974,7 +974,7 @@ fn both_backend_sources_carry_the_env_clear_guard() {
 
 /// A paused agent's calls are parked from the first one the next host
 /// serves: its pause is stored with its Run.
-// Cites int-gmt9p5#ac2
+// Cites int-n2jn9c#ac2
 #[test]
 fn an_adopted_paused_agents_calls_are_parked_from_the_first_request() {
     // The crash-shaped adoption runs where an orphan survives (see

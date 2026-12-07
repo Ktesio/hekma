@@ -1013,7 +1013,12 @@ impl Supervisor {
             match decision.action {
                 // No lifecycle transition — the breach event is the whole guardrail.
                 BreachAction::Warn | BreachAction::Block => {}
-                BreachAction::Pause => self.enforce_pause(registry, name, cause),
+                BreachAction::Pause => self.enforce_pause(
+                    registry,
+                    name,
+                    cause,
+                    governance::LatchKey::new(decision.dimension, decision.scope),
+                ),
                 BreachAction::Stop => self.enforce_stop(registry, name, cause),
             }
         }
@@ -1207,16 +1212,34 @@ impl Supervisor {
         registry: &Registry,
         name: &InstanceName,
         cause: TransitionCause,
+        latch: governance::LatchKey,
     ) {
         match self.pause_with_cause(registry, name, cause) {
             Ok(_) => {}
             Err(e) => {
                 // Honest surface (AD-12): pause could not be honored (unsupported /
                 // not running / backend hiccup). The breach is ALREADY recorded; log
-                // and move on — no fake pause, no escalation. Its latch holds the
-                // agent's calls at the metering proxy all the same, which is the
-                // whole pause where the adapter cannot pause: say so there.
-                let parked = if matches!(e, EngineError::CapabilityUnsupported { .. }) {
+                // and move on — no fake pause, no escalation.
+                // An agent already paused (a token and a dollar breach in one
+                // pass, an Operator's own pause) is paused: its resume will
+                // override this latch too. Any other failure left it
+                // unpaused: the latch then holds its calls at the metering
+                // proxy until the ceiling changes, whatever resumes.
+                let already_paused = matches!(e, EngineError::InvalidTransition { .. })
+                    && registry
+                        .lookup(name)
+                        .is_ok_and(|instance| instance.state == LifecycleState::Paused);
+                if !already_paused {
+                    self.mark_unpaused(registry, name, latch);
+                }
+                // Claimed only for an agent whose calls reach the proxy.
+                let parked = !already_paused
+                    && self
+                        .instances
+                        .running
+                        .get(name)
+                        .is_some_and(|supervised| supervised.observed_route);
+                let parked = if parked {
                     "; its calls through the metering proxy are parked until the ceiling is \
                      raised or cleared"
                 } else {
@@ -1228,6 +1251,42 @@ impl Supervisor {
                     &format!("budget breach pause could not be honored: {e}{parked}"),
                 );
             }
+        }
+    }
+
+    /// Record on the agent's open Run that `latch`'s `pause` could not pause
+    /// it (see [`crate::ports::PauseOutcome::Unpaused`]).
+    fn mark_unpaused(
+        &mut self,
+        registry: &Registry,
+        name: &InstanceName,
+        latch: governance::LatchKey,
+    ) {
+        let instance = name.clone();
+        let marked = registry.run_job(move |store| {
+            use crate::ports::{RunRecords, RunStore};
+            let mut changes = crate::domain::runs::ops::RunChanges::default();
+            if let Some(owner) = store.open_process_run(&instance)? {
+                store.mark_unpaused(&owner.run_id, latch)?;
+                changes
+                    .entries
+                    .extend(crate::domain::runs::ops::refreshed_entry(
+                        store,
+                        &owner.run_id,
+                    )?);
+            }
+            Ok(((), changes))
+        });
+        match marked {
+            Ok(((), events)) => self.publish_run_events(events),
+            Err(err) => self.log_enforcement_diagnostic(
+                registry,
+                name,
+                &format!(
+                    "the budget pause that could not be honored was not recorded ({err}): a \
+                     resume would let its calls through the metering proxy"
+                ),
+            ),
         }
     }
 
@@ -1308,7 +1367,12 @@ impl Supervisor {
             ),
         };
         match event.action {
-            BreachAction::Pause => self.enforce_pause(registry, name, cause),
+            BreachAction::Pause => self.enforce_pause(
+                registry,
+                name,
+                cause,
+                governance::LatchKey::new(event.dimension, event.scope),
+            ),
             _ => self.enforce_stop(registry, name, cause),
         }
     }

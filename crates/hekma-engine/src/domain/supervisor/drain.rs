@@ -555,7 +555,10 @@ impl Supervisor {
                     // signal path carries.
                     self.ensure_log_dir(registry, &name)?;
                     // Marked before the commit publishes the Run `held`.
-                    _unparked = Some(registry.run_publisher().unpark(name.as_str()));
+                    _unparked = Some(registry.run_publisher().unpark(
+                        name.as_str(),
+                        crate::domain::runs::snapshot::UnparkFor::Drain,
+                    ));
                     if let Err(err) = self.transition(
                         registry,
                         &name,
