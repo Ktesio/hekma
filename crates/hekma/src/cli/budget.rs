@@ -15,7 +15,11 @@
 //!
 //! Writes route to the local Service Host (`PATCH /v0/runs/{id}/limits`,
 //! or one `POST /v0/runs/limits` over a selected set); `--dry-run` plans on
-//! the read-only engine and starts no host.
+//! the read-only engine and starts no host. Before a write, the host plans
+//! the change (its own dry run, so a Run with no agent is planned as the
+//! host that serves the metering proxy acts): when it would breach at once, the CLI
+//! shows what fires and asks on a terminal (`--yes` skips the question; with
+//! no terminal it warns on stderr and goes ahead — see `breach_confirm`).
 
 use hekma_engine::{
     render_dollars_bare, BreachAction, Engine, LatchKey, LimitActor, LimitSource, ListRunsQuery,
@@ -26,6 +30,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::agent::{open_read_only_engine, route};
+use super::breach_confirm::{self, FiredRun};
 use super::fanout::{self, invalid, ActResult, FanoutFlags, Refusal, SetAct, Target, VerbWords};
 use super::host_client::segment;
 use crate::cli::run::run_error_class;
@@ -200,6 +205,12 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
         let planned = change.clone();
         let plan =
             move |engine: &Engine, run: &RunRecord| plan_one(engine, run.run_id.as_str(), &planned);
+        // The breach-at-once question runs over the exact set the host
+        // minted, before the "these N Runs?" question.
+        let yes = flags.yes;
+        let breach_check = |runs: &[RunRecord]| -> Result<bool, Box<dyn std::error::Error>> {
+            breach_confirm::confirm(&plan_set(runs, &change), yes)
+        };
         return fanout::run_selector(
             selector,
             &WORDS,
@@ -216,15 +227,32 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
                     row.fields
                         .insert("note".to_string(), json!(RUN_SCOPED_NOTE));
                 },
+                before_act: Some(&breach_check),
             },
         );
     }
     let engine = open_read_only_engine()?;
-    let run_id = target_run(&engine, &target)?;
+    let (run_id, agent) = target_run(&engine, &target)?;
     let answered = if flags.dry_run {
         plan_one(&engine, &run_id, &change)
     } else {
+        // Plan first, on the host the write goes to: a lowering that
+        // breaches at once is shown (and asked on a terminal) before the
+        // write. A planned refusal shows nothing: the write below refuses
+        // with the host's own answer.
         drop(engine);
+        let mut plan = breach_confirm::Plan::default();
+        match planned_fired(&run_id, &change) {
+            Ok(fired) => plan.runs.push(FiredRun {
+                run_id: run_id.clone(),
+                agent,
+                fired,
+            }),
+            Err(reason) => plan.unchecked.push(reason),
+        }
+        if !breach_confirm::confirm(&plan, flags.yes)? {
+            return declined(flags, 1);
+        }
         apply(&run_id, &change)
     };
     match answered {
@@ -243,20 +271,95 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// The run id a single target names (read first: an unknown id or agent
-/// is refused before any host starts).
-fn target_run(engine: &Engine, target: &Target) -> Result<String, Box<dyn std::error::Error>> {
+/// The question was answered no: nothing was written.
+fn declined(flags: FanoutFlags, matched: usize) -> Result<(), Box<dyn std::error::Error>> {
+    fanout::declined(&WORDS, flags, matched)
+}
+
+/// Plan the change on each Run of a selected set (the host's minted set).
+/// A Run whose plan cannot be read is kept as unchecked — never as
+/// "nothing fires".
+fn plan_set(runs: &[RunRecord], change: &RunLimitChange) -> breach_confirm::Plan {
+    let mut plan = breach_confirm::Plan::default();
+    for run in runs {
+        match planned_fired(run.run_id.as_str(), change) {
+            Ok(fired) if fired.is_empty() => {}
+            Ok(fired) => plan.runs.push(FiredRun {
+                run_id: run.run_id.to_string(),
+                agent: run.instance.clone(),
+                fired,
+            }),
+            Err(reason) => plan.unchecked.push(reason),
+        }
+    }
+    plan
+}
+
+/// What the change would fire on one Run: the local Service Host's own
+/// dry run (`PATCH /v0/runs/{id}/limits` with `dry_run`), so the plan is
+/// made where the write is — the host knows whether it serves the metering
+/// proxy, which decides whether a Run with no agent breaches at once. A
+/// refusal fires nothing (the write reports it); `Err` names a plan that
+/// could not be read (the host could not be reached, or failed), so the
+/// caller says so and asks.
+fn planned_fired(
+    run_id: &str,
+    change: &RunLimitChange,
+) -> Result<Vec<hekma_engine::GovernanceDecision>, String> {
+    let mut body = change_body(change);
+    body["dry_run"] = json!(true);
+    match route(
+        "PATCH",
+        &format!("/v0/runs/{}/limits", segment(run_id)),
+        Some(body),
+    ) {
+        Ok(routed) => routed
+            .value
+            .and_then(|document| serde_json::from_value::<RunLimitsOutcome>(document).ok())
+            .map(|outcome| outcome.fired)
+            .ok_or_else(|| {
+                format!(
+                    "Run {run_id}: the local Service Host (pid {}) sent no plan",
+                    routed.host_pid
+                )
+            }),
+        Err(err) => {
+            let refusal = Refusal::from_routed(err);
+            if matches!(refusal.code.as_str(), "store" | "internal" | "service-host") {
+                Err(format!("Run {run_id}: {}", refusal.message))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+/// The run id a single target names, and its agent (read first: an unknown
+/// id or agent is refused before any host starts).
+fn target_run(
+    engine: &Engine,
+    target: &Target,
+) -> Result<(String, Option<String>), Box<dyn std::error::Error>> {
     let view = match target {
         Target::Run(id) => engine.blocking().run(id),
         Target::Instance(name) => engine.blocking().instance_run(name),
         Target::Selector(_) => unreachable!("a Selector is not one target"),
     }
     .map_err(|err| run_error_class(&err, err.to_string()))?;
-    Ok(view.record.run_id.to_string())
+    Ok((view.record.run_id.to_string(), view.record.instance.clone()))
+}
+
+/// One Run's dry run on the read-only engine, as its row.
+fn plan_one(engine: &Engine, run_id: &str, change: &RunLimitChange) -> Result<ActResult, Refusal> {
+    plan_outcome(engine, run_id, change).map(|outcome| outcome_row(&outcome))
 }
 
 /// One Run's dry run on the read-only engine.
-fn plan_one(engine: &Engine, run_id: &str, change: &RunLimitChange) -> Result<ActResult, Refusal> {
+fn plan_outcome(
+    engine: &Engine,
+    run_id: &str,
+    change: &RunLimitChange,
+) -> Result<RunLimitsOutcome, Refusal> {
     let mut answered = engine
         .blocking()
         .set_run_limits(
@@ -267,7 +370,7 @@ fn plan_one(engine: &Engine, run_id: &str, change: &RunLimitChange) -> Result<Ac
         )
         .map_err(Refusal::from_run_error)?;
     match answered.pop() {
-        Some((_, Ok(outcome))) => Ok(outcome_row(&outcome)),
+        Some((_, Ok(outcome))) => Ok(outcome),
         Some((_, Err(err))) => Err(Refusal::from_run_error(err)),
         None => Err(Refusal::from_run_error(hekma_engine::RunError::NotFound {
             run_id: run_id.to_string(),
@@ -428,7 +531,7 @@ pub fn show(args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
     let engine = open_read_only_engine()?;
     let facade = engine.blocking();
     let (ids, next_cursor) = if let Some(single) = single {
-        (vec![target_run(&engine, single)?], None)
+        (vec![target_run(&engine, single)?.0], None)
     } else {
         let selector = match &target {
             Some(Target::Selector(selector)) => Some(selector.clone()),

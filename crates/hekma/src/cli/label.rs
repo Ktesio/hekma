@@ -99,6 +99,7 @@ pub fn run(args: LabelArgs) -> Result<(), Box<dyn std::error::Error>> {
                 per_run: std::time::Duration::from_secs(5),
                 render: &render_result,
                 decorate: &fanout::as_answered,
+                before_act: None,
             },
         );
     }

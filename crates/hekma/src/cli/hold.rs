@@ -172,6 +172,7 @@ pub fn run(verb: HoldVerb, args: HoldArgs) -> Result<(), Box<dyn std::error::Err
                     per_run: Duration::from_secs(5),
                     render: &render,
                     decorate: &fanout::as_answered,
+                    before_act: None,
                 },
             )
         }

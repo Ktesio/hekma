@@ -795,7 +795,10 @@ impl Registry {
     /// that heal it — `create default` above all; the 21-3 review round 3
     /// finding M2). The change's own commit publishes a freshly-read set,
     /// which clears the degradation.
-    fn planned_policy_set(&self, record: &PolicyRecord) -> Result<Vec<PolicyRecord>, RunError> {
+    pub(crate) fn planned_policy_set(
+        &self,
+        record: &PolicyRecord,
+    ) -> Result<Vec<PolicyRecord>, RunError> {
         let (set, _degraded) = self.policies.current_or_last_good();
         let mut policies = set.as_ref().clone();
         match policies
@@ -1398,8 +1401,8 @@ pub(crate) struct PolicyRefresh {
 /// Which Runs a Policy change re-resolves: every non-ended Run (the
 /// `default` Policy) or the union of the named Selectors (a change passes
 /// old AND new so only-old matches loosen too; a delete passes the
-/// deleted Selector's).
-enum SelectorSet<'a> {
+/// deleted Selector's). Shared with the breach plan.
+pub(crate) enum SelectorSet<'a> {
     EveryRun,
     Matching(&'a [Selector]),
 }
@@ -1689,7 +1692,7 @@ impl BreachDefaultSource for RegistryBreachDefault {
 /// The non-ended Runs a Policy Selector matches: every term against BOUND
 /// labels only (PRD FR-60 — a Caller label never selects a Policy), with no
 /// cap, so a Policy change reaches every Run it governs.
-fn policy_matched_runs(
+pub(crate) fn policy_matched_runs(
     store: &crate::store::SqliteStore,
     selector: &Selector,
 ) -> Result<Vec<RunRecord>, crate::ports::StoreError> {

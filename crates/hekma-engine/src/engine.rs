@@ -4033,6 +4033,47 @@ impl Engine {
         .await
     }
 
+    /// Plan which open Runs a Policy create or change would breach AT ONCE
+    /// (reads only; nothing is written and no Run is touched). Each entry
+    /// names the Run, its agent and what would fire — the same re-arm rule
+    /// the `set_run_limits` dry run plans with, over each matched Run's own
+    /// level under the planned Policy set. It may name a Run the write
+    /// breaches only at the supervising engine's next evaluation (an agent
+    /// another engine supervises). The change is validated like the
+    /// write's dry run, so a change the write refuses is refused here; a
+    /// create over an existing name plans as a change (the write itself
+    /// refuses it with [`RunError::PolicyExists`]). The CLI reads it to
+    /// confirm a change that bites at once before making it.
+    pub async fn plan_policy_breaches(
+        &self,
+        change: PolicyChange,
+    ) -> Result<Vec<crate::domain::PolicyBreachAtOnce>, RunError> {
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.plan_policy_breaches(&change)
+        })
+        .await
+    }
+
+    /// Plan which open Runs deleting the Policy `name` would breach AT ONCE
+    /// (reads only): the Runs it matched, under the set without it (a
+    /// lower ceiling it was hiding applies at once). Refused like the
+    /// delete: [`RunError::PolicyDefault`] for `default`,
+    /// [`RunError::PolicyNotFound`] for an unknown name.
+    pub async fn plan_policy_delete_breaches(
+        &self,
+        name: &str,
+    ) -> Result<Vec<crate::domain::PolicyBreachAtOnce>, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let name = name.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.plan_policy_delete_breaches(&name)
+        })
+        .await
+    }
+
     /// Delete a Policy (story 21-3); its matched Runs re-resolve under the
     /// remaining Policies. The `default` Policy cannot be deleted.
     /// `dry_run` reports the Runs it would re-resolve and writes nothing.
@@ -5204,6 +5245,26 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.change_policy(change, dry_run))
+    }
+
+    /// Blocking twin of [`Engine::plan_policy_breaches`].
+    pub fn plan_policy_breaches(
+        &self,
+        change: PolicyChange,
+    ) -> Result<Vec<crate::domain::PolicyBreachAtOnce>, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.plan_policy_breaches(change))
+    }
+
+    /// Blocking twin of [`Engine::plan_policy_delete_breaches`].
+    pub fn plan_policy_delete_breaches(
+        &self,
+        name: &str,
+    ) -> Result<Vec<crate::domain::PolicyBreachAtOnce>, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.plan_policy_delete_breaches(name))
     }
 
     /// Blocking twin of [`Engine::list_calls`].
