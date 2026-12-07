@@ -4,6 +4,8 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — `serde_json` upgraded to 1.0.157 (hekma-engine 0.12.0).** Two advisories were published against 1.0.154: RUSTSEC-2026-0649 (deserializing a `RawValue` from a map skips JSON validation) and RUSTSEC-2026-0650 (parsing a `Value` from untrusted input can overflow the stack). The lockfile now pins the patched version.
+
 > **Unreleased — an agent's pause holds every Run it started (hekma-engine 0.12.0).**
 >
 > - **Fixed: closing a Run inside a paused agent freed the Runs beneath it.** Pause an agent whose child Run has a child of its own, then close the child: the grandchild went back to `active` while the agent was still paused. The sweep could then mark it silent and end it, revoking its Run Key, and `hekma release` on it was accepted. When the child had ended before the pause, the grandchild was held, but `hekma release` on it was still accepted. An agent's pause now holds every Run the agent started until the agent resumes, even when a Run between them has ended: such a Run stays `held`, is not swept, and a release of it is refused, naming the paused agent and `hekma agent resume`. An Operator's hold, or a breach latched under `pause`, on a Run that ends still frees the Runs beneath it, as before. `resume` on such a Run names the paused agent, not its ended parent. An agent's pause still does not park its Runs' calls at the metering proxy: its process is paused instead (best-effort on Windows).
