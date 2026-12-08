@@ -13,6 +13,9 @@ description: "Find Ktesio Build records that drifted from the code - stale, cont
    - `dropped`: an imported record its source marks superseded or rejected is still active. Supersede it with the record that replaced it; if nothing did, with a one-line decision saying it was dropped.
    - `gone`: the paths moved or were deleted. Supersede with the new paths, or with none if the rule now applies everywhere.
    - `stale`: code under the record changed after it was written. Read the record and the diff (`git log -p --since=<created> -- <paths>`). Still true: `ktb check --confirm <id> --note <why>`, then commit `.ktesio/confirmed/`. Not true: supersede it.
+   - `stale-citation`: a file cites superseded ids (after a committed import, check with `scope: "all"`). Replace each with the live id the message names; a file that must keep them goes in `[check] keep_citations`.
+   - `status-undefined`: run `ktb record intent --map-status` (a dry run) and show the person the table; pass `--write` only on their yes.
+   - `status-behind`: move it on with `ktb record intent --supersedes ID --state NEW`.
    - `leash`: an assumption is used up. Run ktb-digest to accept or reject it.
 3. Call `check` again until `ok` is true.
 
