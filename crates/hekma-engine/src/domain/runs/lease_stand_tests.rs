@@ -1095,3 +1095,389 @@ fn run_key_of(store: &SqliteStore, run_id: &RunId) {
         })
         .unwrap();
 }
+
+// ---- A Run is kept while a Run beneath it is in use, held or paused ----
+
+/// A Run opened under `parent` at `at` (`POST /v0/runs`), which is also its
+/// first activity.
+fn opened_at(store: &SqliteStore, parent: &RunId, id: &str, at: &str) -> RunId {
+    ops::open_child(
+        store,
+        &crate::domain::runs::ChildRunRequest::under(crate::domain::runs::RunParent::Run(
+            parent.clone(),
+        )),
+        RunId::from_wire(id),
+        None,
+        at,
+    )
+    .unwrap()
+    .0
+}
+
+/// A call on `run_id` at `at`, as the proxy's close records it.
+fn call_at(store: &SqliteStore, run_id: &RunId, at: u64) {
+    note_call_activity(
+        store,
+        &mut ops::RunChanges::default(),
+        run_id,
+        &LeaseOptions::default(),
+        at,
+    )
+    .unwrap();
+}
+
+fn stamp(at: u64) -> String {
+    crate::time::format_rfc3339(at)
+}
+
+/// The causes of `run_id`'s events in `changes`.
+fn causes(changes: &ops::RunChanges, run_id: &RunId) -> Vec<String> {
+    changes
+        .events
+        .iter()
+        .filter(|event| &event.run_id == run_id)
+        .map(|event| event.cause.clone().unwrap_or_default())
+        .collect()
+}
+
+/// A wire Run marked `silent` at [`LONG_AGO`], past both windows by [`NOW`].
+fn silent_since_long_ago(store: &SqliteStore, id: &str, parent: Option<&str>) -> RunId {
+    run(store, id, parent, RunStatus::Silent, false)
+}
+
+#[test]
+fn a_busy_opened_child_keeps_a_quiet_announced_parent_and_a_quiet_wire_run() {
+    // Cites int-0m56ax#ac2
+    // Neither parent makes a call or a heartbeat of its own: the announced
+    // one's Lease lapsed hours ago, the wire one is idle. Their opened
+    // children call every ten minutes for six hours.
+    let store = store();
+    let wire = run(&store, "run_WIRE", None, RunStatus::Active, false);
+    let announced = observed_child_of_nothing(&store, "run_ANNOUNCED");
+    store
+        .set_run_lease(&announced, Some(LONG_AGO), Some(LONG_AGO))
+        .unwrap();
+    let kids = [
+        opened_at(&store, &wire, "run_KID_W", LONG_AGO),
+        opened_at(&store, &announced, "run_KID_A", LONG_AGO),
+    ];
+    let start = unix(LONG_AGO);
+    let mut last = start;
+    for step in 0..=36 {
+        last = start + step * 600;
+        for kid in &kids {
+            call_at(&store, kid, last);
+        }
+        let changes = sweep(&store, &LeaseOptions::default(), SweepScope::Wire, last).unwrap();
+        assert!(changes.events.is_empty(), "{step}: {:?}", changes.events);
+    }
+    for id in [&wire, &announced] {
+        assert_eq!(status_of(&store, id), RunStatus::Active, "{id}");
+    }
+    // A call exactly one idle window ago still counts; a second later
+    // nothing beneath is in use, so both parents go `silent`...
+    let idle = LeaseOptions::default().wire_inactivity_secs;
+    assert!(sweep_at(&store, &stamp(last + idle)).events.is_empty());
+    sweep_at(&store, &stamp(last + idle + 1));
+    for id in [&wire, &announced] {
+        assert_eq!(status_of(&store, id), RunStatus::Silent, "{id}");
+    }
+    // ... and end, with their children.
+    let window = LeaseOptions::default().silent_window_secs;
+    let changes = sweep_at(&store, &stamp(last + idle + 2 + window));
+    for id in [&wire, &announced] {
+        assert_ended_once(&store, &changes, id, "silent-window");
+    }
+    for kid in &kids {
+        assert_ended_once(&store, &changes, kid, "parent-ended");
+    }
+}
+
+/// A top-level `observed` Run with no wire path (an endpoint announce).
+fn observed_child_of_nothing(store: &SqliteStore, id: &str) -> RunId {
+    let run_id = run(store, id, None, RunStatus::Active, false);
+    let mut row = store.run_record(&run_id).unwrap().unwrap();
+    row.control_depth = ControlDepth::Observed;
+    row.wire_path = false;
+    store.save_run(&row).unwrap();
+    run_id
+}
+
+#[test]
+fn a_held_or_budget_paused_run_beneath_keeps_every_run_above_it() {
+    // Cites int-0m56ax#ac2
+    // The Runs below are idle for hours: only the hold, or the `pause`
+    // latch, keeps them, and so it must keep the Runs above, whose end would
+    // end them.
+    let store = store();
+    let over_hold = run(&store, "run_OVER_HOLD", None, RunStatus::Active, false);
+    let held = opened_at(&store, &over_hold, "run_HELD", LONG_AGO);
+    apply(&store, &held, &DispositionVerb::Hold, "operator", LONG_AGO).unwrap();
+    let over_latch = silent_since_long_ago(&store, "run_OVER_LATCH", None);
+    let middle = run(
+        &store,
+        "run_MIDDLE",
+        Some("run_OVER_LATCH"),
+        RunStatus::Active,
+        false,
+    );
+    let latched = opened_at(&store, &middle, "run_LATCHED", LONG_AGO);
+    store
+        .latch(&latched, pause_latch(), BreachAction::Pause, LONG_AGO)
+        .unwrap();
+    // A held Run inside an agent is found by its agent, not only with none.
+    let over_agent_hold = run(&store, "run_OVER_AGENT", None, RunStatus::Active, false);
+    let inside = run(
+        &store,
+        "run_INSIDE",
+        Some("run_OVER_AGENT"),
+        RunStatus::Held,
+        false,
+    );
+    host_in(&store, &inside, "coder");
+
+    let changes = sweep_at(&store, NOW);
+    assert_eq!(causes(&changes, &over_latch), vec!["kept-by-child"]);
+    for id in [&over_hold, &over_latch, &middle, &over_agent_hold] {
+        assert_eq!(status_of(&store, id), RunStatus::Active, "{id}");
+    }
+    assert!(sweep_children_at(&store, "2026-12-03T20:00:00Z")
+        .events
+        .is_empty());
+    // A deliberate end takes them whatever they are doing.
+    let closed = ops::close(&store, &over_hold, NOW).unwrap();
+    assert_ended_once(&store, &closed, &held, "parent-ended");
+}
+
+#[test]
+fn a_silent_parent_whose_child_gets_a_call_is_active_again_and_says_no_end() {
+    // Cites int-0m56ax#ac2
+    // Real times: the read surfaces ask about now.
+    let store = store();
+    let now = crate::time::now_unix_secs();
+    let parent = silent_since_long_ago(&store, "run_PARENT", None);
+    let child = opened_at(&store, &parent, "run_CHILD", LONG_AGO);
+    let other = silent_since_long_ago(&store, "run_OTHER", None);
+    let ends = |id: &RunId| {
+        ops::view(&store, id, &LeaseOptions::default())
+            .unwrap()
+            .silent_ends_at
+    };
+    assert!(ends(&parent).is_some(), "silent with a quiet child");
+    call_at(&store, &child, now);
+    // Before the next sweep: no surface promises an end that will not come.
+    assert_eq!(ends(&parent), None);
+    assert!(ends(&other).is_some(), "the control");
+    let records = [&parent, &other].map(|id| store.run_record(id).unwrap().unwrap());
+    let rows = crate::domain::runs::listing::assemble(
+        &store,
+        records.to_vec(),
+        None,
+        &LeaseOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rows[0].silent_ends_at, None);
+    assert!(rows[1].silent_ends_at.is_some());
+
+    let lease = store.run_lease(&parent).unwrap();
+    let changes = sweep(&store, &LeaseOptions::default(), SweepScope::Wire, now).unwrap();
+    assert_eq!(causes(&changes, &parent), vec!["kept-by-child"]);
+    let revived = store.run_record(&parent).unwrap().unwrap();
+    assert_eq!(revived.status, RunStatus::Active);
+    assert!(revived.anomalies.is_empty(), "{:?}", revived.anomalies);
+    assert_eq!(
+        store.run_lease(&parent).unwrap(),
+        lease,
+        "no activity stamped and no Lease renewed"
+    );
+}
+
+#[test]
+fn a_busy_grandchild_keeps_the_whole_chain_and_a_quiet_chain_ends_in_one_pass() {
+    // Cites int-0m56ax#ac2
+    let store = store();
+    // The middle Run is an opened child already `silent` under
+    // `wire-and-children`; only its own grandchild is busy.
+    let top = silent_since_long_ago(&store, "run_TOP", None);
+    let middle = silent_since_long_ago(&store, "run_MID", Some("run_TOP"));
+    let leaf = opened_at(&store, &middle, "run_LEAF", LONG_AGO);
+    call_at(&store, &leaf, unix(NOW) - 30);
+    let changes = sweep_children_at(&store, NOW);
+    for id in [&top, &middle] {
+        assert_eq!(causes(&changes, id), vec!["kept-by-child"], "{id}");
+        assert_eq!(status_of(&store, id), RunStatus::Active, "{id}");
+    }
+    // Parent and child both past the silent window, nothing busy: each ends
+    // once.
+    let store = self::store();
+    let top = silent_since_long_ago(&store, "run_TOP", None);
+    let middle = silent_since_long_ago(&store, "run_MID", Some("run_TOP"));
+    let changes = sweep_children_at(&store, NOW);
+    assert_ended_once(&store, &changes, &top, "silent-window");
+    assert_eq!(status_of(&store, &middle), RunStatus::Ended);
+    assert_eq!(causes(&changes, &middle).len(), 1, "{:?}", changes.events);
+}
+
+#[test]
+fn a_nightly_job_whose_tests_call_for_hours_is_never_cut_off() {
+    // Cites int-0m56ax#ac2
+    // The ruling's own case: an announced "nightly" Run with a Lease it
+    // stops renewing, and "tests" opened under it calling every minute.
+    use crate::domain::runs::announce::{announce, AnnounceClaim, AnnounceScope};
+    for scope in SweepScope::ALL {
+        let store = store();
+        let job = observed_child_of_nothing(&store, "run_JOB");
+        let nightly = RunId::from_wire("run_NIGHTLY");
+        announce(
+            &store,
+            &AnnounceClaim {
+                scope: AnnounceScope::Parent(job.clone()),
+                external: "nightly".to_string(),
+                caller_labels: Vec::new(),
+                credentialed: false,
+                created_by: None,
+                issuer: "announce".to_string(),
+                wire: true,
+                telemetry: false,
+            },
+            nightly.clone(),
+            None,
+            &LeaseOptions::default(),
+            unix(LONG_AGO),
+        )
+        .unwrap();
+        let tests = opened_at(&store, &nightly, "run_TESTS", LONG_AGO);
+        for minute in 0..180 {
+            let at = unix(LONG_AGO) + minute * 60;
+            call_at(&store, &tests, at);
+            let changes = sweep(&store, &LeaseOptions::default(), scope, at + 5).unwrap();
+            assert!(
+                changes.events.is_empty(),
+                "{scope:?} {minute}: {:?}",
+                changes.events
+            );
+        }
+        for id in [&job, &nightly, &tests] {
+            assert_eq!(status_of(&store, id), RunStatus::Active, "{id}");
+        }
+    }
+}
+
+#[test]
+fn a_kept_run_never_flaps_with_a_window_shorter_than_the_lease_term() {
+    // Cites int-0m56ax#ac2
+    // Idle and silent windows of 5 seconds under a 60-second Lease. The
+    // parent holds a lapsed Lease; the child's Lease is live long after its
+    // last call has left the idle window.
+    let options = LeaseOptions {
+        lease_secs: 60,
+        wire_inactivity_secs: 5,
+        silent_window_secs: 5,
+        sweep_interval_secs: 5,
+    };
+    for scope in SweepScope::ALL {
+        let store = store();
+        let start = unix(NOW);
+        let parent = silent_since_long_ago(&store, "run_PARENT", None);
+        store.set_run_lease(&parent, Some(LONG_AGO), None).unwrap();
+        let child = opened_at(&store, &parent, "run_CHILD", NOW);
+        store
+            .set_run_lease(&child, Some(&stamp(start + 60)), Some(NOW))
+            .unwrap();
+        let mut events = Vec::new();
+        for tick in 0..=40 {
+            let changes = sweep(&store, &options, scope, start + tick * 5).unwrap();
+            for id in [&parent, &child] {
+                for cause in causes(&changes, id) {
+                    events.push((tick * 5, id.as_str().to_string(), cause));
+                }
+            }
+        }
+        // Once revived, quiet until the child's Lease lapses; then each
+        // goes `silent` once and ends once.
+        let of = |id: &RunId| -> Vec<(u64, String)> {
+            events
+                .iter()
+                .filter(|(_, run, _)| run == id.as_str())
+                .map(|(at, _, cause)| (*at, cause.clone()))
+                .collect()
+        };
+        let say = |at: u64, cause: &str| (at, cause.to_string());
+        assert_eq!(
+            of(&parent),
+            vec![
+                say(0, "kept-by-child"),
+                say(65, "lease-expired"),
+                say(75, "silent-window"),
+            ],
+            "{scope:?}"
+        );
+        assert_eq!(
+            of(&child),
+            vec![say(65, "lease-expired"), say(75, "parent-ended")],
+            "{scope:?}"
+        );
+    }
+}
+
+#[test]
+fn a_run_that_is_itself_parked_is_not_moved_by_a_busy_run_beneath_it() {
+    // Cites int-0m56ax#ac2
+    let store = store();
+    let parent = silent_since_long_ago(&store, "run_PARENT", None);
+    store
+        .latch(&parent, pause_latch(), BreachAction::Pause, LONG_AGO)
+        .unwrap();
+    let child = opened_at(&store, &parent, "run_CHILD", LONG_AGO);
+    call_at(&store, &child, unix(NOW) - 30);
+    for at in [NOW, "2026-12-03T20:00:00Z"] {
+        assert!(sweep_at(&store, at).events.is_empty(), "{at}");
+    }
+    assert_eq!(status_of(&store, &parent), RunStatus::Silent);
+}
+
+#[test]
+fn kept_runs_at_the_old_end_of_the_index_never_crowd_out_the_batch() {
+    // Cites int-0m56ax#ac2
+    // A full batch of kept parents idle longer than a free Run, then two
+    // batches of kept `silent` ones older than a Run due to end (one batch
+    // is revived per pass, the other stays `silent` and is only filtered).
+    let older = "2026-12-03T05:00:00Z";
+    let keep = |store: &SqliteStore, n: usize, status: RunStatus| {
+        let id = format!("run_K{n:04}");
+        let parent = run(store, &id, None, status, false);
+        store.touch_run_activity(&parent, older).unwrap();
+        let child = run(
+            store,
+            &format!("run_C{n:04}"),
+            Some(&id),
+            RunStatus::Active,
+            false,
+        );
+        // Busy at NOW through a live Lease, which also keeps the child out
+        // of both passes.
+        store
+            .set_run_lease(&child, Some("2026-12-03T12:30:00Z"), Some(NOW))
+            .unwrap();
+    };
+    let store = store();
+    for n in 0..SWEEP_BATCH {
+        keep(&store, n, RunStatus::Active);
+    }
+    let free = run(&store, "run_ZFREE", None, RunStatus::Active, false);
+    let changes = sweep_at(&store, NOW);
+    assert_eq!(status_of(&store, &free), RunStatus::Silent);
+    assert_eq!(changes.events.len(), 1, "only the free Run moved");
+
+    let store = self::store();
+    for n in 0..2 * SWEEP_BATCH {
+        keep(&store, n, RunStatus::Silent);
+    }
+    let due = silent_since_long_ago(&store, "run_ZDUE", None);
+    let changes = sweep_at(&store, NOW);
+    assert_eq!(status_of(&store, &due), RunStatus::Ended);
+    assert_eq!(changes.events.len(), SWEEP_BATCH + 1, "one batch revived");
+    let changes = sweep_at(&store, NOW);
+    assert_eq!(changes.events.len(), SWEEP_BATCH, "then the rest");
+    assert!(sweep_at(&store, NOW).events.is_empty());
+}

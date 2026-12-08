@@ -191,7 +191,10 @@ Details:
   it holds none, is in scope and saw no traffic for the idle window, and ends a
   Run that stayed silent for the silent window. The scope `wire` (the default)
   reads wire Runs only; `wire-and-children` also reads the Runs opened with
-  `hekma run open`. A process-owning Run is never swept. A change goes
+  `hekma run open`. A process-owning Run is never swept, nor is a Run while one
+  beneath it had a call or heartbeat within the idle window, or is held or
+  paused (a silent one returns to active); a Run the sweep ends takes every Run
+  beneath it. A change goes
   through the local Service Host and applies at the next sweep tick (within 5
   seconds); each window must be between the sweep interval (5 seconds) and 30
   days.";

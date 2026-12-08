@@ -1520,11 +1520,20 @@ pub(crate) fn view<S: RunRecords + RunStore + ?Sized>(
     };
     let (lease_expires_at, last_activity_at) = store.run_lease(run_id)?;
     let (held_calls, oldest_held_at, last_hold_end) = store.run_held(run_id)?;
-    let silent_ends_at = super::lease::silent_ends_at(
-        &record,
-        last_activity_at.as_deref(),
-        super::lease::silent_window_in_force(store, leases)?,
-    );
+    // No end for a Run the sweep spares for a Run beneath it (`silent` only
+    // until its next tick, or while it is itself parked).
+    let kept = record.status == RunStatus::Silent
+        && super::lease::kept_in_force(store, leases, crate::time::now_unix_secs())?
+            .contains_key(run_id);
+    let silent_ends_at = if kept {
+        None
+    } else {
+        super::lease::silent_ends_at(
+            &record,
+            last_activity_at.as_deref(),
+            super::lease::silent_window_in_force(store, leases)?,
+        )
+    };
     Ok(RunView {
         lease_expires_at,
         last_activity_at,

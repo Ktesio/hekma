@@ -674,6 +674,37 @@ pub(crate) const REACHES_PROXY_SQL: &str = "(r.wire_path = 1 \
      OR r.lease_expires_at IS NOT NULL OR EXISTS (SELECT 1 FROM tokens t \
      WHERE t.run_id = r.run_id AND t.class = 'run' AND t.state = 'active'))";
 
+/// The Runs the sweep spares for a Run beneath them (ruling dec-camzqw):
+/// the open `active` or `silent` Runs, owning no process, above a Run that is
+/// in use. In use: active at or after `?1` (`idx_runs_activity`), holding a
+/// Lease that has not lapsed at `?2` (`idx_runs_lease`), `held` (an equality
+/// on both columns of `idx_runs_instance`, for the Runs with no agent and
+/// then agent by agent, so no history is read), or named in the JSON array
+/// `?3` (the parked Runs). Each arm yields the PARENT of such a Run, so Runs
+/// sharing one, and Runs with none, cost no further read: the sweep runs this
+/// every few seconds. The walk up goes through open Runs only, as the cascade
+/// at a Run's end walks down, at most `?4` levels. Each index is named: left
+/// alone the planner may walk `idx_runs_parent`, ended history and all.
+pub(crate) const KEPT_FROM_BELOW_SQL: &str = "WITH RECURSIVE above(id, depth) AS ( \
+         SELECT parent_run_id, 1 FROM runs INDEXED BY idx_runs_activity \
+         WHERE status <> 'ended' AND process_owner = 0 AND last_activity_at >= ?1 \
+         AND parent_run_id IS NOT NULL \
+         UNION SELECT parent_run_id, 1 FROM runs INDEXED BY idx_runs_lease \
+         WHERE status <> 'ended' AND process_owner = 0 AND lease_expires_at IS NOT NULL \
+         AND lease_expires_at >= ?2 AND parent_run_id IS NOT NULL \
+         UNION SELECT parent_run_id, 1 FROM runs INDEXED BY idx_runs_instance \
+         WHERE instance_id IS NULL AND status = 'held' AND parent_run_id IS NOT NULL \
+         UNION SELECT h.parent_run_id, 1 FROM agent_instances a \
+         CROSS JOIN runs h INDEXED BY idx_runs_instance \
+         ON h.instance_id = a.id AND h.status = 'held' WHERE h.parent_run_id IS NOT NULL \
+         UNION SELECT r.parent_run_id, 1 FROM json_each(?3) p \
+         CROSS JOIN runs r ON r.run_id = p.value WHERE r.parent_run_id IS NOT NULL \
+         UNION SELECT r.parent_run_id, a.depth + 1 FROM above a \
+         CROSS JOIN runs r ON r.run_id = a.id \
+         WHERE r.parent_run_id IS NOT NULL AND r.status <> 'ended' AND a.depth < ?4) \
+     SELECT DISTINCT r.run_id, r.status FROM above a CROSS JOIN runs r ON r.run_id = a.id \
+     WHERE r.status IN ('active', 'silent') AND r.process_owner = 0";
+
 /// Every open Run beneath `?1` (any instance), through open Runs only,
 /// nearest first, at most `?2` levels down.
 const OPEN_DESCENDANTS_SQL: &str = "WHERE r.run_id IN ( \
@@ -2014,6 +2045,43 @@ impl RunRecords for SqliteStore {
             .map_err(backend)?;
         rows.map(|row| row.map(RunId::from_wire).map_err(backend))
             .collect()
+    }
+
+    fn runs_kept_from_below(
+        &self,
+        active_since: &str,
+        now: &str,
+        parked: &std::collections::HashSet<RunId>,
+    ) -> Result<std::collections::HashMap<RunId, RunStatus>, StoreError> {
+        let parked: Vec<&str> = parked.iter().map(RunId::as_str).collect();
+        let parked = serde_json::to_string(&parked)
+            .map_err(|err| StoreError::Backend(format!("could not list the parked Runs: {err}")))?;
+        let mut stmt = self
+            .conn()
+            .prepare_cached(KEPT_FROM_BELOW_SQL)
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    active_since,
+                    now,
+                    parked,
+                    crate::domain::MAX_RUN_NESTING as i64
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (run_id, status) = row.map_err(backend)?;
+            // The query's own filter names the only two statuses it returns.
+            let status = if status == RunStatus::Silent.as_str() {
+                RunStatus::Silent
+            } else {
+                RunStatus::Active
+            };
+            Ok((RunId::from_wire(run_id), status))
+        })
+        .collect()
     }
 
     fn reaches_proxy(&self, run_id: &RunId) -> Result<bool, StoreError> {

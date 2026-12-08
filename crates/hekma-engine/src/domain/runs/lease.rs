@@ -7,6 +7,9 @@
 //! ends a Run that stayed `silent` for the silent window (cause
 //! `silent-window`; its tokens revoke through the run-ended path).
 //!
+//! A Run's end ends every Run beneath it, so the sweep leaves a Run alone
+//! while one beneath it is in use, held or paused ([`kept_from_below`]).
+//!
 //! `silent` is a status, never an action: nothing is stopped, paused,
 //! blocked or fenced by silence (NFR-9), and a renewed Run returns to
 //! `active`. A process-owning Run is never swept — its process is its
@@ -14,6 +17,8 @@
 //!
 //! Every time column here is second-precision RFC 3339 (the `updated_at`
 //! format), so string order is time order.
+
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -529,6 +534,37 @@ pub(crate) fn restart_idle<S: RunRecords + ?Sized>(
     Ok(())
 }
 
+/// The Runs the sweep spares because of a Run beneath them (ruling
+/// dec-camzqw), each with its status: those with an open Run at any depth
+/// beneath them that has had a call or a heartbeat within the idle window (or
+/// holds a Lease that has not lapsed), is `held`, or is parked (`parked`, the
+/// caller's [`RunRecords::parked_runs`]). Opening a Run is its first
+/// activity, and a lift restarts the idle window, so both count.
+pub(crate) fn kept_from_below<S: RunRecords + ?Sized>(
+    store: &S,
+    options: &LeaseOptions,
+    now_unix: u64,
+    parked: &HashSet<RunId>,
+) -> Result<HashMap<RunId, RunStatus>, StoreError> {
+    store.runs_kept_from_below(
+        &minus(now_unix, options.wire_inactivity_secs),
+        &crate::time::format_rfc3339(now_unix),
+        parked,
+    )
+}
+
+/// [`kept_from_below`] as of `now_unix` under the settings in force (the
+/// stored row over `options`): what a read surface asks before it names when
+/// a `silent` Run will end.
+pub(crate) fn kept_in_force<S: RunRecords + ?Sized>(
+    store: &S,
+    options: &LeaseOptions,
+    now_unix: u64,
+) -> Result<HashMap<RunId, RunStatus>, StoreError> {
+    let (options, _) = effective(options, store.lease_settings()?.as_ref());
+    kept_from_below(store, &options, now_unix, &store.parked_runs()?)
+}
+
 /// One sweep (story 23-2): Runs whose Lease expired, or that hold none, are
 /// in `scope` and were idle past the inactivity window, go `silent` with the
 /// `going-silent` Anomaly (naming when they will end); Runs `silent` past
@@ -540,11 +576,21 @@ pub(crate) fn restart_idle<S: RunRecords + ?Sized>(
 /// A Run whose calls are parked is never swept itself (the ruling of
 /// 2026-12-03): an Operator's hold or a breach latched under `pause` on it or
 /// on a Run above it, or a paused agent above it
-/// ([`RunRecords::parked_runs`]). The
-/// indexed reads stay as they are and the parked Runs are filtered out
-/// after them; each read asks for the batch PLUS the parked count, so
-/// parked Runs at the old end of the index can never crowd the batch out
-/// and starve the Runs behind them.
+/// ([`RunRecords::parked_runs`]).
+///
+/// Nor is a Run swept while one beneath it is in use, held or parked
+/// ([`kept_from_below`], ruling dec-camzqw): its end would end that one. A
+/// kept Run already `silent` goes back to `active` (cause `kept-by-child`,
+/// at most one batch a pass) with no activity stamped and no Lease renewed,
+/// so once everything beneath it is quiet it goes `silent` again and ends,
+/// with every Run beneath it. A `silent` Run that is itself parked is left
+/// as it is. Only the sweep is held back: a close, a binding removal and a
+/// stop end the Runs beneath whatever they are doing.
+///
+/// The indexed reads stay as they are and the parked and kept Runs are
+/// filtered out after them; each read asks for the batch PLUS both counts, so
+/// spared Runs at the old end of the index can never crowd the batch out and
+/// starve the Runs behind them.
 pub(crate) fn sweep<S: RunRecords + ?Sized>(
     store: &S,
     options: &LeaseOptions,
@@ -554,15 +600,40 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
     let mut changes = RunChanges::default();
     let at = crate::time::format_rfc3339(now_unix);
     let parked = store.parked_runs()?;
-    let read = SWEEP_BATCH.saturating_add(parked.len());
-    let unparked = |ids: Vec<RunId>| -> Vec<RunId> {
+    let kept = kept_from_below(store, options, now_unix, &parked)?;
+    let mut revived: Vec<&RunId> = kept
+        .iter()
+        .filter(|(id, status)| **status == RunStatus::Silent && !parked.contains(*id))
+        .map(|(id, _)| id)
+        .collect();
+    revived.sort();
+    for run_id in revived.into_iter().take(SWEEP_BATCH) {
+        let current = store.run_record(run_id)?;
+        let Some(record) = current.filter(|r| r.status == RunStatus::Silent) else {
+            continue;
+        };
+        let anomalies = record.anomalies.clone();
+        move_to(
+            store,
+            &mut changes,
+            record,
+            RunStatus::Active,
+            anomalies,
+            Some("kept-by-child".to_string()),
+            &at,
+        )?;
+    }
+    let read = SWEEP_BATCH
+        .saturating_add(parked.len())
+        .saturating_add(kept.len());
+    let swept = |ids: Vec<RunId>| -> Vec<RunId> {
         ids.into_iter()
-            .filter(|id| !parked.contains(id))
+            .filter(|id| !parked.contains(id) && !kept.contains_key(id))
             .take(SWEEP_BATCH)
             .collect()
     };
     let silent_before = minus(now_unix, options.silent_window_secs);
-    for run_id in unparked(store.silent_runs_past(&silent_before, read)?) {
+    for run_id in swept(store.silent_runs_past(&silent_before, read)?) {
         // Re-read: skip a Run that changed since the index read.
         let current = store.run_record(&run_id)?;
         let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Silent)
@@ -582,7 +653,7 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
         store.set_run_lease(&run_id, None, None)?;
     }
     let inactive_before = minus(now_unix, options.wire_inactivity_secs);
-    for run_id in unparked(store.runs_going_silent(&at, &inactive_before, scope, read)?) {
+    for run_id in swept(store.runs_going_silent(&at, &inactive_before, scope, read)?) {
         // Re-read: skip a Run that changed since the index read.
         let current = store.run_record(&run_id)?;
         let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Active)

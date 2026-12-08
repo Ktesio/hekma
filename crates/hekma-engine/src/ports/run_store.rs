@@ -537,6 +537,18 @@ pub(crate) trait RunRecords: PolicyRecords {
     /// them. The sweep spares them.
     fn parked_runs(&self) -> Result<std::collections::HashSet<RunId>, StoreError>;
 
+    /// The open `active` or `silent` Runs that own no process and have, at
+    /// any depth beneath them through open Runs, one that is in use: activity
+    /// at or after `active_since`, a Lease that has not lapsed at `now`,
+    /// status `held`, or in `parked` ([`Self::parked_runs`]). Each with its
+    /// status. The sweep spares them. Reads open Runs only.
+    fn runs_kept_from_below(
+        &self,
+        active_since: &str,
+        now: &str,
+        parked: &std::collections::HashSet<RunId>,
+    ) -> Result<std::collections::HashMap<RunId, crate::domain::RunStatus>, StoreError>;
+
     /// Every open Run beneath `root`, of any instance, through open Runs
     /// only, at most [`crate::domain::MAX_RUN_NESTING`] levels down.
     fn open_descendant_runs(&self, root: &RunId) -> Result<Vec<RunRecord>, StoreError>;
