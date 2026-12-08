@@ -4462,6 +4462,105 @@ fn a_breach_on_an_operator_paused_agent_is_lifted_by_the_operators_resume() {
         .unwrap();
 }
 
+/// Register and start a self-reported agent that no budget can pause (it
+/// has only its own pause commands): no Run route, no metered upstream.
+/// `dump` makes it write its environment there. Returns its Run's id.
+fn start_self_reported(
+    engine: &Engine,
+    name: &str,
+    manifest: &std::path::Path,
+    dump: Option<&std::path::Path>,
+) -> String {
+    write_agent_manifest(
+        manifest,
+        &lifecycle_commands(
+            "\"--touch\", \"pause.sentinel\"",
+            "\"--touch\", \"resume.sentinel\"",
+        ),
+    );
+    let path = manifest.join("adapter.toml");
+    let mut body = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("engine-observed", "self-reported")
+        .replace(
+            "[config.\"metering.base_url\"]\nenv = \"OPENAI_BASE_URL\"\n",
+            "",
+        );
+    if let Some(dump) = dump {
+        body = body.replace(
+            "args = [\"--linger-ms\", \"600000\"]",
+            &format!(
+                "args = [\"--linger-ms\", \"600000\", \"--dump\", {:?}]",
+                dump.to_string_lossy()
+            ),
+        );
+    }
+    std::fs::write(&path, body).unwrap();
+    let facade = engine.blocking();
+    facade
+        .register_with_adapter(
+            name,
+            &hekma_engine::AdapterRef::Manifest(manifest.to_path_buf()),
+        )
+        .unwrap();
+    facade.start(name).unwrap();
+    let owner = runs(engine)
+        .into_iter()
+        .find(|run| run.record.process_owner)
+        .expect("the agent's Run");
+    assert!(!owner.record.wire_path);
+    owner.record.run_id.as_str().to_string()
+}
+
+// Cites int-n2jn9c#ac6
+#[test]
+fn an_agent_whose_only_way_to_the_proxy_is_its_run_key_is_told_what_would_be_parked() {
+    // Every launch gets a Run Key; a self-reported agent that calls a
+    // binding with it is parked like any other, so it is not left to hang
+    // in silence. It may never use the key: the words say "calls it makes".
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let dump = state.path().join("keyed.dump");
+    let owner = start_self_reported(&engine, "keyed", manifest.path(), Some(&dump));
+    let facade = engine.blocking();
+    let read_key = || {
+        std::fs::read_to_string(&dump).ok().and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("env=HEKMA_RUN_KEY="))
+                .map(str::to_string)
+        })
+    };
+    wait_until("the agent dumps its environment", || read_key().is_some());
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    let parked = call_in_background(port, "/openai/chat".to_string(), read_key());
+    wait_for_held(&engine, &owner, 1);
+    let conditional = "calls it makes through the metering proxy, with its Run Key included,";
+    facade.pause("keyed").unwrap();
+    facade.resume("keyed").unwrap();
+    let text = said.text();
+    // The breach's own line and the resume command's.
+    assert_eq!(text.matches(conditional).count(), 2, "{text}");
+    assert!(!text.contains("its model calls"), "{text}");
+    let why = facade.parked_after_resume("keyed").expect("said");
+    assert!(
+        why.starts_with(conditional) && why.contains("hekma budget set keyed"),
+        "{why}"
+    );
+    facade.stop("keyed", Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(
+        parked.recv_timeout(Duration::from_secs(10)).unwrap().status,
+        401
+    );
+}
+
 // Cites int-n2jn9c#ac6
 #[test]
 fn a_self_reported_agents_run_key_children_are_said_to_be_parked_too() {
@@ -4473,37 +4572,8 @@ fn a_self_reported_agents_run_key_children_are_said_to_be_parked_too() {
     let said = Said::default();
     let (engine, port) = open_saying(&state, &said);
     bind(&engine, "openai", "/openai", &upstream.base(), &[]);
-    write_agent_manifest(
-        manifest.path(),
-        &lifecycle_commands(
-            "\"--touch\", \"pause.sentinel\"",
-            "\"--touch\", \"resume.sentinel\"",
-        ),
-    );
-    // Self-reported: no Run route, no metered upstream.
-    let path = manifest.path().join("adapter.toml");
-    let body = std::fs::read_to_string(&path)
-        .unwrap()
-        .replace("engine-observed", "self-reported")
-        .replace(
-            "[config.\"metering.base_url\"]\nenv = \"OPENAI_BASE_URL\"\n",
-            "",
-        );
-    std::fs::write(&path, body).unwrap();
+    let owner = start_self_reported(&engine, "reporter", manifest.path(), None);
     let facade = engine.blocking();
-    facade
-        .register_with_adapter(
-            "reporter",
-            &hekma_engine::AdapterRef::Manifest(manifest.path().to_path_buf()),
-        )
-        .unwrap();
-    facade.start("reporter").unwrap();
-    let owner = runs(&engine)
-        .into_iter()
-        .find(|run| run.record.process_owner)
-        .expect("the agent's Run");
-    assert!(!owner.record.wire_path);
-    let owner = owner.record.run_id.as_str().to_string();
     let (child, key) = child_with_key(
         &engine,
         hekma_engine::RunParent::Instance("reporter".into()),
@@ -4574,5 +4644,11 @@ fn a_resume_stands_when_lifting_its_budget_pause_cannot_be_written() {
     wait_until("the failure is said", || {
         said.text().contains("latches are read-only")
     });
+    // The latch is only pending: it was never "could not pause".
+    let why = facade.parked_after_resume("stuck").expect("still parked");
+    assert!(
+        why.contains("pause it and resume it") && !why.contains("could not pause"),
+        "{why}"
+    );
     facade.stop("stuck", Some(Duration::from_secs(5))).unwrap();
 }

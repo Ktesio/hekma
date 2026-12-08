@@ -2242,9 +2242,13 @@ impl Supervisor {
         let Some((parking, unpaused)) = latched else {
             return;
         };
-        if !running || parking == 0 || !self.agent_reaches_proxy(registry, name) {
+        if !running || parking == 0 {
             return;
         }
+        let reach = self.agent_proxy_reach(registry, name);
+        let Some(calls) = reach.calls() else {
+            return;
+        };
         let name = name.as_str();
         // A resume lifts only a pause that is not known to have failed.
         let or_resume = if unpaused == 0 {
@@ -2252,9 +2256,15 @@ impl Supervisor {
         } else {
             ""
         };
+        let what = if reach == crate::ports::ProxyReach::Reaches {
+            "adopted a running instance whose calls are parked at the metering proxy by a \
+             budget `pause`"
+                .to_string()
+        } else {
+            format!("adopted a running instance under a budget `pause`: {calls} are parked")
+        };
         self.emit_diagnostic(&format!(
-            "{name}: adopted a running instance whose calls are parked at the metering proxy by \
-             a budget `pause`; raise or clear the ceiling (`hekma budget set {name}`){or_resume}"
+            "{name}: {what}; raise or clear the ceiling (`hekma budget set {name}`){or_resume}"
         ));
     }
 

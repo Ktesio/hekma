@@ -15,7 +15,9 @@ use crate::domain::{
     EngineEvent, InstanceName, LatchKey, Micros, OutboxEntry, Rate, RecordOutcome, RunId,
     TransitionEvent, UsageEvent, UsageTotals, OUTBOX_SCHEMA_VERSION,
 };
-use crate::ports::{OutboxAppend, OutboxBounds, Page, PauseOutcome, Rollup, RunStore, StoreError};
+use crate::ports::{
+    OutboxAppend, OutboxBounds, Page, PauseOutcome, ProxyReach, Rollup, RunStore, StoreError,
+};
 
 /// Schema v12 DDL (story 21-1, AD-27): the store writer's tables.
 ///
@@ -1147,19 +1149,28 @@ impl RunStore for SqliteStore {
             .map_err(backend)
     }
 
-    fn agent_reaches_proxy(&self, instance: &InstanceName) -> Result<bool, StoreError> {
+    fn agent_proxy_reach(&self, instance: &InstanceName) -> Result<ProxyReach, StoreError> {
         self.conn()
             .query_row(
                 &format!(
-                    "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.instance_id = \
-                     (SELECT id FROM agent_instances WHERE name = ?1) AND r.status <> 'ended' \
-                     AND ((r.process_owner = 1 AND r.wire_path = 1) \
-                     OR (r.process_owner = 0 AND {})))",
+                    "SELECT COALESCE(MAX(CASE \
+                     WHEN (r.process_owner = 1 AND r.wire_path = 1) \
+                     OR (r.process_owner = 0 AND {}) THEN 2 \
+                     WHEN r.process_owner = 1 AND EXISTS (SELECT 1 FROM tokens t \
+                     WHERE t.run_id = r.run_id AND t.class = 'run' AND t.state = 'active') \
+                     THEN 1 ELSE 0 END), 0) \
+                     FROM runs r WHERE r.instance_id = \
+                     (SELECT id FROM agent_instances WHERE name = ?1) AND r.status <> 'ended'",
                     super::runs_sqlite::REACHES_PROXY_SQL
                 ),
                 [instance.as_str()],
-                |row| row.get::<_, bool>(0),
+                |row| row.get::<_, i64>(0),
             )
+            .map(|reach| match reach {
+                2 => ProxyReach::Reaches,
+                1 => ProxyReach::ByRunKey,
+                _ => ProxyReach::Never,
+            })
             .map_err(backend)
     }
 

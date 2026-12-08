@@ -1077,13 +1077,20 @@ impl Supervisor {
                 .current()
                 .owner_of(name.as_str())
                 .is_some_and(|owner| owner.disposition.breach_pause_unpaused != 0)
-            && self.agent_reaches_proxy(registry, name)
         {
-            self.emit_diagnostic(&format!(
-                "{}: a budget `pause` that could not pause this agent still parks its model \
-                 calls, the resume command's included, until the ceiling is raised or cleared",
-                name.as_str(),
-            ));
+            let reach = self.agent_proxy_reach(registry, name);
+            if let Some(calls) = reach.calls() {
+                let parks = if reach == crate::ports::ProxyReach::Reaches {
+                    "its model calls, the resume command's included,".to_string()
+                } else {
+                    format!("{calls} the resume command's too,")
+                };
+                self.emit_diagnostic(&format!(
+                    "{name}: a budget `pause` that could not pause this agent still parks \
+                     {parks} until the ceiling is raised or cleared (`hekma budget set {name}`)",
+                    name = name.as_str(),
+                ));
+            }
         }
 
         // Run the command bounded by the STANDALONE cap (inside a drain the

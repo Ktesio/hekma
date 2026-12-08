@@ -514,8 +514,9 @@ source = "self-reported"
         "unsupported pause must record NO pause/stop/escalation transition; events={events:?}"
     );
 
-    // Its calls never pass through the metering proxy (self-reported), so
-    // nothing claims they are parked there.
+    // Its metered calls never pass through the metering proxy
+    // (self-reported); only calls it chose to make with its Run Key would.
+    // So nothing claims its calls are parked: it says what would be.
     // Cites int-n2jn9c#ac3
     let deadline = Instant::now() + Duration::from_secs(10);
     let said = loop {
@@ -526,7 +527,14 @@ source = "self-reported"
         assert!(Instant::now() < deadline, "no breadcrumb: {said}");
         std::thread::sleep(Duration::from_millis(40));
     };
-    assert!(!said.contains("parked"), "{said}");
+    assert!(
+        said.contains(
+            "calls it makes through the metering proxy, with its Run Key included, are parked \
+             until the ceiling is raised or cleared (`hekma budget set nopause`)"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("its calls through"), "{said}");
 
     let _ = facade.stop("nopause", Some(Duration::from_secs(5)));
 }

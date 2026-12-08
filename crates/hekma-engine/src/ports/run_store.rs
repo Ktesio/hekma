@@ -101,6 +101,34 @@ impl Rollup {
     }
 }
 
+/// How an agent's calls can reach the metering proxy, for what is said
+/// about calls a budget `pause` parks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyReach {
+    /// No open Run of it can.
+    Never,
+    /// Only by its own launch's Run Key, which every launch gets and which
+    /// it may never use.
+    ByRunKey,
+    /// Its own Run by a metered route, or a Run inside it by a wire path, a
+    /// Lease or a Run Key.
+    Reaches,
+}
+
+impl ProxyReach {
+    /// The calls to name as parked: never stated as a fact about an agent
+    /// that may make none. `None` when it can make none.
+    pub(crate) fn calls(self) -> Option<&'static str> {
+        match self {
+            ProxyReach::Never => None,
+            ProxyReach::ByRunKey => {
+                Some("calls it makes through the metering proxy, with its Run Key included,")
+            }
+            ProxyReach::Reaches => Some("its calls through the metering proxy"),
+        }
+    }
+}
+
 /// What became of a budget `pause` latched on an agent's own Run (ruling of
 /// 2026-12-07: an Operator's resume overrides the cap). A latch with neither
 /// parks the agent's calls until a resume lifts it.
@@ -190,11 +218,8 @@ pub(crate) trait RunStore {
         action: BreachAction,
     ) -> Result<(), StoreError>;
 
-    /// Whether any open Run of the agent can send a call through the
-    /// metering proxy: its own Run by a metered route, another by a wire
-    /// path, a Lease or an active Run Key. (Every launch gets its own Run
-    /// Key, so the agent's own Run is not judged by one.)
-    fn agent_reaches_proxy(&self, instance: &InstanceName) -> Result<bool, StoreError>;
+    /// How the agent's open Runs can send a call through the metering proxy.
+    fn agent_proxy_reach(&self, instance: &InstanceName) -> Result<ProxyReach, StoreError>;
 
     /// Every latch recorded for a Run.
     fn latches(&self, run_id: &RunId) -> Result<Vec<(LatchKey, BreachAction)>, StoreError>;

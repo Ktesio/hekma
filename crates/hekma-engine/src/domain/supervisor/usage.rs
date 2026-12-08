@@ -1232,14 +1232,19 @@ impl Supervisor {
                         .lookup(name)
                         .is_ok_and(|instance| instance.state == LifecycleState::Paused);
                 self.record_pause_outcome(registry, name, latch, already_paused);
-                // Claimed only where some Run of the agent reaches the proxy.
-                let parked = !already_paused && self.agent_reaches_proxy(registry, name);
-                let parked = if parked {
-                    "; its calls through the metering proxy are parked until the ceiling is \
-                     raised or cleared"
-                } else {
-                    ""
-                };
+                // Said only where a call of the agent could reach the proxy,
+                // and as a fact only where one is known to.
+                let parked = (!already_paused)
+                    .then(|| self.agent_proxy_reach(registry, name).calls())
+                    .flatten()
+                    .map(|calls| {
+                        format!(
+                            "; {calls} are parked until the ceiling is raised or cleared \
+                             (`hekma budget set {}`)",
+                            name.as_str(),
+                        )
+                    })
+                    .unwrap_or_default();
                 self.log_enforcement_diagnostic(
                     registry,
                     name,
@@ -1294,11 +1299,18 @@ impl Supervisor {
         }
     }
 
-    /// Whether any open Run of the agent can send a call through the
-    /// metering proxy (a read that fails claims nothing).
-    pub(super) fn agent_reaches_proxy(&self, registry: &Registry, name: &InstanceName) -> bool {
+    /// How the agent's calls can reach the metering proxy. A read that
+    /// fails says only what would be parked.
+    pub(super) fn agent_proxy_reach(
+        &self,
+        registry: &Registry,
+        name: &InstanceName,
+    ) -> crate::ports::ProxyReach {
         use crate::ports::RunStore as _;
-        registry.reader().agent_reaches_proxy(name).unwrap_or(false)
+        registry
+            .reader()
+            .agent_proxy_reach(name)
+            .unwrap_or(crate::ports::ProxyReach::ByRunKey)
     }
 
     /// Re-apply a kept Run's latched process Breach Action after a Restart
