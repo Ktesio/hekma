@@ -355,8 +355,9 @@ pub(crate) fn within<S: RunRecords + ?Sized>(
 }
 
 /// Revoke every remaining active token of a Run that just ended, and its
-/// used refresh credentials (story 22-1: `run-ended`, no cascade —
-/// children outlive their parent's end).
+/// used refresh credentials (story 22-1: `run-ended`). This Run's alone: the
+/// Runs beneath it end with it and are revoked at their own end
+/// ([`super::ops::move_to`], and the process cascade).
 pub(crate) fn on_run_ended<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,

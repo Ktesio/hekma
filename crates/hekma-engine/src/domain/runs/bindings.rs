@@ -804,8 +804,9 @@ pub(crate) fn update(
     Ok(outcome)
 }
 
-/// Delete a binding (the writer job): its Run and its split Runs end with
-/// cause `binding-removed`.
+/// Delete a binding (the writer job): its Run, its split Runs and its
+/// endpoint-announced Runs end with cause `binding-removed`, and every Run
+/// beneath them ends with them (`parent-ended`).
 pub(crate) fn delete(
     job: &mut BindingJob<'_, '_>,
     name: &str,
@@ -821,9 +822,8 @@ pub(crate) fn delete(
     // Every Run listed here is top-level (a binding's Run, its splits and
     // its endpoint-announced Runs are created with no parent), so no Run
     // this loop ends is beneath another it ends, and its order does not
-    // matter: ending one frees only the Runs beneath it, which the delete
-    // leaves open (hint children, announced children), never a Run it is
-    // about to end.
+    // matter: ending one ends only the Runs beneath it (opened, hint and
+    // announced children), never another listed Run.
     for run in store.binding_open_runs(name)? {
         if let Some(record) = store.run_record(&run)? {
             if !record.is_ended() {

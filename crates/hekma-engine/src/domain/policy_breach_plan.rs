@@ -1,5 +1,5 @@
 //! What a Policy create, change or delete would breach AT ONCE (the CLI's
-//! confirmation reads it before the write; ruling dec-svksnr).
+//! confirmation reads it before the write; ruling dec-ahhe0d).
 //!
 //! A Policy write re-resolves every matched open Run and fires a breach
 //! where a ceiling now sits at or below the Run's usage — a lowered one, or

@@ -628,7 +628,9 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 /// table or a partial index (`idx_runs_open_owner`, named and its predicate
 /// repeated literally: left alone the planner walks every open Run
 /// instead); the walk down reads `idx_runs_parent` through open Runs only,
-/// as the snapshot's chain stops at a Run that is not open. (A paused agent
+/// as the snapshot's chain stops at a Run that is not open (a Run's end ends
+/// the Runs beneath it; only state an earlier version wrote has an open Run
+/// beneath an ended one). (A paused agent
 /// holds the Runs inside it past an ended Run too, but those are all `held`
 /// by its pause cascade, which walks through ended Runs, and so are left
 /// out here anyway: the walk need not read ended history.) The last read

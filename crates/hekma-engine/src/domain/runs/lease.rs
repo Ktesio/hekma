@@ -446,7 +446,9 @@ pub(crate) fn parked_below<S: RunRecords + ?Sized>(
 /// the `held` or parked Runs inside the agent beneath an ended Run, which
 /// [`parked_below`]'s walk through open Runs misses (the pause holds every
 /// Run the agent started, even past one that has ended; the pause cascade
-/// reads them the same way). Read before the lift frees them.
+/// reads them the same way). A Run's end now ends the Runs beneath it, so
+/// only state an earlier version wrote has such a Run. Read before the lift
+/// frees them.
 pub(crate) fn parked_under_agent<S: RunRecords + ?Sized>(
     store: &S,
     root: &RunId,
@@ -486,8 +488,8 @@ pub(crate) fn parked_from<S: RunRecords + ?Sized>(
     Ok(runs)
 }
 
-/// After a lift (a release, a resume, a re-arm that clears a `pause` latch,
-/// or the end of a Run above), restart the idle window of each Run of
+/// After a lift (a release, a resume or a re-arm that clears a `pause`
+/// latch), restart the idle window of each Run of
 /// `before` (read with [`parked_from`] or [`parked_below`] before the lift)
 /// that is now `active` or `silent` and parked by nothing else (the ruling
 /// of 2026-12-03: a pause or hold stays until someone lifts it, and a Run
@@ -532,11 +534,13 @@ pub(crate) fn restart_idle<S: RunRecords + ?Sized>(
 /// `going-silent` Anomaly (naming when they will end); Runs `silent` past
 /// the silent window end (`silent-window`). Process-owning Runs are never
 /// read (the predicates exclude them), and under [`SweepScope::Wire`] neither
-/// are child Runs opened over the Control API.
+/// are child Runs opened over the Control API. A Run the sweep ends takes
+/// every open Run beneath it ([`super::ops::move_to`]), whatever the scope.
 ///
-/// A Run whose calls are parked is never swept (the ruling of 2026-12-03):
-/// an Operator's hold or a breach latched under `pause` on it or on a Run
-/// above it, or a paused agent above it ([`RunRecords::parked_runs`]). The
+/// A Run whose calls are parked is never swept itself (the ruling of
+/// 2026-12-03): an Operator's hold or a breach latched under `pause` on it or
+/// on a Run above it, or a paused agent above it
+/// ([`RunRecords::parked_runs`]). The
 /// indexed reads stay as they are and the parked Runs are filtered out
 /// after them; each read asks for the batch PLUS the parked count, so
 /// parked Runs at the old end of the index can never crowd the batch out

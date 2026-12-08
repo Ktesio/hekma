@@ -435,11 +435,20 @@ pub(crate) mod test_support {
     /// Like [`quiet_api_state`] over a WRITABLE engine (story 21-5's SSE
     /// seam tests commit events through it). Leaked the same way.
     pub(crate) fn writable_api_state() -> (ApiState, watch::Sender<bool>) {
+        let root = tempfile::TempDir::new().expect("a temp state root");
+        let opened = writable_api_state_at(root.path().to_path_buf());
+        std::mem::forget(root);
+        opened
+    }
+
+    /// [`writable_api_state`] over `base`, for a test that also reads or
+    /// writes the store there.
+    pub(crate) fn writable_api_state_at(
+        base: std::path::PathBuf,
+    ) -> (ApiState, watch::Sender<bool>) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let root = tempfile::TempDir::new().expect("a temp state root");
-            let engine = hekma_engine::Engine::open(Some(root.path().to_path_buf()))
-                .expect("a writable engine");
+            let engine = hekma_engine::Engine::open(Some(base)).expect("a writable engine");
             let engine = std::sync::Arc::new(engine);
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let state = ApiState {
@@ -457,7 +466,6 @@ pub(crate) mod test_support {
                 host: Arc::new(serde_json::json!({ "handoff": false })),
             };
             std::mem::forget(engine);
-            std::mem::forget(root);
             let _ = tx.send((state, shutdown_tx));
         });
         rx.recv().expect("the writable state")

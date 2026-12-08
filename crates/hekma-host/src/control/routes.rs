@@ -13,6 +13,7 @@
 //! NEVER, on any route, in any shape (the config read renders masked values
 //! only).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -1635,7 +1636,7 @@ async fn act_one(
     use hekma_engine::RunLifecycleVerb as Verb;
     // Story 23-4: on a wire Run the verb acts on its model calls at the
     // metering proxy — pause holds them, resume releases them, stop and
-    // drain reject them and end the Run.
+    // drain reject them and end the Run, with every Run beneath it.
     let record = state.engine.plan_run_verb(run_id, verb).await?;
     if let Some(disposition) = hekma_engine::disposition_for(verb, &record) {
         let outcome = state
@@ -1920,7 +1921,8 @@ fn past_tense(verb: hekma_engine::RunLifecycleVerb) -> &'static str {
 /// serializes the ladders under its locks, so a set's worst case is the sum
 /// of the windows) — and answer one result per Run, in set order. A Run
 /// that ended since the select is that Run's `run-ended` refusal; the rest
-/// act.
+/// act. A Run this act itself ends, through a Run above it in the set, is
+/// answered as done ([`settle`]).
 async fn set_act(
     state: ApiState,
     credential: super::auth::Credential,
@@ -1949,28 +1951,124 @@ async fn set_act(
         _ => None,
     };
     let run_ids = consume_set(&state, credential, &request.set_token)?;
+    let results = act_set(&state, verb, &run_ids, window, bound, Drive::Concurrent).await;
+    Ok(Json(dto::ActResultsDocument {
+        schema_version: dto::ACT_RESULTS_SCHEMA_VERSION,
+        dry_run: false,
+        verb: verb.as_str(),
+        matched: results.len(),
+        results,
+    }))
+}
+
+/// How [`act_set`] runs its members' acts.
+enum Drive {
+    /// All at once, as every set act is served.
+    Concurrent,
+    /// One at a time, in this order of the members' positions in the set, so
+    /// a test chooses how a race falls instead of waiting for it.
+    #[cfg(test)]
+    InOrder(Vec<usize>),
+}
+
+/// One member's turn: its refusal from the plan, else its act.
+async fn member(
+    state: &ApiState,
+    verb: hekma_engine::RunLifecycleVerb,
+    run_id: &str,
+    refusal: Option<hekma_engine::RunError>,
+    window: Option<Duration>,
+    bound: Option<Duration>,
+) -> ApiResult<dto::RunActDocument> {
+    match refusal {
+        Some(refusal) => Err(ApiError::from(refusal)),
+        None => act_one(state, verb, run_id, window, bound).await,
+    }
+}
+
+/// Act on every Run of a set: one result per Run, in set order.
+async fn act_set(
+    state: &ApiState,
+    verb: hekma_engine::RunLifecycleVerb,
+    run_ids: &[String],
+    window: Option<Duration>,
+    bound: Option<Duration>,
+    drive: Drive,
+) -> Vec<dto::ActResult> {
     // Every Run's own refusal is decided FIRST, against the set as it
     // stands when the act begins — so a child is answered from its own
     // cell, never from what its parent's concurrent stop then did to it.
     let mut planned = Vec::with_capacity(run_ids.len());
-    for run_id in &run_ids {
+    for run_id in run_ids {
         planned.push(state.engine.plan_run_verb(run_id, verb).await.err());
     }
-    let mut tasks = Vec::with_capacity(run_ids.len());
-    for (run_id, refusal) in run_ids.iter().cloned().zip(planned) {
-        let state = state.clone();
-        tasks.push(tokio::spawn(async move {
-            let acted = match refusal {
-                Some(refusal) => Err(ApiError::from(refusal)),
-                None => act_one(&state, verb, &run_id, window, bound).await,
-            };
-            (run_id, acted)
-        }));
-    }
-    let mut results = Vec::with_capacity(tasks.len());
-    for (task, run_id) in tasks.into_iter().zip(run_ids.iter()) {
-        results.push(match task.await {
-            Ok((run_id, Ok(document))) => dto::ActResult {
+    let passed: Vec<bool> = planned.iter().map(Option::is_none).collect();
+    let answers = match drive {
+        Drive::Concurrent => {
+            let mut tasks = Vec::with_capacity(run_ids.len());
+            for (run_id, refusal) in run_ids.iter().cloned().zip(planned) {
+                let state = state.clone();
+                tasks.push(tokio::spawn(async move {
+                    member(&state, verb, &run_id, refusal, window, bound).await
+                }));
+            }
+            let mut answers = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                answers.push(task.await.unwrap_or_else(|join| {
+                    Err(ApiError::new(
+                        super::error::ApiErrorKind::Internal,
+                        format!("the act on this Run did not complete: {join}"),
+                    ))
+                }));
+            }
+            answers
+        }
+        #[cfg(test)]
+        Drive::InOrder(order) => {
+            let mut answers: Vec<_> = run_ids.iter().map(|_| None).collect();
+            for at in order {
+                let refusal = planned[at].take();
+                answers[at] = Some(member(state, verb, &run_ids[at], refusal, window, bound).await);
+            }
+            answers
+                .into_iter()
+                .map(|answer| answer.expect("the order names every member"))
+                .collect()
+        }
+    };
+    settle(state, verb, run_ids, &passed, answers).await
+}
+
+/// A set act's answers as results, in set order. `passed` says which members
+/// the plan let act.
+///
+/// A `stop` or `drain` ends Runs, and with each every Run beneath it, so a
+/// member can be ended by another member's act before its own turn. It got
+/// what was asked: a member that passed the plan and is found ended through
+/// a Run above it ([`ended_with`]) whose own act in this set succeeded is
+/// answered as done, whatever its own act then met. So which of the two ran
+/// first changes no answer. A member the plan refused (it had ended before
+/// the act began), and one ended any other way, keep their refusal.
+async fn settle(
+    state: &ApiState,
+    verb: hekma_engine::RunLifecycleVerb,
+    run_ids: &[String],
+    passed: &[bool],
+    answers: Vec<ApiResult<dto::RunActDocument>>,
+) -> Vec<dto::ActResult> {
+    use hekma_engine::RunLifecycleVerb as Verb;
+    let ends_runs = matches!(verb, Verb::Stop | Verb::Drain);
+    let succeeded: HashSet<&str> = run_ids
+        .iter()
+        .zip(&answers)
+        .filter(|(_, answer)| answer.is_ok())
+        .map(|(run_id, _)| run_id.as_str())
+        .collect();
+    let mut results = Vec::with_capacity(run_ids.len());
+    for ((run_id, passed), answer) in run_ids.iter().zip(passed).zip(answers) {
+        let run_id = run_id.clone();
+        results.push(match answer {
+            Ok(document) => dto::ActResult {
                 run_id,
                 outcome: past_tense(verb).to_string(),
                 instance: document.instance,
@@ -1979,23 +2077,46 @@ async fn set_act(
                 still_parked: document.still_parked,
                 ..dto::ActResult::default()
             },
-            Ok((run_id, Err(error))) => refused(run_id, error),
-            Err(join) => refused(
-                run_id.clone(),
-                ApiError::new(
-                    super::error::ApiErrorKind::Internal,
-                    format!("the act on this Run did not complete: {join}"),
-                ),
-            ),
+            // As its own act on its calls answers: no instance, no drain
+            // figures.
+            Err(_) if ends_runs && *passed && ended_with(state, &run_id, &succeeded).await => {
+                dto::ActResult {
+                    run_id,
+                    outcome: past_tense(verb).to_string(),
+                    ..dto::ActResult::default()
+                }
+            }
+            Err(error) => refused(run_id, error),
         });
     }
-    Ok(Json(dto::ActResultsDocument {
-        schema_version: dto::ACT_RESULTS_SCHEMA_VERSION,
-        dry_run: false,
-        verb: verb.as_str(),
-        matched: results.len(),
-        results,
-    }))
+    results
+}
+
+/// Whether `run_id` ended because a Run above it did (`parent-ended`, or
+/// `parent-stopped` under a stopped agent) and one of the Runs above it is in
+/// `members`. A Run that cannot be read did not, so its refusal stands.
+async fn ended_with(state: &ApiState, run_id: &str, members: &HashSet<&str>) -> bool {
+    let Ok(view) = state.engine.run(run_id).await else {
+        return false;
+    };
+    if !matches!(
+        view.record.end_cause.as_deref(),
+        Some("parent-ended" | "parent-stopped")
+    ) {
+        return false;
+    }
+    let mut above = view.record.parent_run_id;
+    for _ in 0..hekma_engine::MAX_RUN_NESTING {
+        let Some(id) = above else { break };
+        if members.contains(id.as_str()) {
+            return true;
+        }
+        let Ok(view) = state.engine.run(id.as_str()).await else {
+            break;
+        };
+        above = view.record.parent_run_id;
+    }
+    false
 }
 
 /// `POST /v0/runs/stop` — stop every Run of a selected set (`{"set_token":
@@ -2696,6 +2817,297 @@ mod tests {
             (0..count).collect::<Vec<_>>(),
             "every arm index 0..N exactly once: a new verb takes the next index"
         );
+    }
+
+    /// A top-level wire Run (a binding's Run) with no children yet, written
+    /// straight into the store as the proxy would have.
+    fn seed_wire_run(base: &std::path::Path, run_id: &str) {
+        let conn = rusqlite::Connection::open(base.join("state.db")).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('{run_id}', 'wire', 1, 'active', '', 0, 't', 't')"
+        ))
+        .unwrap();
+    }
+
+    /// Open a Run under `parent`, as `POST /v0/runs` does.
+    async fn opened(state: &ApiState, parent: hekma_engine::RunParent) -> String {
+        state
+            .engine
+            .open_child_run(ChildRunRequest::under(parent))
+            .await
+            .unwrap()
+            .record
+            .run_id
+            .to_string()
+    }
+
+    async fn under(state: &ApiState, parent: &str) -> String {
+        opened(
+            state,
+            RunParent::Run(hekma_engine::RunId::from_wire(parent)),
+        )
+        .await
+    }
+
+    /// Each result as `(run, outcome, error code)`.
+    fn answers(results: &[dto::ActResult]) -> Vec<(String, String, Option<String>)> {
+        results
+            .iter()
+            .map(|result| {
+                let code = result
+                    .error
+                    .as_ref()
+                    .map(|error| error["code"].as_str().unwrap().to_string());
+                (result.run_id.clone(), result.outcome.clone(), code)
+            })
+            .collect()
+    }
+
+    fn done(run: &str, past: &str) -> (String, String, Option<String>) {
+        (run.to_string(), past.to_string(), None)
+    }
+
+    fn ended(run: &str) -> (String, String, Option<String>) {
+        (
+            run.to_string(),
+            "refused".to_string(),
+            Some("run-ended".to_string()),
+        )
+    }
+
+    // Cites int-0m56ax#ac1
+    #[tokio::test]
+    async fn a_set_stop_or_drain_reports_what_its_own_parent_ended_as_done() {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        for (turn, verb) in [Verb::Stop, Verb::Drain].into_iter().enumerate() {
+            // Both orders: the parent's turn first, and the deepest first.
+            for (way, order) in [[0, 1, 2, 3], [3, 2, 1, 0]].into_iter().enumerate() {
+                let parent = format!("run_P{turn}{way}");
+                seed_wire_run(root.path(), &parent);
+                let child = under(&state, &parent).await;
+                let grandchild = under(&state, &child).await;
+                // Ended before the act: its own refusal, as ever.
+                let earlier = under(&state, &parent).await;
+                state.engine.close_run(&earlier).await.unwrap();
+                let set = [parent.clone(), child.clone(), grandchild.clone(), earlier];
+                let results = act_set(
+                    &state,
+                    verb,
+                    &set,
+                    None,
+                    None,
+                    Drive::InOrder(order.to_vec()),
+                )
+                .await;
+                let past = past_tense(verb);
+                assert_eq!(
+                    answers(&results),
+                    vec![
+                        done(&set[0], past),
+                        done(&set[1], past),
+                        done(&set[2], past),
+                        ended(&set[3]),
+                    ],
+                    "{verb:?} {order:?}"
+                );
+                // A single Run's verb on one the set ended still refuses.
+                let single = act_one(&state, verb, &grandchild, None, None).await;
+                let Err(single) = single else {
+                    panic!("an ended Run takes no verb of its own");
+                };
+                assert_eq!(single.error_object()["code"], "run-ended");
+            }
+        }
+        // A member between the two that the set did not select.
+        seed_wire_run(root.path(), "run_TOP");
+        let middle = under(&state, "run_TOP").await;
+        let leaf = under(&state, &middle).await;
+        let set = ["run_TOP".to_string(), leaf];
+        let results = act_set(
+            &state,
+            Verb::Stop,
+            &set,
+            None,
+            None,
+            Drive::InOrder(vec![0, 1]),
+        )
+        .await;
+        assert_eq!(
+            answers(&results),
+            vec![done(&set[0], "stopped"), done(&set[1], "stopped")]
+        );
+    }
+
+    // Cites int-0m56ax#ac1
+    #[tokio::test]
+    async fn a_set_whose_member_ended_by_some_other_hand_still_refuses_it() {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        // Planned, then ended by another hand before any member's turn: the
+        // parent's own act refuses, so the child's refusal stands too.
+        seed_wire_run(root.path(), "run_P");
+        let child = under(&state, "run_P").await;
+        let set = ["run_P".to_string(), child];
+        for run_id in &set {
+            let planned = state.engine.plan_run_verb(run_id, Verb::Stop).await;
+            assert!(planned.is_ok(), "open when the act begins");
+        }
+        state.engine.close_run("run_P").await.unwrap();
+        let mut turns = Vec::new();
+        for run_id in &set {
+            turns.push(member(&state, Verb::Stop, run_id, None, None, None).await);
+        }
+        let results = settle(&state, Verb::Stop, &set, &[true, true], turns).await;
+        assert_eq!(answers(&results), vec![ended(&set[0]), ended(&set[1])]);
+
+        // The same with the parent outside the set: another member's success
+        // says nothing about this one.
+        seed_wire_run(root.path(), "run_Q");
+        seed_wire_run(root.path(), "run_OTHER");
+        let child = under(&state, "run_Q").await;
+        let set = ["run_OTHER".to_string(), child];
+        state.engine.close_run("run_Q").await.unwrap();
+        let mut turns = Vec::new();
+        for run_id in &set {
+            turns.push(member(&state, Verb::Stop, run_id, None, None, None).await);
+        }
+        let results = settle(&state, Verb::Stop, &set, &[true, true], turns).await;
+        assert_eq!(
+            answers(&results),
+            vec![done(&set[0], "stopped"), ended(&set[1])]
+        );
+    }
+
+    /// The answer of an act that succeeded on a Run's calls.
+    fn succeeded(run_id: &str) -> dto::RunActDocument {
+        dto::RunActDocument {
+            schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+            run_id: run_id.to_string(),
+            instance: None,
+            completed: None,
+            waited_ms: None,
+            still_parked: None,
+        }
+    }
+
+    // Cites int-0m56ax#ac1
+    #[tokio::test]
+    async fn every_step_that_can_meet_the_ended_run_settles_the_same() {
+        // The parent's act can land before the member's plan, between the
+        // plan and the reject, or between the reject and the close. The
+        // first two refuse the member's own act `run-ended`; the last
+        // answers (a close of an ended Run is a no-op).
+        use hekma_engine::{DispositionVerb, RunLifecycleVerb as Verb};
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        seed_wire_run(root.path(), "run_P");
+        let child = under(&state, "run_P").await;
+        let parent = member(&state, Verb::Stop, "run_P", None, None, None).await;
+        let planned = state.engine.plan_run_verb(&child, Verb::Stop).await;
+        let rejected = state
+            .engine
+            .set_disposition(&child, DispositionVerb::Reject, "operator")
+            .await;
+        assert!(state.engine.close_run(&child).await.is_ok(), "a no-op");
+        let set = ["run_P".to_string(), child.clone()];
+        for refusal in [
+            ApiError::from(planned.expect_err("ended")),
+            ApiError::from(rejected.expect_err("ended")),
+        ] {
+            assert_eq!(refusal.error_object()["code"], "run-ended");
+            let turns = vec![Ok(succeeded("run_P")), Err(refusal)];
+            let results = settle(&state, Verb::Stop, &set, &[true, true], turns).await;
+            assert_eq!(
+                answers(&results),
+                vec![done(&set[0], "stopped"), done(&set[1], "stopped")]
+            );
+        }
+        assert!(parent.is_ok());
+        // `pause` and `resume` end no Run, so they settle nothing.
+        let turns = vec![
+            Ok(succeeded("run_P")),
+            Err(ApiError::from(hekma_engine::RunError::RunEnded {
+                run_id: child,
+            })),
+        ];
+        let results = settle(&state, Verb::Pause, &set, &[true, true], turns).await;
+        assert_eq!(
+            answers(&results),
+            vec![done(&set[0], "paused"), ended(&set[1])]
+        );
+    }
+
+    // Cites int-0m56ax#ac1
+    #[tokio::test]
+    async fn a_set_stop_over_an_agent_and_the_runs_inside_it_reports_them_all_done() {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        if hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+            // The manifest fake agent is the POSIX shape.
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let manifest = tempfile::TempDir::new().unwrap();
+        hekma_conformance::test_support::ManifestFixture::new("racer", &["--linger-ms", "600000"])
+            .guaranteed_on_all_oses("pause")
+            .guaranteed_on_all_oses("interaction")
+            .write(manifest.path());
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        state
+            .engine
+            .register_with_adapter(
+                "racer",
+                &AdapterRef::Manifest(manifest.path().to_path_buf()),
+            )
+            .await
+            .unwrap();
+        for (turn, verb) in [Verb::Stop, Verb::Drain].into_iter().enumerate() {
+            for (way, order) in [[0, 1], [1, 0]].into_iter().enumerate() {
+                state.engine.start("racer").await.unwrap();
+                // This agent reports its own usage, so give its Run the wire
+                // path an engine-observed one has: the Run opened inside it
+                // then takes the verb on its calls.
+                let first = opened(&state, RunParent::Instance("racer".to_string())).await;
+                let owner = state
+                    .engine
+                    .run(&first)
+                    .await
+                    .unwrap()
+                    .record
+                    .parent_run_id
+                    .unwrap()
+                    .to_string();
+                rusqlite::Connection::open(root.path().join("state.db"))
+                    .unwrap()
+                    .execute("UPDATE runs SET wire_path = 1 WHERE run_id = ?1", [&owner])
+                    .unwrap();
+                let inside = under(&state, &owner).await;
+                let set = [owner, inside];
+                let results = act_set(
+                    &state,
+                    verb,
+                    &set,
+                    Some(Duration::from_secs(5)),
+                    None,
+                    Drive::InOrder(order.to_vec()),
+                )
+                .await;
+                let past = past_tense(verb);
+                assert_eq!(
+                    answers(&results),
+                    vec![done(&set[0], past), done(&set[1], past)],
+                    "{verb:?} {turn}{way}"
+                );
+            }
+        }
     }
 
     #[test]

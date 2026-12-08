@@ -257,7 +257,7 @@ pub(crate) fn apply(
         match verb {
             DispositionVerb::Hold => hold_beneath(store, &mut changes, run_id, at)?,
             DispositionVerb::Release => {
-                ops::free_below_ended(store, &mut changes, run_id, at)?;
+                ops::free_held_below(store, &mut changes, run_id, at)?;
                 super::lease::restart_idle(store, &lifted, at)?;
             }
             _ => {}

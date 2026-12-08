@@ -1358,8 +1358,10 @@ impl Engine {
         .and_then(|outcome| Self::bound_binding(outcome, "update"))
     }
 
-    /// Delete a binding (story 23-1): its Run and its split Runs end with
-    /// cause `binding-removed`; further calls on its prefix answer no route.
+    /// Delete a binding (story 23-1): its Run, its split Runs and its
+    /// endpoint-announced Runs end with cause `binding-removed`, and every
+    /// Run beneath them ends with them (`parent-ended`); further calls on its
+    /// prefix answer no route.
     /// One event.
     pub async fn delete_binding(&self, name: &str) -> Result<(), BindingError> {
         let inner = Arc::clone(&self.inner);
@@ -3007,8 +3009,9 @@ impl Engine {
     }
 
     /// Close a child Run (story 21-2). Idempotent on an ended child; a Run
-    /// that owns a supervised process is stopped, never closed. Its own
-    /// children keep running.
+    /// that owns a supervised process is stopped, never closed. Every open
+    /// Run beneath the closed one ends with it (`parent-ended`) and loses
+    /// its credentials.
     pub async fn close_run(&self, run_id: &str) -> Result<RunView, RunError> {
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
@@ -6414,8 +6417,9 @@ mod tests {
     fn a_resume_of_a_child_held_past_an_ended_parent_names_the_paused_agent() {
         // Cites int-eyz7kc#ac7.
         // A paused agent `demo` (no wire path) with child B and grandchild
-        // C; B closes while the agent is paused. `resume` on C used to say
-        // "its parent Run `B` is paused", though B had ended: it now names
+        // C, and B ended with C still open (state an earlier version wrote:
+        // a Run's end now ends the Runs beneath it). `resume` on C used to
+        // say "its parent Run `B` is paused", though B had ended: it names
         // the agent's Run and `hekma agent resume demo`, through the plan
         // and through the act.
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6465,7 +6469,20 @@ mod tests {
                 })
                 .unwrap();
         }
-        facade.close_run(child.as_str()).unwrap();
+        {
+            let registry = engine.inner.registry.critical();
+            let id = child.clone();
+            registry
+                .run_job(move |store| {
+                    use crate::ports::RunRecords as _;
+                    let mut ended = store.run_record(&id)?.expect("opened above");
+                    ended.status = crate::domain::RunStatus::Ended;
+                    ended.ended_at = Some("2026-12-05T10:00:01Z".to_string());
+                    store.save_run(&ended)?;
+                    Ok(((), Default::default()))
+                })
+                .unwrap();
+        }
         let held = facade.run(grandchild.as_str()).unwrap().record;
         assert_eq!(held.status, crate::domain::RunStatus::Held);
         assert!(!held.wire_path);

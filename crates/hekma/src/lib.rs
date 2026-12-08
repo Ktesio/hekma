@@ -120,7 +120,8 @@ Details:
   counts on every ancestor and every ancestor's ceilings apply; its own
   ceilings (--token-budget, --dollar-cap) take the warn Breach Action.
   --label key=value adds caller labels; --external-id makes a retried open
-  return the same Run. close ends a child Run; show prints any Run.
+  return the same Run. close ends a child Run and every Run beneath it,
+  revoking their keys; show prints any Run.
   open --print-key also issues the child's Run Key and refresh credential
   and prints them once: they are not stored and cannot be shown again.
   keys lists a Run's credentials (token ids and states, never a key);
@@ -203,7 +204,8 @@ Details:
   process but whose calls pass through the metering proxy (a child Run, a
   binding's Run, an announced client), the verb acts on its model calls:
   pause holds them, resume releases them, and stop and drain refuse them and
-  end the Run. Any other Run is refused, naming its depth. A child held only
+  end the Run. Closing or ending a Run ends every Run beneath it too. Any
+  other Run is refused, naming its depth. A child held only
   because an ancestor is held or paused cannot be resumed: the refusal names
   that ancestor. When a Selector matches more than one Run, the set is
   listed and you are asked to confirm (--yes skips the question; without a
@@ -711,7 +713,8 @@ enum RunCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Close a child Run, or every child Run a Selector matches
+    /// Close a child Run, or every child Run a Selector matches, with every
+    /// Run beneath it
     #[command(after_help = SET_VERB_AFTER_HELP)]
     Close {
         /// The run id

@@ -336,7 +336,9 @@ pub fn disposition_for(
 /// started, even when a Run between has ended; its pause cascade sets them
 /// `held` through ended Runs too). A `hold` row on an ended Run, or above
 /// one, no longer holds anything beneath it, as the snapshot's chain and
-/// the sweep's parked read (`PARKED_RUNS_SQL`) agree.
+/// the sweep's parked read (`PARKED_RUNS_SQL`) agree. A Run's end now ends
+/// the Runs beneath it, so only state an earlier version wrote has an open
+/// Run beneath an ended one.
 pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
     store: &S,
     record: &super::RunRecord,

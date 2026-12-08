@@ -221,13 +221,12 @@ fn bound_only(labels: &[Label]) -> Vec<Label> {
 /// neither changed. Story 22-1: a move to `ended` revokes the Run's
 /// remaining active credentials in the same job (`run-ended`).
 ///
-/// A Run that owns no process and ends lifts whatever it held or parked
-/// beneath it (the snapshot's chain and the sweep's parked read stop at an
-/// ended Run): the `held` Runs beneath that nothing else holds go back to
-/// `active` (`parent-resumed`), and every Run it freed restarts its idle
-/// window ([`super::lease::restart_idle`]). A paused agent above it still
-/// holds them: its pause holds every Run the agent started, even past an
-/// ended Run ([`free_below_ended`]).
+/// A Run that owns no process and ends takes every open Run beneath it with
+/// it, however it ended (closed, its binding removed, the sweep) and however
+/// they were created (opened, a parent hint, an announce): each ends as
+/// `parent-ended` and loses its credentials in this same job (ruling
+/// dec-b2xk8t). A process-owning Run's end is the caller's to carry down
+/// ([`cascade`], whose causes tell a stop from any other end).
 pub(crate) fn move_to<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,
@@ -240,8 +239,9 @@ pub(crate) fn move_to<S: RunRecords + ?Sized>(
     move_to_with(store, changes, record, status, anomalies, cause, at, true)
 }
 
-/// [`move_to`]; `free_below` false skips the lift beneath an ended Run (the
-/// process cascade ends every Run beneath it anyway).
+/// [`move_to`]; `end_beneath` false moves this Run alone, for a caller that
+/// ends the Runs beneath it itself: the loop below, which reads them all at
+/// once, and the process [`cascade`].
 #[allow(clippy::too_many_arguments)]
 fn move_to_with<S: RunRecords + ?Sized>(
     store: &S,
@@ -251,7 +251,7 @@ fn move_to_with<S: RunRecords + ?Sized>(
     anomalies: Vec<Anomaly>,
     cause: Option<String>,
     at: &str,
-    free_below: bool,
+    end_beneath: bool,
 ) -> Result<Option<RunRecord>, StoreError> {
     let mut anomalies = anomalies;
     // `going-silent` belongs to the `silent` status alone: any other
@@ -274,12 +274,6 @@ fn move_to_with<S: RunRecords + ?Sized>(
     } else {
         RunEventKind::AnomaliesChanged
     };
-    // Read before the end: the Runs beneath that this end may free.
-    let lifted = if kind == RunEventKind::Ended && free_below && !record.process_owner {
-        super::lease::parked_below(store, &record.run_id)?
-    } else {
-        Vec::new()
-    };
     record.status = status;
     record.anomalies = anomalies;
     record.updated_at = at.to_string();
@@ -291,21 +285,31 @@ fn move_to_with<S: RunRecords + ?Sized>(
     note(store, changes, &record, kind, prior, cause)?;
     if kind == RunEventKind::Ended {
         super::keys::on_run_ended(store, changes, &record.run_id, at)?;
-        if !lifted.is_empty() {
-            free_below_ended(store, changes, &record.run_id, at)?;
-            super::lease::restart_idle(store, &lifted, at)?;
+        if end_beneath && !record.process_owner {
+            // Every open Run beneath, at any depth, in one read: no creation
+            // path opens a Run under an ended one or past the nesting limit.
+            for child in store.open_descendant_runs(&record.run_id)? {
+                let anomalies = child.anomalies.clone();
+                move_to_with(
+                    store,
+                    changes,
+                    child,
+                    RunStatus::Ended,
+                    anomalies,
+                    Some("parent-ended".to_string()),
+                    at,
+                    false,
+                )?;
+            }
         }
     }
     Ok(Some(record))
 }
 
-/// The `held` Runs beneath `root` that own no process and that nothing
-/// holds any more (no hold of their own, no held Run above them) go back to
-/// `active` (`parent-resumed`): a release of `root`'s hold, or `root`'s end.
-/// A paused agent above `root` still holds them when `root` ends: its pause
-/// holds every Run the agent started ([`super::verbs::held_ancestor`] sees
-/// through the ended Run).
-pub(crate) fn free_below_ended<S: RunRecords + ?Sized>(
+/// A release of `root`'s hold: the `held` Runs beneath it that own no
+/// process and that nothing holds any more (no hold of their own, no held
+/// Run above them) go back to `active` (`parent-resumed`).
+pub(crate) fn free_held_below<S: RunRecords + ?Sized>(
     store: &S,
     changes: &mut RunChanges,
     root: &RunId,
@@ -1441,8 +1445,8 @@ pub(crate) fn open_child_bound<S: RunRecords + RunStore + ?Sized>(
 }
 
 /// Close a child Run (idempotent on an ended one). A process-owning Run is
-/// stopped, never closed. Its own children keep running (only the children
-/// inside a process end with the Run that owns it, FR-49).
+/// stopped, never closed. Every open Run beneath the closed one ends with it
+/// ([`move_to`]).
 pub(crate) fn close<S: RunRecords + ?Sized>(
     store: &S,
     run_id: &RunId,
