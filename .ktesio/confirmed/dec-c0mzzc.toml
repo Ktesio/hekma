@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-c0mzzc`: still true for these files as they are.
+id = "dec-c0mzzc"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Slot reading, binding-scoped custody draw and header stripping unchanged; both doc pages match. The optional opt-in question is still unanswered."
+
+[files]
+"docs/metering-proxy.md" = "7a090472d8881677562119439a554df645c1f80d"
+"docs/run-keys.md" = "484927e61179cf0864ecb2deb472292a7df980b4"

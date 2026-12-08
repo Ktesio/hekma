@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-0jvt07`: still true for these files as they are.
+id = "dec-0jvt07"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Writer batch constants and loop (writer.rs) match docs/hosting.md: 250 ms or 512 records, WAL/NORMAL loss, no fixed time bound."
+
+[files]
+"docs/hosting.md" = "0e0440581c375e06632735d7322af3d82f508544"

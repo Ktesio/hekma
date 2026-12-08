@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-ypams4`: still true for these files as they are.
+id = "dec-ypams4"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). No socket-activation reader exists in crates/; the note, its test and the docs paragraph are unchanged."
+
+[files]
+"crates/hekma-host/src/lib.rs" = "95c31d5ace240a40cb7800d757ff00c9f485e47b"
+"docs/metering-proxy.md" = "7a090472d8881677562119439a554df645c1f80d"

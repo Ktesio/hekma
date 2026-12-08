@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-5d486c`: still true for these files as they are.
+id = "dec-5d486c"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Retention task is still spawned and aborted by the engine, daily interval, ProxyDeps without calls_dir; both named tests exist (one now a unit test, per dec-9p82kq)."
+
+[files]
+"crates/hekma-engine/src/engine.rs" = "d9b7ae5de26dce382d6c5ef25cd08257b8bfe2d8"
+"crates/hekma-engine/src/store/retention_task.rs" = "91273c050c34ae85afe6e807cb8c4cd07dd4b4b2"

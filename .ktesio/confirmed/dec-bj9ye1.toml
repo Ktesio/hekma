@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-bj9ye1`: still true for these files as they are.
+id = "dec-bj9ye1"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). A wildcard bind with no public host still yields no public_url on any of the four surfaces, and the started notice says so."
+
+[files]
+"crates/hekma-host/src/lib.rs" = "95c31d5ace240a40cb7800d757ff00c9f485e47b"

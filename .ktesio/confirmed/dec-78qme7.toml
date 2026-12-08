@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-78qme7`: still true for these files as they are.
+id = "dec-78qme7"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). hekma-host still takes --handoff/--no-handoff/HEKMA_HANDOFF/HEKMA_SHIM and its shim command, no --upgrade; binary_flags.rs and docs agree."
+
+[files]
+"crates/hekma-host/src/main.rs" = "e47753600f7746e2fcee1e974b1d3eb7f3e195b8"

@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-k0978p`: still true for these files as they are.
+id = "dec-k0978p"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Ruling intact. 98f82ad6 added a third engine-side failure case (LoopbackUnanswered) with the same behaviour."
+
+[files]
+"docs/metering-proxy.md" = "7a090472d8881677562119439a554df645c1f80d"

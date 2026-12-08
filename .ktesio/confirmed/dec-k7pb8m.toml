@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-k7pb8m`: still true for these files as they are.
+id = "dec-k7pb8m"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). docs/hosting.md still states the three upgrade cases as untested."
+
+[files]
+"docs/hosting.md" = "0e0440581c375e06632735d7322af3d82f508544"

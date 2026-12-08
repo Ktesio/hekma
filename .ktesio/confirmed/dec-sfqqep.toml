@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-sfqqep`: still true for these files as they are.
+id = "dec-sfqqep"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Cost drift is still computed whenever the submission carries a cost; docs and the named test agree."
+
+[files]
+"docs/control-api.md" = "2132f00c9b8242d750cbd739988173fe5246dbd9"

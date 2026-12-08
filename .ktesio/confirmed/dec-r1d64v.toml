@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-r1d64v`: still true for these files as they are.
+id = "dec-r1d64v"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Both enforce sites in forward.rs still serve every announcing call. The first-call question for Islam is still unanswered."
+
+[files]
+"crates/hekma-engine/src/metering/proxy/forward.rs" = "2e502e368db34b5e2a755fcd5b5b17e4b021991d"
+"docs/run-keys.md" = "484927e61179cf0864ecb2deb472292a7df980b4"

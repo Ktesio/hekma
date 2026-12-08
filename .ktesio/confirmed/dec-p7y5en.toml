@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-p7y5en`: still true for these files as they are.
+id = "dec-p7y5en"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). hekma top still described as planned, docs index tags and both custody limits match; items left to other groups were taken up."
+
+[files]
+"docs/commands.md" = "0a277cd6b151a89a9d3128fa6f0dec3e1e6f6fc0"

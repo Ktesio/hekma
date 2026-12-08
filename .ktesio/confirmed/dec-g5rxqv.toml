@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-g5rxqv`: still true for these files as they are.
+id = "dec-g5rxqv"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). rotate_calls_if_due still runs before each writer batch and carries only this process's open calls; the three docs pages match."
+
+[files]
+"docs/architecture.md" = "0bea2b1c1f3d231124cc0d91a4c3d78b6bec2535"
+"docs/metering-proxy.md" = "7a090472d8881677562119439a554df645c1f80d"

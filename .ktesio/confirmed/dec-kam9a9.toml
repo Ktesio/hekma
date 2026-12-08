@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-kam9a9`: still true for these files as they are.
+id = "dec-kam9a9"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). reconcile_run still reads the stored reference before refusing a compacted Run; message and docs/runs.md match."
+
+[files]
+"crates/hekma-engine/src/domain/registry.rs" = "fd7e8a364260937b15779dcfd816f1d74abb2fca"

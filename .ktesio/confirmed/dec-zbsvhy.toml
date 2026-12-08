@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-zbsvhy`: still true for these files as they are.
+id = "dec-zbsvhy"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Reference scheme unchanged and the v0.11.0 tag carries no reconciliation, so the pre-release-only reasoning stands."
+
+[files]
+"crates/hekma/src/cli/run.rs" = "f8f6fbead5175307720eb878b146f791febab17f"

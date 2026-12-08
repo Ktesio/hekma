@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-gjva44`: still true for these files as they are.
+id = "dec-gjva44"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). is_any_set still counts the Scent-Check Mode at every listed use; is_set still means money fields; no CLI flag added."
+
+[files]
+"crates/hekma-engine/src/domain/runs/limits.rs" = "5dc8a18410afb0a0d139d4dade65db52d35dba7b"
+"crates/hekma-engine/src/domain/runs/mod.rs" = "5443f812cb8f7bdcd080522e4ce11c6833b7ea17"

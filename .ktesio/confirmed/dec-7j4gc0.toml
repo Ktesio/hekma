@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-7j4gc0`: still true for these files as they are.
+id = "dec-7j4gc0"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Resume lift, unpaused mark and schema v32 column match. The schema-32 backfill is a documented upgrade-only exception (docs/metering-proxy.md)."
+
+[files]
+"crates/hekma-engine/src/domain/supervisor/commit.rs" = "607bb21bb9452be2c79ca02f27bb1b8b312ffb30"
+"crates/hekma-engine/src/store/runs_sqlite.rs" = "171d36dc5255fe2ae98511d49c8111cd2c28160f"
