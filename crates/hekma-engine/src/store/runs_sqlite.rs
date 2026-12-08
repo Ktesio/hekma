@@ -2171,17 +2171,20 @@ impl RunRecords for SqliteStore {
     }
 
     fn open_descendants(&self, root: &RunId) -> Result<u64, StoreError> {
-        // Bounded by the nesting limit, so a cycle (impossible through the
-        // engine, which never re-parents) cannot loop.
+        // Through open Runs only: a Run's end ends every Run beneath it, so
+        // an ended one has no open Run to count, and its history is not
+        // walked (a new hint or announced Run reads this). Bounded by the
+        // nesting limit, so a cycle (impossible through the engine, which
+        // never re-parents) cannot loop.
         self.conn()
             .query_row(
                 "WITH RECURSIVE beneath(id, depth) AS ( \
                      SELECT run_id, 1 FROM runs WHERE parent_run_id = ?1 \
+                     AND status <> 'ended' \
                      UNION ALL \
                      SELECT r.run_id, b.depth + 1 FROM runs r JOIN beneath b \
-                     ON r.parent_run_id = b.id WHERE b.depth < ?2) \
-                 SELECT COUNT(*) FROM runs r JOIN beneath b ON r.run_id = b.id \
-                 WHERE r.status <> 'ended'",
+                     ON r.parent_run_id = b.id WHERE b.depth < ?2 AND r.status <> 'ended') \
+                 SELECT COUNT(*) FROM beneath",
                 rusqlite::params![root.as_str(), crate::domain::MAX_RUN_NESTING as i64],
                 |row| row.get::<_, i64>(0),
             )

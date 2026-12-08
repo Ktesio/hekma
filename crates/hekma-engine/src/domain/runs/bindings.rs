@@ -804,8 +804,8 @@ pub(crate) fn update(
     Ok(outcome)
 }
 
-/// Delete a binding (the writer job): its Run, its split Runs and its
-/// endpoint-announced Runs end with cause `binding-removed`, and every Run
+/// Delete a binding (the writer job): its Run, its split Runs and the Runs
+/// announced beneath it end with cause `binding-removed`, and every Run
 /// beneath them ends with them (`parent-ended`).
 pub(crate) fn delete(
     job: &mut BindingJob<'_, '_>,

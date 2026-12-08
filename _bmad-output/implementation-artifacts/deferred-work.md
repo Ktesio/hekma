@@ -1265,4 +1265,12 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: intent int-0m56ax (found while verifying; code untouched)
   summary: `frames_and_both_descriptors_cross_and_the_lock_is_the_same_lock` fails now and then in a full run with "released with the last copy" and passes alone; likely another test's spawned child holding an inherited copy of the lock file for a moment (not proven).
   evidence: `crates/hekma-engine/src/backends/unix/handoff.rs`. Trigger: a CI failure on it.
+- **The sweep reads every busy Run each tick to find what it must keep.**
+  source_spec: intent int-0m56ax (adversarial review)
+  summary: `runs_kept_from_below` has no limit and runs on the writer every 5 seconds, and again for `run show` of a `silent` Run and for a listing with one. Measured on synthetic tables (Python's SQLite, so approximate): 0.4-0.9 ms at 10k busy open Runs, 5-9 ms at 100k, 49-102 ms at 1M.
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`KEPT_FROM_BELOW_SQL`). An index on open child Runs would need a migration. Trigger: a fleet with hundreds of thousands of busy Runs.
+- **One end can cascade any number of Runs in one writer transaction.**
+  source_spec: intent int-0m56ax (both review passes)
+  summary: a Run's end ends its whole open subtree in the same writer job, and a sweep pass limits the Runs it ends, not the Runs beneath them. Callers are capped at 1,000 open Runs per root; the Operator and a Host are not.
+  evidence: `crates/hekma-engine/src/domain/runs/ops.rs` (`move_to_with`), `domain/runs/lease.rs` (`SWEEP_BATCH`). Chunking would need the proxy to keep fencing the Runs not yet ended. Trigger: an Operator-built tree of many thousands of Runs.
 

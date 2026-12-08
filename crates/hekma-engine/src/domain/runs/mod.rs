@@ -85,8 +85,8 @@ pub const MAX_RUN_NESTING: usize = 8;
 /// Operator and Host are not capped.
 pub const MAX_CALLER_OPEN_CHILDREN: u64 = 1000;
 
-/// The most open Runs one root's subtree may hold when Callers open or
-/// announce them (story 23-2, threat T1.9 / L8: without it, a Run Key could
+/// The most open Runs one root's subtree may hold when Callers open,
+/// announce or hint them (story 23-2, threat T1.9 / L8: without it, a Run Key could
 /// fan out 1,000 children per level, seven levels deep). The Operator and
 /// Host are not capped.
 pub const MAX_ROOT_OPEN_DESCENDANTS: u64 = 1000;

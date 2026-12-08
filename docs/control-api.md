@@ -185,7 +185,7 @@ masked, exactly as the CLI displays it).
 | `POST` | `/v0/bindings` | Create a binding: `{"name", "prefix", "upstream", "labels"?: [["key","value"], …], "custodied_key"?: "secret:NAME"}` | 201 + `Location: /v0/bindings/{name}` + the binding |
 | `GET` | `/v0/bindings/{name}` | One binding: its prefix, upstream, labels, custodied-key reference and routes | 200 |
 | `PATCH` | `/v0/bindings/{name}` | Change a binding: `{"prefix"?, "upstream"?, "labels"?, "custodied_key"?}` (`labels` replaces the set; `"custodied_key": null` removes the reference) | 200 + the binding |
-| `DELETE` | `/v0/bindings/{name}` | Delete a binding; its Run and split Runs end with cause `binding-removed`, and every Run beneath them as `parent-ended` | 204 |
+| `DELETE` | `/v0/bindings/{name}` | Delete a binding; its Run, its split Runs and the Runs announced beneath it end with cause `binding-removed`, and every Run beneath them as `parent-ended` | 204 |
 | `PUT` | `/v0/bindings/{name}/routes/{route}` | Add or replace a reroute route: `{"name", "upstream", "custodied_key"?}` (the route a Run's calls take under `hekma reroute --via <binding>/<route>`) | 200 + the binding |
 | `DELETE` | `/v0/bindings/{name}/routes/{route}` | Remove a reroute route | 200 + the binding |
 | `POST` | `/v0/bindings/{name}/credentials` | Issue the binding's `{"class": "announce"\|"proxy-access"}` credential, revoking the previous one of that class. The token is in this answer only | 200 + `{"class", "token_id", "token", "note"}` |

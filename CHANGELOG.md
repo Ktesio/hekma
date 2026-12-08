@@ -10,6 +10,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **This changes what a held Run's end does.** Ending a held Run, or closing a Run inside a paused agent, used to free the Runs beneath it or leave them held. It now ends them.
 > - **The sweep keeps a Run with work beneath it.** So that a quiet parent does not take a busy child with it, a Run is not swept while any Run beneath it had a call or heartbeat within the idle window, holds a live Lease, or is held or paused. A `silent` one returns to `active` (cause `kept-by-child`) and shows no end time.
 > - **A Selector `stop` or `drain`** that matches a Run and one beneath it reports both as done, whichever was acted on first.
+> - **Parent-hint Runs share the per-root cap.** A Run's whole subtree holds at most 1,000 open Runs that Callers created, `x-hekma-run` children included; past it a call stays on the parent. This bounds how much one end has to do.
 
 > **Unreleased — pausing an agent parks its calls at the metering proxy (hekma-engine 0.12.0).**
 >

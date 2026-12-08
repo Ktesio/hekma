@@ -60,7 +60,7 @@ Two request headers refine the Run. Neither is ever an identity on its own.
 | A binding with labels | **Splits** the binding: each id gets its own top-level Run carrying the binding's labels, so a per-run budget caps each split Run, not their sum. | The same. |
 | The unattributed Run | Nothing. The hint is ignored and counted, so nobody on loopback can mint Runs without your setup. | Ignored. |
 
-An id is at most 128 visible ASCII characters, and a hint carries at most 16 labels, each checked like any label. A hint's labels apply when it creates the Run; later different labels are ignored. Each parent or binding holds at most 1,000 open hint Runs. Past that, or past 8 levels of nesting, calls stay on the parent, still attributed, and a diagnostic says so at most once a minute.
+An id is at most 128 visible ASCII characters, and a hint carries at most 16 labels, each checked like any label. A hint's labels apply when it creates the Run; later different labels are ignored. Each parent or binding holds at most 1,000 open hint Runs, and a Run's whole subtree at most 1,000 open Runs that Callers created. Past either cap, or past 8 levels of nesting, calls stay on the parent, still attributed, and a diagnostic says so at most once a minute.
 
 The first call for a new Run waits up to one second for the Run to be created. Past that it is refused with `503 hekma_run_unavailable` (retryable) and not forwarded.
 
@@ -198,7 +198,7 @@ Point the client's base URL at the client base URL that `show` prints. A binding
 - **An optional custodied-key reference** (`secret:NAME`). It's stored as the reference only. Under key custody, a call on the binding presented with a Run Key Hekma issued (to a Run beneath the binding's Run) uses it, and so does a call on a proxy bound [beyond loopback](#beyond-loopback) that presents the binding's own proxy-access credential; a call with no credential never does. A binding with a custodied key needs an `https` upstream on the key's pinned origins, or creating or changing it is refused.
 - **Up to 16 reroute routes**, each a name, an upstream and an optional custodied key. `hekma reroute --via <binding>/<route>` sends a Run's calls to one (see [Hold, release, reroute and reject](#hold-release-reroute-and-reject)).
 
-There are at most 256 bindings. Changing a binding's prefix or upstream keeps its Runs. Changing its labels updates its open Runs. Deleting it ends its Run and its split Runs with cause `binding-removed`, and every Run beneath them (`parent-ended`). Every change is one `binding` event.
+There are at most 256 bindings. Changing a binding's prefix or upstream keeps its Runs. Changing its labels updates its open Runs. Deleting it ends its Run, its split Runs and the Runs announced beneath it with cause `binding-removed`, and every Run beneath them (`parent-ended`). Every change is one `binding` event.
 
 Each binding can also hold one active **announce** credential (`hk_ann_`) and one active **proxy-access** credential (`hk_pxy_`):
 - `hekma binding credential issue` prints the credential once and stores only its hash. Issuing again revokes the previous one.

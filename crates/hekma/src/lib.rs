@@ -192,12 +192,11 @@ Details:
   Run that stayed silent for the silent window. The scope `wire` (the default)
   reads wire Runs only; `wire-and-children` also reads the Runs opened with
   `hekma run open`. A process-owning Run is never swept, nor is a Run while one
-  beneath it had a call or heartbeat within the idle window, or is held or
-  paused (a silent one returns to active); a Run the sweep ends takes every Run
-  beneath it. A change goes
-  through the local Service Host and applies at the next sweep tick (within 5
-  seconds); each window must be between the sweep interval (5 seconds) and 30
-  days.";
+  beneath it had a call or heartbeat within the idle window, holds a live
+  Lease, or is held or paused (a silent one returns to active); a Run the sweep
+  ends takes every Run beneath it. A change goes through the local Service Host
+  and applies at the next sweep tick (within 5 seconds); each window must be
+  between the sweep interval (5 seconds) and 30 days.";
 
 const SET_VERB_AFTER_HELP: &str = "\
 Details:
@@ -1014,7 +1013,8 @@ enum BindingCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Delete a binding (its Run ends with cause binding-removed)
+    /// Delete a binding (its own, split and announced Runs end with cause
+    /// binding-removed, and every Run beneath them ends too)
     Delete {
         /// The binding's name
         name: String,

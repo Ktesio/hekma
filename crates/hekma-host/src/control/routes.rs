@@ -2043,12 +2043,13 @@ async fn act_set(
 /// the plan let act.
 ///
 /// A `stop` or `drain` ends Runs, and with each every Run beneath it, so a
-/// member can be ended by another member's act before its own turn. It got
-/// what was asked: a member that passed the plan and is found ended through
-/// a Run above it ([`ended_with`]) whose own act in this set succeeded is
-/// answered as done, whatever its own act then met. So which of the two ran
-/// first changes no answer. A member the plan refused (it had ended before
-/// the act began), and one ended any other way, keep their refusal.
+/// member can be ended by another member's act before its own turn, and its
+/// own act then refuses `run-ended`. It got what was asked: a member that
+/// passed the plan, was refused so, and ended through a Run above it whose
+/// own act in this set succeeded ([`ended_with`]) is answered as done. So
+/// which of the two ran first changes no answer. A member the plan refused
+/// (it had ended before the act began), one ended any other way, and one
+/// whose act failed for another reason keep their refusal.
 async fn settle(
     state: &ApiState,
     verb: hekma_engine::RunLifecycleVerb,
@@ -2067,6 +2068,12 @@ async fn settle(
     let mut results = Vec::with_capacity(run_ids.len());
     for ((run_id, passed), answer) in run_ids.iter().zip(passed).zip(answers) {
         let run_id = run_id.clone();
+        let met_the_end = matches!(
+            &answer,
+            Err(error) if error.error_object()["code"] == "run-ended"
+        );
+        let ended_by_the_set =
+            ends_runs && *passed && met_the_end && ended_with(state, &run_id, &succeeded).await;
         results.push(match answer {
             Ok(document) => dto::ActResult {
                 run_id,
@@ -2079,42 +2086,41 @@ async fn settle(
             },
             // As its own act on its calls answers: no instance, no drain
             // figures.
-            Err(_) if ends_runs && *passed && ended_with(state, &run_id, &succeeded).await => {
-                dto::ActResult {
-                    run_id,
-                    outcome: past_tense(verb).to_string(),
-                    ..dto::ActResult::default()
-                }
-            }
+            Err(_) if ended_by_the_set => dto::ActResult {
+                run_id,
+                outcome: past_tense(verb).to_string(),
+                ..dto::ActResult::default()
+            },
             Err(error) => refused(run_id, error),
         });
     }
     results
 }
 
-/// Whether `run_id` ended because a Run above it did (`parent-ended`, or
-/// `parent-stopped` under a stopped agent) and one of the Runs above it is in
-/// `members`. A Run that cannot be read did not, so its refusal stands.
+/// Whether `run_id` ended because a Run in `members` above it did: from it
+/// up to that member, every Run ended through its parent (`parent-ended`, or
+/// `parent-stopped` under a stopped agent). One ended any other way on the
+/// way up (another client closed a Run the set did not select) answers
+/// `false`, as does a Run that cannot be read.
 async fn ended_with(state: &ApiState, run_id: &str, members: &HashSet<&str>) -> bool {
-    let Ok(view) = state.engine.run(run_id).await else {
-        return false;
-    };
-    if !matches!(
-        view.record.end_cause.as_deref(),
-        Some("parent-ended" | "parent-stopped")
-    ) {
-        return false;
-    }
-    let mut above = view.record.parent_run_id;
+    let mut next = run_id.to_string();
     for _ in 0..hekma_engine::MAX_RUN_NESTING {
-        let Some(id) = above else { break };
-        if members.contains(id.as_str()) {
+        let Ok(view) = state.engine.run(&next).await else {
+            return false;
+        };
+        if !matches!(
+            view.record.end_cause.as_deref(),
+            Some("parent-ended" | "parent-stopped")
+        ) {
+            return false;
+        }
+        let Some(parent) = view.record.parent_run_id else {
+            return false;
+        };
+        if members.contains(parent.as_str()) {
             return true;
         }
-        let Ok(view) = state.engine.run(id.as_str()).await else {
-            break;
-        };
-        above = view.record.parent_run_id;
+        next = parent.as_str().to_string();
     }
     false
 }
@@ -2859,7 +2865,8 @@ mod tests {
                 let code = result
                     .error
                     .as_ref()
-                    .map(|error| error["code"].as_str().unwrap().to_string());
+                    .and_then(|error| error["code"].as_str())
+                    .map(str::to_string);
                 (result.run_id.clone(), result.outcome.clone(), code)
             })
             .collect()
@@ -2974,6 +2981,66 @@ mod tests {
         let child = under(&state, "run_Q").await;
         let set = ["run_OTHER".to_string(), child];
         state.engine.close_run("run_Q").await.unwrap();
+        let mut turns = Vec::new();
+        for run_id in &set {
+            turns.push(member(&state, Verb::Stop, run_id, None, None, None).await);
+        }
+        let results = settle(&state, Verb::Stop, &set, &[true, true], turns).await;
+        assert_eq!(
+            answers(&results),
+            vec![done(&set[0], "stopped"), ended(&set[1])]
+        );
+    }
+
+    // Cites int-0m56ax#ac1
+    #[tokio::test]
+    async fn only_a_run_ended_refusal_is_ever_settled_as_done() {
+        // The set's parent ended the child, but the child's own act failed
+        // some other way (the host could not carry it out, or its task did
+        // not complete): that failure is its answer.
+        use hekma_engine::RunLifecycleVerb as Verb;
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        seed_wire_run(root.path(), "run_P");
+        let child = under(&state, "run_P").await;
+        let parent = member(&state, Verb::Stop, "run_P", None, None, None).await;
+        let broken = ApiError::new(
+            super::super::error::ApiErrorKind::Internal,
+            "the act on this Run did not complete",
+        );
+        let set = ["run_P".to_string(), child];
+        let results = settle(
+            &state,
+            Verb::Stop,
+            &set,
+            &[true, true],
+            vec![parent, Err(broken)],
+        )
+        .await;
+        assert_eq!(
+            answers(&results),
+            vec![
+                done(&set[0], "stopped"),
+                (set[1].clone(), "refused".to_string(), None),
+            ]
+        );
+    }
+
+    // Cites int-0m56ax#ac1
+    #[tokio::test]
+    async fn a_run_closed_by_another_hand_in_between_is_not_this_sets_doing() {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        seed_wire_run(root.path(), "run_TOP");
+        let middle = under(&state, "run_TOP").await;
+        let leaf = under(&state, &middle).await;
+        // The set holds the top and the leaf. After the plan another client
+        // closes the Run between, which the set did not select.
+        let set = ["run_TOP".to_string(), leaf];
+        state.engine.close_run(&middle).await.unwrap();
         let mut turns = Vec::new();
         for run_id in &set {
             turns.push(member(&state, Verb::Stop, run_id, None, None, None).await);

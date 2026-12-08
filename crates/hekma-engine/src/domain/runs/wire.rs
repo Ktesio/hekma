@@ -154,8 +154,11 @@ pub(crate) fn ensure_wire_run(
             if parent.is_ended() {
                 return Ok((Ensured::ParentGone, changes));
             }
+            // The root's cap too, as an announce has: a Run's end ends its
+            // whole subtree in one writer job.
             if store.open_children(&parent.run_id)? >= MAX_CALLER_OPEN_CHILDREN
                 || store.run_chain(&parent.run_id)?.len() >= MAX_RUN_NESTING
+                || super::announce::root_is_full(store, &parent.run_id)?
             {
                 return Ok((Ensured::Capped, changes));
             }
@@ -230,6 +233,7 @@ fn bound(labels: &[(String, String)]) -> Vec<Label> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::MAX_ROOT_OPEN_DESCENDANTS;
 
     #[test]
     fn external_ids_and_hint_labels_are_bounded_and_validated() {
@@ -383,6 +387,46 @@ mod tests {
             ensured(&store, &child(&deepest, "too-deep")),
             Ensured::Capped
         ));
+    }
+
+    #[test]
+    fn hint_children_stop_at_the_roots_cap_too() {
+        // A Run's end ends its whole subtree in one writer job, so a Run Key
+        // must not grow one past the cap by hinting level after level.
+        let store = SqliteStore::open_in_memory().unwrap();
+        let binding = |name: &str| WireIdentity::Binding {
+            binding: name.into(),
+            labels: Vec::new(),
+        };
+        let root = created(&store, &binding("openai"));
+        let first = created(&store, &child(&root, "first"));
+        for n in 1..MAX_ROOT_OPEN_DESCENDANTS {
+            created(&store, &child(&first, &format!("n{n}")));
+        }
+        // The root has one child and `first` one fewer than its own cap.
+        assert_eq!(store.open_descendants(&root).unwrap(), 1_000);
+        for parent in [&root, &first] {
+            assert!(matches!(
+                ensured(&store, &child(parent, "over")),
+                Ensured::Capped
+            ));
+        }
+        // An open hint Run is still found; a split (top-level) and a hint
+        // beneath another root are unaffected.
+        let found = created(&store, &child(&first, "n1"));
+        created(
+            &store,
+            &WireIdentity::Split {
+                binding: "openai".into(),
+                external: "job".into(),
+                labels: Vec::new(),
+            },
+        );
+        let other = created(&store, &binding("other"));
+        created(&store, &child(&other, "over"));
+        // One ends: there is room for one again.
+        set_status(&store, &found, RunStatus::Ended);
+        created(&store, &child(&root, "over"));
     }
 
     #[test]

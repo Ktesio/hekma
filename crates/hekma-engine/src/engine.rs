@@ -1358,8 +1358,8 @@ impl Engine {
         .and_then(|outcome| Self::bound_binding(outcome, "update"))
     }
 
-    /// Delete a binding (story 23-1): its Run, its split Runs and its
-    /// endpoint-announced Runs end with cause `binding-removed`, and every
+    /// Delete a binding (story 23-1): its Run, its split Runs and the Runs
+    /// announced beneath it end with cause `binding-removed`, and every
     /// Run beneath them ends with them (`parent-ended`); further calls on its
     /// prefix answer no route.
     /// One event.
