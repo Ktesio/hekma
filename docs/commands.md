@@ -518,7 +518,8 @@ with the reason: `no-held-key`, `opted-out` or `pre-custody`; see
 their source (`bound, config`, `bound, label-verb` or `caller`), limits, subtree usage (the dollar figure is `—` when no Rate prices the Run, never a
 `$0.00 (estimated)`) and open children. A child's usage counts
 on every ancestor, and every ancestor's ceilings apply to it. `close` ends a
-child Run (closing an ended one changes nothing); a Run that owns an agent's
+child Run and [every Run beneath it](runs.md#parent-runs), revoking their keys
+(closing an ended one changes nothing); a Run that owns an agent's
 process is stopped with `hekma agent stop`, never closed. Exit codes: `3` when
 no Run has the id, `4` when the agent has no open Run, the parent has ended or
 the Run owns a process, `2` for a malformed flag, more than 8 levels of
@@ -532,7 +533,8 @@ unreadable Policy resolution) keeps its `$0.00` and says it may be an unpriced
 Run (`pricing_known: false`). `close` also takes
 `--selector`, `--dry-run`, `--yes` and `--json` like the
 [lifecycle verbs](#selectors-on-the-lifecycle-verbs); a Run that owns an
-agent's process is that Run's refusal.
+agent's process is that Run's refusal. `--dry-run` and the confirmation list
+the Runs you matched, not the Runs beneath them that end with them.
 
 ## `hekma run reconcile <run-id> --input <tokens> --output <tokens> [...]`
 
@@ -600,7 +602,8 @@ days.
 When quiet Runs go `silent` and end, and which Runs the sweep reads (see
 [announce](announce.md#sweep-settings)). With no option it reads the state
 directory and starts nothing; with one it goes through the local Service
-Host, like every write.
+Host, like every write. A Run the sweep ends takes every Run beneath it, so it
+[spares a Run with work beneath it](announce.md#kept-runs).
 
 ```bash
 hekma run sweep
@@ -753,7 +756,7 @@ hekma reject run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --json
 ```
 
 - Each verb sets or clears only its own reason, and prints the reasons standing afterwards. `release` leaves a reroute or a reject in place; a reject lasts until the Run ends.
-- A hold applies to the Run you name and to the open Runs beneath it, down to the first Run that has ended. `hold` sets those that can send a call through the metering proxy `held` too, and `release` sets them back to `active` unless something else still holds them. A Run beneath that can never reach the proxy (no wire path, no Lease, no Run Key) keeps its status and is swept as usual. A held Run is never swept, and a released one starts a fresh idle window ([held Runs](announce.md#held-runs)).
+- A hold applies to the Run you name and to the open Runs beneath it. `hold` sets those that can send a call through the metering proxy `held` too, and `release` sets them back to `active` unless something else still holds them. A Run beneath that can never reach the proxy (no wire path, no Lease, no Run Key) keeps its status and is swept as usual. A held Run is never swept, and a released one starts a fresh idle window ([held Runs](announce.md#held-runs)).
 - `reroute` takes exactly one of `--via <binding>/<route>` (a route stored with `hekma binding route add`) or `--off`.
 - Held calls are released in the order they arrived, each checked again first. Each Run holds at most 32; past that, calls get a retryable `503 hekma_hold_full`.
 - A `release` that leaves the calls parked says so, with what lifts it: the agent is paused (`hekma agent resume`), a budget `pause` holds them (`hekma budget set`), or a Run above is held. With no hold of its own to clear, it reports that rather than "already released"; `--json` carries the reason as `still_parked`.
@@ -888,7 +891,7 @@ hekma binding credential list openai [--json]
 - `show` prints the **client base URL**: the proxy's address plus the prefix, for example `http://127.0.0.1:8400/openai`. Point the client's base URL there. Before any host has served the state directory, no port is recorded yet, and `show` says so.
 - `set` changes the prefix, the upstream, the labels (`--label` replaces the whole set; `--clear-labels` removes them) or the custodied-key reference (`--clear-custodied-key` removes it). A prefix or upstream change keeps the binding's Runs. A label change updates its open Runs.
 - `set --identity-headers on|off|inherit` decides whether this binding's calls carry `x-hekma-run-id` and `x-hekma-labels`, whatever the proxy setting is; `inherit` follows the proxy setting again. It applies to the next call. `show` names a binding's own setting. See [`hekma proxy`](#hekma-proxy-show--set-identity-headers-onoff).
-- `delete` ends the binding's Run and its split Runs with cause `binding-removed`. Further calls on its prefix get `404 hekma_no_route`.
+- `delete` ends the binding's Run and its split Runs with cause `binding-removed`, and every Run beneath them (`parent-ended`). Further calls on its prefix get `404 hekma_no_route`.
 - `route add|remove` manages up to 16 **reroute routes** per binding, each with an optional custodied key. `hekma reroute --via <binding>/<route>` sends a Run's calls to one (see [`hekma hold`](#hekma-holdreleasereject-run-id--selector-selector--hekma-reroute-run-id--selector-selector---via-bindingroute--off---dry-run---yes---json)).
 - `credential issue --class announce|proxy-access` prints the binding's credential once, on stdout, with a note on stderr: `hk_ann_…` for announce, `hk_pxy_…` for proxy-access. Only its hash is stored. Issuing again revokes the previous credential of that class. `revoke` works per class, and `list` shows token ids and states, never a value. The announce credential [announces](announce.md) Runs beneath its binding, heartbeats or closes the Runs it created, and posts [OpenTelemetry metrics](telemetry.md#inbound-telemetry-v1metrics) for them to `/v1/metrics`; the note says so. A proxy-access credential is what a client on another machine sends as its API key to a metering proxy bound beyond loopback, on its binding's prefix only; on a loopback-bound proxy, and on the Control API, it is not accepted.
 

@@ -160,7 +160,7 @@ masked, exactly as the CLI displays it).
 | `POST` | `/v0/runs` | Open a child Run (below): exactly one of `parent_run_id` or `parent_instance`, plus optional `labels`, `token_budget`, `dollar_cap`, `breach_action`, `external_id` and `issue_credentials` (default `true`: the response carries the child's Run Key and refresh credential once) | 201 + `Location: /v0/runs/{id}` + the Run |
 | `GET` | `/v0/runs` | The Run listing (below): `?selector=&view=exceptions\|all&limit=&cursor=` — the same document `hekma ps --json` prints | 200 |
 | `GET` | `/v0/runs/{id}` | One Run: its row, labels, limits, subtree usage and open children | 200 |
-| `POST` | `/v0/runs/{id}/close` | Close a child Run (idempotent; a Run that owns an agent's process is a 409 — stop the instance) | 200 + the Run |
+| `POST` | `/v0/runs/{id}/close` | Close a child Run and every Run beneath it (idempotent; a Run that owns an agent's process is a 409 — stop the instance) | 200 + the Run |
 | `POST` | `/v0/runs/refresh` | Trade a refresh credential (the bearer) once for a new Run Key and refresh credential (below) | 200 + the new pair |
 | `POST` | `/v0/runs/announce` | Announce a Run beneath the bearer announce credential's binding: `{"external_id", "labels"?}` (below) | 201 + `Location` + the Run and its pair once, or 200 + the renewed Run |
 | `POST` | `/v0/runs/{id}/heartbeat` | Renew a Run's Lease (below); `409 run-ended` on an ended Run | 204 |
@@ -169,7 +169,7 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/runs/{id}/keys` | A Run's credentials by token id, class, state and launch generation, never a value (Operator only, below) | 200 |
 | `GET` | `/v0/runs/{id}/labels` | One Run's labels, bound and caller, each with its `source` and (bound) `origin` | 200 |
 | `PATCH` | `/v0/runs/{id}/labels` | Bind and unbind labels as the Operator (below): `{"set": {…}, "remove": […], "dry_run": bool}` | 200 + the labels after |
-| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
+| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run and every Run beneath it; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
 | `GET` | `/v0/runs/{id}/limits` | One Run's budget read: the limits set on it, the resolved limits with their sources, usage, headroom and latches | 200 |
 | `PATCH` | `/v0/runs/{id}/limits` | Set or clear limits on one Run (below): `{"tokens_per_run"?, "tokens_cumulative"?, "dollars_per_run"?, "dollars_cumulative"?, "breach_action"?, "scent_check"?, "clear": […], "dry_run": bool}` (`scent_check` is the Run's own Caller's, to tighten its [Scent-Check Mode](run-keys.md#scent-check-modes); a lower value is `403 raise-forbidden`, and the Operator gets `400 invalid-request` naming the Policy surface; `scent_check` alone in the body is a complete change, and a mode cannot be cleared) | 200 + the outcome |
 | `POST` | `/v0/runs/select` | Resolve a Selector into a set to act on: `{"selector": "team=core"}` (below) | 200 + `{"schema_version", "token", "runs", "matched", "expires_at"}` |
@@ -185,7 +185,7 @@ masked, exactly as the CLI displays it).
 | `POST` | `/v0/bindings` | Create a binding: `{"name", "prefix", "upstream", "labels"?: [["key","value"], …], "custodied_key"?: "secret:NAME"}` | 201 + `Location: /v0/bindings/{name}` + the binding |
 | `GET` | `/v0/bindings/{name}` | One binding: its prefix, upstream, labels, custodied-key reference and routes | 200 |
 | `PATCH` | `/v0/bindings/{name}` | Change a binding: `{"prefix"?, "upstream"?, "labels"?, "custodied_key"?}` (`labels` replaces the set; `"custodied_key": null` removes the reference) | 200 + the binding |
-| `DELETE` | `/v0/bindings/{name}` | Delete a binding; its Run and split Runs end with cause `binding-removed` | 204 |
+| `DELETE` | `/v0/bindings/{name}` | Delete a binding; its Run and split Runs end with cause `binding-removed`, and every Run beneath them as `parent-ended` | 204 |
 | `PUT` | `/v0/bindings/{name}/routes/{route}` | Add or replace a reroute route: `{"name", "upstream", "custodied_key"?}` (the route a Run's calls take under `hekma reroute --via <binding>/<route>`) | 200 + the binding |
 | `DELETE` | `/v0/bindings/{name}/routes/{route}` | Remove a reroute route | 200 + the binding |
 | `POST` | `/v0/bindings/{name}/credentials` | Issue the binding's `{"class": "announce"\|"proxy-access"}` credential, revoking the previous one of that class. The token is in this answer only | 200 + `{"class", "token_id", "token", "note"}` |
@@ -485,8 +485,8 @@ run-ended`, naming the announce path, unless the request carries the ended
 Run's own Run Key: ending a Run revokes its keys first, so that heartbeat is
 `401 credential-revoked`. The operator bearer is refused on announce and
 heartbeat (`403 forbidden`). The announce credential closes only the Runs it
-created (`403 run-out-of-scope` otherwise); the Run ends with cause `closed`
-and its keys are revoked.
+created (`403 run-out-of-scope` otherwise); the Run ends with cause `closed`,
+every Run beneath it with `parent-ended`, and their keys are revoked.
 
 ### Inbound telemetry
 
@@ -642,7 +642,9 @@ The settings are stored and the sweeper reads them at its next tick, within
 `sweep_interval_secs`. `updated_at` is absent until a setting is first
 changed. A Run the sweep marks `silent` carries the `going-silent` Anomaly,
 and its `status-changed` event and Run documents carry `silent_ends_at`, the
-time it ends if nothing renews it.
+time it ends if nothing renews it. A Run with work beneath it is
+[not swept](announce.md#kept-runs): one that was `silent` returns to `active`
+(cause `kept-by-child`), and its documents carry no `silent_ends_at`.
 
 ### Retention
 
@@ -681,7 +683,9 @@ that owns an agent's supervised process exactly as the instance routes do —
 same ladder, same bounds, same refusals — and answer with the run id and the
 instance's read-back. On a Run that owns no process and has a wire path,
 they act on its model calls at the metering proxy: `pause` holds them,
-`resume` releases them, `stop` and `drain` reject them and close the Run;
+`resume` releases them, `stop` and `drain` reject them and close the Run and
+every Run beneath it (on the set forms, a member that the act on a Run above
+it ended first is answered `stopped` or `drained`);
 the answer carries no instance. Any other depth is a `409 verb-unavailable`
 naming it. A child of either kind that is `held` only because an ancestor is
 held or paused (`parent-paused`) has no hold of its own: `resume` (and
