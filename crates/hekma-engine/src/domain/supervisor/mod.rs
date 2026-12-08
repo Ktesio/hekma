@@ -1955,7 +1955,20 @@ impl Supervisor {
                 .map_err(registry_to_engine)?;
         self.after_transition_commit(registry, name, &event, &committed.append, log_capture);
         self.after_run_projection(name, committed.run_events, committed.projection_failed);
+        self.note_lift_failed(name, committed.lift_failed);
         Ok(event)
+    }
+
+    /// Say that a resume could not lift the agent's budget `pause`.
+    fn note_lift_failed(&self, name: &InstanceName, failed: Option<String>) {
+        if let Some(err) = failed {
+            self.emit_diagnostic(&format!(
+                "{}: the resume is recorded, but its budget `pause` could not be lifted \
+                 ({err}): its calls through the metering proxy stay parked until the ceiling is \
+                 raised or cleared, or it is paused and resumed again",
+                name.as_str(),
+            ));
+        }
     }
 
     /// Publish a transition's Run projection, or surface why it failed (the
@@ -2031,6 +2044,7 @@ impl Supervisor {
         let log_capture = self.log_capture_for(name);
         self.after_transition_commit(registry, name, &event, &committed.append, log_capture);
         self.after_run_projection(name, committed.run_events, committed.projection_failed);
+        self.note_lift_failed(name, committed.lift_failed);
         Ok(committed.snapshot)
     }
 
@@ -2086,6 +2100,7 @@ impl Supervisor {
         .map_err(registry_to_engine)?;
         self.after_transition_commit(registry, name, &event, &committed.append, log_capture);
         self.after_run_projection(name, committed.run_events, committed.projection_failed);
+        self.note_lift_failed(name, committed.lift_failed);
         Ok(event)
     }
 

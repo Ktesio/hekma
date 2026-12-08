@@ -126,7 +126,10 @@ use crate::ports::{
 /// v31: `compacted_runs.priced`, whether a compacted Run was priced (one
 /// way; a pre-v31 summary with a cost is priced, a zero one stays unknown)
 /// — see [`super::retention_sqlite`].
-pub(crate) const SCHEMA_VERSION: i64 = 31;
+/// v32: `run_latches.pause_outcome`, what became of a `pause` latched on an
+/// agent's own Run (additive; every existing latch reads as pending) — see
+/// [`super::runs_sqlite`].
+pub(crate) const SCHEMA_VERSION: i64 = 32;
 
 /// Schema v1 DDL: registry+lifecycle table and the append-only Usage Ledger.
 ///
@@ -882,6 +885,11 @@ fn migrate(
     // with a cost is priced, a zero one stays unknown).
     if version < 31 {
         super::retention_sqlite::migrate_v31(conn)?;
+    }
+    // v32 records what became of a `pause` latched on an agent's own Run
+    // (additive; NULL until the pause fails or an Operator resumes).
+    if version < 32 {
+        super::runs_sqlite::migrate_runs_step(conn, 32, super::runs_sqlite::V32_DDL)?;
     }
     Ok(notes)
 }

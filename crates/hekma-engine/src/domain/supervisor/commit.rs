@@ -9,14 +9,14 @@
 
 use crate::domain::bus::EngineEvent;
 use crate::domain::error::RegistryError;
-use crate::domain::event::TransitionEvent;
+use crate::domain::event::{TransitionCause, TransitionEvent};
 use crate::domain::lifecycle::LifecycleState;
 use crate::domain::name::InstanceName;
 use crate::domain::outbox::OUTBOX_MAX_BYTES;
 use crate::domain::registry::Registry;
 use crate::domain::runs;
 use crate::domain::runs::ops::{CommittedRunEvent, RunFate};
-use crate::ports::{MemoryBacking, OutboxAppend, RunStore, StateStore};
+use crate::ports::{MemoryBacking, OutboxAppend, RunRecords, RunStore, StateStore};
 
 /// How a transition writes the instance's state row.
 pub(super) enum StateWrite {
@@ -42,6 +42,9 @@ pub(super) struct CommittedTransition {
     pub append: OutboxAppend,
     pub run_events: Vec<CommittedRunEvent>,
     pub projection_failed: Option<String>,
+    /// Why a resume could not lift the agent's budget `pause` latches (the
+    /// transition still committed).
+    pub lift_failed: Option<String>,
 }
 
 /// Commit `event`'s state write, event row and outbox row in one writer job,
@@ -89,6 +92,34 @@ pub(super) fn commit_transition(
         // whole transition (it never fails open).
         let revoked = runs::ops::revoke_on_exit(store, &name, new, fate, &event.at)?;
         let mut run_events = runs::ops::commit(ctx, &publisher, revoked)?;
+        // Ruling of 2026-12-07: an Operator's resume overrides a budget cap,
+        // so the `pause` latches that paused the agent stop parking its
+        // calls, in the resume's own transaction. An engine releasing a
+        // detached agent awake is no Operator's resume.
+        // In its own savepoint: a store that cannot write the lift never
+        // rejects the resume (the process may already run again), and the
+        // failure is surfaced.
+        let mut lift_failed = None;
+        if event.prior_state == LifecycleState::Paused
+            && new == LifecycleState::Running
+            && !matches!(event.cause, TransitionCause::DetachedResumed { .. })
+        {
+            let lifted = store.in_savepoint("lift_pause", || {
+                let mut lifted = runs::ops::RunChanges::default();
+                if let Some(owner) = store.open_process_run(&name)? {
+                    if store.resume_pause_latches(&owner.run_id)? {
+                        lifted
+                            .entries
+                            .extend(runs::ops::refreshed_entry(store, &owner.run_id)?);
+                    }
+                }
+                runs::ops::commit(ctx, &publisher, lifted)
+            });
+            match lifted {
+                Ok(events) => run_events.extend(events),
+                Err(err) => lift_failed = Some(err.to_string()),
+            }
+        }
         // The Run projection runs in its own savepoint: Run bookkeeping
         // never blocks a lifecycle transition (graceful degradation) — a
         // failure rolls back only the projection and is surfaced.
@@ -110,6 +141,7 @@ pub(super) fn commit_transition(
             append,
             run_events,
             projection_failed,
+            lift_failed,
         })
     })?)
 }

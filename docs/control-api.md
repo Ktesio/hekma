@@ -707,7 +707,13 @@ POST /v0/runs/hold|release|reject|reroute   {"set_token": …, "route"?: …}
 
 Each answers `{"schema_version":1,"run_id":…,"changed":…,"reasons":[…],
 "note":…}`: whether the verb changed anything, and the reasons standing
-afterwards (`hold`, `reject`, `reroute <binding>/<route>`). Each verb sets
+afterwards (`hold`, `reject`, `reroute <binding>/<route>`). A `release` that
+leaves the Run's calls parked (its agent is paused, a budget `pause` holds
+them, or a Run above it is held) adds `still_parked`, a sentence saying why
+and what lifts it; so does a `resume` of a Run's calls, and each set
+result. `POST /v0/instances/{name}/resume`, `POST /v0/runs/{id}/resume` and
+`POST /v0/runs/resume` add the same field for an agent whose budget `pause`
+could not pause it: its calls stay parked until the ceiling changes. Each verb sets
 or clears only its own reason. An unknown route, or a route that would take
 a held provider key off its origin, is `400 invalid-request`; an `observed`
 Run, or one whose calls skip the metering proxy, is `409 verb-unavailable`;

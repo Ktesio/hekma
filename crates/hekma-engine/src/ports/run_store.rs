@@ -101,6 +101,46 @@ impl Rollup {
     }
 }
 
+/// How an agent's calls can reach the metering proxy, for what is said
+/// about calls a budget `pause` parks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyReach {
+    /// No open Run of it can.
+    Never,
+    /// Only by its own launch's Run Key, which every launch gets and which
+    /// it may never use.
+    ByRunKey,
+    /// Its own Run by a metered route, or a Run inside it by a wire path, a
+    /// Lease or a Run Key.
+    Reaches,
+}
+
+impl ProxyReach {
+    /// The calls to name as parked: never stated as a fact about an agent
+    /// that may make none. `None` when it can make none.
+    pub(crate) fn calls(self) -> Option<&'static str> {
+        match self {
+            ProxyReach::Never => None,
+            ProxyReach::ByRunKey => {
+                Some("calls it makes through the metering proxy, with its Run Key included,")
+            }
+            ProxyReach::Reaches => Some("its calls through the metering proxy"),
+        }
+    }
+}
+
+/// What became of a budget `pause` latched on an agent's own Run (ruling of
+/// 2026-12-07: an Operator's resume overrides the cap). A latch with neither
+/// parks the agent's calls until a resume lifts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseOutcome {
+    /// The pause could not pause the agent (unsupported, or it failed): the
+    /// calls stay parked until the ceiling is raised or cleared.
+    Unpaused,
+    /// An Operator resumed the agent: the latch parks nothing any more.
+    Resumed,
+}
+
 /// The Run-scale storage port (AD-27). See the module docs.
 pub(crate) trait RunStore {
     /// Insert one usage row stamped with its launch generation and the Rate
@@ -178,8 +218,27 @@ pub(crate) trait RunStore {
         action: BreachAction,
     ) -> Result<(), StoreError>;
 
+    /// How the agent's open Runs can send a call through the metering proxy.
+    fn agent_proxy_reach(&self, instance: &InstanceName) -> Result<ProxyReach, StoreError>;
+
     /// Every latch recorded for a Run.
     fn latches(&self, run_id: &RunId) -> Result<Vec<(LatchKey, BreachAction)>, StoreError>;
+
+    /// What became of the Run's `pause` latches, for those it is known of.
+    fn pause_outcomes(&self, run_id: &RunId) -> Result<Vec<(LatchKey, PauseOutcome)>, StoreError>;
+
+    /// Record that this latch's pause happened after all (the agent is
+    /// paused): a resume lifts it again. Returns whether anything changed.
+    fn clear_pause_outcome(&self, run_id: &RunId, key: LatchKey) -> Result<bool, StoreError>;
+
+    /// Record that the budget `pause` of this latch could not pause the
+    /// agent: it holds the calls until the ceiling is raised or cleared. A
+    /// latch a resume lifted keeps that.
+    fn mark_unpaused(&self, run_id: &RunId, key: LatchKey) -> Result<(), StoreError>;
+
+    /// An Operator's resume lifts every `pause` latch of the Run that did
+    /// pause the agent. Returns whether any was lifted.
+    fn resume_pause_latches(&self, run_id: &RunId) -> Result<bool, StoreError>;
 
     /// Append one committed event to the outbox, evicting under `cap` first
     /// (acked prefix, then the oldest un-acked, never the last entry).

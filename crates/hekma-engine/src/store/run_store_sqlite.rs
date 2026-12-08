@@ -15,7 +15,9 @@ use crate::domain::{
     EngineEvent, InstanceName, LatchKey, Micros, OutboxEntry, Rate, RecordOutcome, RunId,
     TransitionEvent, UsageEvent, UsageTotals, OUTBOX_SCHEMA_VERSION,
 };
-use crate::ports::{OutboxAppend, OutboxBounds, Page, Rollup, RunStore, StoreError};
+use crate::ports::{
+    OutboxAppend, OutboxBounds, Page, PauseOutcome, ProxyReach, Rollup, RunStore, StoreError,
+};
 
 /// Schema v12 DDL (story 21-1, AD-27): the store writer's tables.
 ///
@@ -1072,6 +1074,106 @@ impl RunStore for SqliteStore {
         Ok(())
     }
 
+    fn pause_outcomes(&self, run_id: &RunId) -> Result<Vec<(LatchKey, PauseOutcome)>, StoreError> {
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT dimension, scope, pause_outcome FROM run_latches \
+                 WHERE run_id = ?1 AND action = 'pause' AND pause_outcome IS NOT NULL",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([run_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(backend)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(backend)?;
+        rows.into_iter()
+            .map(|(dimension, scope, outcome)| {
+                let corrupt = || StoreError::CorruptRow {
+                    name: run_id.as_str().to_string(),
+                    detail: format!("unreadable latch row ({dimension}, {scope}, {outcome})"),
+                };
+                Ok((
+                    LatchKey::new(
+                        parse_dimension(&dimension).ok_or_else(corrupt)?,
+                        parse_scope(&scope).ok_or_else(corrupt)?,
+                    ),
+                    match outcome.as_str() {
+                        "unpaused" => PauseOutcome::Unpaused,
+                        "resumed" => PauseOutcome::Resumed,
+                        _ => return Err(corrupt()),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn mark_unpaused(&self, run_id: &RunId, key: LatchKey) -> Result<(), StoreError> {
+        self.conn()
+            .execute(
+                "UPDATE run_latches SET pause_outcome = 'unpaused' WHERE run_id = ?1 \
+                 AND dimension = ?2 AND scope = ?3 AND action = 'pause' \
+                 AND pause_outcome IS NULL",
+                rusqlite::params![run_id.as_str(), key.dimension.as_str(), key.scope.as_str()],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    fn clear_pause_outcome(&self, run_id: &RunId, key: LatchKey) -> Result<bool, StoreError> {
+        self.conn()
+            .execute(
+                "UPDATE run_latches SET pause_outcome = NULL WHERE run_id = ?1 \
+                 AND dimension = ?2 AND scope = ?3 AND action = 'pause' \
+                 AND pause_outcome IS NOT NULL",
+                rusqlite::params![run_id.as_str(), key.dimension.as_str(), key.scope.as_str()],
+            )
+            .map(|changed| changed > 0)
+            .map_err(backend)
+    }
+
+    fn resume_pause_latches(&self, run_id: &RunId) -> Result<bool, StoreError> {
+        self.conn()
+            .execute(
+                "UPDATE run_latches SET pause_outcome = 'resumed' WHERE run_id = ?1 \
+                 AND action = 'pause' AND pause_outcome IS NULL",
+                [run_id.as_str()],
+            )
+            .map(|changed| changed > 0)
+            .map_err(backend)
+    }
+
+    fn agent_proxy_reach(&self, instance: &InstanceName) -> Result<ProxyReach, StoreError> {
+        self.conn()
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(MAX(CASE \
+                     WHEN (r.process_owner = 1 AND r.wire_path = 1) \
+                     OR (r.process_owner = 0 AND {}) THEN 2 \
+                     WHEN r.process_owner = 1 AND EXISTS (SELECT 1 FROM tokens t \
+                     WHERE t.run_id = r.run_id AND t.class = 'run' AND t.state = 'active') \
+                     THEN 1 ELSE 0 END), 0) \
+                     FROM runs r WHERE r.instance_id = \
+                     (SELECT id FROM agent_instances WHERE name = ?1) AND r.status <> 'ended'",
+                    super::runs_sqlite::REACHES_PROXY_SQL
+                ),
+                [instance.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|reach| match reach {
+                2 => ProxyReach::Reaches,
+                1 => ProxyReach::ByRunKey,
+                _ => ProxyReach::Never,
+            })
+            .map_err(backend)
+    }
+
     fn latches(&self, run_id: &RunId) -> Result<Vec<(LatchKey, BreachAction)>, StoreError> {
         let mut stmt = self
             .conn()
@@ -1333,7 +1435,8 @@ mod tests {
             .execute_batch(
                 "INSERT INTO runs (run_id, control_depth, status, created_at, updated_at) \
                  VALUES ('run-1', 'supervised', 'ended', 'now', 'now'); \
-                 INSERT INTO run_latches VALUES ('run-1', 'tokens', 'sideways', 'pause', 'now');",
+                 INSERT INTO run_latches (run_id, dimension, scope, action, latched_at) \
+                 VALUES ('run-1', 'tokens', 'sideways', 'pause', 'now');",
             )
             .unwrap();
         assert!(matches!(

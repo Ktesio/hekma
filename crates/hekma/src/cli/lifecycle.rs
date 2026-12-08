@@ -256,7 +256,10 @@ fn single(
     // Story 23-4: on a wire Run the verb acted on its model calls at the
     // metering proxy — qualified, never a process verb.
     if let Some(disposition) = hekma_engine::disposition_for(verb, &record) {
-        let row = ActResult::ok(run_id, words.past).with("acts_on", json!("calls"));
+        let still_parked = document["still_parked"].as_str();
+        let row = ActResult::ok(run_id, words.past)
+            .with("acts_on", json!("calls"))
+            .with("still_parked", json!(still_parked));
         if flags.json {
             return fanout::finish(words, flags, 1, vec![row], None, &render);
         }
@@ -271,6 +274,9 @@ fn single(
                 _ => "rejects",
             }
         ));
+        if let Some(why) = still_parked {
+            ui::note(format!("Run {run_id}: {why}"));
+        }
         return Ok(());
     }
     let instance = document.get("instance").cloned().ok_or_else(|| {
@@ -291,6 +297,10 @@ fn single(
         .with(
             "waited_ms",
             document.get("waited_ms").cloned().unwrap_or(Value::Null),
+        )
+        .with(
+            "still_parked",
+            document.get("still_parked").cloned().unwrap_or(Value::Null),
         );
     if flags.json {
         return fanout::finish(words, flags, 1, vec![row], None, &render);
@@ -304,8 +314,12 @@ fn single(
     ));
     println!("{state}");
     match verb {
-        RunLifecycleVerb::Pause | RunLifecycleVerb::Resume => {
-            note_if_best_effort(&name, verb.as_str())
+        RunLifecycleVerb::Pause => note_if_best_effort(&name, verb.as_str()),
+        RunLifecycleVerb::Resume => {
+            note_if_best_effort(&name, verb.as_str());
+            if let Some(why) = document["still_parked"].as_str() {
+                ui::note(format!("Run {run_id}: {why}"));
+            }
         }
         RunLifecycleVerb::Drain if document["completed"].as_bool() == Some(false) => {
             ui::note(format!(
@@ -349,8 +363,13 @@ fn render(result: &ActResult) -> Option<String> {
     } else {
         ""
     };
+    let parked = result
+        .field("still_parked")
+        .and_then(Value::as_str)
+        .map(|why| format!(" — but {why}"))
+        .unwrap_or_default();
     Some(ui::success_text(format!(
-        "Run {} {} (agent {name}: {state}){timed_out}",
+        "Run {} {} (agent {name}: {state}){timed_out}{parked}",
         result.run_id, result.outcome
     )))
 }

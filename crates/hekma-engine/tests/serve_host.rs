@@ -262,7 +262,10 @@ fn serve_helper_subprocess() {
     let Ok(mode) = std::env::var("KTESIO_SERVE_HELPER") else {
         return; // normal in-process invocation: nothing to do.
     };
-    assert_eq!(mode, "observed_fixed_port", "unknown helper mode");
+    assert!(
+        mode == "observed_fixed_port" || mode == "observed_paused",
+        "unknown helper mode"
+    );
     let state = PathBuf::from(std::env::var("KTESIO_SERVE_STATE").unwrap());
     let manifest = PathBuf::from(std::env::var("KTESIO_SERVE_MANIFEST").unwrap());
     let port: u16 = std::env::var("KTESIO_SERVE_PORT").unwrap().parse().unwrap();
@@ -282,12 +285,10 @@ fn serve_helper_subprocess() {
     facade
         .register_with_adapter("observed", &AdapterRef::Manifest(manifest))
         .unwrap();
+    let upstream = std::env::var("KTESIO_SERVE_UPSTREAM")
+        .unwrap_or_else(|_| "http://127.0.0.1:9/".to_string());
     facade
-        .set_config(
-            "observed",
-            "metering.upstream_base_url",
-            "http://127.0.0.1:9/",
-        )
+        .set_config("observed", "metering.upstream_base_url", &upstream)
         .unwrap();
     // Story 22-2: an engine-observed agent starts only when Hekma holds its
     // provider key (FR-19); this metering test holds one with custody off.
@@ -303,6 +304,9 @@ fn serve_helper_subprocess() {
         .set_config("observed", "provider.custody", "off")
         .unwrap();
     facade.start("observed").unwrap();
+    if mode == "observed_paused" {
+        facade.pause("observed").unwrap();
+    }
     // Crash: exit without dropping the engine. The child survives (its own
     // session), its injected base_url points at the now-dead port.
     hekma_conformance::exit_helper_subprocess(0);
@@ -966,4 +970,171 @@ fn both_backend_sources_carry_the_env_clear_guard() {
             backend.display()
         );
     }
+}
+
+/// A paused agent's calls are parked from the first one the next host
+/// serves: its pause is stored with its Run.
+// Cites int-n2jn9c#ac2
+#[test]
+fn an_adopted_paused_agents_calls_are_parked_from_the_first_request() {
+    // The crash-shaped adoption runs where an orphan survives (see
+    // `an_adopted_observed_instance_is_rebound_live_on_the_fixed_port`).
+    if is_linux_ci() || hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+        return;
+    }
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    write_observed_manifest(manifest.path(), "observedkind", &["--linger-ms", "600000"]);
+    // A best-effort pause: the process keeps running, so only the proxy
+    // stands between it and the provider.
+    let path = manifest.path().join("adapter.toml");
+    let body = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("= \"guaranteed\"\nmacos", "= \"best-effort\"\nmacos")
+        .replace(
+            "macos = \"guaranteed\"\nwindows = \"best-effort\"",
+            "macos = \"best-effort\"\nwindows = \"best-effort\"",
+        );
+    std::fs::write(&path, body).unwrap();
+
+    // The upstream: it counts what reaches it.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let upstream = format!("http://{}/", listener.local_addr().unwrap());
+    let reached = Arc::new(Mutex::new(0usize));
+    let count = Arc::clone(&reached);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            *count.lock().unwrap() += 1;
+            let mut chunk = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut chunk);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                  content-length: 2\r\nconnection: close\r\n\r\n{}",
+            );
+        }
+    });
+
+    let port = free_port();
+    let exe = std::env::current_exe().expect("test exe");
+    let status = Command::new(exe)
+        .args(["--exact", "serve_helper_subprocess", "--nocapture"])
+        .env("KTESIO_SERVE_HELPER", "observed_paused")
+        .env("KTESIO_SERVE_STATE", state.path())
+        .env("KTESIO_SERVE_MANIFEST", manifest.path())
+        .env("KTESIO_SERVE_PORT", port.to_string())
+        .env("KTESIO_SERVE_UPSTREAM", &upstream)
+        .env("LLVM_PROFILE_FILE", hekma_conformance::helper_profile_env())
+        .status()
+        .expect("run serve-1 helper subprocess");
+    assert!(status.success(), "{status}");
+    let pid = wait_for_agent_pid(&agent_log_path(state.path(), "observed"));
+    assert!(pid_alive(pid), "the orphan survived the crash");
+
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            metering_proxy: hekma_engine::MeteringProxyOptions {
+                port,
+                sticky: true,
+                ..Default::default()
+            },
+            ..EngineOptions::default()
+        },
+    )
+    .expect("engine2 open (the restarting host)");
+    let facade = engine.blocking();
+    let owner = || {
+        facade
+            .list_runs(hekma_engine::ListRunsQuery {
+                view: hekma_engine::ListingView::All,
+                limit: 0,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|run| run.record.process_owner && run.record.status.as_str() != "ended")
+            .expect("the adopted agent's Run")
+    };
+    let run_id = owner().record.run_id.as_str().to_string();
+    assert_eq!(owner().record.status.as_str(), "held");
+    // The very first call this host serves.
+    let mut call = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    call.write_all(
+        format!(
+            "POST /_hekma/runs/{run_id}/chat HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n\
+             content-type: application/json\r\ncontent-length: 2\r\n\
+             connection: close\r\n\r\n{{}}"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while owner().held_calls != 1 {
+        assert!(Instant::now() < deadline, "the call was never parked");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(*reached.lock().unwrap(), 0, "nothing reached the upstream");
+    facade.resume("observed").unwrap();
+    call.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut answer = String::new();
+    let _ = std::io::Read::read_to_string(&mut call, &mut answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(*reached.lock().unwrap(), 1);
+    facade
+        .stop("observed", Some(Duration::from_secs(5)))
+        .unwrap();
+    wait_until_gone(pid, "the adopted agent must be gone after the stop");
+}
+
+/// A running agent adopted with a `pause` latched on its Run says its calls
+/// are parked, and the way out.
+// Cites int-n2jn9c#ac6
+#[test]
+fn adopting_a_running_agent_whose_calls_a_budget_pause_parks_says_so() {
+    if is_linux_ci() || hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+        return;
+    }
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    write_observed_manifest(manifest.path(), "observedkind", &["--linger-ms", "600000"]);
+    let port = free_port();
+    run_engine1_fixed_port(state.path(), manifest.path(), port);
+    let pid = wait_for_agent_pid(&agent_log_path(state.path(), "observed"));
+    // The host died between recording the breach and pausing the agent.
+    rusqlite::Connection::open(state.path().join("state.db"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO run_latches (run_id, dimension, scope, action, latched_at) \
+             SELECT run_id, 'tokens', 'per-run', 'pause', 't' FROM runs WHERE process_owner = 1;",
+        )
+        .unwrap();
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            metering_proxy: hekma_engine::MeteringProxyOptions {
+                port,
+                sticky: true,
+                ..Default::default()
+            },
+            diagnostics: Some(make_sink(&shared)),
+            ..EngineOptions::default()
+        },
+    )
+    .expect("engine2 open");
+    let notes = sink_text(&shared);
+    assert!(
+        notes.contains("calls are parked")
+            && notes.contains("hekma budget set observed")
+            && notes.contains("pause it and resume it"),
+        "{notes}"
+    );
+    engine
+        .blocking()
+        .stop("observed", Some(Duration::from_secs(5)))
+        .unwrap();
+    wait_until_gone(pid, "the adopted agent must be gone after the stop");
 }

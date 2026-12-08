@@ -414,7 +414,8 @@ fn the_v13_step_backfills_live_and_historical_runs_and_references_latches() {
     assert_eq!(get("run-old").instance.as_deref(), Some("live"));
     // The latch table now references runs: an unknown run id is refused.
     let refused = store.conn().execute(
-        "INSERT INTO run_latches VALUES ('nobody', 'tokens', 'per-run', 'pause', 't')",
+        "INSERT INTO run_latches (run_id, dimension, scope, action, latched_at) \
+         VALUES ('nobody', 'tokens', 'per-run', 'pause', 't')",
         [],
     );
     assert!(refused.is_err());
@@ -1378,6 +1379,10 @@ fn a_v15_state_dir_migrates_to_v16_and_the_listing_reads_it() {
             .unwrap();
         store
             .conn()
+            .execute_batch(crate::store::runs_sqlite::UNDO_V32_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
             .execute_batch(crate::store::retention_sqlite::UNDO_V31_FOR_TEST)
             .unwrap();
         store
@@ -1687,6 +1692,10 @@ fn a_v16_state_dir_migrates_to_v17_and_a_live_run_keeps_running_without_a_key() 
         store
             .conn()
             .execute_batch(crate::store::runs_sqlite::UNDO_V28_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
+            .execute_batch(crate::store::runs_sqlite::UNDO_V32_FOR_TEST)
             .unwrap();
         store
             .conn()
@@ -2278,6 +2287,10 @@ fn v19_store_with(db: &std::path::Path, rows: &str) {
         .unwrap();
     store
         .conn()
+        .execute_batch(crate::store::runs_sqlite::UNDO_V32_FOR_TEST)
+        .unwrap();
+    store
+        .conn()
         .execute_batch(crate::store::retention_sqlite::UNDO_V31_FOR_TEST)
         .unwrap();
     store
@@ -2765,4 +2778,66 @@ fn the_fast_path_sql_lists_every_control_depth() {
         "the fast activity statement must list exactly ControlDepth::ALL: {}",
         super::TOUCH_WIRE_ACTIVITY_SQL
     );
+}
+
+#[test]
+fn the_v32_upgrade_lifts_the_pause_latches_of_agents_that_are_not_paused() {
+    // Cites int-n2jn9c#ac3.
+    // A pause latched before the upgrade on an agent that runs (an Operator
+    // resumed it, or it could not be paused) parked nothing then and parks
+    // nothing after. One on a paused agent keeps parking.
+    use crate::ports::PauseOutcome;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    {
+        let store = SqliteStore::open(&db).unwrap();
+        let mut rows = String::new();
+        // (agent, its state, its Run's status)
+        for (name, state, status) in [
+            ("running", "running", "active"),
+            ("paused", "paused", "held"),
+            ("crashed-paused", "failed", "held"),
+        ] {
+            rows.push_str(&format!(
+                "INSERT INTO agent_instances (name, kind, state, agent_home, created_at, \
+                 updated_at) VALUES ('{name}', 'mock', '{state}', '/h', 't', 't'); \
+                 INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 instance_id, process_owner, created_at, updated_at) VALUES ('run_{name}', \
+                 'supervised', 1, '{status}', '', \
+                 (SELECT id FROM agent_instances WHERE name = '{name}'), 1, 't', 't'); \
+                 INSERT INTO run_latches (run_id, dimension, scope, action, latched_at) \
+                 VALUES ('run_{name}', 'tokens', 'per-run', 'pause', 't'); "
+            ));
+        }
+        // A Run with no agent: its pause is the proxy's own and stays.
+        rows.push_str(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) VALUES ('run_wire', 'wire', 1, 'active', \
+             '', 0, 't', 't'); \
+             INSERT INTO run_latches (run_id, dimension, scope, action, latched_at) \
+             VALUES ('run_wire', 'tokens', 'per-run', 'pause', 't'); ",
+        );
+        store.conn().execute_batch(&rows).unwrap();
+        store
+            .conn()
+            .execute_batch(crate::store::runs_sqlite::UNDO_V32_FOR_TEST)
+            .unwrap();
+        store
+            .conn()
+            .execute_batch("PRAGMA user_version = 31;")
+            .unwrap();
+    }
+    let store = SqliteStore::open(&db).unwrap();
+    let outcome = |run: &str| {
+        store
+            .pause_outcomes(&RunId::from_wire(run))
+            .unwrap()
+            .into_iter()
+            .map(|(_, outcome)| outcome)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(outcome("run_running"), vec![PauseOutcome::Resumed]);
+    for parked in ["run_paused", "run_crashed-paused", "run_wire"] {
+        assert!(outcome(parked).is_empty(), "{parked}");
+    }
 }

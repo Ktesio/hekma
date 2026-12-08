@@ -1059,6 +1059,40 @@ impl Supervisor {
         let rendered = render_command(&launch);
         let direction = command.as_str().to_string();
 
+        // Ruling of 2026-12-07: the resume command may need a model call, so
+        // the proxy stops parking before it runs. The agent is not recorded
+        // running until it succeeds; on failure the parking is back as this
+        // returns.
+        let _unparked = (command == LifecycleCommand::Resume).then(|| {
+            registry.run_publisher().unpark(
+                name.as_str(),
+                crate::domain::runs::snapshot::UnparkFor::Resume,
+            )
+        });
+        // A budget `pause` that never paused the agent is not the resume's
+        // to override: say so, or the command's model call just times out.
+        if command == LifecycleCommand::Resume
+            && registry
+                .run_publisher()
+                .current()
+                .owner_of(name.as_str())
+                .is_some_and(|owner| owner.disposition.breach_pause_unpaused != 0)
+        {
+            let reach = self.agent_proxy_reach(registry, name);
+            if let Some(calls) = reach.calls() {
+                let parks = if reach == crate::ports::ProxyReach::Reaches {
+                    "its model calls, the resume command's included,".to_string()
+                } else {
+                    format!("{calls} the resume command's too,")
+                };
+                self.emit_diagnostic(&format!(
+                    "{name}: a budget `pause` that could not pause this agent still parks \
+                     {parks} until the ceiling is raised or cleared (`hekma budget set {name}`)",
+                    name = name.as_str(),
+                ));
+            }
+        }
+
         // Run the command bounded by the STANDALONE cap (inside a drain the
         // command shares the drain's bound instead — see `drain`). A failed
         // or overran command rejects the verb: the lifecycle change NEVER

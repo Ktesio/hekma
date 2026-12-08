@@ -118,6 +118,19 @@ fn wait_for_usage_rows(state_dir: &Path, name: &str, expected: u64, within: Dura
     }
 }
 
+/// A diagnostic sink the test reads back.
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn a_cumulative_budget_breach_pauses_by_default_and_records_the_breach() {
     // AC-A: a Token Budget on a running instance, when metered consumption REACHES
@@ -440,7 +453,14 @@ source = "self-reported"
     );
     std::fs::write(manifest.path().join("adapter.toml"), body).unwrap();
 
-    let engine = open(&state);
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = hekma_engine::Engine::open_with_diagnostics(
+        Some(state.path().to_path_buf()),
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(Captured(
+            std::sync::Arc::clone(&captured),
+        )))),
+    )
+    .expect("open engine");
     let facade = engine.blocking();
     facade
         .register_with_adapter(
@@ -493,6 +513,28 @@ source = "self-reported"
         )),
         "unsupported pause must record NO pause/stop/escalation transition; events={events:?}"
     );
+
+    // Its metered calls never pass through the metering proxy
+    // (self-reported); only calls it chose to make with its Run Key would.
+    // So nothing claims its calls are parked: it says what would be.
+    // Cites int-n2jn9c#ac3
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let said = loop {
+        let said = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        if said.contains("budget breach pause could not be honored") {
+            break said;
+        }
+        assert!(Instant::now() < deadline, "no breadcrumb: {said}");
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    assert!(
+        said.contains(
+            "calls it makes through the metering proxy, with its Run Key included, are parked \
+             until the ceiling is raised or cleared (`hekma budget set nopause`)"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("its calls through"), "{said}");
 
     let _ = facade.stop("nopause", Some(Duration::from_secs(5)));
 }

@@ -74,6 +74,7 @@ pub(crate) async fn show(
     Ok(Json(dto::ShowDocument {
         schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
         instance: entry,
+        still_parked: None,
     }))
 }
 
@@ -246,6 +247,7 @@ pub(crate) async fn register(
             Json(dto::ShowDocument {
                 schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
                 instance: entry,
+                still_parked: None,
             }),
         )
             .into_response()),
@@ -456,7 +458,9 @@ pub(crate) async fn resume(
     Path(name): Path<String>,
 ) -> ApiResult<Json<dto::ShowDocument>> {
     state.engine.resume(&name).await?;
-    read_back_show(&state, &name).await
+    let Json(mut document) = read_back_show(&state, &name).await?;
+    document.still_parked = state.engine.parked_after_resume(&name).await;
+    Ok(Json(document))
 }
 
 /// `POST /v0/instances/{name}/stop` — the optional `window_secs` body bounds
@@ -561,6 +565,7 @@ async fn read_back_show(state: &ApiState, name: &str) -> ApiResult<Json<dto::Sho
     Ok(Json(dto::ShowDocument {
         schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
         instance: entry,
+        still_parked: None,
     }))
 }
 
@@ -1132,6 +1137,7 @@ async fn disposition_one(
         run_id: run_id.to_string(),
         changed: outcome.changed,
         reasons: outcome.reasons,
+        still_parked: outcome.still_parked,
         note: dto::DISPOSITION_NOTE,
     })
 }
@@ -1209,6 +1215,7 @@ async fn set_disposition(
                 Ok(outcome) => dto::ActResult {
                     run_id,
                     outcome: if outcome.changed { name } else { "unchanged" }.to_string(),
+                    still_parked: outcome.still_parked,
                     ..dto::ActResult::default()
                 },
                 Err(error) => refused(run_id, error.into()),
@@ -1631,7 +1638,7 @@ async fn act_one(
     // drain reject them and end the Run.
     let record = state.engine.plan_run_verb(run_id, verb).await?;
     if let Some(disposition) = hekma_engine::disposition_for(verb, &record) {
-        state
+        let outcome = state
             .engine
             .set_disposition(run_id, disposition, "operator")
             .await?;
@@ -1644,6 +1651,7 @@ async fn act_one(
             instance: None,
             completed: None,
             waited_ms: None,
+            still_parked: outcome.still_parked,
         });
     }
     let (instance, drain) = match verb {
@@ -1660,11 +1668,23 @@ async fn act_one(
         .fleet_entry(instance.name.as_str())
         .await
         .map_err(ApiError::from);
-    Ok(acted(
-        run_id,
-        read_back,
-        drain.map(|outcome| (outcome.completed, outcome.waited_ms)),
-    ))
+    let still_parked = match verb {
+        Verb::Resume => {
+            state
+                .engine
+                .parked_after_resume(instance.name.as_str())
+                .await
+        }
+        _ => None,
+    };
+    Ok(dto::RunActDocument {
+        still_parked,
+        ..acted(
+            run_id,
+            read_back,
+            drain.map(|outcome| (outcome.completed, outcome.waited_ms)),
+        )
+    })
 }
 
 /// The answer for a verb that COMMITTED on `run_id`: its Fleet row read
@@ -1681,6 +1701,7 @@ fn acted(
         instance: read_back.ok(),
         completed: drain.map(|(completed, _)| completed),
         waited_ms: drain.map(|(_, waited_ms)| waited_ms),
+        still_parked: None,
     }
 }
 
@@ -1955,6 +1976,7 @@ async fn set_act(
                 instance: document.instance,
                 completed: document.completed,
                 waited_ms: document.waited_ms,
+                still_parked: document.still_parked,
                 ..dto::ActResult::default()
             },
             Ok((run_id, Err(error))) => refused(run_id, error),

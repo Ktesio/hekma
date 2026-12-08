@@ -52,6 +52,11 @@ pub struct DispositionOutcome {
     pub changed: bool,
     /// The verb reasons standing afterwards (`hold`, `reject`, `reroute`).
     pub reasons: Vec<String>,
+    /// After a release: why the Run's calls are parked all the same (its
+    /// agent is paused, a budget `pause` holds them, or a Run above it is
+    /// held) and what lifts it. `None` when the release freed them, and for
+    /// every other verb.
+    pub still_parked: Option<String>,
 }
 
 /// The verb × depth gate: a Run the proxy can act on.
@@ -271,6 +276,7 @@ pub(crate) fn apply(
             run_id: run_id.clone(),
             changed,
             reasons,
+            still_parked: None,
         },
         changes,
     ))

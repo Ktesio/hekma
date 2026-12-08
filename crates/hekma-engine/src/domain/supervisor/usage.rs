@@ -1013,7 +1013,12 @@ impl Supervisor {
             match decision.action {
                 // No lifecycle transition — the breach event is the whole guardrail.
                 BreachAction::Warn | BreachAction::Block => {}
-                BreachAction::Pause => self.enforce_pause(registry, name, cause),
+                BreachAction::Pause => self.enforce_pause(
+                    registry,
+                    name,
+                    cause,
+                    governance::LatchKey::new(decision.dimension, decision.scope),
+                ),
                 BreachAction::Stop => self.enforce_stop(registry, name, cause),
             }
         }
@@ -1207,20 +1212,105 @@ impl Supervisor {
         registry: &Registry,
         name: &InstanceName,
         cause: TransitionCause,
+        latch: governance::LatchKey,
     ) {
         match self.pause_with_cause(registry, name, cause) {
-            Ok(_) => {}
+            // Paused: whatever an earlier attempt recorded, a resume lifts
+            // this latch again.
+            Ok(_) => self.record_pause_outcome(registry, name, latch, true),
             Err(e) => {
                 // Honest surface (AD-12): pause could not be honored (unsupported /
                 // not running / backend hiccup). The breach is ALREADY recorded; log
                 // and move on — no fake pause, no escalation.
+                // An agent already paused (a token and a dollar breach in one
+                // pass, an Operator's own pause) is paused: its resume will
+                // override this latch too. Any other failure left it
+                // unpaused: the latch then holds its calls at the metering
+                // proxy until the ceiling changes, whatever resumes.
+                let already_paused = matches!(e, EngineError::InvalidTransition { .. })
+                    && registry
+                        .lookup(name)
+                        .is_ok_and(|instance| instance.state == LifecycleState::Paused);
+                self.record_pause_outcome(registry, name, latch, already_paused);
+                // Said only where a call of the agent could reach the proxy,
+                // and as a fact only where one is known to.
+                let parked = (!already_paused)
+                    .then(|| self.agent_proxy_reach(registry, name).calls())
+                    .flatten()
+                    .map(|calls| {
+                        format!(
+                            "; {calls} are parked until the ceiling is raised or cleared \
+                             (`hekma budget set {}`)",
+                            name.as_str(),
+                        )
+                    })
+                    .unwrap_or_default();
                 self.log_enforcement_diagnostic(
                     registry,
                     name,
-                    &format!("budget breach pause could not be honored: {e}"),
+                    &format!("budget breach pause could not be honored: {e}{parked}"),
                 );
             }
         }
+    }
+
+    /// Record on the agent's open Run whether `latch`'s `pause` paused it
+    /// (`paused`), or could not (see
+    /// [`crate::ports::PauseOutcome::Unpaused`]).
+    fn record_pause_outcome(
+        &mut self,
+        registry: &Registry,
+        name: &InstanceName,
+        latch: governance::LatchKey,
+        paused: bool,
+    ) {
+        let instance = name.clone();
+        let recorded = registry.run_job(move |store| {
+            use crate::ports::{RunRecords, RunStore};
+            let mut changes = crate::domain::runs::ops::RunChanges::default();
+            if let Some(owner) = store.open_process_run(&instance)? {
+                let changed = if paused {
+                    store.clear_pause_outcome(&owner.run_id, latch)?
+                } else {
+                    store.mark_unpaused(&owner.run_id, latch)?;
+                    true
+                };
+                if changed {
+                    changes
+                        .entries
+                        .extend(crate::domain::runs::ops::refreshed_entry(
+                            store,
+                            &owner.run_id,
+                        )?);
+                }
+            }
+            Ok(((), changes))
+        });
+        match recorded {
+            Ok(((), events)) => self.publish_run_events(events),
+            Err(err) => self.log_enforcement_diagnostic(
+                registry,
+                name,
+                &format!(
+                    "whether the budget pause paused the agent was not recorded ({err}): a \
+                     resume may not do to its parked calls what it should"
+                ),
+            ),
+        }
+    }
+
+    /// How the agent's calls can reach the metering proxy. A read that
+    /// fails says only what would be parked.
+    pub(super) fn agent_proxy_reach(
+        &self,
+        registry: &Registry,
+        name: &InstanceName,
+    ) -> crate::ports::ProxyReach {
+        use crate::ports::RunStore as _;
+        registry
+            .reader()
+            .agent_proxy_reach(name)
+            .unwrap_or(crate::ports::ProxyReach::ByRunKey)
     }
 
     /// Re-apply a kept Run's latched process Breach Action after a Restart
@@ -1263,6 +1353,19 @@ impl Supervisor {
             .latches(run_id)
             .map(|rows| rows.into_iter().map(|(key, _)| key).collect())
             .unwrap_or_default();
+        // A `pause` an Operator's resume lifted does not fire again (an
+        // unreadable record re-applies it: the cautious side).
+        let lifted: Vec<crate::domain::LatchKey> = {
+            use crate::ports::RunStore as _;
+            registry
+                .reader()
+                .pause_outcomes(run_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, outcome)| *outcome == crate::ports::PauseOutcome::Resumed)
+                .map(|(key, _)| key)
+                .collect()
+        };
         let latched = breaches.into_iter().rev().find(|event| {
             let configured = match event.dimension {
                 BreachDimension::Tokens => token_action,
@@ -1271,6 +1374,8 @@ impl Supervisor {
             event.action == configured
                 && matches!(event.action, BreachAction::Pause | BreachAction::Stop)
                 && latch_rows.contains(&crate::domain::LatchKey::new(event.dimension, event.scope))
+                && !(event.action == BreachAction::Pause
+                    && lifted.contains(&crate::domain::LatchKey::new(event.dimension, event.scope)))
         });
         let Some(event) = latched else {
             return;
@@ -1300,7 +1405,12 @@ impl Supervisor {
             ),
         };
         match event.action {
-            BreachAction::Pause => self.enforce_pause(registry, name, cause),
+            BreachAction::Pause => self.enforce_pause(
+                registry,
+                name,
+                cause,
+                governance::LatchKey::new(event.dimension, event.scope),
+            ),
             _ => self.enforce_stop(registry, name, cause),
         }
     }

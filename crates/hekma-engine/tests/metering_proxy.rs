@@ -1,7 +1,8 @@
 //! The shared Metering Proxy end to end (story 23-1): a real engine with
 //! its proxy on an OS-picked loopback port, an upstream fake that records
-//! every request it is sent, and raw HTTP/1.1 calls. No child processes,
-//! so it runs on every OS.
+//! every request it is sent, and raw HTTP/1.1 calls. Only the agent-pause
+//! tests start a child process (the conformance `fake_agent`, which builds
+//! and runs on every OS), so it all runs on every OS.
 //!
 //! Each test proves what reaches the upstream (and what never does), the
 //! typed `proxy-wire v1` answers, attribution to the right Run, and the
@@ -3734,4 +3735,920 @@ fn a_proxied_calls_usage_event_carries_its_runs_depth_and_labels() {
     }
     let older: hekma_engine::UsageUpdateEvent = serde_json::from_value(wire).unwrap();
     assert!(older.control_depth.is_none() && older.labels.is_empty());
+}
+
+// ---- An agent's pause parks its Runs' calls at the proxy ----
+
+/// A pause the current OS honours: a real suspension on Unix, best-effort
+/// on Windows.
+const PAUSABLE: &str = "\n[capabilities.pause]\nlinux = \"guaranteed\"\n\
+                        macos = \"guaranteed\"\nwindows = \"best-effort\"\n";
+
+/// A manifest for the conformance `fake_agent` with engine-observed
+/// metering (its Run gets a Run route); `extra` adds the pause capability,
+/// the lifecycle commands or the `[drain]` section (none: pause is
+/// unsupported).
+fn write_agent_manifest(dir: &std::path::Path, extra: &str) {
+    let bin = hekma_conformance::fake_agent_bin();
+    let body = format!(
+        r#"
+contract_version = "1.1.0"
+
+[adapter]
+kind = "parkkind"
+
+[lifecycle.start]
+exec = {exec:?}
+args = ["--linger-ms", "600000"]
+
+[capabilities.interaction]
+linux = "guaranteed"
+macos = "guaranteed"
+windows = "guaranteed"
+
+[metering]
+source = "engine-observed"
+
+[config."metering.base_url"]
+env = "OPENAI_BASE_URL"
+{extra}
+"#,
+        exec = bin.to_string_lossy(),
+    );
+    std::fs::write(dir.join("adapter.toml"), body).unwrap();
+}
+
+/// The cooperative `[lifecycle.pause]`/`[lifecycle.resume]` pair, each the
+/// `fake_agent` run with these arguments (a TOML array body).
+fn lifecycle_commands(pause_args: &str, resume_args: &str) -> String {
+    let bin = hekma_conformance::fake_agent_bin();
+    let exec = bin.to_string_lossy();
+    format!(
+        "\n[lifecycle.pause]\nexec = {exec:?}\nargs = [{pause_args}]\n\
+         \n[lifecycle.resume]\nexec = {exec:?}\nargs = [{resume_args}]\n"
+    )
+}
+
+/// Register and start the agent `name` with its upstream at `upstream`;
+/// returns its process-owning Run's id once its Run route forwards.
+fn start_agent(
+    engine: &Engine,
+    port: u16,
+    name: &str,
+    manifest: &std::path::Path,
+    upstream: &str,
+    extra: &str,
+) -> String {
+    write_agent_manifest(manifest, extra);
+    let facade = engine.blocking();
+    facade
+        .register_with_adapter(
+            name,
+            &hekma_engine::AdapterRef::Manifest(manifest.to_path_buf()),
+        )
+        .unwrap();
+    facade
+        .set_config(name, "metering.upstream_base_url", upstream)
+        .unwrap();
+    // An engine-observed agent starts only when Hekma holds its provider
+    // key; custody off, so the calls go with what the client sends.
+    std::env::set_var("HEKMA_TEST_PROVIDER_KEY", "sk-test-held-provider-key");
+    facade
+        .set_config(name, "provider.api_key", "secret:HEKMA_TEST_PROVIDER_KEY")
+        .unwrap();
+    facade.set_config(name, "provider.custody", "off").unwrap();
+    facade.start(name).unwrap();
+    let owner = runs(engine)
+        .into_iter()
+        .find(|run| {
+            run.record.process_owner
+                && run.record.instance.as_deref() == Some(name)
+                && run.record.status.as_str() != "ended"
+        })
+        .expect("the agent's Run")
+        .record
+        .run_id
+        .as_str()
+        .to_string();
+    let route = format!("/_hekma/runs/{owner}/chat");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let answer = post(port, &route, &[]);
+        if answer.status == 200 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Run route never forwarded: {answer:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    owner
+}
+
+/// Open a child Run under `parent` with its Run Key; returns `(id, key)`.
+fn child_with_key(engine: &Engine, parent: hekma_engine::RunParent) -> (String, String) {
+    let mut request = hekma_engine::ChildRunRequest::under(parent);
+    request.issue_credentials = true;
+    let opened = engine
+        .blocking()
+        .open_child_run_as(hekma_engine::RunActor::Operator, request)
+        .unwrap();
+    let key = opened
+        .credentials
+        .expect("the pair is issued")
+        .run_key()
+        .expose_secret()
+        .to_string();
+    (opened.view.record.run_id.as_str().to_string(), key)
+}
+
+/// Poll until the Run `run_id` lists `count` held calls.
+fn wait_for_held(engine: &Engine, run_id: &str, count: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let held = runs(engine)
+            .into_iter()
+            .find(|run| run.record.run_id.as_str() == run_id)
+            .map(|run| run.held_calls);
+        if held == Some(count) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{run_id} never listed {count} held calls: {held:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// Cites int-n2jn9c#ac1
+// Cites int-n2jn9c#ac7
+#[test]
+fn pausing_an_agent_parks_its_runs_calls_and_its_resume_forwards_them() {
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            metering_proxy: MeteringProxyOptions {
+                max_held_per_run: 2,
+                ..MeteringProxyOptions::default()
+            },
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let port = engine.metering_proxy().unwrap().port;
+    // Another tool's route: a Run Key handed to it still names its Run.
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let owner = start_agent(
+        &engine,
+        port,
+        "parker",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    let facade = engine.blocking();
+    // Child B inside the agent, and B's child C.
+    let (child, _) = child_with_key(&engine, hekma_engine::RunParent::Instance("parker".into()));
+    let (grandchild, grandchild_key) = child_with_key(
+        &engine,
+        hekma_engine::RunParent::Run(hekma_engine::RunId::from_wire(child.clone())),
+    );
+    let route = format!("/_hekma/runs/{owner}/chat");
+    assert_eq!(
+        post(
+            port,
+            "/openai/chat",
+            &[("x-hekma-run-key", &grandchild_key)]
+        )
+        .status,
+        200,
+        "served before the pause"
+    );
+
+    facade.pause("parker").unwrap();
+    // B ends while the agent is paused: C stays inside the paused agent.
+    facade.close_run(&child).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let served = upstream.served().len();
+    let own: Vec<_> = (0..2)
+        .map(|n| {
+            let path = format!("/_hekma/runs/{owner}/chat/{n}");
+            let handle = std::thread::spawn(move || post(port, &path, &[]));
+            std::thread::sleep(Duration::from_millis(150));
+            handle
+        })
+        .collect();
+    let key = grandchild_key.clone();
+    let helper =
+        std::thread::spawn(move || post(port, "/openai/chat/helper", &[("x-hekma-run-key", &key)]));
+    wait_for_held(&engine, &owner, 2);
+    wait_for_held(&engine, &grandchild, 1);
+    // The queue bound holds as for any hold.
+    let full = post(port, &route, &[]);
+    assert_eq!(full.status, 503, "{}", full.body);
+    assert_eq!(full.error_type(), "hekma_hold_full");
+    // The fence's exempt methods pass, as under a hold.
+    let listing = send(
+        port,
+        &format!("GET /_hekma/runs/{owner}/models HTTP/1.1"),
+        &[],
+        None,
+    );
+    assert_eq!(listing.status, 200);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        upstream.served().len(),
+        served + 1,
+        "nothing but the exempt GET is forwarded while the agent is paused"
+    );
+
+    facade.resume("parker").unwrap();
+    for call in own {
+        assert_eq!(call.join().unwrap().status, 200);
+    }
+    assert_eq!(helper.join().unwrap().status, 200);
+    let mut forwarded: Vec<String> = upstream
+        .served()
+        .iter()
+        .skip(served)
+        .map(|seen| seen.request_line.clone())
+        .filter(|line| line.starts_with("POST"))
+        .collect();
+    forwarded.sort();
+    assert_eq!(
+        forwarded,
+        vec![
+            "POST /v1/chat/0 HTTP/1.1".to_string(),
+            "POST /v1/chat/1 HTTP/1.1".to_string(),
+            "POST /v1/chat/helper HTTP/1.1".to_string(),
+        ],
+        "every parked call is forwarded once on resume"
+    );
+    let dispositions = call_dispositions(&engine, &owner, 5);
+    assert_eq!(
+        dispositions
+            .iter()
+            .filter(|(disposition, end)| disposition == "pass" && end.as_deref() == Some("released"))
+            .count(),
+        2,
+        "{dispositions:?}"
+    );
+    assert!(
+        dispositions
+            .iter()
+            .any(|(disposition, end)| disposition == "hold" && end.is_none()),
+        "the hold-full refusal: {dispositions:?}"
+    );
+    // A parked call is no stop-, pause- or block-class action of its own.
+    let unauthorized: Vec<_> = hekma_conformance::sm7::audit_state_dir(state.path())
+        .into_iter()
+        .filter(|action| action.clause.is_none())
+        .collect();
+    assert!(unauthorized.is_empty(), "{unauthorized:?}");
+    facade.stop("parker", Some(Duration::from_secs(5))).unwrap();
+}
+
+// Cites int-n2jn9c#ac5
+#[test]
+fn stopping_a_paused_agent_answers_its_parked_calls_and_never_forwards_them() {
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let owner = start_agent(
+        &engine,
+        port,
+        "stopper",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    let facade = engine.blocking();
+    facade.pause("stopper").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let served = upstream.served().len();
+    let route = format!("/_hekma/runs/{owner}/chat");
+    let parked = std::thread::spawn(move || post(port, &route, &[]));
+    wait_for_held(&engine, &owner, 1);
+    // A drain takes only a running agent: a paused one is refused and its
+    // calls stay parked.
+    let refused = facade.drain("stopper", None).unwrap_err().to_string();
+    assert!(refused.contains("paused"), "{refused}");
+    wait_for_held(&engine, &owner, 1);
+    facade
+        .stop("stopper", Some(Duration::from_secs(5)))
+        .unwrap();
+    let answer = parked.join().unwrap();
+    assert_eq!(answer.status, 401, "{}", answer.body);
+    assert_eq!(answer.error_type(), "hekma_credential_revoked");
+    assert_eq!(upstream.served().len(), served, "never forwarded");
+    let dispositions = call_dispositions(&engine, &owner, 2);
+    assert!(
+        dispositions
+            .iter()
+            .any(|(disposition, end)| disposition == "hold" && end.as_deref() == Some("rejected")),
+        "{dispositions:?}"
+    );
+}
+
+/// A call made on its own thread; the receiver yields its answer.
+fn call_in_background(
+    port: u16,
+    path: String,
+    key: Option<String>,
+) -> std::sync::mpsc::Receiver<Answer> {
+    let (send_answer, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let headers: Vec<(&str, &str)> = key
+            .as_deref()
+            .map(|key| vec![("x-hekma-run-key", key)])
+            .unwrap_or_default();
+        let _ = send_answer.send(post(port, &path, &headers));
+    });
+    answer
+}
+
+/// The Run `run_id` as the listing shows it.
+fn listed(engine: &Engine, run_id: &str) -> RunSummary {
+    runs(engine)
+        .into_iter()
+        .find(|run| run.record.run_id.as_str() == run_id)
+        .unwrap_or_else(|| panic!("no Run {run_id}"))
+}
+
+/// The Run's stored status, read from the state database: a drain or a
+/// resume in progress holds the engine's supervision lock.
+fn stored_status(state: &TempDir, run_id: &str) -> String {
+    rusqlite::Connection::open(state.path().join("state.db"))
+        .unwrap()
+        .query_row(
+            "SELECT status FROM runs WHERE run_id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Poll until `done`.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// Cites int-n2jn9c#ac2
+#[test]
+fn a_draining_agents_calls_are_served_so_the_drain_completes() {
+    // A drain stops new work and lets the work in hand finish, model calls
+    // included: its cooperative pause must not park them.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let extra = format!(
+        "{}\n[drain]\ntimeout_ms = 20000\nidle_file = \"idle.sentinel\"\n",
+        lifecycle_commands(
+            "\"--touch\", \"pause.sentinel\"",
+            "\"--touch\", \"resume.sentinel\""
+        )
+    );
+    let owner = start_agent(
+        &engine,
+        port,
+        "drainer",
+        manifest.path(),
+        &upstream.base(),
+        &extra,
+    );
+    let route = format!("/_hekma/runs/{owner}/chat/last");
+    std::thread::scope(|scope| {
+        let drain = scope.spawn(|| engine.blocking().drain("drainer", None));
+        wait_until("the drain's pause is recorded", || {
+            stored_status(&state, &owner) == "held"
+        });
+        // The work in hand makes one more model call, then goes idle.
+        let answer = call_in_background(port, route.clone(), None)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the draining agent's call was parked");
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        std::fs::write(state.path().join("agents/drainer/idle.sentinel"), b"idle").unwrap();
+        let report = drain.join().unwrap().unwrap();
+        assert!(report.outcome.completed, "{:?}", report.outcome);
+    });
+}
+
+// Cites int-n2jn9c#ac4
+#[test]
+fn a_cooperative_resume_lifts_the_parking_before_its_command_runs() {
+    // The adapter's resume command may need a model call to finish.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let extra = lifecycle_commands(
+        "\"--touch\", \"pause.sentinel\"",
+        "\"--hang-before\", \"4000\", \"--touch\", \"resume.sentinel\"",
+    );
+    let owner = start_agent(
+        &engine,
+        port,
+        "waker",
+        manifest.path(),
+        &upstream.base(),
+        &extra,
+    );
+    engine.blocking().pause("waker").unwrap();
+    let route = format!("/_hekma/runs/{owner}/chat");
+    let parked = call_in_background(port, route.clone(), None);
+    wait_for_held(&engine, &owner, 1);
+    std::thread::scope(|scope| {
+        let resume = scope.spawn(|| engine.blocking().resume("waker"));
+        let answer = parked
+            .recv_timeout(Duration::from_secs(3))
+            .expect("still parked while the resume command runs");
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let needed = call_in_background(port, route.clone(), None)
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the resume command's own call was parked");
+        assert_eq!(needed.status, 200, "{}", needed.body);
+        assert!(!resume.is_finished(), "both answered while the command ran");
+        // Not marked running until the command succeeds.
+        assert_eq!(stored_status(&state, &owner), "held");
+        resume.join().unwrap().unwrap();
+    });
+    engine
+        .blocking()
+        .stop("waker", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+// Cites int-n2jn9c#ac4
+#[test]
+fn a_failed_cooperative_resume_parks_the_calls_again() {
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let extra = lifecycle_commands(
+        "\"--touch\", \"pause.sentinel\"",
+        "\"--exit-with\", \"1:3000\"",
+    );
+    let owner = start_agent(
+        &engine,
+        port,
+        "sleeper",
+        manifest.path(),
+        &upstream.base(),
+        &extra,
+    );
+    engine.blocking().pause("sleeper").unwrap();
+    let route = format!("/_hekma/runs/{owner}/chat");
+    std::thread::scope(|scope| {
+        let resume = scope.spawn(|| engine.blocking().resume("sleeper"));
+        std::thread::sleep(Duration::from_millis(500));
+        let during = call_in_background(port, route.clone(), None)
+            .recv_timeout(Duration::from_secs(2))
+            .expect("parked while the resume command runs");
+        assert_eq!(during.status, 200, "{}", during.body);
+        let failed = resume.join().unwrap().unwrap_err().to_string();
+        assert!(failed.contains("resume"), "{failed}");
+    });
+    // The agent is still paused: its next call is parked again.
+    let served = upstream.served().len();
+    let after = call_in_background(port, route.clone(), None);
+    wait_for_held(&engine, &owner, 1);
+    assert_eq!(upstream.served().len(), served);
+    engine
+        .blocking()
+        .stop("sleeper", Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        after.recv_timeout(Duration::from_secs(10)).unwrap().status,
+        401
+    );
+}
+
+// Cites int-n2jn9c#ac3
+#[test]
+fn a_budget_pause_on_an_agent_that_cannot_be_paused_parks_its_calls() {
+    // No pause capability: the breach's `pause` cannot act on the process,
+    // so the proxy parking its calls is the whole pause.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let owner = start_agent(
+        &engine,
+        port,
+        "spender",
+        manifest.path(),
+        &upstream.base(),
+        "",
+    );
+    let facade = engine.blocking();
+    let (child, _) = child_with_key(&engine, hekma_engine::RunParent::Instance("spender".into()));
+    let (grandchild, grandchild_key) = child_with_key(
+        &engine,
+        hekma_engine::RunParent::Run(hekma_engine::RunId::from_wire(child.clone())),
+    );
+    facade.close_run(&child).unwrap();
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    let ceiling = |tokens: u64| RunLimitChange {
+        set: RunLimits {
+            token_per_run: Some(tokens),
+            breach_action: Some(BreachAction::Pause),
+            ..RunLimits::default()
+        },
+        clear: Vec::new(),
+    };
+    facade
+        .set_run_limits(
+            vec![owner.clone()],
+            ceiling(10),
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+    assert!(!listed(&engine, &owner).latched.is_empty(), "breached");
+    assert_eq!(
+        listed(&engine, &owner).record.status.as_str(),
+        "active",
+        "the agent could not be paused"
+    );
+    let served = upstream.served().len();
+    let own = call_in_background(port, format!("/_hekma/runs/{owner}/chat"), None);
+    let helper = call_in_background(port, "/openai/chat".to_string(), Some(grandchild_key));
+    wait_for_held(&engine, &owner, 1);
+    wait_for_held(&engine, &grandchild, 1);
+    assert_eq!(upstream.served().len(), served, "nothing is forwarded");
+    // A release says the calls stay parked, and why.
+    let released = facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Release, "operator")
+        .unwrap();
+    let why = released.still_parked.expect("still parked");
+    assert!(why.contains("budget") && why.contains("ceiling"), "{why}");
+    // Raising the ceiling lifts it.
+    facade
+        .set_run_limits(
+            vec![owner.clone()],
+            ceiling(1_000_000),
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+    for answer in [own, helper] {
+        let answer = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(answer.status, 200, "{}", answer.body);
+    }
+    facade
+        .stop("spender", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+// Cites int-n2jn9c#ac3
+#[test]
+fn an_operators_resume_of_a_budget_paused_agent_lets_its_calls_through() {
+    // The budget's `pause` really paused this agent: the Operator's resume
+    // means "go ahead and spend", so the breach no longer parks its calls.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let owner = start_agent(
+        &engine,
+        port,
+        "capped",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    let facade = engine.blocking();
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    facade
+        .set_run_limits(
+            vec![owner.clone()],
+            RunLimitChange {
+                set: RunLimits {
+                    token_per_run: Some(10),
+                    breach_action: Some(BreachAction::Pause),
+                    ..RunLimits::default()
+                },
+                clear: Vec::new(),
+            },
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+    wait_until("the budget pauses the agent", || {
+        listed(&engine, &owner).record.status.as_str() == "held"
+    });
+    let route = format!("/_hekma/runs/{owner}/chat");
+    let parked = call_in_background(port, route.clone(), None);
+    wait_for_held(&engine, &owner, 1);
+
+    facade.resume("capped").unwrap();
+    let answer = parked
+        .recv_timeout(Duration::from_secs(5))
+        .expect("still parked after the Operator's resume");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let next = call_in_background(port, route, None)
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the next call was parked");
+    assert_eq!(next.status, 200, "{}", next.body);
+    // The breach stays on record; it just parks nothing now.
+    assert!(!listed(&engine, &owner).latched.is_empty());
+    facade.stop("capped", Some(Duration::from_secs(5))).unwrap();
+}
+
+/// Lower `run_id`'s token ceiling to `tokens` under `pause`.
+fn cap(engine: &Engine, run_id: &str, tokens: u64) {
+    engine
+        .blocking()
+        .set_run_limits(
+            vec![run_id.to_string()],
+            RunLimitChange {
+                set: RunLimits {
+                    token_per_run: Some(tokens),
+                    breach_action: Some(BreachAction::Pause),
+                    ..RunLimits::default()
+                },
+                clear: Vec::new(),
+            },
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+}
+
+/// A diagnostic sink the test reads back.
+#[derive(Clone, Default)]
+struct Said(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Said {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Said {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn open_saying(state: &TempDir, said: &Said) -> (Engine, u16) {
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            diagnostics: Some(Arc::new(Mutex::new(Box::new(said.clone())))),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let port = engine.metering_proxy().unwrap().port;
+    (engine, port)
+}
+
+// Cites int-n2jn9c#ac3
+#[test]
+fn a_breach_on_an_operator_paused_agent_is_lifted_by_the_operators_resume() {
+    // The agent is already paused when the breach latches: the budget has
+    // nothing left to pause, and the Operator's resume overrides it.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let owner = start_agent(
+        &engine,
+        port,
+        "held-first",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    let facade = engine.blocking();
+    facade.pause("held-first").unwrap();
+    cap(&engine, &owner, 10);
+    assert!(!listed(&engine, &owner).latched.is_empty(), "breached");
+    let route = format!("/_hekma/runs/{owner}/chat");
+    let parked = call_in_background(port, route, None);
+    wait_for_held(&engine, &owner, 1);
+    facade.resume("held-first").unwrap();
+    let answer = parked
+        .recv_timeout(Duration::from_secs(5))
+        .expect("still parked after the Operator's resume");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    facade
+        .stop("held-first", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+/// Register and start a self-reported agent that no budget can pause (it
+/// has only its own pause commands): no Run route, no metered upstream.
+/// `dump` makes it write its environment there. Returns its Run's id.
+fn start_self_reported(
+    engine: &Engine,
+    name: &str,
+    manifest: &std::path::Path,
+    dump: Option<&std::path::Path>,
+) -> String {
+    write_agent_manifest(
+        manifest,
+        &lifecycle_commands(
+            "\"--touch\", \"pause.sentinel\"",
+            "\"--touch\", \"resume.sentinel\"",
+        ),
+    );
+    let path = manifest.join("adapter.toml");
+    let mut body = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("engine-observed", "self-reported")
+        .replace(
+            "[config.\"metering.base_url\"]\nenv = \"OPENAI_BASE_URL\"\n",
+            "",
+        );
+    if let Some(dump) = dump {
+        body = body.replace(
+            "args = [\"--linger-ms\", \"600000\"]",
+            &format!(
+                "args = [\"--linger-ms\", \"600000\", \"--dump\", {:?}]",
+                dump.to_string_lossy()
+            ),
+        );
+    }
+    std::fs::write(&path, body).unwrap();
+    let facade = engine.blocking();
+    facade
+        .register_with_adapter(
+            name,
+            &hekma_engine::AdapterRef::Manifest(manifest.to_path_buf()),
+        )
+        .unwrap();
+    facade.start(name).unwrap();
+    let owner = runs(engine)
+        .into_iter()
+        .find(|run| run.record.process_owner)
+        .expect("the agent's Run");
+    assert!(!owner.record.wire_path);
+    owner.record.run_id.as_str().to_string()
+}
+
+// Cites int-n2jn9c#ac6
+#[test]
+fn an_agent_whose_only_way_to_the_proxy_is_its_run_key_is_told_what_would_be_parked() {
+    // Every launch gets a Run Key; a self-reported agent that calls a
+    // binding with it is parked like any other, so it is not left to hang
+    // in silence. It may never use the key: the words say "calls it makes".
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let dump = state.path().join("keyed.dump");
+    let owner = start_self_reported(&engine, "keyed", manifest.path(), Some(&dump));
+    let facade = engine.blocking();
+    let read_key = || {
+        std::fs::read_to_string(&dump).ok().and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("env=HEKMA_RUN_KEY="))
+                .map(str::to_string)
+        })
+    };
+    wait_until("the agent dumps its environment", || read_key().is_some());
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    let parked = call_in_background(port, "/openai/chat".to_string(), read_key());
+    wait_for_held(&engine, &owner, 1);
+    let conditional = "calls it makes through the metering proxy, with its Run Key included,";
+    facade.pause("keyed").unwrap();
+    facade.resume("keyed").unwrap();
+    let text = said.text();
+    // The breach's own line and the resume command's.
+    assert_eq!(text.matches(conditional).count(), 2, "{text}");
+    assert!(!text.contains("its model calls"), "{text}");
+    let why = facade.parked_after_resume("keyed").expect("said");
+    assert!(
+        why.starts_with(conditional) && why.contains("hekma budget set keyed"),
+        "{why}"
+    );
+    facade.stop("keyed", Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(
+        parked.recv_timeout(Duration::from_secs(10)).unwrap().status,
+        401
+    );
+}
+
+// Cites int-n2jn9c#ac6
+#[test]
+fn a_self_reported_agents_run_key_children_are_said_to_be_parked_too() {
+    // The agent's own calls skip the proxy, but a child Run's Run Key does
+    // not: its calls are parked, and that is said.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let owner = start_self_reported(&engine, "reporter", manifest.path(), None);
+    let facade = engine.blocking();
+    let (child, key) = child_with_key(
+        &engine,
+        hekma_engine::RunParent::Instance("reporter".into()),
+    );
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    assert!(said.text().contains("parked"), "{}", said.text());
+    let parked = call_in_background(port, "/openai/chat".to_string(), Some(key));
+    wait_for_held(&engine, &child, 1);
+    // A resume (the adapter's own commands) says so too.
+    facade.pause("reporter").unwrap();
+    facade.resume("reporter").unwrap();
+    let why = facade
+        .parked_after_resume("reporter")
+        .expect("still parked");
+    assert!(why.contains("hekma budget set reporter"), "{why}");
+    assert!(
+        said.text()
+            .contains("still parks its model calls, the resume command's included"),
+        "{}",
+        said.text()
+    );
+    facade
+        .stop("reporter", Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        parked.recv_timeout(Duration::from_secs(10)).unwrap().status,
+        401
+    );
+}
+
+// Cites int-n2jn9c#ac3
+#[test]
+fn a_resume_stands_when_lifting_its_budget_pause_cannot_be_written() {
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    let owner = start_agent(
+        &engine,
+        port,
+        "stuck",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    cap(&engine, &owner, 10);
+    wait_until("the budget pauses the agent", || {
+        listed(&engine, &owner).record.status.as_str() == "held"
+    });
+    rusqlite::Connection::open(state.path().join("state.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_lift BEFORE UPDATE ON run_latches \
+             BEGIN SELECT RAISE(ABORT, 'latches are read-only'); END;",
+        )
+        .unwrap();
+    let facade = engine.blocking();
+    let resumed = facade.resume("stuck").expect("the resume stands");
+    assert_eq!(resumed.state, hekma_engine::LifecycleState::Running);
+    wait_until("the failure is said", || {
+        said.text().contains("latches are read-only")
+    });
+    // The latch is only pending: it was never "could not pause".
+    let why = facade.parked_after_resume("stuck").expect("still parked");
+    assert!(
+        why.contains("pause it and resume it") && !why.contains("could not pause"),
+        "{why}"
+    );
+    facade.stop("stuck", Some(Duration::from_secs(5))).unwrap();
 }

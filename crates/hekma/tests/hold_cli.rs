@@ -4,7 +4,11 @@
 //! on its model calls — by run id, through a Selector, dry-run and `--json`
 //! — and `hekma agent pause|resume` on that Run answers the qualified note.
 //!
-//! Every OS: no agent process; every HTTP call is bounded.
+//! And `hekma release` on a paused agent's own Run says its calls stay
+//! parked.
+//!
+//! Every OS: the first test starts no agent process, the second the
+//! conformance `fake_agent`; every HTTP call is bounded.
 
 mod helpers;
 
@@ -13,7 +17,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
-use helpers::{run_hekma_agent, stop_host, KtRun, TestContext};
+use helpers::{run_hekma_agent, run_hekma_agent_with_env, stop_host, KtRun, TestContext};
 
 /// Stops the state root's auto-started host on drop.
 struct HostGuard<'a>(&'a Path);
@@ -187,4 +191,254 @@ fn the_hold_family_acts_on_a_wire_runs_calls_by_id_and_through_a_selector() {
     assert!(both(&run).contains("has ended"), "{}", both(&run));
     let run = hekma(&["hold", id]);
     assert!(!run.success, "{}", both(&run));
+}
+
+// Cites int-n2jn9c#ac6
+#[test]
+fn releasing_a_paused_agents_own_run_says_its_calls_stay_parked() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let manifest = ctx.project_dir.join("parked-adapter");
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::write(
+        manifest.join("adapter.toml"),
+        format!(
+            r#"
+contract_version = "1.0.0"
+
+[adapter]
+kind = "parkedcli"
+
+[lifecycle.start]
+exec = {exec:?}
+args = ["--linger-ms", "600000"]
+
+[capabilities.pause]
+linux = "guaranteed"
+macos = "guaranteed"
+windows = "best-effort"
+
+[capabilities.interaction]
+linux = "guaranteed"
+macos = "guaranteed"
+windows = "guaranteed"
+
+[metering]
+source = "engine-observed"
+
+[config."metering.base_url"]
+env = "OPENAI_BASE_URL"
+"#,
+            exec = hekma_conformance::fake_agent_bin().to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let _host = HostGuard(state_dir);
+    // The auto-started host inherits the first command's environment.
+    let hekma = |args: &[&str]| {
+        run_hekma_agent_with_env(
+            args,
+            &ctx.project_dir,
+            state_dir,
+            &[("HEKMA_TEST_PROVIDER_KEY", "sk-test-held-provider-key")],
+        )
+    };
+    for args in [
+        vec![
+            "agent",
+            "register",
+            "demo",
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ],
+        vec![
+            "agent",
+            "config",
+            "set",
+            "demo",
+            "metering.upstream_base_url",
+            "http://127.0.0.1:9/",
+        ],
+        vec![
+            "agent",
+            "config",
+            "set",
+            "demo",
+            "provider.api_key",
+            "secret:HEKMA_TEST_PROVIDER_KEY",
+        ],
+        vec!["agent", "config", "set", "demo", "provider.custody", "off"],
+        vec!["agent", "start", "demo"],
+        vec!["agent", "pause", "demo"],
+    ] {
+        let run = hekma(&args);
+        assert!(run.success, "{args:?}: {}", both(&run));
+    }
+    let listing = json(&hekma(&["ps", "--all", "--json"]));
+    let owner = listing["items"][0]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_string();
+    let owner = owner.as_str();
+
+    // No hold of its own: nothing to release, and the calls stay parked.
+    let run = hekma(&["release", owner]);
+    assert!(run.success, "{}", both(&run));
+    assert!(
+        both(&run).contains("stay parked") && both(&run).contains("hekma agent resume demo"),
+        "{}",
+        both(&run)
+    );
+    assert!(!both(&run).contains("already released"), "{}", both(&run));
+    // A real hold releases, and the same warning follows.
+    assert!(hekma(&["hold", owner]).success);
+    let run = hekma(&["release", owner]);
+    assert!(run.success, "{}", both(&run));
+    assert!(
+        both(&run).contains(&format!("Run {owner} released"))
+            && both(&run).contains("hekma agent resume demo"),
+        "{}",
+        both(&run)
+    );
+    let document = json(&hekma(&["release", owner, "--json"]));
+    assert!(
+        document["results"][0]["still_parked"]
+            .as_str()
+            .is_some_and(|why| why.contains("hekma agent resume demo")),
+        "{document}"
+    );
+    let run = hekma(&["agent", "stop", "demo"]);
+    assert!(run.success, "{}", both(&run));
+}
+
+/// A budget `pause` on an agent that cannot be paused: every resume path
+/// says its calls stay parked.
+// Cites int-n2jn9c#ac3
+// Cites int-n2jn9c#ac6
+#[test]
+fn resuming_an_agent_its_budget_could_not_pause_says_the_calls_stay_parked() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let exec = hekma_conformance::fake_agent_bin();
+    let exec = exec.to_string_lossy();
+    // No pause capability (the budget cannot pause it), but its own pause
+    // commands, so an Operator can still pause and resume it.
+    let manifest = ctx.project_dir.join("capped-adapter");
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::write(
+        manifest.join("adapter.toml"),
+        format!(
+            r#"
+contract_version = "1.1.0"
+
+[adapter]
+kind = "cappedcli"
+
+[lifecycle.start]
+exec = {exec:?}
+args = ["--linger-ms", "600000"]
+
+[lifecycle.pause]
+exec = {exec:?}
+args = ["--touch", "pause.sentinel"]
+
+[lifecycle.resume]
+exec = {exec:?}
+args = ["--touch", "resume.sentinel"]
+
+[capabilities.interaction]
+linux = "guaranteed"
+macos = "guaranteed"
+windows = "guaranteed"
+
+[metering]
+source = "engine-observed"
+
+[config."metering.base_url"]
+env = "OPENAI_BASE_URL"
+"#
+        ),
+    )
+    .unwrap();
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| {
+        let run = run_hekma_agent_with_env(
+            args,
+            &ctx.project_dir,
+            state_dir,
+            &[("HEKMA_TEST_PROVIDER_KEY", "sk-test-held-provider-key")],
+        );
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "agent",
+        "register",
+        "capped",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    for (key, value) in [
+        ("metering.upstream_base_url", "http://127.0.0.1:9/"),
+        ("provider.api_key", "secret:HEKMA_TEST_PROVIDER_KEY"),
+        ("provider.custody", "off"),
+        ("labels.team", "capped"),
+    ] {
+        hekma(&["agent", "config", "set", "capped", key, value]);
+    }
+    hekma(&["agent", "start", "capped"]);
+    // A ceiling of zero breaches at once; the pause cannot be honored.
+    hekma(&[
+        "budget",
+        "set",
+        "capped",
+        "--tokens-per-run",
+        "0",
+        "--breach-action",
+        "pause",
+    ]);
+    let listing = json(&hekma(&["ps", "--all", "--json"]));
+    let owner = listing["items"][0]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_string();
+    let says = |run: &KtRun| {
+        let out = both(run);
+        assert!(
+            out.contains("stay parked") && out.contains("hekma budget set capped"),
+            "{out}"
+        );
+    };
+    hekma(&["agent", "pause", "capped"]);
+    says(&hekma(&["agent", "resume", "capped"]));
+    hekma(&["agent", "pause", "capped"]);
+    says(&hekma(&["agent", "resume", &owner]));
+    hekma(&["agent", "pause", "capped"]);
+    says(&hekma(&[
+        "agent",
+        "resume",
+        "--selector",
+        "team=capped",
+        "--yes",
+    ]));
+    hekma(&["agent", "pause", "capped"]);
+    let document = json(&hekma(&[
+        "agent",
+        "resume",
+        "--selector",
+        "team=capped",
+        "--yes",
+        "--json",
+    ]));
+    assert!(
+        document["results"][0]["still_parked"]
+            .as_str()
+            .is_some_and(|why| why.contains("stay parked")),
+        "{document}"
+    );
+    hekma(&["agent", "stop", "capped"]);
 }

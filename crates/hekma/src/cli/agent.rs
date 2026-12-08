@@ -1606,6 +1606,15 @@ pub fn resume(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Command result to stdout: the new Lifecycle State.
     println!("{}", entry.state);
     note_if_best_effort(name, "resume");
+    // A budget `pause` that could not pause the agent still holds its calls
+    // (AI-18): the host says so.
+    if let Some(why) = routed
+        .value
+        .as_ref()
+        .and_then(|v| v["still_parked"].as_str())
+    {
+        ui::note(format!("'{name}' resumed, but {why}"));
+    }
     Ok(())
 }
 
