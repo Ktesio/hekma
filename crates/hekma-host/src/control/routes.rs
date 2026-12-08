@@ -2884,7 +2884,7 @@ mod tests {
         )
     }
 
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     #[tokio::test]
     async fn a_set_stop_or_drain_reports_what_its_own_parent_ended_as_done() {
         use hekma_engine::RunLifecycleVerb as Verb;
@@ -2950,7 +2950,7 @@ mod tests {
         );
     }
 
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     #[tokio::test]
     async fn a_set_whose_member_ended_by_some_other_hand_still_refuses_it() {
         use hekma_engine::RunLifecycleVerb as Verb;
@@ -2992,7 +2992,7 @@ mod tests {
         );
     }
 
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     #[tokio::test]
     async fn only_a_run_ended_refusal_is_ever_settled_as_done() {
         // The set's parent ended the child, but the child's own act failed
@@ -3027,7 +3027,7 @@ mod tests {
         );
     }
 
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     #[tokio::test]
     async fn a_run_closed_by_another_hand_in_between_is_not_this_sets_doing() {
         use hekma_engine::RunLifecycleVerb as Verb;
@@ -3064,7 +3064,7 @@ mod tests {
         }
     }
 
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     #[tokio::test]
     async fn every_step_that_can_meet_the_ended_run_settles_the_same() {
         // The parent's act can land before the member's plan, between the
@@ -3112,7 +3112,7 @@ mod tests {
         );
     }
 
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     #[tokio::test]
     async fn a_set_stop_over_an_agent_and_the_runs_inside_it_reports_them_all_done() {
         use hekma_engine::RunLifecycleVerb as Verb;

@@ -541,7 +541,7 @@ fn parked_runs_at_the_old_end_of_the_index_never_crowd_out_the_batch() {
 
 #[test]
 fn a_held_run_that_ends_ends_the_runs_it_held_beneath_it() {
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     // Hold A, so its wire child B is `held` by the cascade, and hold C on
     // its own, then A ends (its client closes it): B and C end with it,
     // whatever held them, and there is nothing left to release or sweep.
@@ -592,7 +592,7 @@ fn a_held_child_left_under_an_ended_hold_releases_for_real() {
 
 #[test]
 fn a_pause_latched_run_that_ends_ends_the_runs_it_parked() {
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     // A's breach latched under `pause` parks B's calls (B stays `active`);
     // A ends, and B ends with it.
     let store = store();
@@ -814,7 +814,7 @@ fn assert_held_by_the_paused_agent(store: &SqliteStore, grandchild: &RunId) {
 
 #[test]
 fn closing_a_run_inside_a_paused_agent_ends_the_runs_beneath_it() {
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     let store = store();
     let (owner, child, grandchild) = agent_with_grandchild(&store);
     agent_to(&store, LifecycleState::Paused, LONG_AGO);
@@ -992,7 +992,7 @@ fn assert_ended_once(store: &SqliteStore, changes: &ops::RunChanges, run_id: &Ru
 
 #[test]
 fn the_silent_window_ends_every_run_beneath_the_run_it_ends() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // A wire Run with a Run opened under it, a parent-hint child, an
     // announced child and a grandchild, all quiet for hours. The default
     // scope never reads the opened Run on its own: it ends only because the
@@ -1147,7 +1147,7 @@ fn silent_since_long_ago(store: &SqliteStore, id: &str, parent: Option<&str>) ->
 
 #[test]
 fn a_busy_opened_child_keeps_a_quiet_announced_parent_and_a_quiet_wire_run() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // Neither parent makes a call or a heartbeat of its own: the announced
     // one's Lease lapsed hours ago, the wire one is idle. Their opened
     // children call every ten minutes for six hours.
@@ -1205,7 +1205,7 @@ fn observed_child_of_nothing(store: &SqliteStore, id: &str) -> RunId {
 
 #[test]
 fn a_held_or_budget_paused_run_beneath_keeps_every_run_above_it() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // The Runs below are idle for hours: only the hold, or the `pause`
     // latch, keeps them, and so it must keep the Runs above, whose end would
     // end them.
@@ -1251,7 +1251,7 @@ fn a_held_or_budget_paused_run_beneath_keeps_every_run_above_it() {
 
 #[test]
 fn a_silent_parent_whose_child_gets_a_call_is_active_again_and_says_no_end() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // Real times: the read surfaces ask about now.
     let store = store();
     let now = crate::time::now_unix_secs();
@@ -1294,7 +1294,7 @@ fn a_silent_parent_whose_child_gets_a_call_is_active_again_and_says_no_end() {
 
 #[test]
 fn a_busy_grandchild_keeps_the_whole_chain_and_a_quiet_chain_ends_in_one_pass() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     let store = store();
     // The middle Run is an opened child already `silent` under
     // `wire-and-children`; only its own grandchild is busy.
@@ -1320,7 +1320,7 @@ fn a_busy_grandchild_keeps_the_whole_chain_and_a_quiet_chain_ends_in_one_pass() 
 
 #[test]
 fn a_nightly_job_whose_tests_call_for_hours_is_never_cut_off() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // The ruling's own case: an announced "nightly" Run with a Lease it
     // stops renewing, and "tests" opened under it calling every minute.
     use crate::domain::runs::announce::{announce, AnnounceClaim, AnnounceScope};
@@ -1365,7 +1365,7 @@ fn a_nightly_job_whose_tests_call_for_hours_is_never_cut_off() {
 
 #[test]
 fn a_kept_run_never_flaps_with_a_window_shorter_than_the_lease_term() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // Idle and silent windows of 5 seconds under a 60-second Lease. The
     // parent holds a lapsed Lease; the child's Lease is live long after its
     // last call has left the idle window.
@@ -1422,7 +1422,7 @@ fn a_kept_run_never_flaps_with_a_window_shorter_than_the_lease_term() {
 
 #[test]
 fn a_run_that_is_itself_parked_is_not_moved_by_a_busy_run_beneath_it() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     let store = store();
     let parent = silent_since_long_ago(&store, "run_PARENT", None);
     store
@@ -1438,7 +1438,7 @@ fn a_run_that_is_itself_parked_is_not_moved_by_a_busy_run_beneath_it() {
 
 #[test]
 fn kept_runs_at_the_old_end_of_the_index_never_crowd_out_the_batch() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // A full batch of kept parents idle longer than a free Run, then two
     // batches of kept `silent` ones older than a Run due to end (one batch
     // is revived per pass, the other stays `silent` and is only filtered).

@@ -3884,7 +3884,7 @@ fn wait_for_held(engine: &Engine, run_id: &str, count: u64) {
 
 // Cites int-n2jn9c#ac1
 // Cites int-n2jn9c#ac7
-// Cites int-0m56ax#ac1
+// Cites int-rd9ajj#ac1
 #[test]
 fn pausing_an_agent_parks_its_runs_calls_and_its_resume_forwards_them() {
     let state = TempDir::new().unwrap();
@@ -4742,7 +4742,7 @@ fn assert_ended_with(engine: &Engine, run_id: &str, cause: &str) {
 
 #[test]
 fn removing_a_binding_ends_the_opened_hint_and_announced_runs_beneath_its_runs() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     let state = TempDir::new().unwrap();
     let upstream = Upstream::start();
     let (engine, port) = open(&state, true);
@@ -4797,7 +4797,7 @@ fn removing_a_binding_ends_the_opened_hint_and_announced_runs_beneath_its_runs()
 
 #[test]
 fn closing_a_parent_answers_the_calls_parked_on_the_runs_beneath_it() {
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     // A hold on the parent parks the calls of the Runs beneath it. Closing
     // the parent ends those Runs: each parked call is answered with the
     // revoked-key refusal, none is forwarded and none is left waiting.

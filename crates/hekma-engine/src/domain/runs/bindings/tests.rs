@@ -394,7 +394,7 @@ fn a_patch_tells_an_absent_custodied_key_from_a_null_one() {
 
 #[test]
 fn deleting_a_binding_ends_its_runs_and_every_run_beneath_them() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // The binding's Run and a split are held, and a hint child under the
     // split is held by the cascade. The delete ends the binding's Run and
     // the split (each once, `binding-removed`, never first freed): they are

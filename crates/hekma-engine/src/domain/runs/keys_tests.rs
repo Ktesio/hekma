@@ -804,7 +804,7 @@ fn assert_ended_and_locked_out(
 
 #[test]
 fn closing_a_grouping_run_ends_every_run_beneath_it_and_revokes_their_credentials() {
-    // Cites int-0m56ax#ac1
+    // Cites int-rd9ajj#ac1
     // A "review" Run that owns no process, with "tests" and "lint" opened
     // under it and one more Run under "tests": closing it ends them all and
     // takes their Run Keys and refresh credentials.
@@ -835,7 +835,7 @@ fn closing_a_grouping_run_ends_every_run_beneath_it_and_revokes_their_credential
 
 #[test]
 fn a_supervised_stop_ends_the_runs_inside_it_with_parent_stopped() {
-    // Cites int-0m56ax#ac3
+    // Cites int-rd9ajj#ac3
     let w = world();
     let (child, pair) = w.operator_child();
     let grandchild = w.open(RunActor::Operator, &child).unwrap();

@@ -1885,7 +1885,7 @@ fn the_parked_runs_read_walks_small_tables_and_partial_indexes() {
 
 #[test]
 fn the_kept_runs_read_rides_the_open_run_indexes_and_never_walks_history() {
-    // Cites int-0m56ax#ac2
+    // Cites int-rd9ajj#ac2
     // The sweep reads the kept Runs every tick: each arm rides a named
     // index, and the walk up looks each Run up by id.
     let (_tmp, store) = store();
