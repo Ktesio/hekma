@@ -1088,3 +1088,53 @@ fn an_adopted_paused_agents_calls_are_parked_from_the_first_request() {
         .unwrap();
     wait_until_gone(pid, "the adopted agent must be gone after the stop");
 }
+
+/// A running agent adopted with a `pause` latched on its Run says its calls
+/// are parked, and the way out.
+// Cites int-n2jn9c#ac6
+#[test]
+fn adopting_a_running_agent_whose_calls_a_budget_pause_parks_says_so() {
+    if is_linux_ci() || hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+        return;
+    }
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    write_observed_manifest(manifest.path(), "observedkind", &["--linger-ms", "600000"]);
+    let port = free_port();
+    run_engine1_fixed_port(state.path(), manifest.path(), port);
+    let pid = wait_for_agent_pid(&agent_log_path(state.path(), "observed"));
+    // The host died between recording the breach and pausing the agent.
+    rusqlite::Connection::open(state.path().join("state.db"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO run_latches (run_id, dimension, scope, action, latched_at) \
+             SELECT run_id, 'tokens', 'per-run', 'pause', 't' FROM runs WHERE process_owner = 1;",
+        )
+        .unwrap();
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            metering_proxy: hekma_engine::MeteringProxyOptions {
+                port,
+                sticky: true,
+                ..Default::default()
+            },
+            diagnostics: Some(make_sink(&shared)),
+            ..EngineOptions::default()
+        },
+    )
+    .expect("engine2 open");
+    let notes = sink_text(&shared);
+    assert!(
+        notes.contains("calls are parked")
+            && notes.contains("hekma budget set observed")
+            && notes.contains("pause it and resume it"),
+        "{notes}"
+    );
+    engine
+        .blocking()
+        .stop("observed", Some(Duration::from_secs(5)))
+        .unwrap();
+    wait_until_gone(pid, "the adopted agent must be gone after the stop");
+}

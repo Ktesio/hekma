@@ -459,7 +459,7 @@ pub(crate) async fn resume(
 ) -> ApiResult<Json<dto::ShowDocument>> {
     state.engine.resume(&name).await?;
     let Json(mut document) = read_back_show(&state, &name).await?;
-    document.still_parked = state.engine.parked_after_resume(&name);
+    document.still_parked = state.engine.parked_after_resume(&name).await;
     Ok(Json(document))
 }
 
@@ -1669,7 +1669,12 @@ async fn act_one(
         .await
         .map_err(ApiError::from);
     let still_parked = match verb {
-        Verb::Resume => state.engine.parked_after_resume(instance.name.as_str()),
+        Verb::Resume => {
+            state
+                .engine
+                .parked_after_resume(instance.name.as_str())
+                .await
+        }
         _ => None,
     };
     Ok(dto::RunActDocument {

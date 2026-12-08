@@ -190,14 +190,25 @@ pub(crate) trait RunStore {
         action: BreachAction,
     ) -> Result<(), StoreError>;
 
+    /// Whether any open Run of the agent can send a call through the
+    /// metering proxy: its own Run by a metered route, another by a wire
+    /// path, a Lease or an active Run Key. (Every launch gets its own Run
+    /// Key, so the agent's own Run is not judged by one.)
+    fn agent_reaches_proxy(&self, instance: &InstanceName) -> Result<bool, StoreError>;
+
     /// Every latch recorded for a Run.
     fn latches(&self, run_id: &RunId) -> Result<Vec<(LatchKey, BreachAction)>, StoreError>;
 
     /// What became of the Run's `pause` latches, for those it is known of.
     fn pause_outcomes(&self, run_id: &RunId) -> Result<Vec<(LatchKey, PauseOutcome)>, StoreError>;
 
+    /// Record that this latch's pause happened after all (the agent is
+    /// paused): a resume lifts it again. Returns whether anything changed.
+    fn clear_pause_outcome(&self, run_id: &RunId, key: LatchKey) -> Result<bool, StoreError>;
+
     /// Record that the budget `pause` of this latch could not pause the
-    /// agent: it holds the calls until the ceiling is raised or cleared.
+    /// agent: it holds the calls until the ceiling is raised or cleared. A
+    /// latch a resume lifted keeps that.
     fn mark_unpaused(&self, run_id: &RunId, key: LatchKey) -> Result<(), StoreError>;
 
     /// An Operator's resume lifts every `pause` latch of the Run that did

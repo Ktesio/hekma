@@ -3586,12 +3586,32 @@ impl Engine {
     /// resume: a budget `pause` that could not pause the agent holds them
     /// until the ceiling is raised or cleared (an Operator's resume
     /// overrides only a cap that did pause it). `None` when nothing holds
-    /// them, or when the agent's calls do not pass through the proxy.
-    /// Reads the published snapshot only.
-    pub fn parked_after_resume(&self, name: &str) -> Option<String> {
-        let snapshot = self.inner.run_snapshot.current();
-        let owner = snapshot.owner_of(name)?;
-        (owner.record.wire_path && owner.disposition.breach_pause != 0).then(|| {
+    /// them, or when no Run of the agent can reach the proxy. The store is
+    /// read only when the published snapshot holds such a latch.
+    pub async fn parked_after_resume(&self, name: &str) -> Option<String> {
+        let parked = self
+            .inner
+            .run_snapshot
+            .current()
+            .owner_of(name)
+            .is_some_and(|owner| owner.disposition.breach_pause != 0);
+        if !parked {
+            return None;
+        }
+        let inner = Arc::clone(&self.inner);
+        let instance = crate::domain::InstanceName::new(name).ok()?;
+        let reaches = self
+            .run_blocking(move || {
+                inner.registry.gate(|registry| {
+                    use crate::ports::RunStore as _;
+                    registry
+                        .reader()
+                        .agent_reaches_proxy(&instance)
+                        .unwrap_or(false)
+                })
+            })
+            .await;
+        reaches.then(|| {
             format!(
                 "its calls stay parked at the metering proxy: the budget `pause` could not \
                  pause the agent, and holds them until the ceiling is raised or cleared \
@@ -5171,6 +5191,13 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.revoke_exposed(presented))
+    }
+
+    /// Blocking twin of [`Engine::parked_after_resume`].
+    pub fn parked_after_resume(&self, name: &str) -> Option<String> {
+        self.engine
+            .rt
+            .block_on(self.engine.parked_after_resume(name))
     }
 
     /// Blocking twin of [`Engine::run_keys`].

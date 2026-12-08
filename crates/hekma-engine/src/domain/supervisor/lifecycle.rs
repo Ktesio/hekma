@@ -1076,9 +1076,8 @@ impl Supervisor {
                 .run_publisher()
                 .current()
                 .owner_of(name.as_str())
-                .is_some_and(|owner| {
-                    owner.record.wire_path && owner.disposition.breach_pause_unpaused != 0
-                })
+                .is_some_and(|owner| owner.disposition.breach_pause_unpaused != 0)
+            && self.agent_reaches_proxy(registry, name)
         {
             self.emit_diagnostic(&format!(
                 "{}: a budget `pause` that could not pause this agent still parks its model \

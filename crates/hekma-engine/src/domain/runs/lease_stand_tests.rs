@@ -250,6 +250,22 @@ fn a_resume_does_not_lift_a_pause_that_never_paused_the_agent() {
 }
 
 #[test]
+fn a_lifted_pause_is_never_marked_as_one_that_could_not_pause() {
+    // Cites int-n2jn9c#ac3.
+    let store = store();
+    let owner = run(&store, "own_A", None, RunStatus::Active, true);
+    store
+        .latch(&owner, pause_latch(), BreachAction::Pause, LONG_AGO)
+        .unwrap();
+    store.resume_pause_latches(&owner).unwrap();
+    store.mark_unpaused(&owner, pause_latch()).unwrap();
+    assert_eq!(
+        store.pause_outcomes(&owner).unwrap(),
+        vec![(pause_latch(), crate::ports::PauseOutcome::Resumed)]
+    );
+}
+
+#[test]
 fn the_sweep_reads_an_operator_hold_on_an_ancestor_not_only_the_runs_own_status() {
     // A hold reason on a Run applies to every Run beneath it, whatever
     // their status says.

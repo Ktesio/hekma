@@ -4371,3 +4371,208 @@ fn an_operators_resume_of_a_budget_paused_agent_lets_its_calls_through() {
     assert!(!listed(&engine, &owner).latched.is_empty());
     facade.stop("capped", Some(Duration::from_secs(5))).unwrap();
 }
+
+/// Lower `run_id`'s token ceiling to `tokens` under `pause`.
+fn cap(engine: &Engine, run_id: &str, tokens: u64) {
+    engine
+        .blocking()
+        .set_run_limits(
+            vec![run_id.to_string()],
+            RunLimitChange {
+                set: RunLimits {
+                    token_per_run: Some(tokens),
+                    breach_action: Some(BreachAction::Pause),
+                    ..RunLimits::default()
+                },
+                clear: Vec::new(),
+            },
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+}
+
+/// A diagnostic sink the test reads back.
+#[derive(Clone, Default)]
+struct Said(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Said {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Said {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn open_saying(state: &TempDir, said: &Said) -> (Engine, u16) {
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            diagnostics: Some(Arc::new(Mutex::new(Box::new(said.clone())))),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let port = engine.metering_proxy().unwrap().port;
+    (engine, port)
+}
+
+// Cites int-n2jn9c#ac3
+#[test]
+fn a_breach_on_an_operator_paused_agent_is_lifted_by_the_operators_resume() {
+    // The agent is already paused when the breach latches: the budget has
+    // nothing left to pause, and the Operator's resume overrides it.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let owner = start_agent(
+        &engine,
+        port,
+        "held-first",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    let facade = engine.blocking();
+    facade.pause("held-first").unwrap();
+    cap(&engine, &owner, 10);
+    assert!(!listed(&engine, &owner).latched.is_empty(), "breached");
+    let route = format!("/_hekma/runs/{owner}/chat");
+    let parked = call_in_background(port, route, None);
+    wait_for_held(&engine, &owner, 1);
+    facade.resume("held-first").unwrap();
+    let answer = parked
+        .recv_timeout(Duration::from_secs(5))
+        .expect("still parked after the Operator's resume");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    facade
+        .stop("held-first", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+// Cites int-n2jn9c#ac6
+#[test]
+fn a_self_reported_agents_run_key_children_are_said_to_be_parked_too() {
+    // The agent's own calls skip the proxy, but a child Run's Run Key does
+    // not: its calls are parked, and that is said.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    write_agent_manifest(
+        manifest.path(),
+        &lifecycle_commands(
+            "\"--touch\", \"pause.sentinel\"",
+            "\"--touch\", \"resume.sentinel\"",
+        ),
+    );
+    // Self-reported: no Run route, no metered upstream.
+    let path = manifest.path().join("adapter.toml");
+    let body = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("engine-observed", "self-reported")
+        .replace(
+            "[config.\"metering.base_url\"]\nenv = \"OPENAI_BASE_URL\"\n",
+            "",
+        );
+    std::fs::write(&path, body).unwrap();
+    let facade = engine.blocking();
+    facade
+        .register_with_adapter(
+            "reporter",
+            &hekma_engine::AdapterRef::Manifest(manifest.path().to_path_buf()),
+        )
+        .unwrap();
+    facade.start("reporter").unwrap();
+    let owner = runs(&engine)
+        .into_iter()
+        .find(|run| run.record.process_owner)
+        .expect("the agent's Run");
+    assert!(!owner.record.wire_path);
+    let owner = owner.record.run_id.as_str().to_string();
+    let (child, key) = child_with_key(
+        &engine,
+        hekma_engine::RunParent::Instance("reporter".into()),
+    );
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    assert!(said.text().contains("parked"), "{}", said.text());
+    let parked = call_in_background(port, "/openai/chat".to_string(), Some(key));
+    wait_for_held(&engine, &child, 1);
+    // A resume (the adapter's own commands) says so too.
+    facade.pause("reporter").unwrap();
+    facade.resume("reporter").unwrap();
+    let why = facade
+        .parked_after_resume("reporter")
+        .expect("still parked");
+    assert!(why.contains("hekma budget set reporter"), "{why}");
+    assert!(
+        said.text()
+            .contains("still parks its model calls, the resume command's included"),
+        "{}",
+        said.text()
+    );
+    facade
+        .stop("reporter", Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        parked.recv_timeout(Duration::from_secs(10)).unwrap().status,
+        401
+    );
+}
+
+// Cites int-n2jn9c#ac3
+#[test]
+fn a_resume_stands_when_lifting_its_budget_pause_cannot_be_written() {
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    let owner = start_agent(
+        &engine,
+        port,
+        "stuck",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    cap(&engine, &owner, 10);
+    wait_until("the budget pauses the agent", || {
+        listed(&engine, &owner).record.status.as_str() == "held"
+    });
+    rusqlite::Connection::open(state.path().join("state.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_lift BEFORE UPDATE ON run_latches \
+             BEGIN SELECT RAISE(ABORT, 'latches are read-only'); END;",
+        )
+        .unwrap();
+    let facade = engine.blocking();
+    let resumed = facade.resume("stuck").expect("the resume stands");
+    assert_eq!(resumed.state, hekma_engine::LifecycleState::Running);
+    wait_until("the failure is said", || {
+        said.text().contains("latches are read-only")
+    });
+    facade.stop("stuck", Some(Duration::from_secs(5))).unwrap();
+}

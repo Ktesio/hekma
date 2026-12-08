@@ -10813,6 +10813,114 @@ fn a_relaunch_with_an_unreadable_config_fails_closed_and_re_applies_a_latched_pa
     assert_eq!(state_of(&registry, "latchcfg"), LifecycleState::Registered);
 }
 
+/// What became of `run`'s `pause` latches.
+fn outcomes_of(registry: &Registry, run: &RunId) -> Vec<crate::ports::PauseOutcome> {
+    use crate::ports::RunStore as _;
+    registry
+        .reader()
+        .pause_outcomes(run)
+        .unwrap()
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect()
+}
+
+#[test]
+fn a_relaunch_does_not_re_apply_a_pause_an_operators_resume_lifted() {
+    // Cites int-n2jn9c#ac3.
+    use crate::ports::RunStore as _;
+    let (_state, _manifest, registry) = setup_fake("latchlifted", &["--linger-ms", "600000"]);
+    let name = InstanceName::new("latchlifted").unwrap();
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let run = RunId::mint();
+    sup.record_token_breach(
+        &registry,
+        &name,
+        &run,
+        BreachScope::PerRun,
+        10,
+        12,
+        BreachAction::Pause,
+        "self-reported",
+    );
+    let lifted = run.clone();
+    registry
+        .run_job(move |store| {
+            store.resume_pause_latches(&lifted)?;
+            Ok(((), Default::default()))
+        })
+        .unwrap();
+    // The resolved action fails closed to `pause`.
+    std::fs::write(registry.paths().instance_config(&name), "[budget\nbroken").unwrap();
+    let buffer = install_capture_sink(&mut sup);
+    sup.reapply_latched_actions(&registry, &name, &run);
+    let text = sink_text(&buffer);
+    assert!(!text.contains("re-applying it"), "{text}");
+    assert_eq!(
+        outcomes_of(&registry, &run),
+        vec![crate::ports::PauseOutcome::Resumed]
+    );
+}
+
+#[test]
+fn a_pause_that_succeeds_later_clears_the_mark_that_it_could_not_pause() {
+    // Cites int-n2jn9c#ac3.
+    use crate::ports::{RunRecords as _, RunStore as _};
+    let state = tempfile::tempdir().unwrap();
+    let manifest = tempfile::tempdir().unwrap();
+    write_fake_manifest_with_config(
+        manifest.path(),
+        "repaused",
+        &["--linger-ms", "600000"],
+        "[capabilities.pause]\nlinux = \"guaranteed\"\nmacos = \"guaranteed\"\n\
+         windows = \"best-effort\"\n",
+    );
+    let registry = Registry::open(Some(state.path().to_path_buf())).unwrap();
+    registry
+        .register_with_adapter(
+            "repaused",
+            &AdapterRef::Manifest(manifest.path().to_path_buf()),
+        )
+        .unwrap();
+    let name = InstanceName::new("repaused").unwrap();
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    sup.start(&registry, "repaused").unwrap();
+    let run = registry
+        .reader()
+        .open_process_run(&name)
+        .unwrap()
+        .expect("the agent's Run")
+        .run_id;
+    sup.record_token_breach(
+        &registry,
+        &name,
+        &run,
+        BreachScope::PerRun,
+        10,
+        12,
+        BreachAction::Pause,
+        "self-reported",
+    );
+    let latch =
+        crate::domain::governance::LatchKey::new(BreachDimension::Tokens, BreachScope::PerRun);
+    let marked = run.clone();
+    registry
+        .run_job(move |store| {
+            store.mark_unpaused(&marked, latch)?;
+            Ok(((), Default::default()))
+        })
+        .unwrap();
+    sup.enforce_pause(
+        &registry,
+        &name,
+        TransitionCause::budget_exceeded(BreachScope::PerRun, 10, 12),
+        latch,
+    );
+    assert_eq!(state_of(&registry, "repaused"), LifecycleState::Paused);
+    assert!(outcomes_of(&registry, &run).is_empty());
+    let _ = sup.stop(&registry, "repaused", Some(Duration::from_secs(5)));
+}
+
 #[test]
 fn a_relaunch_whose_breach_records_cannot_be_read_says_the_latch_is_not_re_applied() {
     let (state, _manifest, registry) = setup_fake("latchread", &["--linger-ms", "600000"]);

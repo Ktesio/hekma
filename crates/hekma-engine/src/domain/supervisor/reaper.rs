@@ -2200,6 +2200,7 @@ impl Supervisor {
                     // contract: an enforcement error is a diagnostic, never an
                     // adoption failure.
                     self.enforce_budget(registry, &name, &run_id, &metering_source);
+                    self.note_parked_while_running(registry, &name);
                 }
                 Ok(None) => {
                     // No live match — reconcile to `failed` HONESTLY (AI-8).
@@ -2218,6 +2219,43 @@ impl Supervisor {
         // adoption settled (the decision needs the full candidate list).
         self.decide_legacy_root(registry, &observed_adoptions);
         adopted
+    }
+
+    /// An adopted agent that RUNS while a `pause` latched on its Run parks
+    /// its calls (the previous host died before pausing it, an engine
+    /// released it awake, or it could not be paused): nothing else says so,
+    /// and a `resume` is refused on a running agent. Name the way out.
+    fn note_parked_while_running(&self, registry: &Registry, name: &InstanceName) {
+        let running = registry
+            .lookup(name)
+            .is_ok_and(|instance| instance.state == LifecycleState::Running);
+        let latched = registry
+            .run_publisher()
+            .current()
+            .owner_of(name.as_str())
+            .map(|owner| {
+                (
+                    owner.disposition.breach_pause,
+                    owner.disposition.breach_pause_unpaused,
+                )
+            });
+        let Some((parking, unpaused)) = latched else {
+            return;
+        };
+        if !running || parking == 0 || !self.agent_reaches_proxy(registry, name) {
+            return;
+        }
+        let name = name.as_str();
+        // A resume lifts only a pause that is not known to have failed.
+        let or_resume = if unpaused == 0 {
+            ", or pause it and resume it"
+        } else {
+            ""
+        };
+        self.emit_diagnostic(&format!(
+            "{name}: adopted a running instance whose calls are parked at the metering proxy by \
+             a budget `pause`; raise or clear the ceiling (`hekma budget set {name}`){or_resume}"
+        ));
     }
 
     /// Story 23-1 (Design Notes: Migration): the legacy root route. An

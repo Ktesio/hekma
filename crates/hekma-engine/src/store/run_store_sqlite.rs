@@ -1116,11 +1116,24 @@ impl RunStore for SqliteStore {
         self.conn()
             .execute(
                 "UPDATE run_latches SET pause_outcome = 'unpaused' WHERE run_id = ?1 \
-                 AND dimension = ?2 AND scope = ?3 AND action = 'pause'",
+                 AND dimension = ?2 AND scope = ?3 AND action = 'pause' \
+                 AND pause_outcome IS NULL",
                 rusqlite::params![run_id.as_str(), key.dimension.as_str(), key.scope.as_str()],
             )
             .map_err(backend)?;
         Ok(())
+    }
+
+    fn clear_pause_outcome(&self, run_id: &RunId, key: LatchKey) -> Result<bool, StoreError> {
+        self.conn()
+            .execute(
+                "UPDATE run_latches SET pause_outcome = NULL WHERE run_id = ?1 \
+                 AND dimension = ?2 AND scope = ?3 AND action = 'pause' \
+                 AND pause_outcome IS NOT NULL",
+                rusqlite::params![run_id.as_str(), key.dimension.as_str(), key.scope.as_str()],
+            )
+            .map(|changed| changed > 0)
+            .map_err(backend)
     }
 
     fn resume_pause_latches(&self, run_id: &RunId) -> Result<bool, StoreError> {
@@ -1131,6 +1144,22 @@ impl RunStore for SqliteStore {
                 [run_id.as_str()],
             )
             .map(|changed| changed > 0)
+            .map_err(backend)
+    }
+
+    fn agent_reaches_proxy(&self, instance: &InstanceName) -> Result<bool, StoreError> {
+        self.conn()
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.instance_id = \
+                     (SELECT id FROM agent_instances WHERE name = ?1) AND r.status <> 'ended' \
+                     AND ((r.process_owner = 1 AND r.wire_path = 1) \
+                     OR (r.process_owner = 0 AND {})))",
+                    super::runs_sqlite::REACHES_PROXY_SQL
+                ),
+                [instance.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
             .map_err(backend)
     }
 

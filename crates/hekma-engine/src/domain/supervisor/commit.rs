@@ -42,6 +42,9 @@ pub(super) struct CommittedTransition {
     pub append: OutboxAppend,
     pub run_events: Vec<CommittedRunEvent>,
     pub projection_failed: Option<String>,
+    /// Why a resume could not lift the agent's budget `pause` latches (the
+    /// transition still committed).
+    pub lift_failed: Option<String>,
 }
 
 /// Commit `event`'s state write, event row and outbox row in one writer job,
@@ -93,18 +96,28 @@ pub(super) fn commit_transition(
         // so the `pause` latches that paused the agent stop parking its
         // calls, in the resume's own transaction. An engine releasing a
         // detached agent awake is no Operator's resume.
+        // In its own savepoint: a store that cannot write the lift never
+        // rejects the resume (the process may already run again), and the
+        // failure is surfaced.
+        let mut lift_failed = None;
         if event.prior_state == LifecycleState::Paused
             && new == LifecycleState::Running
             && !matches!(event.cause, TransitionCause::DetachedResumed { .. })
         {
-            if let Some(owner) = store.open_process_run(&name)? {
-                if store.resume_pause_latches(&owner.run_id)? {
-                    let mut lifted = runs::ops::RunChanges::default();
-                    lifted
-                        .entries
-                        .extend(runs::ops::refreshed_entry(store, &owner.run_id)?);
-                    run_events.extend(runs::ops::commit(ctx, &publisher, lifted)?);
+            let lifted = store.in_savepoint("lift_pause", || {
+                let mut lifted = runs::ops::RunChanges::default();
+                if let Some(owner) = store.open_process_run(&name)? {
+                    if store.resume_pause_latches(&owner.run_id)? {
+                        lifted
+                            .entries
+                            .extend(runs::ops::refreshed_entry(store, &owner.run_id)?);
+                    }
                 }
+                runs::ops::commit(ctx, &publisher, lifted)
+            });
+            match lifted {
+                Ok(events) => run_events.extend(events),
+                Err(err) => lift_failed = Some(err.to_string()),
             }
         }
         // The Run projection runs in its own savepoint: Run bookkeeping
@@ -128,6 +141,7 @@ pub(super) fn commit_transition(
             append,
             run_events,
             projection_failed,
+            lift_failed,
         })
     })?)
 }

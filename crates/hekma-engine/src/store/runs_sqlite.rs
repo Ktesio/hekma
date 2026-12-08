@@ -983,8 +983,17 @@ pub(crate) const UNDO_V28_FOR_TEST: &str = "ALTER TABLE runs DROP COLUMN bypass_
 
 /// Schema v32: what became of a `pause` latch on an agent's own Run
 /// ([`crate::ports::PauseOutcome`]); NULL until either happens.
+///
+/// A latch from before parked nothing, and NULL parks: on an agent that was
+/// not paused (an Operator resumed it, or it could not be paused) it is
+/// backfilled `resumed`, so the upgrade changes nothing for it. One on a
+/// paused agent (or an open Run still `held`, a crash out of `paused`)
+/// stays NULL, as a pause that happened.
 pub(super) const V32_DDL: &str = "ALTER TABLE run_latches ADD COLUMN pause_outcome TEXT \
-     CHECK (pause_outcome IN ('unpaused','resumed'));";
+     CHECK (pause_outcome IN ('unpaused','resumed'));\n\
+     UPDATE run_latches SET pause_outcome = 'resumed' WHERE action = 'pause' AND run_id IN (\
+     SELECT r.run_id FROM runs r JOIN agent_instances i ON i.id = r.instance_id \
+     WHERE r.process_owner = 1 AND r.status NOT IN ('ended', 'held') AND i.state <> 'paused');";
 
 /// Test-only: undo v32 (the upgrade tests rebuild older shapes).
 #[cfg(test)]
