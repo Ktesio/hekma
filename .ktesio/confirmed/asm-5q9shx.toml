@@ -1,0 +1,16 @@
+# `ktb check --confirm asm-5q9shx`: still true for these files as they are.
+id = "asm-5q9shx"
+date = "2026-12-08"
+note = "Still matches the code at 8b0fbbc4 (2026-12-08); not an acceptance. REACHES_PROXY_SQL is still the one rule for the parked read and hold_beneath."
+
+[files]
+"_bmad-output/implementation-artifacts/deferred-work.md" = "cd35e2051babade7b0713f427cf4557c04725e70"
+"crates/hekma-engine/src/domain/runs/bindings.rs" = "974cf82f6b1e3fa4dd32afee595b3444f91fcaa4"
+"crates/hekma-engine/src/domain/runs/bindings/tests.rs" = "196493ac6353084a07f254b78ca36af9f85c7e9f"
+"crates/hekma-engine/src/domain/runs/dispositions.rs" = "4f3a3f4fa297e94fe60743146a7ab939609800be"
+"crates/hekma-engine/src/domain/runs/lease_stand_tests.rs" = "75d75315a1a097781c4b0e5dd86c15129e129ad9"
+"crates/hekma-engine/src/engine.rs" = "d9b7ae5de26dce382d6c5ef25cd08257b8bfe2d8"
+"crates/hekma-engine/src/ports/run_store.rs" = "5885e6b610274a9cefdc2140c7fd0ef210c11b5b"
+"crates/hekma-engine/src/store/runs_sqlite.rs" = "171d36dc5255fe2ae98511d49c8111cd2c28160f"
+"crates/hekma-engine/src/store/runs_sqlite/tests.rs" = "b268478f06a39f7cbcb23153fbd250ea73cb778e"
+"docs/announce.md" = "edeabd811fcef7a7d3f060d7f998ccbf91621bc9"

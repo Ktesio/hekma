@@ -1,0 +1,7 @@
+# `ktb check --confirm asm-vkm23r`: still true for these files as they are.
+id = "asm-vkm23r"
+date = "2026-12-08"
+note = "Still matches the code at 8b0fbbc4 (2026-12-08); not an acceptance. restart_idle still renews a lapsed Lease and all four lift paths call it."
+
+[files]
+"crates/hekma-engine/src/domain/runs/lease.rs" = "346220cc87a193100acf0345ee35d9f118340989"

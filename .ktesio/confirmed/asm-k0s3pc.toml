@@ -1,0 +1,11 @@
+# `ktb check --confirm asm-k0s3pc`: still true for these files as they are.
+id = "asm-k0s3pc"
+date = "2026-12-08"
+note = "Still matches the code at 8b0fbbc4 (2026-12-08); not an acceptance. The handoff Ready frame still carries the count only."
+
+[files]
+"crates/hekma-engine/src/domain/supervisor/mod.rs" = "150b8dd96454456e7973dfbdb3eb79cbfcfd924d"
+"crates/hekma-engine/src/domain/supervisor/reaper.rs" = "9ace75596fc2651de36d59d7e4d2a4de5c4ce5d0"
+"crates/hekma-engine/src/engine.rs" = "d9b7ae5de26dce382d6c5ef25cd08257b8bfe2d8"
+"crates/hekma-host/src/lib.rs" = "95c31d5ace240a40cb7800d757ff00c9f485e47b"
+"crates/hekma/tests/shim_cli.rs" = "fbe9eff4bb174062196ca0d48a6234fe7c55b6e8"
