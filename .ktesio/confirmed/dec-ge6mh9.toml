@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-ge6mh9`: still true for these files as they are.
+id = "dec-ge6mh9"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). held_at is still cleared on release and carried through the roll and absorption, including legacy segments."
+
+[files]
+"crates/hekma-engine/src/store/calls_sqlite.rs" = "8ff15d855a99efd4206ecd178669d656ed33da4b"

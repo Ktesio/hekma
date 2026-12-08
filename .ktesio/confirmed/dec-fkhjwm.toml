@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-fkhjwm`: still true for these files as they are.
+id = "dec-fkhjwm"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Call enums still serialize with the recorded spellings and both pinning tests exist."
+
+[files]
+"crates/hekma-host/tests/control_api.rs" = "a6cd609ce35430e9338256a0fd6621f22fdd8942"

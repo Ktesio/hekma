@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-x24ngk`: still true for these files as they are.
+id = "dec-x24ngk"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). migrate_v20 seeds last_activity_at with the upgrade time; its tests and the CHANGELOG agree; 0.12.0 is still unreleased."
+
+[files]
+"CHANGELOG.md" = "c20ac1d0c5a43f50c627b6ae27e3eff962f86f38"
+"crates/hekma-engine/src/store/runs_sqlite.rs" = "171d36dc5255fe2ae98511d49c8111cd2c28160f"

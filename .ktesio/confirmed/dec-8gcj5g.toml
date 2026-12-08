@@ -1,0 +1,11 @@
+# `ktb check --confirm dec-8gcj5g`: still true for these files as they are.
+id = "dec-8gcj5g"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). held_ancestor, the pause cascade read and the proxy's owner lookup implement the ruling; an owner's budget pause latch now also reaches past ended Runs, which widens it."
+
+[files]
+"crates/hekma-engine/src/domain/runs/dispositions.rs" = "4f3a3f4fa297e94fe60743146a7ab939609800be"
+"crates/hekma-engine/src/domain/runs/lease.rs" = "346220cc87a193100acf0345ee35d9f118340989"
+"crates/hekma-engine/src/domain/runs/lease_stand_tests.rs" = "75d75315a1a097781c4b0e5dd86c15129e129ad9"
+"crates/hekma-engine/src/domain/runs/limits.rs" = "5dc8a18410afb0a0d139d4dade65db52d35dba7b"
+"crates/hekma-engine/src/domain/runs/snapshot.rs" = "e20869ccc0f0cb4340e15c6f8f490d69e26cdec8"

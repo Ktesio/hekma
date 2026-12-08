@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-853bw9`: still true for these files as they are.
+id = "dec-853bw9"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). ended_run_cutoff(now, run_retention_days) delegates to retention::cutoff_for (listing.rs); callers and CHANGELOG match."
+
+[files]
+"CHANGELOG.md" = "c20ac1d0c5a43f50c627b6ae27e3eff962f86f38"
+"crates/hekma-engine/src/domain/runs/listing.rs" = "657bfe7193e60900b1d9f3fb2883da728c15f6ee"

@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-swc35t`: still true for these files as they are.
+id = "dec-swc35t"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Compaction still decodes only the stored resolution, stores NULL for an unreadable one and emits the diagnostic."
+
+[files]
+"crates/hekma-engine/src/store/retention_sqlite.rs" = "9b58a0b195aa266e37154a292ce59f1939a5bfe7"
+"crates/hekma-engine/src/store/retention_task.rs" = "91273c050c34ae85afe6e807cb8c4cd07dd4b4b2"

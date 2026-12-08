@@ -1,0 +1,23 @@
+# `ktb check --confirm asm-k3zesh`: still true for these files as they are.
+id = "asm-k3zesh"
+date = "2026-12-08"
+note = "Still matches the code at 8b0fbbc4 (2026-12-08); not an acceptance. Cascades still use parent-paused / parent-resumed with the still-held guards."
+
+[files]
+"CHANGELOG.md" = "c20ac1d0c5a43f50c627b6ae27e3eff962f86f38"
+"_bmad-output/implementation-artifacts/deferred-work.md" = "cd35e2051babade7b0713f427cf4557c04725e70"
+"crates/hekma-engine/src/domain/registry_limits_tests.rs" = "e8ffbfb9179b845127dee7217d5858aaace5ae56"
+"crates/hekma-engine/src/domain/runs/dispositions.rs" = "4f3a3f4fa297e94fe60743146a7ab939609800be"
+"crates/hekma-engine/src/domain/runs/dispositions_tests.rs" = "f55971e76b57eb08bed5b7ecdba5237338ae2d32"
+"crates/hekma-engine/src/domain/runs/lease.rs" = "346220cc87a193100acf0345ee35d9f118340989"
+"crates/hekma-engine/src/domain/runs/lease_stand_tests.rs" = "75d75315a1a097781c4b0e5dd86c15129e129ad9"
+"crates/hekma-engine/src/domain/runs/limits.rs" = "5dc8a18410afb0a0d139d4dade65db52d35dba7b"
+"crates/hekma-engine/src/domain/runs/ops.rs" = "82ef503603ac953bd47101be6aca7785adef9967"
+"crates/hekma-engine/src/ports/run_store.rs" = "5885e6b610274a9cefdc2140c7fd0ef210c11b5b"
+"crates/hekma-engine/src/store/runs_sqlite.rs" = "171d36dc5255fe2ae98511d49c8111cd2c28160f"
+"crates/hekma-engine/src/store/runs_sqlite/tests.rs" = "b268478f06a39f7cbcb23153fbd250ea73cb778e"
+"docs/RELEASE_NOTES.md" = "f51102f7a9357417939830fcb7871145e8cb0ab9"
+"docs/announce.md" = "edeabd811fcef7a7d3f060d7f998ccbf91621bc9"
+"docs/hosting.md" = "0e0440581c375e06632735d7322af3d82f508544"
+"docs/metering-proxy.md" = "7a090472d8881677562119439a554df645c1f80d"
+"docs/runs.md" = "27acde6b80b13cc0215aa533fedca82212455e6c"

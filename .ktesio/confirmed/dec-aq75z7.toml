@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-aq75z7`: still true for these files as they are.
+id = "dec-aq75z7"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Usage and breach events still carry both label kinds, run events bound only, docs say so. The Caller-label question for Islam is still unanswered."
+
+[files]
+"docs/control-api.md" = "2132f00c9b8242d750cbd739988173fe5246dbd9"

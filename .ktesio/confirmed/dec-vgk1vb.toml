@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-vgk1vb`: still true for these files as they are.
+id = "dec-vgk1vb"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Custody refusals still map to 409 custody-refused (control/error.rs); both named tests and the docs rows exist."
+
+[files]
+"crates/hekma-host/src/control/error.rs" = "32a1b56324a5e7985919ac9fef30ca8951d9050a"

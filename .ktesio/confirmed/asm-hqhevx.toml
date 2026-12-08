@@ -1,0 +1,11 @@
+# `ktb check --confirm asm-hqhevx`: still true for these files as they are.
+id = "asm-hqhevx"
+date = "2026-12-08"
+note = "Still matches the code at 8b0fbbc4 (2026-12-08); not an acceptance. A declined confirmation still exits 0 with 'Nothing was changed.'"
+
+[files]
+"CHANGELOG.md" = "c20ac1d0c5a43f50c627b6ae27e3eff962f86f38"
+"_bmad-output/implementation-artifacts/deferred-work.md" = "cd35e2051babade7b0713f427cf4557c04725e70"
+"crates/hekma-engine/src/engine.rs" = "d9b7ae5de26dce382d6c5ef25cd08257b8bfe2d8"
+"docs/RELEASE_NOTES.md" = "f51102f7a9357417939830fcb7871145e8cb0ab9"
+"docs/commands.md" = "0a277cd6b151a89a9d3128fa6f0dec3e1e6f6fc0"

@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-b44gcd`: still true for these files as they are.
+id = "dec-b44gcd"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). The reconcile handler still records RunActor::Operator; the five doc surfaces and the control_api assertion agree."
+
+[files]
+"crates/hekma-host/src/control/routes.rs" = "849315ded8b5c55c3ae37bf64f86409e7a7d6792"

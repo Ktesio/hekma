@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-29g67c`: still true for these files as they are.
+id = "dec-29g67c"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). Identity row still cascades with the compacted Run (runs_sqlite.rs), ensure_wire_run releases an ended Run's identity, only the legacy Run is exempt."
+
+[files]
+"crates/hekma-engine/src/store/retention_sqlite.rs" = "9b58a0b195aa266e37154a292ce59f1939a5bfe7"

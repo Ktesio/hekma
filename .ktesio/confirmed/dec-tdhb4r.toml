@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-tdhb4r`: still true for these files as they are.
+id = "dec-tdhb4r"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). serve --help, its pinning test and docs/telemetry.md match; v0.11.0 carries no exporter."
+
+[files]
+"crates/hekma/src/lib.rs" = "b886dfd52d5553a66bb5fe7217646224fbe7c25c"

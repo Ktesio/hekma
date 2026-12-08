@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-9gyq24`: still true for these files as they are.
+id = "dec-9gyq24"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). serve --upgrade with no host still exits 2 (cli/serve.rs); docs/commands.md and docs/hosting.md say so and shim_cli.rs pins it."
+
+[files]
+"docs/commands.md" = "0a277cd6b151a89a9d3128fa6f0dec3e1e6f6fc0"

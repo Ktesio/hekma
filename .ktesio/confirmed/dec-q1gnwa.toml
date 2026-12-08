@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-q1gnwa`: still true for these files as they are.
+id = "dec-q1gnwa"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). run show and ps still print the dash for unpriced dollars. The compacted summary prints 'labels none', outside this record's live view."
+
+[files]
+"crates/hekma/src/cli/run.rs" = "f8f6fbead5175307720eb878b146f791febab17f"

@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-927tk3`: still true for these files as they are.
+id = "dec-927tk3"
+date = "2026-12-08"
+note = "Checked at 8b0fbbc4 (2026-12-08). A lowered ceiling still fires at once on a Run with no agent (limits.rs, registry_policy.rs); metering_proxy.rs tests pin the refused next call."
+
+[files]
+"crates/hekma-engine/src/domain/runs/limits.rs" = "5dc8a18410afb0a0d139d4dade65db52d35dba7b"

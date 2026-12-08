@@ -1,0 +1,17 @@
+# `ktb check --confirm asm-7rycw4`: still true for these files as they are.
+id = "asm-7rycw4"
+date = "2026-12-08"
+note = "Still matches the code at 8b0fbbc4 (2026-12-08); not an acceptance. The resume cascade still reads parked_under_agent through ended Runs and restarts idle windows."
+
+[files]
+"CHANGELOG.md" = "c20ac1d0c5a43f50c627b6ae27e3eff962f86f38"
+"_bmad-output/implementation-artifacts/deferred-work.md" = "cd35e2051babade7b0713f427cf4557c04725e70"
+"crates/hekma-engine/src/domain/runs/lease.rs" = "346220cc87a193100acf0345ee35d9f118340989"
+"crates/hekma-engine/src/domain/runs/lease_stand_tests.rs" = "75d75315a1a097781c4b0e5dd86c15129e129ad9"
+"crates/hekma-engine/src/ports/run_store.rs" = "5885e6b610274a9cefdc2140c7fd0ef210c11b5b"
+"crates/hekma-engine/src/store/runs_sqlite.rs" = "171d36dc5255fe2ae98511d49c8111cd2c28160f"
+"crates/hekma-engine/src/store/runs_sqlite/tests.rs" = "b268478f06a39f7cbcb23153fbd250ea73cb778e"
+"docs/RELEASE_NOTES.md" = "f51102f7a9357417939830fcb7871145e8cb0ab9"
+"docs/announce.md" = "edeabd811fcef7a7d3f060d7f998ccbf91621bc9"
+"docs/metering-proxy.md" = "7a090472d8881677562119439a554df645c1f80d"
+"docs/runs.md" = "27acde6b80b13cc0215aa533fedca82212455e6c"

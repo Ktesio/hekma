@@ -1,0 +1,20 @@
+# `ktb check --confirm asm-vhsqdh`: still true for these files as they are.
+id = "asm-vhsqdh"
+date = "2026-12-08"
+note = "Still matches the code at 8b0fbbc4 (2026-12-08); not an acceptance. The adopted-paused notice still names the host stop, the Shim release and the engine-drop wake."
+
+[files]
+"CHANGELOG.md" = "c20ac1d0c5a43f50c627b6ae27e3eff962f86f38"
+"_bmad-output/implementation-artifacts/deferred-work.md" = "cd35e2051babade7b0713f427cf4557c04725e70"
+"crates/hekma-engine/src/domain/supervisor/reaper.rs" = "9ace75596fc2651de36d59d7e4d2a4de5c4ce5d0"
+"crates/hekma-engine/src/domain/supervisor/tests.rs" = "0a14eb23caa0d19244eead26fcabc6022c28f15b"
+"docs/RELEASE_NOTES.md" = "f51102f7a9357417939830fcb7871145e8cb0ab9"
+"docs/announce.md" = "edeabd811fcef7a7d3f060d7f998ccbf91621bc9"
+"docs/architecture.md" = "0bea2b1c1f3d231124cc0d91a4c3d78b6bec2535"
+"docs/commands.md" = "0a277cd6b151a89a9d3128fa6f0dec3e1e6f6fc0"
+"docs/control-api.md" = "2132f00c9b8242d750cbd739988173fe5246dbd9"
+"docs/hosting.md" = "0e0440581c375e06632735d7322af3d82f508544"
+"docs/metering-proxy.md" = "7a090472d8881677562119439a554df645c1f80d"
+"docs/package-lock.json" = "6c6781fc30cc0b7c6a1eeb084bf385d209c90e90"
+"docs/package.json" = "0273dd3e237ba714d6eacf71e9f9fff9cf56026b"
+"docs/runs.md" = "27acde6b80b13cc0215aa533fedca82212455e6c"
