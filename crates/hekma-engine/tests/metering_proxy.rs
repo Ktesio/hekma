@@ -3884,6 +3884,7 @@ fn wait_for_held(engine: &Engine, run_id: &str, count: u64) {
 
 // Cites int-n2jn9c#ac1
 // Cites int-n2jn9c#ac7
+// Cites int-rd9ajj#ac1
 #[test]
 fn pausing_an_agent_parks_its_runs_calls_and_its_resume_forwards_them() {
     let state = TempDir::new().unwrap();
@@ -3912,11 +3913,17 @@ fn pausing_an_agent_parks_its_runs_calls_and_its_resume_forwards_them() {
         PAUSABLE,
     );
     let facade = engine.blocking();
-    // Child B inside the agent, and B's child C.
+    // Child B inside the agent, and B's child C; and a second such pair,
+    // D and E, whose D is closed while the agent is paused.
     let (child, _) = child_with_key(&engine, hekma_engine::RunParent::Instance("parker".into()));
     let (grandchild, grandchild_key) = child_with_key(
         &engine,
         hekma_engine::RunParent::Run(hekma_engine::RunId::from_wire(child.clone())),
+    );
+    let (closing, _) = child_with_key(&engine, hekma_engine::RunParent::Instance("parker".into()));
+    let (under_closing, under_closing_key) = child_with_key(
+        &engine,
+        hekma_engine::RunParent::Run(hekma_engine::RunId::from_wire(closing.clone())),
     );
     let route = format!("/_hekma/runs/{owner}/chat");
     assert_eq!(
@@ -3931,10 +3938,16 @@ fn pausing_an_agent_parks_its_runs_calls_and_its_resume_forwards_them() {
     );
 
     facade.pause("parker").unwrap();
-    // B ends while the agent is paused: C stays inside the paused agent.
-    facade.close_run(&child).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let served = upstream.served().len();
+    // E's call parks, and D's close ends E: the call is answered with the
+    // revoked-key refusal, never forwarded.
+    let ending = call_in_background(port, "/openai/chat".to_string(), Some(under_closing_key));
+    wait_for_held(&engine, &under_closing, 1);
+    facade.close_run(&closing).unwrap();
+    let answer = ending.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(answer.status, 401, "{}", answer.body);
+    assert_eq!(answer.error_type(), "hekma_credential_revoked");
     let own: Vec<_> = (0..2)
         .map(|n| {
             let path = format!("/_hekma/runs/{owner}/chat/{n}");
@@ -4259,7 +4272,6 @@ fn a_budget_pause_on_an_agent_that_cannot_be_paused_parks_its_calls() {
         &engine,
         hekma_engine::RunParent::Run(hekma_engine::RunId::from_wire(child.clone())),
     );
-    facade.close_run(&child).unwrap();
     wait_until("the agent's usage lands", || {
         listed(&engine, &owner).usage.input_tokens >= 10
     });
@@ -4651,4 +4663,191 @@ fn a_resume_stands_when_lifting_its_budget_pause_cannot_be_written() {
         "{why}"
     );
     facade.stop("stuck", Some(Duration::from_secs(5))).unwrap();
+}
+
+/// A Run opened or claimed beneath a parent, and the Run Key naming it.
+struct Beneath {
+    run: String,
+    key: String,
+    refresh: Option<hekma_engine::SecretString>,
+}
+
+/// Open a Run under `parent` with its pair, as `hekma run open --print-key`
+/// does.
+fn opened_under(engine: &Engine, parent: &str) -> Beneath {
+    let mut request = hekma_engine::ChildRunRequest::under(hekma_engine::RunParent::Run(
+        hekma_engine::RunId::from_wire(parent),
+    ));
+    request.issue_credentials = true;
+    let opened = engine
+        .blocking()
+        .open_child_run_as(hekma_engine::RunActor::Operator, request)
+        .unwrap();
+    let pair = opened.credentials.expect("the pair is issued");
+    Beneath {
+        run: opened.view.record.run_id.as_str().to_string(),
+        key: pair.run_key().expose_secret().to_string(),
+        refresh: Some(hekma_engine::SecretString::new(
+            pair.refresh_credential().expose_secret(),
+        )),
+    }
+}
+
+/// An announced Run on `/openai`, beneath `parent_key`'s Run when one is
+/// given and beneath the binding otherwise.
+fn announced(engine: &Engine, port: u16, parent: Option<(&str, &str)>, external: &str) -> Beneath {
+    let mut headers = vec![("x-hekma-announce", external)];
+    if let Some((_, key)) = parent {
+        headers.push(("x-hekma-run-key", key));
+    }
+    let first = post(port, "/openai/chat", &headers);
+    assert_eq!(first.status, 200, "{}", first.body);
+    let namespace = match parent {
+        Some((run, _)) => format!("run:{run}"),
+        None => "binding:openai".to_string(),
+    };
+    Beneath {
+        run: wait_for_usage(engine, (&namespace, external), 10)
+            .record
+            .run_id
+            .as_str()
+            .to_string(),
+        key: first.header("x-hekma-run-key").unwrap().to_string(),
+        refresh: Some(hekma_engine::SecretString::new(
+            first.header("x-hekma-refresh").unwrap(),
+        )),
+    }
+}
+
+/// The parent-hint child `external` of `parent`, created by one call.
+fn hinted(engine: &Engine, port: u16, parent: &Beneath, external: &str) -> String {
+    let answer = post(
+        port,
+        "/openai/chat",
+        &[("x-hekma-run-key", &parent.key), ("x-hekma-run", external)],
+    );
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    wait_for_usage(engine, (&format!("run:{}", parent.run), external), 10)
+        .record
+        .run_id
+        .as_str()
+        .to_string()
+}
+
+fn assert_ended_with(engine: &Engine, run_id: &str, cause: &str) {
+    let record = listed(engine, run_id).record;
+    assert_eq!(record.status.as_str(), "ended", "{run_id}");
+    assert_eq!(record.end_cause.as_deref(), Some(cause), "{run_id}");
+}
+
+#[test]
+fn removing_a_binding_ends_the_opened_hint_and_announced_runs_beneath_its_runs() {
+    // Cites int-rd9ajj#ac2
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(
+        &engine,
+        "openai",
+        "/openai",
+        &upstream.base(),
+        &[("team", "core")],
+    );
+    // A second route, to present the keys on once `/openai` is gone.
+    bind(&engine, "other", "/other", &upstream.base(), &[]);
+    // The binding's own Run and an announced Run, each with Runs beneath.
+    assert_eq!(post(port, "/openai/chat", &[]).status, 200);
+    let binding_run = wait_for_usage(&engine, ("binding", "openai"), 10)
+        .record
+        .run_id
+        .as_str()
+        .to_string();
+    let under_binding = opened_under(&engine, &binding_run);
+    let review = announced(&engine, port, None, "review");
+    let opened = opened_under(&engine, &review.run);
+    let grandchild = opened_under(&engine, &opened.run);
+    let hint = hinted(&engine, port, &review, "hint");
+    let kid = announced(&engine, port, Some((&review.run, &review.key)), "kid");
+
+    let facade = engine.blocking();
+    facade.delete_binding("openai").unwrap();
+
+    for run in [&binding_run, &review.run] {
+        assert_ended_with(&engine, run, "binding-removed");
+    }
+    for run in [
+        &under_binding.run,
+        &opened.run,
+        &grandchild.run,
+        &hint,
+        &kid.run,
+    ] {
+        assert_ended_with(&engine, run, "parent-ended");
+    }
+    for child in [&under_binding, &opened, &grandchild, &kid] {
+        let refused = post(port, "/other/chat", &[("x-hekma-run-key", &child.key)]);
+        assert_eq!(refused.status, 401, "{}: {}", child.run, refused.body);
+        assert_eq!(refused.error_type(), "hekma_credential_revoked");
+        let refresh = facade
+            .refresh_credentials(child.refresh.as_ref().unwrap())
+            .unwrap_err();
+        assert_eq!(refresh.code(), "credential-revoked", "{}", child.run);
+    }
+}
+
+#[test]
+fn closing_a_parent_answers_the_calls_parked_on_the_runs_beneath_it() {
+    // Cites int-rd9ajj#ac1
+    // A hold on the parent parks the calls of the Runs beneath it. Closing
+    // the parent ends those Runs: each parked call is answered with the
+    // revoked-key refusal, none is forwarded and none is left waiting.
+    let state = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let review = announced(&engine, port, None, "review");
+    let opened = opened_under(&engine, &review.run);
+    let grandchild = opened_under(&engine, &opened.run);
+    let hint = hinted(&engine, port, &review, "hint");
+    let facade = engine.blocking();
+    facade
+        .set_disposition(&review.run, hekma_engine::DispositionVerb::Hold, "operator")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let served = upstream.served().len();
+    let mut parked = vec![
+        call_in_background(port, "/openai/chat".to_string(), Some(opened.key.clone())),
+        call_in_background(
+            port,
+            "/openai/chat".to_string(),
+            Some(grandchild.key.clone()),
+        ),
+    ];
+    // The hint child's call presents the parent's key and names the child.
+    let (answered, hint_call) = std::sync::mpsc::channel();
+    let parent_key = review.key.clone();
+    std::thread::spawn(move || {
+        let headers = [
+            ("x-hekma-run-key", parent_key.as_str()),
+            ("x-hekma-run", "hint"),
+        ];
+        let _ = answered.send(post(port, "/openai/chat", &headers));
+    });
+    parked.push(hint_call);
+    for run in [&opened.run, &grandchild.run, &hint] {
+        wait_for_held(&engine, run, 1);
+    }
+
+    facade.close_run(&review.run).unwrap();
+
+    assert_ended_with(&engine, &review.run, "closed");
+    for run in [&opened.run, &grandchild.run, &hint] {
+        assert_ended_with(&engine, run, "parent-ended");
+    }
+    for call in parked {
+        let answer = call.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(answer.status, 401, "{}", answer.body);
+        assert_eq!(answer.error_type(), "hekma_credential_revoked");
+    }
+    assert_eq!(upstream.served().len(), served, "never forwarded");
 }

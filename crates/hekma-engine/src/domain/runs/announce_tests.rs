@@ -357,7 +357,7 @@ fn opened_child(store: &SqliteStore, id: &str) -> RunId {
 #[test]
 fn a_heartbeat_on_an_opened_child_records_activity_and_grants_no_lease() {
     use crate::domain::runs::lease::{sweep, SweepScope};
-    // dec-q9m7d1: an opened child is never swept by default. A heartbeat
+    // dec-ryffsq: an opened child is never swept by default. A heartbeat
     // used to grant it a 60-second Lease, which the Lease pass then lapsed
     // under every scope.
     let store = store();
@@ -379,9 +379,25 @@ fn a_heartbeat_on_an_opened_child_records_activity_and_grants_no_lease() {
         "activity is recorded and no Lease is granted"
     );
     let status = || store.run_record(&child).unwrap().unwrap().status;
+    let parent = store
+        .run_record(&child)
+        .unwrap()
+        .unwrap()
+        .parent_run_id
+        .unwrap();
     // Never swept under `wire`, however long it is left (the Lease pass
-    // reads nothing, the inactivity pass reads wire Runs only).
+    // reads nothing, the inactivity pass reads wire Runs only). Its parent
+    // stays alive on its own heartbeats: a parent the sweep ends takes the
+    // child with it.
     for later in [60, 3_600, 86_400] {
+        heartbeat(
+            &store,
+            &LeaseActor::Actor(RunActor::Operator),
+            &parent,
+            &options,
+            heartbeat_at + later,
+        )
+        .unwrap();
         let swept = sweep(&store, &options, SweepScope::Wire, heartbeat_at + later).unwrap();
         assert!(
             swept.events.iter().all(|event| event.run_id != child),
@@ -426,6 +442,15 @@ fn a_heartbeat_on_an_opened_child_records_activity_and_grants_no_lease() {
     .unwrap();
     assert_eq!(status(), RunStatus::Active);
     assert_eq!(store.run_lease(&child).unwrap().0, None);
+    // The parent, left alone, goes `silent` and then ends: the child ends
+    // with it, even under the default scope.
+    for later in [200_000, 300_000] {
+        sweep(&store, &options, SweepScope::Wire, heartbeat_at + later).unwrap();
+    }
+    assert_eq!(
+        store.run_record(&child).unwrap().unwrap().end_cause,
+        Some("parent-ended".to_string())
+    );
 }
 
 #[test]

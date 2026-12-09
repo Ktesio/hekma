@@ -1884,6 +1884,53 @@ fn the_parked_runs_read_walks_small_tables_and_partial_indexes() {
 }
 
 #[test]
+fn the_kept_runs_read_rides_the_open_run_indexes_and_never_walks_history() {
+    // Cites int-rd9ajj#ac2
+    // The sweep reads the kept Runs every tick: each arm rides a named
+    // index, and the walk up looks each Run up by id.
+    let (_tmp, store) = store();
+    let mut stmt = store
+        .conn()
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::store::runs_sqlite::KEPT_FROM_BELOW_SQL
+        ))
+        .unwrap();
+    let at = "2026-11-13T00:00:00Z";
+    let plan: Vec<String> = stmt
+        .query_map(rusqlite::params![at, at, "[]", 8], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for wanted in [
+        "idx_runs_activity (last_activity_at>?)",
+        "idx_runs_lease (lease_expires_at>?)",
+        "idx_runs_instance (instance_id=? AND status=?)",
+    ] {
+        assert!(
+            plan.iter().any(|line| line.contains(wanted)),
+            "{wanted}: {plan:?}"
+        );
+    }
+    assert!(
+        !plan.iter().any(|line| line.contains("idx_runs_parent")),
+        "ended children are read through it: {plan:?}"
+    );
+    // The only scans are of the small instance table, the parameter list and
+    // the walk's own rows.
+    assert!(
+        plan.iter()
+            .filter(|line| line.starts_with("SCAN "))
+            .all(|line| line == "SCAN a"
+                || line.starts_with("SCAN a USING COVERING INDEX")
+                || line.starts_with("SCAN p VIRTUAL TABLE")),
+        "{plan:?}"
+    );
+}
+
+#[test]
 fn the_sweep_silences_expired_and_idle_runs_ends_long_silent_ones_and_never_touches_a_process() {
     use crate::domain::runs::lease::{note_activity, sweep, LeaseOptions, SweepScope};
     use crate::domain::runs::ops::RunChanges;

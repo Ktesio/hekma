@@ -85,8 +85,8 @@ pub const MAX_RUN_NESTING: usize = 8;
 /// Operator and Host are not capped.
 pub const MAX_CALLER_OPEN_CHILDREN: u64 = 1000;
 
-/// The most open Runs one root's subtree may hold when Callers open or
-/// announce them (story 23-2, threat T1.9 / L8: without it, a Run Key could
+/// The most open Runs one root's subtree may hold when Callers open,
+/// announce or hint them (story 23-2, threat T1.9 / L8: without it, a Run Key could
 /// fan out 1,000 children per level, seven levels deep). The Operator and
 /// Host are not capped.
 pub const MAX_ROOT_OPEN_DESCENDANTS: u64 = 1000;
@@ -289,8 +289,9 @@ pub enum Anomaly {
     /// renews it (story 23-2's sweep, the Operator's sweep settings):
     /// raised with the `silent` status, naming when it will end
     /// (`silent_ends_at`); cleared when the Run leaves `silent` — back to
-    /// `active` on a heartbeat, call or renewal — and never kept on an
-    /// ended Run. It never acts.
+    /// `active` on a heartbeat, call or renewal, or because a Run beneath it
+    /// keeps it (`kept-by-child`) — and never kept on an ended Run. It never
+    /// acts.
     GoingSilent,
 }
 
@@ -640,7 +641,8 @@ pub struct RunView {
     pub last_activity_at: Option<String>,
     /// When it ends if nothing renews it (RFC 3339), on a `silent` Run:
     /// the later of its silent marking and its last activity, plus the
-    /// silent window in force now.
+    /// silent window in force now. Absent on one the sweep spares because a
+    /// Run beneath it is in use, held or paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silent_ends_at: Option<String>,
     /// Story 23-4: its wire disposition reasons (`hold`, `reject`,

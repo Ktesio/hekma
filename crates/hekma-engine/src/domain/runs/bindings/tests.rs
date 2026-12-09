@@ -393,12 +393,13 @@ fn a_patch_tells_an_absent_custodied_key_from_a_null_one() {
 }
 
 #[test]
-fn deleting_a_binding_ends_its_runs_and_frees_only_the_children_it_leaves_open() {
+fn deleting_a_binding_ends_its_runs_and_every_run_beneath_them() {
+    // Cites int-rd9ajj#ac2
     // The binding's Run and a split are held, and a hint child under the
     // split is held by the cascade. The delete ends the binding's Run and
     // the split (each once, `binding-removed`, never first freed): they are
-    // top-level, so neither is beneath the other. The hint child stays open
-    // and nothing parks it any more, so it goes back to `active`.
+    // top-level, so neither is beneath the other. The hint child ends with
+    // the split, once, as `parent-ended`.
     use super::super::dispositions::{apply, DispositionVerb};
     use super::super::wire::{ensure_wire_run, Ensured, WireIdentity};
     use crate::domain::RunId;
@@ -471,11 +472,11 @@ fn deleting_a_binding_ends_its_runs_and_frees_only_the_children_it_leaves_open()
         assert_eq!(mine.len(), 1, "{run}: {mine:?}");
         assert_eq!(mine[0].cause.as_deref(), Some("binding-removed"));
     }
-    let freed: Vec<_> = run_events.iter().filter(|e| e.run_id == hint).collect();
-    assert_eq!(freed.len(), 1, "{freed:?}");
-    assert_eq!(freed[0].cause.as_deref(), Some("parent-resumed"));
+    let beneath: Vec<_> = run_events.iter().filter(|e| e.run_id == hint).collect();
+    assert_eq!(beneath.len(), 1, "{beneath:?}");
+    assert_eq!(beneath[0].cause.as_deref(), Some("parent-ended"));
     assert_eq!(
         reader.run_record(&hint).unwrap().unwrap().status,
-        RunStatus::Active
+        RunStatus::Ended
     );
 }

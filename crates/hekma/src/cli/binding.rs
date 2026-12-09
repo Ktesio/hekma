@@ -265,7 +265,10 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
 pub fn delete(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let path = format!("/v0/bindings/{name}");
     route("DELETE", &path, None).map_err(routed_error)?;
-    println!("{name} deleted (its Run ended with cause binding-removed)");
+    println!(
+        "{name} deleted (its own, split and announced Runs ended with cause binding-removed, \
+         and every Run beneath them ended too)"
+    );
     Ok(())
 }
 

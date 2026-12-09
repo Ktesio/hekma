@@ -540,9 +540,9 @@ impl RunSnapshot {
     /// an agent whose own Run latched a budget `pause` (ruling of
     /// 2026-12-07), whether or not its process could be paused. Every Run
     /// inside an agent carries the agent's instance, so one owner lookup
-    /// answers both, even for a Run beneath an ended Run, where the chain
-    /// stops: the agent's pause holds every Run it started (the hold walk
-    /// agrees). The owner's own entry is read live, so its resume (or the
+    /// answers both, even for a Run beneath an ended Run (only state an
+    /// earlier version wrote has one), where the chain stops: the agent's
+    /// pause holds every Run it started (the hold walk agrees). The owner's own entry is read live, so its resume (or the
     /// ceiling's raise) releases them all at once.
     ///
     /// Read on every proxied call: for a Run with no agent the agent half

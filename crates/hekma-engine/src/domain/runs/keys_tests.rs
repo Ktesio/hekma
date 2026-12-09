@@ -759,29 +759,99 @@ fn a_job_authenticated_before_a_revocation_is_refused_after_it() {
     assert_eq!(w.open(forged, &w.root).unwrap_err().code(), "unauthorized");
 }
 
-#[test]
-fn a_run_end_revokes_its_keys_and_children_that_outlive_it_keep_theirs() {
-    let w = world();
-    let (child, credentials) = w.operator_child();
-    let grandchild = w.open(RunActor::Operator, &child).unwrap();
-    w.supervisor
-        .close_run_as(&w.registry, RunActor::Operator, &child)
-        .unwrap();
-    assert!(w.authenticate(credentials.run_key()).is_none());
+/// How many `ended` Run events the outbox holds for `run`.
+fn ended_events(w: &World, run: &RunId) -> usize {
+    crate::domain::export_core(&w.registry, None, 10_000)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.event, EngineEvent::Run(event)
+                if event.change == RunEventKind::Ended && &event.run_id == run)
+        })
+        .count()
+}
+
+/// `run` ended once, with `cause`, and neither of its credentials works.
+fn assert_ended_and_locked_out(
+    w: &World,
+    run: &RunId,
+    cause: &str,
+    credentials: &crate::domain::IssuedCredentials,
+) {
+    let record = w.run(run);
+    assert!(record.is_ended(), "{run} is still {:?}", record.status);
+    assert_eq!(record.end_cause.as_deref(), Some(cause), "{run}");
+    assert_eq!(ended_events(w, run), 1, "{run} ended once");
+    assert!(w.authenticate(credentials.run_key()).is_none(), "{run}");
+    assert_eq!(
+        w.refresh(credentials.refresh_credential())
+            .unwrap_err()
+            .code(),
+        "credential-revoked",
+        "{run}"
+    );
     let revoked: Vec<_> = w
         .credential_events()
         .into_iter()
-        .filter(|e| e.change == CredentialChange::Revoked && e.run_id == child)
+        .filter(|e| e.change == CredentialChange::Revoked && &e.run_id == run)
         .collect();
-    assert_eq!(revoked.len(), 2);
+    assert_eq!(revoked.len(), 2, "{run}: {revoked:?}");
     assert!(revoked
         .iter()
         .all(|e| e.cause.as_deref() == Some("run-ended")));
-    // The grandchild outlives its parent's end, with its key.
-    assert!(!w.run(&grandchild.view.record.run_id).is_ended());
-    assert!(w
-        .authenticate(grandchild.credentials.as_ref().unwrap().run_key())
-        .is_some());
+}
+
+#[test]
+fn closing_a_grouping_run_ends_every_run_beneath_it_and_revokes_their_credentials() {
+    // Cites int-rd9ajj#ac1
+    // A "review" Run that owns no process, with "tests" and "lint" opened
+    // under it and one more Run under "tests": closing it ends them all and
+    // takes their Run Keys and refresh credentials.
+    let w = world();
+    let (review, review_pair) = w.operator_child();
+    let tests = w.open(RunActor::Operator, &review).unwrap();
+    let lint = w.open(RunActor::Operator, &review).unwrap();
+    let tests_id = tests.view.record.run_id.clone();
+    let shard = w.open(RunActor::Operator, &tests_id).unwrap();
+    let (sibling, sibling_pair) = w.operator_child();
+    w.supervisor
+        .close_run_as(&w.registry, RunActor::Operator, &review)
+        .unwrap();
+    assert_ended_and_locked_out(&w, &review, "closed", &review_pair);
+    for opened in [tests, lint, shard] {
+        assert_ended_and_locked_out(
+            &w,
+            &opened.view.record.run_id,
+            "parent-ended",
+            opened.credentials.as_ref().unwrap(),
+        );
+    }
+    // Nothing outside the closed Run moved.
+    assert!(!w.run(&w.root).is_ended());
+    assert!(!w.run(&sibling).is_ended());
+    assert!(w.authenticate(sibling_pair.run_key()).is_some());
+}
+
+#[test]
+fn a_supervised_stop_ends_the_runs_inside_it_with_parent_stopped() {
+    // Cites int-rd9ajj#ac3
+    let w = world();
+    let (child, pair) = w.operator_child();
+    let grandchild = w.open(RunActor::Operator, &child).unwrap();
+    transition(
+        &w,
+        crate::domain::LifecycleState::Stopped,
+        RunFate::Terminal,
+    );
+    assert!(w.run(&w.root).is_ended());
+    assert_ended_and_locked_out(&w, &child, "parent-stopped", &pair);
+    assert_ended_and_locked_out(
+        &w,
+        &grandchild.view.record.run_id,
+        "parent-stopped",
+        grandchild.credentials.as_ref().unwrap(),
+    );
 }
 
 /// One supervised launch at the job level: the Run created or kept and its

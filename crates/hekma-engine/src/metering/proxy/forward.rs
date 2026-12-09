@@ -200,8 +200,9 @@ impl ProxyShared {
         if once_a_minute(&self.counters.hint_note_minute) {
             (self.diagnostics)(format!(
                 "metering proxy: a split or child hint could not open its own Run (1,000 Runs \
-                 are already open beneath its parent, it is 8 levels deep, or the parent \
-                 ended), so the call was counted on the parent Run ({total} such calls so far)"
+                 are already open beneath its binding, parent or root, it is 8 levels deep, \
+                 or the parent ended), so the call was counted on the parent Run ({total} such \
+                 calls so far)"
             ));
         }
     }

@@ -374,14 +374,13 @@ fn closing_is_idempotent_and_refused_for_a_process_owner() {
     ));
     let c = child(&store, RunParent::Run(owner.clone())).unwrap();
     let g = child(&store, RunParent::Run(c.clone())).unwrap();
-    assert_eq!(ops::close(&store, &c, AT).unwrap().events.len(), 1);
+    // The close ends the Run and the Run beneath it, one event each.
+    assert_eq!(ops::close(&store, &c, AT).unwrap().events.len(), 2);
     assert!(ops::close(&store, &c, AT).unwrap().events.is_empty());
     assert_eq!(status(&store, &c).2.as_deref(), Some("closed"));
-    assert_eq!(
-        status(&store, &g).0,
-        RunStatus::Active,
-        "its children keep running"
-    );
+    assert_eq!(status(&store, &g).0, RunStatus::Ended);
+    assert_eq!(status(&store, &g).2.as_deref(), Some("parent-ended"));
+    assert_eq!(status(&store, &owner).0, RunStatus::Active);
 }
 
 #[test]

@@ -703,6 +703,9 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
         estimate: EstimateLabel::Estimated,
     };
     let mut items = Vec::with_capacity(records.len());
+    // The Runs the sweep spares for a Run beneath them, read once and only
+    // when a row is `silent`.
+    let mut kept = None;
     for record in records {
         let run_id = record.run_id.clone();
         let instance = record.instance.clone();
@@ -759,8 +762,14 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
         };
         let custody = process_owner.then(|| CustodyView::of(custody_row));
         // A `silent` row names when it ends (one more point read, silent
-        // rows only).
-        let silent_ends_at = if record.status == crate::domain::RunStatus::Silent {
+        // rows only), unless the sweep spares it for a Run beneath it.
+        if record.status == crate::domain::RunStatus::Silent && kept.is_none() {
+            let now = crate::time::now_unix_secs();
+            kept = Some(super::lease::kept_in_force(store, leases, now)?);
+        }
+        let ends = record.status == crate::domain::RunStatus::Silent
+            && !kept.as_ref().is_some_and(|kept| kept.contains_key(&run_id));
+        let silent_ends_at = if ends {
             let (_, last_activity) = store.run_lease(&run_id)?;
             super::lease::silent_ends_at(
                 &record,
