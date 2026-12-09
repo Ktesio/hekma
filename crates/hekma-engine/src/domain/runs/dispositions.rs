@@ -7,9 +7,11 @@
 //! hold > reroute > pass). Breach reasons stay latch-derived and clear only
 //! through a re-arm.
 //!
-//! A verb needs a wire path: an `observed` Run fails fast naming its depth,
-//! a supervised Run whose calls skip the proxy names its Metering Source,
-//! and an ended Run is refused.
+//! A verb needs a Run whose calls reach the proxy (a wire path, a Lease or an
+//! active Run Key, the test the sweep uses): one that reaches it by none of
+//! them (an `observed` Run known only from its telemetry, a self-reported
+//! agent's Run whose Run Key was revoked) is refused naming why, and so is
+//! an ended Run.
 
 use super::ops::{self, RunChanges};
 use super::{RunError, RunId, RunRecord, RunStatus};
@@ -59,22 +61,47 @@ pub struct DispositionOutcome {
     pub still_parked: Option<String>,
 }
 
-/// The verb × depth gate: a Run the proxy can act on.
-fn gate(record: &RunRecord, verb: &DispositionVerb) -> Result<(), RunError> {
+/// Whether a Run's model calls can reach the metering proxy, so a verb
+/// there can act on one: the test the sweep and [`hold_beneath`] use
+/// ([`crate::ports::RunRecords::reaches_proxy`]: a wire path, a Lease or an
+/// active Run Key). An `observed` Run is the exception: the Lease it holds
+/// is its telemetry's heartbeat, and its calls do not pass through the
+/// proxy, so only a wire path or an active Run Key counts (an endpoint
+/// announce's Run, before its first call, has one).
+fn reaches_proxy(store: &SqliteStore, record: &RunRecord) -> Result<bool, RunError> {
+    use super::ControlDepth;
+    if record.control_depth != ControlDepth::Observed {
+        return Ok(store.reaches_proxy(&record.run_id)?);
+    }
+    Ok(record.wire_path
+        || store
+            .active_tokens(&record.run_id)?
+            .iter()
+            .any(|token| token.class == crate::domain::credential::TokenClass::RunKey))
+}
+
+/// The verb × depth gate: a Run whose calls reach the proxy, the only place
+/// a hold, a reroute or a reject acts on a call. An ended Run, and a Run
+/// that reaches it by no wire path, no Lease and no active Run Key, are
+/// refused naming why.
+fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Result<(), RunError> {
     use super::ControlDepth;
     if record.is_ended() {
         return Err(RunError::RunEnded {
             run_id: record.run_id.as_str().to_string(),
         });
     }
-    let reason = if record.control_depth == ControlDepth::Observed {
-        "an observed Run is known only from its telemetry; its calls do not pass through \
-         the metering proxy, so they cannot be held, rerouted or rejected"
-    } else if !record.wire_path {
-        "this Run's model calls skip the metering proxy (its adapter reports usage itself), \
-         so they cannot be held, rerouted or rejected"
-    } else {
+    if reaches_proxy(store, record)? {
         return Ok(());
+    }
+    let reason = if record.control_depth == ControlDepth::Observed {
+        "an observed Run is known only from its telemetry; it holds no active Run Key and its \
+         calls do not pass through the metering proxy, so they cannot be held, rerouted or \
+         rejected"
+    } else {
+        "this Run's model calls do not reach the metering proxy (it has no wire path, no Lease \
+         and no active Run Key: its adapter reports usage itself, or its Run Key was revoked), \
+         so they cannot be held, rerouted or rejected"
     };
     Err(RunError::VerbUnavailable {
         run_id: record.run_id.as_str().to_string(),
@@ -82,6 +109,40 @@ fn gate(record: &RunRecord, verb: &DispositionVerb) -> Result<(), RunError> {
         depth: record.control_depth.display_with_wire(record.wire_path),
         reason: reason.to_string(),
     })
+}
+
+/// Whether `verb` would act on `run_id`, read-only: the refusal the act
+/// would answer from its gate (an ended Run, calls that cannot reach the
+/// proxy), and, for a `release`, from a Run held only by a Run above it.
+/// The `--dry-run` planner; an act can still meet a race.
+pub(crate) fn plan(
+    store: &SqliteStore,
+    run_id: &RunId,
+    verb: &DispositionVerb,
+) -> Result<RunRecord, RunError> {
+    let record = store
+        .run_record(run_id)?
+        .ok_or_else(|| RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })?;
+    gate(store, &record, verb)?;
+    if *verb == DispositionVerb::Release
+        && !record.process_owner
+        && record.status == RunStatus::Held
+        && !store
+            .run_disposition_reasons(run_id)?
+            .iter()
+            .any(|reason| reason == "hold")
+    {
+        if let Some(ancestor) = super::verbs::held_ancestor(store, &record)? {
+            return Err(super::verbs::held_by_parent(
+                &record,
+                Some(&ancestor),
+                verb.as_str(),
+            ));
+        }
+    }
+    Ok(record)
 }
 
 /// The reroute key rule (T3.10, R2.6): a route with its own custodied key
@@ -146,7 +207,7 @@ pub(crate) fn apply(
         .ok_or_else(|| RunError::NotFound {
             run_id: run_id.as_str().to_string(),
         })?;
-    gate(&record, verb)?;
+    gate(store, &record, verb)?;
     // A release may free the Run and the Runs beneath it: read which are
     // parked or held now, so only they restart their idle window.
     let lifted = if *verb == DispositionVerb::Release {

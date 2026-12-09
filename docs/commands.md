@@ -757,11 +757,12 @@ hekma reject run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --json
 
 - Each verb sets or clears only its own reason, and prints the reasons standing afterwards. `release` leaves a reroute or a reject in place; a reject lasts until the Run ends.
 - A hold applies to the Run you name and to the open Runs beneath it. `hold` sets those that can send a call through the metering proxy `held` too, and `release` sets them back to `active` unless something else still holds them. A Run beneath that can never reach the proxy (no wire path, no Lease, no Run Key) keeps its status and is swept as usual. A held Run is never swept, and a released one starts a fresh idle window ([held Runs](announce.md#held-runs)).
+- A verb acts on a Run whose calls reach the proxy: one with a wire path, a Lease or an active Run Key. A self-reported agent's own Run and the Runs opened inside it (`hekma run open --print-key`) qualify through their Run Keys, so a call made with that key is parked by `hold` and let through by `release`. An ended Run is refused, and so is a Run that reaches the proxy by none of those (no wire path, no Lease and no active Run Key, such as an `observed` Run known only from its telemetry, or a Run whose key was revoked); the refusal names why, and `--dry-run` shows it.
 - `reroute` takes exactly one of `--via <binding>/<route>` (a route stored with `hekma binding route add`) or `--off`.
 - Held calls are released in the order they arrived, each checked again first. Each Run holds at most 32; past that, calls get a retryable `503 hekma_hold_full`.
 - A `release` that leaves the calls parked says so, with what lifts it: the agent is paused (`hekma agent resume`), a budget `pause` holds them (`hekma budget set`), or a Run above is held. With no hold of its own to clear, it reports that rather than "already released"; `--json` carries the reason as `still_parked`.
 - `--selector`, `--dry-run`, `--yes` and `--json` work as for every set-taking verb: the set is listed and confirmed when it holds more than one Run, and each Run reports its own result.
-- Exit `3` for an unknown Run, `4` for a Run whose state refuses the verb (ended, `observed`, or calls that skip the metering proxy), `2` for an invalid request.
+- Exit `3` for an unknown Run, `4` for a Run whose state refuses the verb (ended, or one whose calls reach the metering proxy by no wire path, Lease or Run Key), `2` for an invalid request.
 
 `hekma agent pause`, `resume`, `stop` and `drain` given such a Run's id act on its calls the same way (`pause` holds, `resume` releases, `stop` and `drain` reject and end the Run), with a note saying so.
 

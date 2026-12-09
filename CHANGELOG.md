@@ -4,6 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — hold, release, reject and reroute work on any Run whose calls reach the proxy (hekma-engine 0.12.0).**
+>
+> - **Fixed: `hekma hold` and `hekma release` were refused on a self-reported agent's own Run and on the Runs inside it.** They were refused for any Run with no wire path, even though the Run's Run Key reaches the metering proxy and a pause above it already parked its calls. A Run could therefore not be held or released by itself, and `hekma release` never said the calls of a paused self-reported agent stay parked. `hold`, `release`, `reject` and `reroute` now act on any Run with a wire path, a Lease or an active Run Key, so a call made with such a Run's key is parked by a hold and let through by a release. A Run that reaches the proxy by none of those (an `observed` Run known only from its telemetry, or one whose Run Key was revoked) and an ended Run are still refused (exit 4), with a message that says why, and `--dry-run` shows the same refusal.
+> - **`hekma release` on a Run inside a paused self-reported agent** is refused, naming the paused agent and `hekma agent resume`, and on the agent's own Run it says the calls stay parked, as for any other agent.
+> - **Additive engine surface:** `Engine::plan_disposition` (the read-only plan of a hold, release, reject or reroute).
+
 > **Unreleased — ending a Run ends every Run beneath it (hekma-engine 0.12.0).**
 >
 > - **Fixed: closing a parent Run left its child Runs open, with their keys still valid.** A child ended with its parent only inside a supervised agent. Close a "review PR 42" Run and the "tests" and "lint" Runs opened under it stayed open, and under the default sweep scope nothing ever ended them. Now any end (`run close`, `stop` or `drain`, a removed binding, the sweep's silent window, an agent's stop) ends every Run beneath it, whether opened, named by an `x-hekma-run` hint or announced, and revokes their Run Keys and refresh credentials (cause `parent-ended`; `parent-stopped` under a stopped agent). Calls the proxy was holding for them are refused.

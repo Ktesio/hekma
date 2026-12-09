@@ -308,6 +308,7 @@ fn a_child_under_a_run_held_by_nothing_releases_for_real_whatever_that_run_statu
     );
 }
 
+// Cites int-n64eqj#ac3
 #[test]
 fn the_gate_refuses_observed_no_wire_ended_and_unknown_runs() {
     let store = store();
@@ -322,7 +323,11 @@ fn the_gate_refuses_observed_no_wire_ended_and_unknown_runs() {
     record.control_depth = ControlDepth::Supervised;
     store.save_run(&record).unwrap();
     let refused = apply(&store, &run, &DispositionVerb::Reject, "operator", "t").unwrap_err();
-    assert!(matches!(refused, RunError::VerbUnavailable { reason, .. } if reason.contains("skip")));
+    assert!(matches!(
+        refused,
+        RunError::VerbUnavailable { reason, .. }
+            if reason.contains("no wire path") && reason.contains("no active Run Key")
+    ));
     record.status = RunStatus::Ended;
     record.ended_at = Some("t".into());
     store.save_run(&record).unwrap();
@@ -406,4 +411,221 @@ fn a_reroute_needs_a_route_and_never_takes_a_held_key_off_its_origin() {
         .reroute
         .unwrap();
     assert_eq!(target.custodied_key.as_deref(), Some("secret:OTHER"));
+}
+
+/// A Run with no wire path (a self-reported agent's own Run or a child of
+/// one), in `depth`, holding nothing that reaches the proxy yet.
+fn no_wire_run(
+    store: &SqliteStore,
+    name: &str,
+    parent: Option<&RunId>,
+    depth: ControlDepth,
+) -> RunId {
+    let run_id = RunId::from_wire(name);
+    store
+        .insert_run(&crate::ports::NewRun {
+            record: RunRecord {
+                run_id: run_id.clone(),
+                control_depth: depth,
+                wire_path: false,
+                status: RunStatus::Active,
+                anomalies: Vec::new(),
+                parent_run_id: parent.cloned(),
+                instance: None,
+                process_owner: false,
+                end_cause: None,
+                created_at: "t".into(),
+                updated_at: "t".into(),
+                ended_at: None,
+            },
+            labels: Vec::new(),
+            limits: crate::domain::runs::RunLimits::default(),
+            identity: None,
+        })
+        .unwrap();
+    run_id
+}
+
+/// An active Run Key for `run_id`.
+fn run_key_for(store: &SqliteStore, run_id: &RunId) {
+    let hash = crate::domain::credential::TokenHash::of(run_id.as_str());
+    store
+        .insert_token(&crate::ports::TokenRow {
+            hash,
+            token_id: hash.token_id(),
+            class: crate::domain::credential::TokenClass::RunKey,
+            run_id: run_id.clone(),
+            launch_generation: None,
+            paired_hash: None,
+            issued_by_hash: None,
+            custody_eligible: false,
+            state: crate::domain::credential::TokenState::Active,
+            issued_at: "t".into(),
+            revoked_at: None,
+            revoke_cause: None,
+        })
+        .unwrap();
+}
+
+// Cites int-n64eqj#ac1
+// Cites int-n64eqj#ac2
+// Cites int-n64eqj#ac3
+#[test]
+fn the_gate_accepts_a_run_whose_calls_reach_the_proxy_by_key_or_lease_only() {
+    let store = store();
+    let verbs = || {
+        [
+            DispositionVerb::Hold,
+            DispositionVerb::Release,
+            DispositionVerb::Reject,
+            DispositionVerb::Reroute(Some("openai/backup".into())),
+            DispositionVerb::Reroute(None),
+        ]
+    };
+    // Nothing reaches the proxy: every verb is refused, naming why.
+    let bare = no_wire_run(&store, "run_BARE", None, ControlDepth::Announced);
+    for verb in verbs() {
+        let err = apply(&store, &bare, &verb, "operator", "t").unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(err, RunError::VerbUnavailable { .. })
+                && text.contains("no wire path")
+                && text.contains("no Lease")
+                && text.contains("no active Run Key"),
+            "{text}"
+        );
+    }
+    // Its Run Key reaches it: every verb is accepted (a child of a
+    // self-reported agent, `announced (no wire)`).
+    run_key_for(&store, &bare);
+    let (held, _) = act(&store, &bare, DispositionVerb::Hold);
+    assert!(held.changed && held.reasons == vec!["hold".to_string()]);
+    assert_eq!(status_of(&store, &bare), RunStatus::Held);
+    let (released, _) = act(&store, &bare, DispositionVerb::Release);
+    assert!(released.changed && released.reasons.is_empty());
+    assert_eq!(status_of(&store, &bare), RunStatus::Active);
+    act(&store, &bare, DispositionVerb::Reject);
+    let (rerouted, _) = act(
+        &store,
+        &bare,
+        DispositionVerb::Reroute(Some("openai/backup".into())),
+    );
+    assert_eq!(
+        rerouted.reasons,
+        vec!["reject".to_string(), "reroute openai/backup".to_string()]
+    );
+    // A Lease alone reaches it too (an announced Run between Run Keys).
+    let leased = no_wire_run(&store, "run_LEASED", None, ControlDepth::Announced);
+    store
+        .set_run_lease(&leased, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    assert!(act(&store, &leased, DispositionVerb::Hold).0.changed);
+    // The revoked Run Key stops reaching it.
+    let revoked = no_wire_run(&store, "run_REVOKED", None, ControlDepth::Supervised);
+    run_key_for(&store, &revoked);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(revoked.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let text = apply(&store, &revoked, &DispositionVerb::Hold, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains("no active Run Key"), "{text}");
+}
+
+// Cites int-n64eqj#ac3
+#[test]
+fn an_observed_run_is_held_only_by_a_run_key_never_by_its_telemetry_lease() {
+    let store = store();
+    // A telemetry Run: observed, a Lease, no Run Key. Its calls never pass
+    // through the proxy, so a hold would park nothing and say nothing.
+    let telemetry = no_wire_run(&store, "run_TEL", None, ControlDepth::Observed);
+    store
+        .set_run_lease(&telemetry, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    let err = apply(&store, &telemetry, &DispositionVerb::Hold, "operator", "t").unwrap_err();
+    assert!(
+        matches!(&err, RunError::VerbUnavailable { depth, .. } if depth == "observed"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("observed Run"), "{err}");
+    // An endpoint-announced Run before its first call: observed, a Lease and
+    // a Run Key. Its first call can be the one parked, so it may be held.
+    let announced = no_wire_run(&store, "run_ANN", None, ControlDepth::Observed);
+    store
+        .set_run_lease(&announced, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    run_key_for(&store, &announced);
+    assert!(act(&store, &announced, DispositionVerb::Hold).0.changed);
+    assert!(act(&store, &announced, DispositionVerb::Release).0.changed);
+}
+
+// Cites int-n64eqj#ac4
+#[test]
+fn a_key_only_child_inside_a_held_parent_is_refused_naming_it_and_its_own_hold_releases() {
+    let store = store();
+    let top = no_wire_run(&store, "run_TOP", None, ControlDepth::Announced);
+    run_key_for(&store, &top);
+    act(&store, &top, DispositionVerb::Hold);
+    // A key-only child opened under the held parent starts `held` with no
+    // hold of its own: release names the parent, not the proxy.
+    let child = no_wire_run(&store, "run_KID", Some(&top), ControlDepth::Announced);
+    run_key_for(&store, &child);
+    store.execute_batch_for_test("UPDATE runs SET status = 'held' WHERE run_id = 'run_KID'");
+    let text = apply(&store, &child, &DispositionVerb::Release, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains(&format!("parent Run `{}` is held", top.as_str()))
+            && text.contains("hekma release run_TOP"),
+        "{text}"
+    );
+    act(&store, &top, DispositionVerb::Release);
+    assert_eq!(status_of(&store, &child), RunStatus::Active);
+}
+
+// Cites int-n64eqj#ac3
+// Cites int-n64eqj#ac4
+#[test]
+fn the_plan_answers_what_the_act_would_without_writing() {
+    let store = store();
+    let missing = plan(
+        &store,
+        &RunId::from_wire("run_NONE"),
+        &DispositionVerb::Hold,
+    );
+    assert!(matches!(missing, Err(RunError::NotFound { .. })));
+    // Nothing reaches the proxy: the act's refusal, and nothing written.
+    let bare = no_wire_run(&store, "run_BARE", None, ControlDepth::Announced);
+    let refused = plan(&store, &bare, &DispositionVerb::Reject).unwrap_err();
+    assert!(
+        matches!(&refused, RunError::VerbUnavailable { verb, .. } if verb == "reject"),
+        "{refused}"
+    );
+    // A Run Key reaches it: the plan is the Run's row, and writes nothing.
+    run_key_for(&store, &bare);
+    assert_eq!(
+        plan(&store, &bare, &DispositionVerb::Hold).unwrap().run_id,
+        bare
+    );
+    assert!(store.run_dispositions(&bare).unwrap().is_empty());
+    // A child held only by the Run above it: a release is planned refused,
+    // naming that Run; its own hold plans as a release.
+    let top = no_wire_run(&store, "run_TOP", None, ControlDepth::Announced);
+    run_key_for(&store, &top);
+    act(&store, &top, DispositionVerb::Hold);
+    let kid = no_wire_run(&store, "run_KID", Some(&top), ControlDepth::Announced);
+    run_key_for(&store, &kid);
+    store.execute_batch_for_test("UPDATE runs SET status = 'held' WHERE run_id = 'run_KID'");
+    let refused = plan(&store, &kid, &DispositionVerb::Release).unwrap_err();
+    assert!(
+        refused.to_string().contains("hekma release run_TOP"),
+        "{refused}"
+    );
+    act(&store, &kid, DispositionVerb::Hold);
+    assert!(plan(&store, &kid, &DispositionVerb::Release).is_ok());
 }

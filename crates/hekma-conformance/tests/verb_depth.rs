@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hekma_engine::{
-    verb_cell, AdapterRef, BreachAction, ChildRunRequest, ControlDepth, Engine, RunError,
-    RunParent, RunVerb, RUN_VERBS,
+    verb_cell, AdapterRef, BreachAction, ChildRunRequest, ControlDepth, DispositionVerb, Engine,
+    RunActor, RunError, RunParent, RunVerb, RUN_VERBS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +37,7 @@ const COLUMNS: [(&str, ControlDepth, bool); 6] = [
 ];
 
 /// The cells probed live below.
-const PROBED: [(RunVerb, &str); 12] = [
+const PROBED: [(RunVerb, &str); 14] = [
     (RunVerb::ListUsage, "supervised"),
     (RunVerb::ListUsage, "supervised-no-wire"),
     (RunVerb::ListUsage, "announced-no-wire"),
@@ -47,6 +47,8 @@ const PROBED: [(RunVerb, &str); 12] = [
     (RunVerb::PauseResume, "supervised"),
     (RunVerb::PauseResume, "supervised-no-wire"),
     (RunVerb::Stop, "supervised-no-wire"),
+    (RunVerb::HoldReleaseRerouteReject, "announced-no-wire"),
+    (RunVerb::HoldReleaseRerouteReject, "supervised-no-wire"),
     (RunVerb::SendAttach, "supervised-no-wire"),
     (RunVerb::BreachActionPauseStopBlock, "supervised-no-wire"),
     (RunVerb::BreachActionPauseStopBlock, "announced-no-wire"),
@@ -267,6 +269,57 @@ fn every_tested_cell_behaves_as_the_table_states() {
     let read = facade.run(child.record.run_id.as_str()).unwrap();
     assert_eq!(read.usage.input_tokens, 0);
     assert_eq!(read.limits.action(), BreachAction::Warn);
+
+    // hold/release/reject — announced (no wire): honored while the Run
+    // reaches the proxy. A child holding a Run Key does; one with no key, no
+    // Lease and no wire path is refused, naming why (the cell's note).
+    // Cites int-n64eqj#ac5
+    {
+        let unreachable = child.record.run_id.as_str();
+        match facade.set_disposition(unreachable, DispositionVerb::Hold, "operator") {
+            Err(err @ RunError::VerbUnavailable { .. }) => {
+                assert!(err.to_string().contains("no active Run Key"), "{err}");
+            }
+            other => panic!("a child that reaches no proxy was held: {other:?}"),
+        }
+        let mut request = ChildRunRequest::under(RunParent::Instance("nowire".to_string()));
+        request.issue_credentials = true;
+        let keyed = facade
+            .open_child_run_as(RunActor::Operator, request)
+            .unwrap();
+        assert!(!keyed.view.record.wire_path);
+        let keyed = keyed.view.record.run_id.as_str().to_string();
+        let held = facade
+            .set_disposition(&keyed, DispositionVerb::Hold, "operator")
+            .unwrap();
+        assert_eq!(held.reasons, vec!["hold".to_string()]);
+        assert_eq!(
+            facade.run(&keyed).unwrap().record.status,
+            hekma_engine::RunStatus::Held
+        );
+        let released = facade
+            .set_disposition(&keyed, DispositionVerb::Release, "operator")
+            .unwrap();
+        assert!(released.changed && released.reasons.is_empty());
+        let rejected = facade
+            .set_disposition(&keyed, DispositionVerb::Reject, "operator")
+            .unwrap();
+        assert_eq!(rejected.reasons, vec!["reject".to_string()]);
+    }
+
+    // hold/release — supervised (no wire): the agent's own Run reaches the
+    // proxy through its Run Key, so a hold on it is honored too.
+    {
+        let owner = open_run_id(&engine, "nowire");
+        let held = facade
+            .set_disposition(&owner, DispositionVerb::Hold, "operator")
+            .unwrap();
+        assert_eq!(held.reasons, vec!["hold".to_string()]);
+        let released = facade
+            .set_disposition(&owner, DispositionVerb::Release, "operator")
+            .unwrap();
+        assert!(released.changed && released.reasons.is_empty());
+    }
 
     // breach-action pause/stop/block — announced (no wire): refused at
     // configuration, naming the Metering Source.

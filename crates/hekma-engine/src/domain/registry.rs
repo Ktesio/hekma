@@ -814,6 +814,18 @@ impl Registry {
             .snapshot(|store| crate::domain::runs::verbs::held_ancestor(store, record))?)
     }
 
+    /// Plan a disposition verb on the read-only connection: the Run's row
+    /// when `verb` would act on it, else the refusal its act would answer
+    /// ([`crate::domain::runs::dispositions::plan`]).
+    pub(crate) fn plan_disposition(
+        &self,
+        run_id: &crate::domain::RunId,
+        verb: &crate::domain::DispositionVerb,
+    ) -> Result<crate::domain::RunRecord, crate::domain::RunError> {
+        self.store
+            .snapshot(|store| Ok(crate::domain::runs::dispositions::plan(store, run_id, verb)))?
+    }
+
     /// The instance's open process-owning Run, read on the read-only
     /// connection (story 21-9): `InstanceNotFound` when no instance has the
     /// name, `NoOpenRun` when it has no open Run.
