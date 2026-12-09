@@ -14,12 +14,20 @@
 //! at once and applies the Breach Action.
 //!
 //! Writes route to the local Service Host (`PATCH /v0/runs/{id}/limits`,
-//! or one `POST /v0/runs/limits` over a selected set); `--dry-run` plans on
-//! the read-only engine and starts no host. Before a write, the host plans
+//! or one `POST /v0/runs/limits` over a selected set); `--dry-run` writes
+//! nothing and starts no host. It asks a host that is ALREADY running for
+//! its plan (only the host's engine serves the metering proxy that decides
+//! whether a Run with no agent breaches at once); with none, it plans on
+//! the read-only engine and says on stderr that such a Run's breach is not
+//! shown (see `DryRunPlanner`). Before a write, the host plans
 //! the change (its own dry run, so a Run with no agent is planned as the
 //! host that serves the metering proxy acts): when it would breach at once, the CLI
 //! shows what fires and asks on a terminal (`--yes` skips the question; with
 //! no terminal it warns on stderr and goes ahead — see `breach_confirm`).
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 use hekma_engine::{
     render_dollars_bare, BreachAction, Engine, LatchKey, LimitActor, LimitSource, ListRunsQuery,
@@ -29,10 +37,10 @@ use hekma_engine::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::agent::{open_read_only_engine, route};
+use super::agent::{open_read_only_engine, route, state_root, RoutedError};
 use super::breach_confirm::{self, FiredRun};
 use super::fanout::{self, invalid, ActResult, FanoutFlags, Refusal, SetAct, Target, VerbWords};
-use super::host_client::segment;
+use super::host_client::{segment, CallError, HostClient};
 use crate::cli::run::run_error_class;
 use crate::error::AgentIo;
 use crate::ui;
@@ -203,8 +211,17 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Target::Selector(selector) = &target {
         let planned = change.clone();
-        let plan =
-            move |engine: &Engine, run: &RunRecord| plan_one(engine, run.run_id.as_str(), &planned);
+        let planner = DryRunPlanner::default();
+        let plan = move |engine: &Engine, run: &RunRecord| {
+            planner
+                .plan(
+                    engine,
+                    run.run_id.as_str(),
+                    run.instance.as_deref(),
+                    &planned,
+                )
+                .map(|outcome| outcome_row(&outcome))
+        };
         // The breach-at-once question runs over the exact set the host
         // minted, before the "these N Runs?" question.
         let yes = flags.yes;
@@ -234,7 +251,9 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
     let engine = open_read_only_engine()?;
     let (run_id, agent) = target_run(&engine, &target)?;
     let answered = if flags.dry_run {
-        plan_one(&engine, &run_id, &change)
+        DryRunPlanner::default()
+            .plan(&engine, &run_id, agent.as_deref(), &change)
+            .map(|outcome| outcome_row(&outcome))
     } else {
         // Plan first, on the host the write goes to: a lowering that
         // breaches at once is shown (and asked on a terminal) before the
@@ -325,7 +344,7 @@ fn planned_fired(
             }),
         Err(err) => {
             let refusal = Refusal::from_routed(err);
-            if matches!(refusal.code.as_str(), "store" | "internal" | "service-host") {
+            if host_failed(&refusal.code) {
                 Err(format!("Run {run_id}: {}", refusal.message))
             } else {
                 Ok(Vec::new())
@@ -349,9 +368,135 @@ fn target_run(
     Ok((view.record.run_id.to_string(), view.record.instance.clone()))
 }
 
-/// One Run's dry run on the read-only engine, as its row.
-fn plan_one(engine: &Engine, run_id: &str, change: &RunLimitChange) -> Result<ActResult, Refusal> {
-    plan_outcome(engine, run_id, change).map(|outcome| outcome_row(&outcome))
+/// Whether a refusal's code says the HOST failed (it could not be reached,
+/// or its store or engine broke), not that the change was refused.
+fn host_failed(code: &str) -> bool {
+    matches!(code, "store" | "internal" | "service-host")
+}
+
+/// How long a dry run waits for a running host's plan.
+const DRY_RUN_PLAN_BOUND: Duration = Duration::from_secs(10);
+
+/// What a dry run could not show for a Run with no agent, said after the
+/// reason the host was not used.
+const NO_AGENT_OMISSION: &str = "a Run with no agent is planned without the metering proxy, so a \
+     breach it would fire is not shown";
+
+/// What a running host answered a dry run with.
+enum HostAnswer {
+    /// Its plan.
+    Plan(Box<RunLimitsOutcome>),
+    /// It refused the change (the write would refuse the same way).
+    Refused(Refusal),
+    /// It could not give a plan: the reason.
+    Unusable(String),
+}
+
+/// Read the host's answer to a planned (`dry_run`) limits change.
+fn host_answer(answered: Result<Option<Value>, CallError>) -> HostAnswer {
+    match answered {
+        Ok(document) => document
+            .and_then(|document| serde_json::from_value::<RunLimitsOutcome>(document).ok())
+            .map_or_else(
+                || HostAnswer::Unusable("it sent no plan".to_string()),
+                |outcome| HostAnswer::Plan(Box::new(outcome)),
+            ),
+        Err(err) => {
+            let refusal = Refusal::from_routed(RoutedError::Call(err));
+            if host_failed(&refusal.code) {
+                HostAnswer::Unusable(refusal.message)
+            } else {
+                HostAnswer::Refused(refusal)
+            }
+        }
+    }
+}
+
+/// Where a `--dry-run` gets each Run's plan.
+///
+/// Only the Service Host's engine serves the metering proxy, and that is
+/// what decides whether a lowering breaches a Run with no agent at once; the
+/// read-only engine has no proxy and clears such a Run's `fired`. So the
+/// dry run asks a host that is ALREADY running (found, never started: the
+/// dry run writes nothing and starts nothing) for its plan, as the question
+/// before a write does. When it cannot — no host is running, the host is
+/// from another build (an older one might not honour `dry_run` and WRITE),
+/// or it fails — the plan comes from the read-only engine, and for a Run
+/// with no agent, whose breach that plan cannot show, one stderr note says
+/// so and why (a Run with an agent is planned the same either way, so it
+/// gets none). Never silent: the omission is on the surface the operator
+/// watches.
+#[derive(Default)]
+struct DryRunPlanner {
+    /// The host, found on the first plan (once per command).
+    host: OnceCell<Host>,
+    /// The notes already printed (one per reason, not one per Run).
+    noted: RefCell<BTreeSet<String>>,
+}
+
+/// The host a dry run may ask, or why it will not.
+enum Host {
+    /// A running host of this build, bounded.
+    Ask(HostClient),
+    /// The reason none is asked.
+    Absent(String),
+}
+
+impl Host {
+    /// Find the running host of the state root; never start one.
+    fn find() -> Self {
+        let Some(host) = state_root().ok().and_then(|root| HostClient::find(&root)) else {
+            return Host::Absent("no Service Host is running".to_string());
+        };
+        match host.skewed_version() {
+            Some(version) => Host::Absent(format!(
+                "the local Service Host (pid {}) is from hekma {version}, this command is \
+                 hekma {}, so it is not asked for a plan",
+                host.pid,
+                env!("CARGO_PKG_VERSION")
+            )),
+            None => Host::Ask(host.bounded(DRY_RUN_PLAN_BOUND)),
+        }
+    }
+}
+
+impl DryRunPlanner {
+    /// One Run's dry run: the running host's plan, else the read-only
+    /// engine's (with the note when it leaves a breach out). `agent` is the
+    /// Run's agent, `None` for a Run with no agent.
+    fn plan(
+        &self,
+        engine: &Engine,
+        run_id: &str,
+        agent: Option<&str>,
+        change: &RunLimitChange,
+    ) -> Result<RunLimitsOutcome, Refusal> {
+        let reason = match self.host.get_or_init(Host::find) {
+            Host::Ask(host) => {
+                let mut body = change_body(change);
+                body["dry_run"] = json!(true);
+                let path = format!("/v0/runs/{}/limits", segment(run_id));
+                match host_answer(host.call("PATCH", &path, Some(&body))) {
+                    HostAnswer::Plan(outcome) => return Ok(*outcome),
+                    HostAnswer::Refused(refusal) => return Err(refusal),
+                    HostAnswer::Unusable(why) => format!(
+                        "the local Service Host (pid {}) could not give a plan for Run {run_id} \
+                         ({why})",
+                        host.pid
+                    ),
+                }
+            }
+            Host::Absent(reason) => reason.clone(),
+        };
+        let outcome = plan_outcome(engine, run_id, change)?;
+        if agent.is_none() {
+            let note = format!("{reason}: {NO_AGENT_OMISSION}");
+            if self.noted.borrow_mut().insert(note.clone()) {
+                ui::note(note);
+            }
+        }
+        Ok(outcome)
+    }
 }
 
 /// One Run's dry run on the read-only engine.
@@ -792,6 +937,41 @@ mod tests {
     }
 
     #[test]
+    fn a_hosts_answer_to_a_dry_run_is_a_plan_a_refusal_or_a_reason_it_gave_none() {
+        // Cites int-dhmjts#ac5.
+        let unusable = |answer: HostAnswer| match answer {
+            HostAnswer::Unusable(reason) => reason,
+            HostAnswer::Plan(_) => panic!("a plan"),
+            HostAnswer::Refused(refusal) => panic!("refused: {}", refusal.message),
+        };
+        assert_eq!(unusable(host_answer(Ok(None))), "it sent no plan");
+        assert_eq!(
+            unusable(host_answer(Ok(Some(json!({"not": "a plan"}))))),
+            "it sent no plan"
+        );
+        assert!(unusable(host_answer(Err(CallError::Unavailable(
+            "the host stopped answering".into()
+        ))))
+        .contains("the host stopped answering"));
+        assert_eq!(
+            unusable(host_answer(Err(CallError::Coded {
+                code: "store".into(),
+                message: "the store is locked".into(),
+            }))),
+            "the store is locked"
+        );
+        // A refusal of the change itself is the answer, not a failed host.
+        match host_answer(Err(CallError::Coded {
+            code: "run-not-found".into(),
+            message: "no such Run".into(),
+        })) {
+            HostAnswer::Refused(refusal) => assert_eq!(refusal.code, "run-not-found"),
+            _ => panic!("a refusal"),
+        }
+        assert!(host_failed("service-host") && !host_failed("run-not-found"));
+    }
+
+    #[test]
     fn a_set_wait_covers_a_breach_that_runs_the_stop_ladder() {
         // A lowering that breaches under `stop` runs the 30 s window and
         // the forced kill inside the act: the per-Run bound covers it.
@@ -1013,7 +1193,7 @@ mod tests {
     fn a_planned_change_on_a_ghost_run_is_refused_as_run_not_found() {
         // Cites int-c1szt6#ac1.
         // The dry-run answer carries a per-run Err when the engine does
-        // not know the id — plan_one surfaces it as a refusal naming the
+        // not know the id — plan_outcome surfaces it as a refusal naming the
         // Run. The None fallback builds the same refusal, so this pins
         // the outcome, not the arm: the Some(Err) arm's pass-through is
         // pinned by a_planned_change_on_an_ended_run_keeps_the_engines_refusal.
@@ -1024,7 +1204,7 @@ mod tests {
             ..set_args()
         })
         .unwrap();
-        let refusal = plan_one(&engine, "run_ghost", &change).unwrap_err();
+        let refusal = plan_outcome(&engine, "run_ghost", &change).unwrap_err();
         assert_eq!(refusal.code, "run-not-found");
         assert_eq!(refusal.message, "no Run has the id `run_ghost`");
     }
@@ -1070,7 +1250,7 @@ mod tests {
             ..set_args()
         })
         .unwrap();
-        let refusal = plan_one(&engine, &run_id, &change).unwrap_err();
+        let refusal = plan_outcome(&engine, &run_id, &change).unwrap_err();
         assert_eq!(refusal.code, "run-ended");
         assert_eq!(
             refusal.message,

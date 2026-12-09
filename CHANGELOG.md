@@ -4,6 +4,11 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — `hekma budget set --dry-run` shows what a Run with no agent would breach (hekma-engine 0.12.0).**
+>
+> - **Fixed: the dry run left out the breach for a Run with no agent.** A lowering that would breach a binding's, announced or wire Run at once printed only "would be lowered", and the real write then paused or blocked it. Only a Service Host serves the metering proxy that decides this. The dry run now asks a Service Host that is already running for its plan and lists what would fire (`would breach: tokens per-run at 300 (ceiling 100, pause)`, and `fired` in `--json`, over one Run or a Selector). It never starts a host, and still writes nothing.
+> - **With no Service Host running, the dry run says what it leaves out.** It plans from the state directory alone and prints one note on stderr: a Run with no agent is planned without the metering proxy, so a breach it would fire is not shown. The same note names the reason when a host is running but could not give a plan, or is from another hekma build (it is not asked, so an older host cannot apply the change). The note appears only when a Run with no agent was planned this way; a Run with an agent is planned the same with or without a host. `--json` output is unchanged.
+
 > **Unreleased — ending a Run ends every Run beneath it (hekma-engine 0.12.0).**
 >
 > - **Fixed: closing a parent Run left its child Runs open, with their keys still valid.** A child ended with its parent only inside a supervised agent. Close a "review PR 42" Run and the "tests" and "lint" Runs opened under it stayed open, and under the default sweep scope nothing ever ended them. Now any end (`run close`, `stop` or `drain`, a removed binding, the sweep's silent window, an agent's stop) ends every Run beneath it, whether opened, named by an `x-hekma-run` hint or announced, and revokes their Run Keys and refresh credentials (cause `parent-ended`; `parent-stopped` under a stopped agent). Calls the proxy was holding for them are refused.
@@ -41,7 +46,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > **Unreleased — budget changes act at once on a Run with no agent (hekma-engine 0.12.0).**
 >
 > - **Fixed: a breach latched under `pause` or `block` on a Run with no agent of its own (a binding's Run, an announced or wire Run) was never lifted.** Raising its ceiling (`hekma budget set`), clearing the ceiling (`--clear`), or a Policy change that raised or removed it, all left the latch in place, so new calls stayed parked under `pause` until they timed out, or were refused `402` under `block`. The Run stayed stuck until it ended. A raise or a clear now lifts the latch, as it always did for a Run with an agent; the next call is served.
-> - **Fixed: a ceiling lowered to or below such a Run's usage fired only after its next call.** That call was forwarded and billed before the Run was paused or blocked. The lowering now breaches at once, as it does for a Run with an agent, and its dry run says so.
+> - **Fixed: a ceiling lowered to or below such a Run's usage fired only after its next call.** That call was forwarded and billed before the Run was paused or blocked. The lowering now breaches at once, as it does for a Run with an agent, and its dry run lists that breach (`hekma budget set --dry-run` does when a Service Host is running, and says on stderr that it cannot when none is).
 
 > **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).**
 >
