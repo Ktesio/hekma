@@ -622,7 +622,8 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
 /// calls are parked, because they or a Run above them hold an Operator's
 /// `hold` reason or a breach latched under `pause`, or sit beneath a paused
 /// agent (a `held` process-owning Run), or run inside an agent whose own
-/// Run latched a `pause` no Operator's resume has lifted (as the snapshot's
+/// Run latched a `pause` that neither an Operator's resume of the paused agent
+/// nor a ceiling change has lifted (as the snapshot's
 /// `disposition_over` reads it: every Run of that agent's instance, even
 /// beneath an ended Run). The stands are few and each arm reads a small
 /// table or a partial index (`idx_runs_open_owner`, named and its predicate

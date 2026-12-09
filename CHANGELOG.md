@@ -4,6 +4,11 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — doc corrections: a budget pause that could not pause an agent, and a stop that failed.**
+>
+> - **An agent's budget `pause` lifts when its paused agent resumes or, where the budget could not pause the agent, when the ceiling is raised or cleared.** The hosting, metering-proxy and announce pages said "until a resume lifts it", which is not true of a `pause` that could not pause the agent: a resume of a still-running agent is refused.
+> - **A normal host stop stops every agent through the bounded ladder, but a stop that fails leaves the agent.** The host prints `NOT stopped … it may still be running` and still exits `0`; a detached agent can then outlive the host, and the next host adopts it as after a crash. The hosting page said a normal stop left no agent running.
+
 > **Unreleased — ending a Run ends every Run beneath it (hekma-engine 0.12.0).**
 >
 > - **Fixed: closing a parent Run left its child Runs open, with their keys still valid.** A child ended with its parent only inside a supervised agent. Close a "review PR 42" Run and the "tests" and "lint" Runs opened under it stayed open, and under the default sweep scope nothing ever ended them. Now any end (`run close`, `stop` or `drain`, a removed binding, the sweep's silent window, an agent's stop) ends every Run beneath it, whether opened, named by an `x-hekma-run` hint or announced, and revokes their Run Keys and refresh credentials (cause `parent-ended`; `parent-stopped` under a stopped agent). Calls the proxy was holding for them are refused.
