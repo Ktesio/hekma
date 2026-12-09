@@ -1274,3 +1274,16 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: a Run's end ends its whole open subtree in the same writer job, and a sweep pass limits the Runs it ends, not the Runs beneath them. Callers are capped at 1,000 open Runs per root; the Operator and a Host are not.
   evidence: `crates/hekma-engine/src/domain/runs/ops.rs` (`move_to_with`), `domain/runs/lease.rs` (`SWEEP_BATCH`). Chunking would need the proxy to keep fencing the Runs not yet ended. Trigger: an Operator-built tree of many thousands of Runs.
 
+
+## From the docs-port findings, item 28 (Websites & Content, ktesio.dev TODO, checked at 86b9cdd and cc2c7748) — 2026-12-09
+
+- **Docs said an agent's budget `pause` lasts until a resume lifts it.**
+  source_spec: docs-port findings item 28 (point 3, intent int-jt96q3)
+  summary: a latch recorded `unpaused` (the pause could not pause the agent) is lifted only by a raised or cleared ceiling: `resume_pause_latches` touches only a latch with no outcome stored, and a `running` agent cannot be resumed anyway. hosting.md, metering-proxy.md and announce.md said "until a resume lifts it".
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`PARKED_RUNS_SQL`), `crates/hekma-engine/src/store/run_store_sqlite.rs` (`resume_pause_latches`).
+  resolved: the three pages and the two code comments say a resume of the paused agent or, where the budget could not pause it, a raised or cleared ceiling. 2026-12-09
+- **hosting.md said a normal stop "left no agent running".**
+  source_spec: docs-port findings item 28 (point 4, intent int-jt96q3)
+  summary: an agent whose stop failed (`StopResult::Failed`) survives a normal stop: the host prints `NOT stopped … it may still be running` and exits 0, and a detached agent can outlive the host for the next host to adopt.
+  evidence: `crates/hekma-engine/src/shutdown.rs` (`stop_one`, the roll-up after two passes), `crates/hekma-host/src/drain.rs`.
+  resolved: hosting.md, commands.md and troubleshooting.md say so. 2026-12-09
