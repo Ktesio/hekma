@@ -4665,6 +4665,198 @@ fn a_resume_stands_when_lifting_its_budget_pause_cannot_be_written() {
     facade.stop("stuck", Some(Duration::from_secs(5))).unwrap();
 }
 
+/// The refusal a resume of a `running` agent meets at the transition gate.
+fn refused_resume(facade: &hekma_engine::Blocking<'_>, name: &str) -> hekma_engine::EngineError {
+    facade
+        .resume(name)
+        .expect_err("a running agent has nothing to resume")
+}
+
+// Cites int-f2yxaq#ac1
+#[test]
+fn a_refused_resume_of_an_agent_its_budget_could_not_pause_says_what_parks_its_calls() {
+    // No pause capability: the budget pause cannot pause the agent, so it
+    // stays `running` and an Operator's resume is refused. The refusal says
+    // what still parks its calls, and that resuming cannot lift it.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    let owner = start_agent(
+        &engine,
+        port,
+        "plain",
+        manifest.path(),
+        &upstream.base(),
+        "",
+    );
+    let facade = engine.blocking();
+    // Nothing parks its calls yet: the refusal stands as it was.
+    // Cites int-f2yxaq#ac2
+    let refusal = refused_resume(&facade, "plain");
+    assert_eq!(facade.parked_when_resume_refused("plain", &refusal), None);
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    let refusal = refused_resume(&facade, "plain");
+    let why = facade
+        .parked_when_resume_refused("plain", &refusal)
+        .expect("its calls are parked");
+    assert_eq!(
+        why,
+        "its calls through the metering proxy stay parked: the budget `pause` could not pause \
+         the agent, and holds them until the ceiling is raised or cleared with \
+         `hekma budget set plain`, which `hekma agent resume` cannot lift"
+    );
+    // Only a refusal of a resume of a running agent is told.
+    // Cites int-f2yxaq#ac2
+    for other in [
+        hekma_engine::EngineError::NotFound {
+            name: "plain".to_string(),
+        },
+        hekma_engine::EngineError::InvalidTransition(
+            hekma_engine::LifecycleError::InvalidTransition {
+                from: hekma_engine::LifecycleState::Stopped,
+                command: hekma_engine::LifecycleCommand::Resume,
+            },
+        ),
+        hekma_engine::EngineError::InvalidTransition(
+            hekma_engine::LifecycleError::InvalidTransition {
+                from: hekma_engine::LifecycleState::Running,
+                command: hekma_engine::LifecycleCommand::Pause,
+            },
+        ),
+    ] {
+        assert_eq!(facade.parked_when_resume_refused("plain", &other), None);
+    }
+    // The same test as the success path: raising the ceiling lifts the latch
+    // and with it the note.
+    cap(&engine, &owner, 1_000_000);
+    wait_until("the raise lifts the latch", || {
+        let refusal = refused_resume(&facade, "plain");
+        facade
+            .parked_when_resume_refused("plain", &refusal)
+            .is_none()
+    });
+    facade.stop("plain", Some(Duration::from_secs(5))).unwrap();
+}
+
+// Cites int-f2yxaq#ac1
+#[test]
+fn a_refused_resume_of_a_run_key_only_agent_is_worded_conditionally() {
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, _port) = open_saying(&state, &said);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let owner = start_self_reported(&engine, "keyed", manifest.path(), None);
+    let facade = engine.blocking();
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    let refusal = refused_resume(&facade, "keyed");
+    let why = facade
+        .parked_when_resume_refused("keyed", &refusal)
+        .expect("what would be parked");
+    assert!(
+        why.starts_with(
+            "calls it makes through the metering proxy, with its Run Key included, stay parked"
+        ) && why.contains("hekma budget set keyed")
+            && why.contains("cannot lift"),
+        "{why}"
+    );
+    assert!(!why.contains("its calls through"), "{why}");
+    facade.stop("keyed", Some(Duration::from_secs(5))).unwrap();
+}
+
+// Cites int-f2yxaq#ac2
+#[test]
+fn a_refused_resume_after_an_operators_resume_lifted_the_budget_pause_is_not_told_of_parking() {
+    // The budget paused the agent, the Operator's resume overrode it (the
+    // latch is `resumed`), and the agent runs: a second resume is refused
+    // as it was, with nothing parked to say.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    let owner = start_agent(
+        &engine,
+        port,
+        "lifted",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    cap(&engine, &owner, 10);
+    wait_until("the budget pauses the agent", || {
+        listed(&engine, &owner).record.status.as_str() == "held"
+    });
+    let facade = engine.blocking();
+    facade.resume("lifted").unwrap();
+    assert_eq!(facade.parked_after_resume("lifted"), None);
+    let refusal = refused_resume(&facade, "lifted");
+    assert_eq!(facade.parked_when_resume_refused("lifted", &refusal), None);
+    facade.stop("lifted", Some(Duration::from_secs(5))).unwrap();
+}
+
+// Cites int-f2yxaq#ac1
+#[test]
+fn a_refused_resume_of_an_agent_with_a_pending_budget_pause_does_not_say_it_could_not_pause() {
+    // The Operator's resume stood but lifting the latch could not be
+    // written: the latch is only pending, never "could not pause".
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    let owner = start_agent(
+        &engine,
+        port,
+        "pending",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    cap(&engine, &owner, 10);
+    wait_until("the budget pauses the agent", || {
+        listed(&engine, &owner).record.status.as_str() == "held"
+    });
+    rusqlite::Connection::open(state.path().join("state.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_lift BEFORE UPDATE ON run_latches \
+             BEGIN SELECT RAISE(ABORT, 'latches are read-only'); END;",
+        )
+        .unwrap();
+    let facade = engine.blocking();
+    facade.resume("pending").expect("the resume stands");
+    let refusal = refused_resume(&facade, "pending");
+    let why = facade
+        .parked_when_resume_refused("pending", &refusal)
+        .expect("still parked");
+    assert!(
+        why.contains("a budget `pause` holds them")
+            && why.contains("hekma budget set pending")
+            && !why.contains("could not pause"),
+        "{why}"
+    );
+    facade
+        .stop("pending", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
 /// A Run opened or claimed beneath a parent, and the Run Key naming it.
 struct Beneath {
     run: String,

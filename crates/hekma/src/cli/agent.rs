@@ -3140,6 +3140,10 @@ impl RoutedError {
         match self {
             RoutedError::Diagnostic(err) => err,
             RoutedError::Call(CallError::Engine(err)) => map_engine_error(err),
+            RoutedError::Call(CallError::EngineParked(parked)) => {
+                let (err, still_parked) = *parked;
+                map_engine_error_parked(err, Some(&still_parked))
+            }
             RoutedError::Call(CallError::Registry(err)) => map_error(err),
             RoutedError::Call(CallError::Config(err)) => map_config_error(err),
             RoutedError::Call(CallError::Refused(message))
@@ -3414,6 +3418,16 @@ fn without_final_stop(detail: &str) -> &str {
 /// registry-shaped variants (NotFound / InvalidName / Store) reuse the existing
 /// agent diagnostics for a consistent surface.
 pub(crate) fn map_engine_error(err: EngineError) -> Box<dyn std::error::Error> {
+    map_engine_error_parked(err, None)
+}
+
+/// [`map_engine_error`] for a refusal the host answered with what a budget
+/// `pause` still parks (`still_parked`, a refused resume of a running
+/// agent): the same exit class, the sentence said beside the refusal.
+pub(crate) fn map_engine_error_parked(
+    err: EngineError,
+    still_parked: Option<&str>,
+) -> Box<dyn std::error::Error> {
     match err {
         EngineError::NotFound { name } => AgentNotFound {
             message: format!(
@@ -3432,7 +3446,16 @@ pub(crate) fn map_engine_error(err: EngineError) -> Box<dyn std::error::Error> {
         // AC4: the ONE uniform invalid-transition class, identical for every
         // adapter (it comes from the shared transition table).
         EngineError::InvalidTransition(inner) => AgentInvalidTransition {
-            message: format!("{inner}. Check the instance's current state with: hekma agent list"),
+            message: match still_parked {
+                // A resume of a running agent whose calls a budget `pause`
+                // parks (AI-18): said where the operator reads the refusal.
+                Some(why) => format!(
+                    "{inner}; {why}. Check the instance's current state with: hekma agent list"
+                ),
+                None => {
+                    format!("{inner}. Check the instance's current state with: hekma agent list")
+                }
+            },
         }
         .into(),
         // AC2: the adapter/process diagnostic is preserved verbatim; the instance
@@ -6068,6 +6091,34 @@ mod tests {
             ),
             RegistryError::ManifestNotFound { path } if path == "/a"
         ));
+    }
+
+    // Cites int-f2yxaq#ac3
+    #[test]
+    fn a_parked_refusal_keeps_the_exit_class_and_says_what_parks_the_calls() {
+        use crate::exit_code::{classify, ExitCode};
+        let refusal = || {
+            EngineError::InvalidTransition(hekma_engine::LifecycleError::InvalidTransition {
+                from: hekma_engine::LifecycleState::Running,
+                command: hekma_engine::LifecycleCommand::Resume,
+            })
+        };
+        let told = RoutedError::Call(CallError::EngineParked(Box::new((
+            refusal(),
+            "calls stay parked".into(),
+        ))))
+        .into_diagnostic();
+        assert_eq!(classify(told.as_ref()), ExitCode::InvalidState);
+        assert_eq!(
+            told.to_string(),
+            "cannot resume an Agent Instance while it is 'running'; calls stay parked. Check \
+             the instance's current state with: hekma agent list"
+        );
+        let plain = map_engine_error(refusal());
+        assert!(!plain.to_string().contains("parked"), "{plain}");
+        // A sentence beside any other refusal changes nothing.
+        let other = map_engine_error_parked(EngineError::NotFound { name: "w".into() }, Some("x"));
+        assert_eq!(classify(other.as_ref()), ExitCode::NotFound);
     }
 
     #[test]

@@ -458,7 +458,15 @@ pub(crate) async fn resume(
     State(state): State<ApiState>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<dto::ShowDocument>> {
-    state.engine.resume(&name).await?;
+    if let Err(refusal) = state.engine.resume(&name).await {
+        // A running agent has nothing to resume; say so when a budget
+        // `pause` still parks its calls (a resume cannot lift that).
+        let parked = state
+            .engine
+            .parked_when_resume_refused(&name, &refusal)
+            .await;
+        return Err(ApiError::from(refusal).with_still_parked(parked));
+    }
     let Json(mut document) = read_back_show(&state, &name).await?;
     document.still_parked = state.engine.parked_after_resume(&name).await;
     Ok(Json(document))
@@ -1658,7 +1666,24 @@ async fn act_one(
     let (instance, drain) = match verb {
         Verb::Stop => (state.engine.stop_run(run_id, window).await?, None),
         Verb::Pause => (state.engine.pause_run(run_id).await?, None),
-        Verb::Resume => (state.engine.resume_run(run_id).await?, None),
+        Verb::Resume => match state.engine.resume_run(run_id).await {
+            Ok(instance) => (instance, None),
+            Err(hekma_engine::RunVerbError::Engine(refusal)) => {
+                // As the instance route: a running agent's refused resume
+                // says what a budget `pause` still parks.
+                let parked = match record.instance.as_deref() {
+                    Some(name) => {
+                        state
+                            .engine
+                            .parked_when_resume_refused(name, &refusal)
+                            .await
+                    }
+                    None => None,
+                };
+                return Err(ApiError::from(refusal).with_still_parked(parked));
+            }
+            Err(other) => return Err(other.into()),
+        },
         Verb::Drain => {
             let report = state.engine.drain_run(run_id, bound).await?;
             (report.instance, Some(report.outcome))

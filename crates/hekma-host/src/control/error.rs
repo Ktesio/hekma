@@ -131,6 +131,13 @@ pub(crate) struct ApiError {
     /// `GET /v0/runs/{id}` on a compacted Run: the kept summary, carried
     /// beside `error` (top level, same `schema_version`) in the `410`.
     compacted_run: Option<serde_json::Value>,
+    /// A resume of a `running` agent refused while a budget `pause` still
+    /// parks its calls: the sentence saying so and what lifts it, carried
+    /// as `error.still_parked` (additive) and ended onto the message.
+    /// Boxed: `ApiError` is every handler's `Err` and sits at the size
+    /// `clippy::result_large_err` allows.
+    #[allow(clippy::box_collection)]
+    still_parked: Option<Box<String>>,
 }
 
 impl ApiError {
@@ -143,6 +150,7 @@ impl ApiError {
             code: None,
             engine_error: None,
             compacted_run: None,
+            still_parked: None,
         }
     }
 
@@ -212,6 +220,17 @@ impl ApiError {
     #[cfg(test)]
     pub(crate) fn is_forbidden(&self) -> bool {
         self.code == Some("forbidden")
+    }
+
+    /// Say, on a refused resume, what a budget `pause` still parks
+    /// (`None` leaves the refusal exactly as it was): the sentence rides in
+    /// `error.still_parked` and follows the message.
+    pub(crate) fn with_still_parked(mut self, still_parked: Option<String>) -> Self {
+        if let Some(why) = still_parked {
+            self.message = format!("{}; {why}", self.message);
+            self.still_parked = Some(Box::new(why));
+        }
+        self
     }
 
     /// Attach the encoded engine error (the `From` impls' builder).
@@ -376,6 +395,7 @@ impl ApiError {
                 message: self.message.clone(),
                 code: self.code,
                 engine_error: self.engine_error.clone(),
+                still_parked: self.still_parked.as_deref().cloned(),
             },
             compacted_run: self.compacted_run.clone(),
         }
@@ -684,6 +704,10 @@ struct ErrorDetail {
     /// failure is not an engine error — a routing or body rejection).
     #[serde(skip_serializing_if = "Option::is_none")]
     engine_error: Option<serde_json::Value>,
+    /// A refused resume of a `running` agent whose budget `pause` still
+    /// parks its calls: why, and what lifts it (additive; absent otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    still_parked: Option<String>,
 }
 
 impl IntoResponse for ApiError {
@@ -743,6 +767,7 @@ where
                 code: None,
                 engine_error: None,
                 compacted_run: None,
+                still_parked: None,
             }),
         }
     }
@@ -789,6 +814,33 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(kind, "invalid_name");
         assert!(message.contains("Bad Name"), "the reason is surfaced");
+    }
+
+    // Cites int-f2yxaq#ac4
+    #[test]
+    fn a_refusal_told_what_parks_the_calls_carries_it_beside_the_message() {
+        let refusal = || {
+            EngineError::InvalidTransition(LifecycleError::InvalidTransition {
+                from: LifecycleState::Running,
+                command: LifecycleCommand::Resume,
+            })
+        };
+        let plain = ApiError::from(refusal());
+        let plain_message = plain.message.clone();
+        let object = plain.error_object();
+        assert!(object.get("still_parked").is_none(), "{object}");
+        // Nothing to say leaves the refusal exactly as it was.
+        let untouched = ApiError::from(refusal()).with_still_parked(None);
+        assert_eq!(untouched.error_object(), object);
+        let told = ApiError::from(refusal()).with_still_parked(Some("calls stay parked".into()));
+        assert_eq!(told.kind, ApiErrorKind::Conflict);
+        let object = told.error_object();
+        assert_eq!(object["still_parked"], "calls stay parked");
+        assert_eq!(
+            object["message"],
+            format!("{plain_message}; calls stay parked")
+        );
+        assert_eq!(object["engine_error"]["variant"], "InvalidTransition");
     }
 
     #[test]

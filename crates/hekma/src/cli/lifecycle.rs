@@ -19,7 +19,7 @@ use hekma_engine::{Engine, RunLifecycleVerb, RunRecord};
 use serde_json::{json, Value};
 
 use super::agent::{
-    map_engine_error, note_if_best_effort, open_read_only_engine, route, RoutedError,
+    map_engine_error_parked, note_if_best_effort, open_read_only_engine, route, RoutedError,
 };
 use super::fanout::{self, ActResult, FanoutFlags, Refusal, SetAct, Target, VerbWords};
 use super::host_client::{segment, CallError};
@@ -233,8 +233,18 @@ fn single(
             }
             return Err(diagnostic);
         }
-        Err(RoutedError::Call(CallError::Engine(err))) if flags.json => {
-            let diagnostic = map_engine_error(err);
+        Err(RoutedError::Call(call @ (CallError::Engine(_) | CallError::EngineParked(_))))
+            if flags.json =>
+        {
+            let (err, still_parked) = match call {
+                CallError::EngineParked(parked) => {
+                    let (err, still_parked) = *parked;
+                    (err, Some(still_parked))
+                }
+                CallError::Engine(err) => (err, None),
+                _ => unreachable!("matched above"),
+            };
+            let diagnostic = map_engine_error_parked(err, still_parked.as_deref());
             let refusal = Refusal {
                 code: "engine".to_string(),
                 message: diagnostic.to_string(),

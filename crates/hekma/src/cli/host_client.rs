@@ -59,6 +59,12 @@ const API_ID: &str = "hekma-control-api";
 pub(crate) enum CallError {
     /// An [`EngineError`] the host's engine raised.
     Engine(EngineError),
+    /// A refused resume of a `running` agent whose calls a budget `pause`
+    /// still parks: the engine's error and the host's sentence saying so
+    /// (`error.still_parked`), for the caller to say beside it.
+    /// Boxed (the refusal, then the sentence saying what parks the calls and
+    /// what lifts it) to keep `CallError` small.
+    EngineParked(Box<(EngineError, String)>),
     /// A [`RegistryError`] the host's engine raised.
     Registry(RegistryError),
     /// A [`ConfigError`] the host's engine raised.
@@ -400,8 +406,14 @@ fn decode_failure(status: u16, json: Option<Value>) -> CallError {
     };
     let error = &json["error"];
     if let Some(decoded) = error.get("engine_error").and_then(hekma_host::wire::decode) {
+        let still_parked = error.get("still_parked").and_then(Value::as_str);
         return match decoded {
-            hekma_host::wire::WireError::Engine(err) => CallError::Engine(err),
+            hekma_host::wire::WireError::Engine(err) => match still_parked {
+                Some(still_parked) => {
+                    CallError::EngineParked(Box::new((err, still_parked.to_string())))
+                }
+                None => CallError::Engine(err),
+            },
             hekma_host::wire::WireError::Registry(err) => CallError::Registry(err),
             hekma_host::wire::WireError::Config(err) => CallError::Config(err),
         };
@@ -451,6 +463,35 @@ mod tests {
         assert_eq!(segment("Bad Name"), "Bad%20Name");
         assert_eq!(segment("a/b"), "a%2Fb");
         assert_eq!(segment(""), "");
+    }
+
+    // Cites int-f2yxaq#ac3
+    #[test]
+    fn a_refusal_carrying_still_parked_keeps_the_sentence_beside_the_engine_error() {
+        let engine = EngineError::NotFound { name: "w".into() };
+        let body = |parked: Option<&str>| {
+            let mut error = serde_json::json!({
+                "kind": "conflict",
+                "message": "m",
+                "engine_error": hekma_host::wire::encode_engine(&engine),
+            });
+            if let Some(why) = parked {
+                error["still_parked"] = serde_json::json!(why);
+            }
+            serde_json::json!({ "error": error })
+        };
+        match decode_failure(409, Some(body(Some("calls stay parked")))) {
+            CallError::EngineParked(parked) => {
+                let (err, still_parked) = *parked;
+                assert!(matches!(err, EngineError::NotFound { .. }));
+                assert_eq!(still_parked, "calls stay parked");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            decode_failure(409, Some(body(None))),
+            CallError::Engine(EngineError::NotFound { .. })
+        ));
     }
 
     #[test]

@@ -3595,6 +3595,58 @@ impl Engine {
     /// agent can reach the proxy. The store is read only when the published
     /// snapshot holds such a latch.
     pub async fn parked_after_resume(&self, name: &str) -> Option<String> {
+        let (calls, parking, unpaused) = self.budget_parking(name).await?;
+        let ceiling = format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
+        let why = if parking & !unpaused == 0 {
+            format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
+        } else if unpaused == 0 {
+            format!("a budget `pause` still holds them {ceiling}, or you pause it and resume it")
+        } else {
+            format!("a budget `pause` still holds them {ceiling}")
+        };
+        Some(format!("{calls} stay parked: {why}"))
+    }
+
+    /// What to add to a refused resume (`refusal`, from [`Engine::resume`]
+    /// or a Run's resume): when the agent is `running`, so there was
+    /// nothing to resume, and a budget `pause` still parks its calls (the
+    /// same test as [`Engine::parked_after_resume`]: a latch an Operator's
+    /// resume has not lifted, on an agent whose calls can reach the proxy),
+    /// say so and what lifts it, which `hekma agent resume` cannot. `None`
+    /// for any other refusal, and when nothing parks the calls: the refusal
+    /// then stands as it was.
+    pub async fn parked_when_resume_refused(
+        &self,
+        name: &str,
+        refusal: &EngineError,
+    ) -> Option<String> {
+        if !matches!(
+            refusal,
+            EngineError::InvalidTransition(crate::domain::LifecycleError::InvalidTransition {
+                from: LifecycleState::Running,
+                command: crate::domain::LifecycleCommand::Resume,
+            })
+        ) {
+            return None;
+        }
+        let (calls, parking, unpaused) = self.budget_parking(name).await?;
+        let latch = if parking & !unpaused == 0 {
+            "the budget `pause` could not pause the agent, and holds them"
+        } else {
+            "a budget `pause` holds them"
+        };
+        Some(format!(
+            "{calls} stay parked: {latch} until the ceiling is raised or cleared with \
+             `hekma budget set {name}`, which `hekma agent resume` cannot lift"
+        ))
+    }
+
+    /// The calls to name as parked by a budget `pause` on `name`'s own Run,
+    /// with the latch bits that park them and those among them the pause
+    /// could not pause the agent for. `None` when no latch parks, or when no
+    /// call of the agent can reach the proxy. The store is read only when
+    /// the published snapshot holds such a latch.
+    async fn budget_parking(&self, name: &str) -> Option<(&'static str, u8, u8)> {
         let (parking, unpaused) =
             self.inner
                 .run_snapshot
@@ -3622,16 +3674,7 @@ impl Engine {
                 })
             })
             .await;
-        let calls = reach.calls()?;
-        let ceiling = format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
-        let why = if parking & !unpaused == 0 {
-            format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
-        } else if unpaused == 0 {
-            format!("a budget `pause` still holds them {ceiling}, or you pause it and resume it")
-        } else {
-            format!("a budget `pause` still holds them {ceiling}")
-        };
-        Some(format!("{calls} stay parked: {why}"))
+        Some((reach.calls()?, parking, unpaused))
     }
 
     /// Hold, release, reroute or reject one Run's model calls at the shared
@@ -5212,6 +5255,13 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.parked_after_resume(name))
+    }
+
+    /// Blocking twin of [`Engine::parked_when_resume_refused`].
+    pub fn parked_when_resume_refused(&self, name: &str, refusal: &EngineError) -> Option<String> {
+        self.engine
+            .rt
+            .block_on(self.engine.parked_when_resume_refused(name, refusal))
     }
 
     /// Blocking twin of [`Engine::run_keys`].
