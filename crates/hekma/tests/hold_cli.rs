@@ -476,9 +476,9 @@ fn post_api(state_dir: &Path, path: &str, body: &serde_json::Value) -> (u16, ser
 /// (409 on the API) and now says what parks its calls, and that `hekma
 /// budget set` lifts it and `hekma agent resume` cannot. With no budget
 /// `pause` parking them, the refusal is as it always was.
-// Cites int-f2yxaq#ac3
-// Cites int-f2yxaq#ac4
-// Cites int-f2yxaq#ac2
+// Cites int-j3vt2e#ac3
+// Cites int-j3vt2e#ac4
+// Cites int-j3vt2e#ac2
 #[test]
 fn a_refused_resume_of_a_running_agent_its_budget_could_not_pause_says_what_parks_its_calls() {
     let ctx = TestContext::new();

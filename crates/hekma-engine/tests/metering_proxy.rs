@@ -4672,7 +4672,7 @@ fn refused_resume(facade: &hekma_engine::Blocking<'_>, name: &str) -> hekma_engi
         .expect_err("a running agent has nothing to resume")
 }
 
-// Cites int-f2yxaq#ac1
+// Cites int-j3vt2e#ac1
 #[test]
 fn a_refused_resume_of_an_agent_its_budget_could_not_pause_says_what_parks_its_calls() {
     // No pause capability: the budget pause cannot pause the agent, so it
@@ -4693,7 +4693,7 @@ fn a_refused_resume_of_an_agent_its_budget_could_not_pause_says_what_parks_its_c
     );
     let facade = engine.blocking();
     // Nothing parks its calls yet: the refusal stands as it was.
-    // Cites int-f2yxaq#ac2
+    // Cites int-j3vt2e#ac2
     let refusal = refused_resume(&facade, "plain");
     assert_eq!(facade.parked_when_resume_refused("plain", &refusal), None);
     cap(&engine, &owner, 0);
@@ -4712,7 +4712,7 @@ fn a_refused_resume_of_an_agent_its_budget_could_not_pause_says_what_parks_its_c
          `hekma budget set plain`, which `hekma agent resume` cannot lift"
     );
     // Only a refusal of a resume of a running agent is told.
-    // Cites int-f2yxaq#ac2
+    // Cites int-j3vt2e#ac2
     for other in [
         hekma_engine::EngineError::NotFound {
             name: "plain".to_string(),
@@ -4744,7 +4744,7 @@ fn a_refused_resume_of_an_agent_its_budget_could_not_pause_says_what_parks_its_c
     facade.stop("plain", Some(Duration::from_secs(5))).unwrap();
 }
 
-// Cites int-f2yxaq#ac1
+// Cites int-j3vt2e#ac1
 #[test]
 fn a_refused_resume_of_a_run_key_only_agent_is_worded_conditionally() {
     let state = TempDir::new().unwrap();
@@ -4775,7 +4775,7 @@ fn a_refused_resume_of_a_run_key_only_agent_is_worded_conditionally() {
     facade.stop("keyed", Some(Duration::from_secs(5))).unwrap();
 }
 
-// Cites int-f2yxaq#ac2
+// Cites int-j3vt2e#ac2
 #[test]
 fn a_refused_resume_after_an_operators_resume_lifted_the_budget_pause_is_not_told_of_parking() {
     // The budget paused the agent, the Operator's resume overrode it (the
@@ -4808,7 +4808,7 @@ fn a_refused_resume_after_an_operators_resume_lifted_the_budget_pause_is_not_tol
     facade.stop("lifted", Some(Duration::from_secs(5))).unwrap();
 }
 
-// Cites int-f2yxaq#ac1
+// Cites int-j3vt2e#ac1
 #[test]
 fn a_refused_resume_of_an_agent_with_a_pending_budget_pause_does_not_say_it_could_not_pause() {
     // The Operator's resume stood but lifting the latch could not be
@@ -4846,14 +4846,62 @@ fn a_refused_resume_of_an_agent_with_a_pending_budget_pause_does_not_say_it_coul
     let why = facade
         .parked_when_resume_refused("pending", &refusal)
         .expect("still parked");
+    // A pending latch lifts by pausing the agent and resuming it too, so
+    // the refusal says neither that the budget could not pause the agent
+    // nor that a resume cannot lift it.
     assert!(
         why.contains("a budget `pause` holds them")
-            && why.contains("hekma budget set pending")
-            && !why.contains("could not pause"),
+            && why.contains(
+                "hekma budget set pending`, or until you pause the agent and then resume it"
+            )
+            && !why.contains("could not pause")
+            && !why.contains("cannot lift"),
         "{why}"
     );
+    // The hint is read only while the agent still runs: once it is paused
+    // the refusal just read is stale, and says nothing of parking.
+    facade.pause("pending").unwrap();
+    assert_eq!(facade.parked_when_resume_refused("pending", &refusal), None);
     facade
         .stop("pending", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+// Cites int-j3vt2e#ac2
+#[test]
+fn a_refused_resume_of_an_agent_whose_calls_cannot_reach_the_proxy_says_nothing_of_parking() {
+    // The latch stands, but the agent's only way to the proxy (its launch
+    // Run Key) is revoked: nothing it does can be parked, so nothing is
+    // claimed, as after a resume that goes through.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, _port) = open_saying(&state, &said);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let owner = start_self_reported(&engine, "orphaned", manifest.path(), None);
+    let facade = engine.blocking();
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    let refusal = refused_resume(&facade, "orphaned");
+    assert!(
+        facade
+            .parked_when_resume_refused("orphaned", &refusal)
+            .is_some(),
+        "the Run Key reaches the proxy"
+    );
+    facade.revoke_run_keys(&owner, false).unwrap();
+    assert_eq!(facade.parked_after_resume("orphaned"), None);
+    let refusal = refused_resume(&facade, "orphaned");
+    assert_eq!(
+        facade.parked_when_resume_refused("orphaned", &refusal),
+        None
+    );
+    facade
+        .stop("orphaned", Some(Duration::from_secs(5)))
         .unwrap();
 }
 

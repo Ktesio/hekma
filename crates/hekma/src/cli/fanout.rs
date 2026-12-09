@@ -991,7 +991,7 @@ mod tests {
         assert_eq!(bare.code, "refused");
     }
 
-    // Cites int-f2yxaq#ac3
+    // Cites int-j3vt2e#ac3
     #[test]
     fn a_refused_resume_row_says_what_parks_the_calls_and_keeps_exit_4() {
         use hekma_engine::{EngineError, LifecycleCommand, LifecycleError, LifecycleState};

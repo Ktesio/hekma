@@ -6093,7 +6093,7 @@ mod tests {
         ));
     }
 
-    // Cites int-f2yxaq#ac3
+    // Cites int-j3vt2e#ac3
     #[test]
     fn a_parked_refusal_keeps_the_exit_class_and_says_what_parks_the_calls() {
         use crate::exit_code::{classify, ExitCode};

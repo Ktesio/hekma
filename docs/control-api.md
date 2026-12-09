@@ -717,8 +717,9 @@ them, or a Run above it is held) adds `still_parked`, a sentence saying why
 and what lifts it; so does a `resume` of a Run's calls, and each set
 result. `POST /v0/instances/{name}/resume`, `POST /v0/runs/{id}/resume` and
 `POST /v0/runs/resume` add the same field when the resume goes through for an
-agent whose budget `pause` could not pause it: its calls stay parked until the
-ceiling changes. A resume of an agent that is still `running` does not go
+agent whose budget `pause` still parks its calls: where it could not pause the
+agent they stay parked until the ceiling changes, and a `pause` still pending
+is lifted by that or by pausing the agent and resuming it. A resume of an agent that is still `running` does not go
 through: it is a `409 conflict`, and when a budget `pause` still parks its
 calls the `error` object adds `still_parked` (the same kind of sentence) and
 ends its `message` with it ([Errors](#errors)). Each verb sets
@@ -893,8 +894,10 @@ A resume of an agent that is `running` is refused as `409 conflict` (an
 `InvalidTransition` engine error): there is nothing to resume. When a budget
 `pause` on the agent's own Run still parks its calls, the `error` object
 also carries `still_parked`, a sentence saying so and that raising or
-clearing the ceiling lifts it (`hekma budget set`), and ends its `message`
-with the same sentence. It is on `POST /v0/instances/{name}/resume`,
+clearing the ceiling lifts it (`hekma budget set`; for a `pause` still
+pending, pausing the agent and then resuming it does too, but where the budget
+could not pause the agent a resume cannot), and ends its `message` with the
+same sentence. It is on `POST /v0/instances/{name}/resume`,
 `POST /v0/runs/{id}/resume` and each refused result of `POST /v0/runs/resume`;
 it is absent on any other refusal, and on a running agent nothing parks.
 
