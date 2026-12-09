@@ -3665,6 +3665,10 @@ impl Engine {
         if parking == 0 {
             return None;
         }
+        // The latch bits above come from the published snapshot, which is
+        // not under the registry gate: a latch lifted or added between the
+        // two reads only changes a hint about calls whose parking is
+        // changing at that moment, and the refusal it rides on stays true.
         let inner = Arc::clone(&self.inner);
         let instance = crate::domain::InstanceName::new(name).ok()?;
         let reach = self

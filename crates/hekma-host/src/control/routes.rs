@@ -460,7 +460,7 @@ pub(crate) async fn resume(
 ) -> ApiResult<Json<dto::ShowDocument>> {
     if let Err(refusal) = state.engine.resume(&name).await {
         // A running agent has nothing to resume; say so when a budget
-        // `pause` still parks its calls (a resume cannot lift that).
+        // `pause` still parks its calls, and what lifts them.
         let parked = state
             .engine
             .parked_when_resume_refused(&name, &refusal)

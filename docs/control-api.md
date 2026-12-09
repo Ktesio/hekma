@@ -894,10 +894,11 @@ A resume of an agent that is `running` is refused as `409 conflict` (an
 `InvalidTransition` engine error): there is nothing to resume. When a budget
 `pause` on the agent's own Run still parks its calls, the `error` object
 also carries `still_parked`, a sentence saying so and that raising or
-clearing the ceiling lifts it (`hekma budget set`; for a `pause` still
-pending, pausing the agent and then resuming it does too, but where the budget
-could not pause the agent a resume cannot), and ends its `message` with the
-same sentence. It is on `POST /v0/instances/{name}/resume`,
+clearing the ceiling lifts it (`hekma budget set`), and ends its `message`
+with the same sentence. The sentence has three wordings: where the budget
+could not pause the agent it names the ceiling and says `hekma agent resume`
+cannot lift it; where every `pause` is still pending it names the ceiling, or
+pausing the agent and then resuming it; with a mix it names the ceiling only. It is on `POST /v0/instances/{name}/resume`,
 `POST /v0/runs/{id}/resume` and each refused result of `POST /v0/runs/resume`;
 it is absent on any other refusal, and on a running agent nothing parks.
 
