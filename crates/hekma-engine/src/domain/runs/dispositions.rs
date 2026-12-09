@@ -183,7 +183,7 @@ fn qualifier(
     if !needs_reach(verb) && !reaches_proxy_below(store, record)? {
         return Ok(Some(format!(
             "this Run reaches the metering proxy by no wire path, Lease or active Run Key now (nor \
-             does any Run beneath it): the {} clears what was stored. A call parked there \
+             does any Run beneath it): the {} clears what was stored. Any call still parked there \
              was made with a Run Key since revoked, and is refused (`401 \
              hekma_credential_revoked`) once released; a Run Key issued later is not held by it",
             verb.as_str()
