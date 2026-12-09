@@ -131,7 +131,10 @@ impl ProxyReach {
 
 /// What became of a budget `pause` latched on an agent's own Run (ruling of
 /// 2026-12-07: an Operator's resume overrides the cap). A latch with neither
-/// parks the agent's calls until a resume lifts it.
+/// (no outcome stored: the pause paused the agent, or has not been applied
+/// yet) parks the agent's calls until a resume of that agent lifts it or the
+/// ceiling is raised or cleared; `Unpaused` is lifted only by a raised or
+/// cleared ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PauseOutcome {
     /// The pause could not pause the agent (unsupported, or it failed): the
