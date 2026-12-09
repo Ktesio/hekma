@@ -821,7 +821,7 @@ impl Registry {
         &self,
         run_id: &crate::domain::RunId,
         verb: &crate::domain::DispositionVerb,
-    ) -> Result<crate::domain::RunRecord, crate::domain::RunError> {
+    ) -> Result<(crate::domain::RunRecord, Option<String>), crate::domain::RunError> {
         self.store
             .snapshot(|store| Ok(crate::domain::runs::dispositions::plan(store, run_id, verb)))?
     }

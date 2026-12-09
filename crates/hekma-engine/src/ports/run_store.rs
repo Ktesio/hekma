@@ -558,6 +558,13 @@ pub(crate) trait RunRecords: PolicyRecords {
     /// can park one. `false` for a Run with no row.
     fn reaches_proxy(&self, run_id: &RunId) -> Result<bool, StoreError>;
 
+    /// Whether any open Run beneath `root` (through open Runs only, at most
+    /// [`crate::domain::MAX_RUN_NESTING`] levels) can send a call through the
+    /// proxy, in one read: [`Self::reaches_proxy`]'s test, except that an
+    /// `observed` Run counts only with a wire path or an active Run Key (its
+    /// Lease is its telemetry's heartbeat).
+    fn any_open_descendant_reaches_proxy(&self, root: &RunId) -> Result<bool, StoreError>;
+
     /// The Lease term, in seconds, a lift renews a lapsed Lease for (the
     /// engine's `LeaseOptions::lease_secs`).
     fn lease_term_secs(&self) -> u64;

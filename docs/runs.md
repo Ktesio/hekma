@@ -151,7 +151,7 @@ Which verbs work depends on the depth; “no” means the verb fails at once wit
 | `stop` | no | rejects its calls | rejects its calls, ends the Lease | stops the process |
 | Heartbeat (`POST /v0/runs/{id}/heartbeat`) | renews the Lease | grants and renews a Lease | renews the Lease; a child opened with `hekma run open` holds none, and a heartbeat on it records activity only | its process is its heartbeat |
 | `send`, `attach` | no | no | no | as the adapter declares |
-| hold, release, reroute, reject | no, unless it holds a Run Key (an endpoint announce, before its first call) | yes | yes | yes |
+| hold, release, reroute, reject | `hold`, `reject` and `reroute --via` fail unless it holds a Run Key (an endpoint announce, before its first call); `release` and `reroute --off` only clear what is stored | yes | yes | yes |
 
 For a Run with no wire path (`supervised (no wire)`, or a child opened inside such an agent) the hold, release, reroute and reject are qualified: they act on the calls made through the metering proxy with the Run's Run Key, not on calls the agent sends straight to its provider, and a Run that reaches the proxy by none of a wire path, a Lease or a Run Key (nor does any Run beneath it) is refused for `hold`, `reject` and `reroute --via` ([the metering proxy](metering-proxy.md#hold-release-reroute-and-reject)).
 

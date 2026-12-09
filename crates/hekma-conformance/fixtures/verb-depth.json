@@ -259,7 +259,7 @@
       "column": "observed",
       "behavior": "fails-fast",
       "status": "pending",
-      "note": "fails fast, unless an endpoint announce gave it a Run Key"
+      "note": "hold, reject and reroute --via fail fast, unless an endpoint announce gave it a Run Key; release and reroute --off only clear what is stored"
     },
     {
       "verb": "hold-release-reroute-reject",
@@ -280,7 +280,7 @@
       "column": "announced-no-wire",
       "behavior": "qualified",
       "status": "tested",
-      "note": "qualified: acts on the calls made through the proxy with its Run Key (or a Lease), not on calls sent straight to a provider; hold, reject and reroute are refused where nothing reaches the proxy"
+      "note": "qualified: acts on the calls made through the proxy with its Run Key (or a Lease), not on calls sent straight to a provider; hold, reject and reroute --via are refused where nothing reaches the proxy"
     },
     {
       "verb": "hold-release-reroute-reject",
@@ -294,7 +294,7 @@
       "column": "supervised-no-wire",
       "behavior": "qualified",
       "status": "tested",
-      "note": "qualified: acts on the calls made through the proxy with its Run Key (or a Lease), not on calls sent straight to a provider; hold, reject and reroute are refused where nothing reaches the proxy"
+      "note": "qualified: acts on the calls made through the proxy with its Run Key (or a Lease), not on calls sent straight to a provider; hold, reject and reroute --via are refused where nothing reaches the proxy"
     },
     {
       "verb": "breach-action-pause-stop-block",

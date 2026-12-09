@@ -507,6 +507,8 @@ fn a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli() 
         "--parent",
         "run_01JZ6Q9G3S8V2X7K4M1N5P0R2T",
         "--print-key",
+        "--label",
+        "grp=keyed",
         "--json",
     ]));
     let child = opened["run"]["run_id"].as_str().unwrap().to_string();
@@ -521,9 +523,17 @@ fn a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli() 
     let dry = hekma(&["hold", id, "--dry-run"]);
     assert!(dry.success, "{}", both(&dry));
     assert!(
-        both(&dry).contains(&format!("Run {id} would hold")),
+        both(&dry).contains(&format!("Run {id} would hold"))
+            && both(&dry).contains("straight to a provider"),
         "{}",
         both(&dry)
+    );
+    let planned = json(&hekma(&["hold", id, "--dry-run", "--json"]));
+    assert!(
+        planned["results"][0]["qualifier"]
+            .as_str()
+            .is_some_and(|said| said.contains("straight to a provider")),
+        "{planned}"
     );
     let run = hekma(&["hold", id]);
     assert!(run.success, "{}", both(&run));
@@ -578,6 +588,27 @@ fn a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli() 
         "{answer}"
     );
 
+    // Through a Selector and `--json`, the qualifier travels with each row.
+    let document = json(&hekma(&[
+        "hold",
+        "--selector",
+        "grp=keyed",
+        "--yes",
+        "--json",
+    ]));
+    assert!(
+        document["results"][0]["qualifier"]
+            .as_str()
+            .is_some_and(|said| said.contains("straight to a provider")),
+        "{document}"
+    );
+    let document = json(&hekma(&["release", id, "--json"]));
+    assert!(
+        document["results"][0]["qualifier"]
+            .as_str()
+            .is_some_and(|said| said.contains("straight to a provider")),
+        "{document}"
+    );
     // A Run with no key, no Lease and no wire path reaches nothing.
     let bare = json(&hekma(&[
         "run",

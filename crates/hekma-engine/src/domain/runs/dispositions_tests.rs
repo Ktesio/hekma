@@ -726,7 +726,10 @@ fn a_verb_on_a_run_with_no_wire_path_says_what_it_acts_on() {
     let (released, _) = act(&store, &run, DispositionVerb::Release);
     let said = released.qualifier.expect("said");
     assert!(
-        said.contains("reaches the metering proxy by no wire path") && said.contains("release"),
+        said.contains("reaches the metering proxy by no wire path")
+            && said.contains("release")
+            && said.contains("is refused")
+            && !said.contains("let through"),
         "{said}"
     );
 }
@@ -803,7 +806,10 @@ fn the_plan_answers_what_the_act_would_without_writing() {
     // A Run Key reaches it: the plan is the Run's row, and writes nothing.
     run_key_for(&store, &bare);
     assert_eq!(
-        plan(&store, &bare, &DispositionVerb::Hold).unwrap().run_id,
+        plan(&store, &bare, &DispositionVerb::Hold)
+            .unwrap()
+            .0
+            .run_id,
         bare
     );
     assert!(store.run_dispositions(&bare).unwrap().is_empty());
@@ -822,4 +828,50 @@ fn the_plan_answers_what_the_act_would_without_writing() {
     );
     act(&store, &kid, DispositionVerb::Hold);
     assert!(plan(&store, &kid, &DispositionVerb::Release).is_ok());
+}
+
+// Cites int-ryzd95#ac3
+#[test]
+fn the_way_out_a_refusal_names_fits_the_run() {
+    let store = store();
+    let said = |run: &RunId| {
+        apply(&store, run, &DispositionVerb::Hold, "operator", "t")
+            .unwrap_err()
+            .to_string()
+    };
+    // An agent's own Run: its launch issues the key, not `run open`.
+    let owner = no_wire_run(&store, "run_OWNER", None, ControlDepth::Supervised);
+    store.execute_batch_for_test("UPDATE runs SET process_owner = 1 WHERE run_id = 'run_OWNER'");
+    let text = said(&owner);
+    assert!(
+        text.contains("hold it once the agent has a Run Key again")
+            && !text.contains("--print-key"),
+        "{text}"
+    );
+    store.execute_batch_for_test(
+        "INSERT INTO agent_instances (name, kind, state, agent_home, created_at, updated_at) \
+         VALUES ('scribe', 'mock', 'running', '/h', 't', 't'); \
+         UPDATE runs SET instance_id = (SELECT id FROM agent_instances WHERE name = 'scribe') \
+         WHERE run_id = 'run_OWNER'",
+    );
+    let text = said(&owner);
+    assert!(text.contains("`hekma agent pause scribe`"), "{text}");
+    // Any other Run: open it with a key.
+    let other = no_wire_run(&store, "run_OTHER", None, ControlDepth::Announced);
+    assert!(said(&other).contains("hekma run open --print-key"));
+}
+
+// Cites int-ryzd95#ac1
+#[test]
+fn the_plan_carries_the_qualifier_the_act_would() {
+    let store = store();
+    let keyed = no_wire_run(&store, "run_KEYED", None, ControlDepth::Announced);
+    run_key_for(&store, &keyed);
+    let (_, qualifier) = plan(&store, &keyed, &DispositionVerb::Hold).unwrap();
+    assert!(qualifier.is_some_and(|said| said.contains("straight to a provider")));
+    let wired = wire_run(&store);
+    assert!(plan(&store, &wired, &DispositionVerb::Hold)
+        .unwrap()
+        .1
+        .is_none());
 }

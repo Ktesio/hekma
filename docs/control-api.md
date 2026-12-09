@@ -725,7 +725,7 @@ with every Run beneath it, reaches the metering proxy by no wire path, no Lease
 and no active Run Key (an `observed` Run known only from its telemetry, a Run
 opened without a Run Key, or one whose Run Key was revoked); `release` and
 `reroute` with `{"route": null}` only clear what is stored, so an open Run is
-never refused for them. A Run that reaches the proxy through its Run Key alone
+never refused for want of a way to the proxy. A Run that reaches the proxy through its Run Key alone
 (a self-reported agent's Run, or a Run opened inside it) is acted on, and the
 answer then carries `qualifier`, a sentence saying that only the calls made
 through the proxy with its Run Key are affected (or, for a release or a

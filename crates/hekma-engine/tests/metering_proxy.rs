@@ -5029,6 +5029,7 @@ fn a_hold_is_released_after_its_run_key_is_revoked() {
     let (engine, port) = open(&state, true);
     bind(&engine, "openai", "/openai", &upstream.base(), &[]);
     let _owner = start_self_reported(&engine, "revoker", manifest.path(), None);
+    let served = upstream.served().len();
     let (child, key) = child_with_key(&engine, hekma_engine::RunParent::Instance("revoker".into()));
     let facade = engine.blocking();
     facade
@@ -5050,20 +5051,21 @@ fn a_hold_is_released_after_its_run_key_is_revoked() {
         .unwrap();
     assert!(released.changed);
     assert!(
-        released
-            .qualifier
-            .as_deref()
-            .is_some_and(|said| said.contains("no wire path, Lease or active Run Key now")),
+        released.qualifier.as_deref().is_some_and(|said| said
+            .contains("no wire path, Lease or active Run Key now")
+            && said.contains("is refused")),
         "{:?}",
         released.qualifier
     );
     assert_eq!(listed(&engine, &child).record.status.as_str(), "active");
     // The call that waited is answered one way or the other, not left parked.
     let answer = parked.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(
-        answer.status == 200 || answer.status == 401,
-        "{}",
-        answer.body
+    assert_eq!(answer.status, 401, "{}", answer.body);
+    assert_eq!(answer.error_type(), "hekma_credential_revoked");
+    assert_eq!(
+        upstream.served().len(),
+        served,
+        "a revoked call was forwarded"
     );
     facade
         .stop("revoker", Some(Duration::from_secs(5)))

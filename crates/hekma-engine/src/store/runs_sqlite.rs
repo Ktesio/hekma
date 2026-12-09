@@ -2096,6 +2096,27 @@ impl RunRecords for SqliteStore {
             .map_err(backend)
     }
 
+    fn any_open_descendant_reaches_proxy(&self, root: &RunId) -> Result<bool, StoreError> {
+        self.conn()
+            .query_row(
+                &format!(
+                    "WITH RECURSIVE beneath(id, depth) AS ( \
+                         SELECT run_id, 1 FROM runs WHERE parent_run_id = ?1 AND status <> 'ended' \
+                         UNION ALL SELECT c.run_id, b.depth + 1 FROM runs c JOIN beneath b \
+                         ON c.parent_run_id = b.id WHERE b.depth < ?2 AND c.status <> 'ended') \
+                     SELECT EXISTS (SELECT 1 FROM beneath b CROSS JOIN runs r ON r.run_id = b.id \
+                         WHERE CASE WHEN r.control_depth = 'observed' \
+                             THEN (r.wire_path = 1 OR EXISTS (SELECT 1 FROM tokens t \
+                                 WHERE t.run_id = r.run_id AND t.class = 'run' \
+                                 AND t.state = 'active')) \
+                             ELSE {REACHES_PROXY_SQL} END)"
+                ),
+                rusqlite::params![root.as_str(), crate::domain::MAX_RUN_NESTING as i64],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(backend)
+    }
+
     fn lease_term_secs(&self) -> u64 {
         self.lease_term.get()
     }

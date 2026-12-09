@@ -209,14 +209,15 @@ pub fn verb_cell(verb: RunVerb, depth: ControlDepth, wire_path: bool) -> VerbCel
         (RunVerb::HoldReleaseRerouteReject, ControlDepth::Observed) => cell(
             FailsFast,
             false,
-            "fails fast, unless an endpoint announce gave it a Run Key",
+            "hold, reject and reroute --via fail fast, unless an endpoint announce gave it a \
+             Run Key; release and reroute --off only clear what is stored",
         ),
         (RunVerb::HoldReleaseRerouteReject, _) if !wire_path => cell(
             Qualified,
             true,
             "qualified: acts on the calls made through the proxy with its Run Key (or a \
-             Lease), not on calls sent straight to a provider; hold, reject and reroute are \
-             refused where nothing reaches the proxy",
+             Lease), not on calls sent straight to a provider; hold, reject and reroute --via \
+             are refused where nothing reaches the proxy",
         ),
         (RunVerb::HoldReleaseRerouteReject, _) => cell(Honored, true, "honored"),
 

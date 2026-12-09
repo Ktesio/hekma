@@ -106,16 +106,20 @@ fn plan_one(
     run: &RunRecord,
 ) -> Result<ActResult, Refusal> {
     let run_id = run.run_id.as_str();
-    engine
+    let (_, qualifier) = engine
         .blocking()
         .plan_disposition(run_id, verb.planned(via))
         .map_err(Refusal::from_run_error)?;
-    Ok(ActResult::ok(run_id, format!("would-{}", verb.name())))
+    Ok(ActResult::ok(run_id, format!("would-{}", verb.name())).with("qualifier", json!(qualifier)))
 }
 
 fn render(result: &ActResult) -> Option<String> {
     if let Some(verb) = result.outcome.strip_prefix("would-") {
-        return Some(format!("Run {} would {verb}", result.run_id));
+        let mut line = format!("Run {} would {verb}", result.run_id);
+        if let Some(what) = result.field("qualifier").and_then(Value::as_str) {
+            line.push_str(&format!(" ({what})"));
+        }
+        return Some(line);
     }
     let mut line = format!("Run {} {}", result.run_id, result.outcome);
     for key in ["still_parked", "qualifier"] {

@@ -100,12 +100,9 @@ fn reaches_proxy_below(store: &SqliteStore, record: &RunRecord) -> Result<bool, 
     if reaches_proxy(store, record)? {
         return Ok(true);
     }
-    for child in store.open_descendant_runs(&record.run_id)? {
-        if reaches_proxy(store, &child)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    // One read over the Runs beneath (the same walk, capped at the nesting
+    // depth), however many there are: it runs inside the writer job.
+    Ok(store.any_open_descendant_reaches_proxy(&record.run_id)?)
 }
 
 /// Whether `verb` starts parking, refusing or steering calls, so it needs a
@@ -133,6 +130,22 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
     if !needs_reach(verb) || reaches_proxy_below(store, record)? {
         return Ok(());
     }
+    let way_out = if record.process_owner {
+        // An agent's own Run: its launch issues the Run Key.
+        match record.instance.as_deref() {
+            Some(agent) => format!(
+                "hold it once the agent has a Run Key again (a relaunch issues one), or pause \
+                 the agent meanwhile (`hekma agent pause {agent}`)"
+            ),
+            None => {
+                "hold it once the agent has a Run Key again (a relaunch issues one)".to_string()
+            }
+        }
+    } else {
+        "open the Run with a Run Key (`hekma run open --print-key`), or act on a Run that \
+         reaches the proxy"
+            .to_string()
+    };
     let why = if has_run_key(store, record, false)? {
         "its Run Key was revoked"
     } else if record.control_depth == ControlDepth::Observed {
@@ -147,8 +160,7 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
         reason: format!(
             "none of its model calls can reach the metering proxy, so there is nothing to {} \
              (it has no wire path, no Lease and no active Run Key: {why}; nor do those of any \
-             Run beneath it) - open the Run with a Run Key (`hekma run open --print-key`), or \
-             act on a Run that reaches the proxy",
+             Run beneath it) - {way_out}",
             verb.as_str()
         ),
     })
@@ -171,8 +183,9 @@ fn qualifier(
     if !needs_reach(verb) && !reaches_proxy_below(store, record)? {
         return Ok(Some(format!(
             "this Run reaches the metering proxy by no wire path, Lease or active Run Key now (nor \
-             does any Run beneath it): the {} clears what was stored, so calls parked there \
-             before are let through, and a Run Key issued later is not held by it",
+             does any Run beneath it): the {} clears what was stored. A call parked there \
+             was made with a Run Key since revoked, and is refused (`401 \
+             hekma_credential_revoked`) once released; a Run Key issued later is not held by it",
             verb.as_str()
         )));
     }
@@ -188,12 +201,13 @@ fn qualifier(
 /// would answer: an ended Run, calls that cannot reach the proxy, a
 /// `release` of a Run held only by a Run above it, a reroute to a route
 /// that does not exist or that would take a held key off its origin. The
-/// `--dry-run` planner; an act can still meet a race.
+/// `--dry-run` planner; an act can still meet a race. Answers the Run's row
+/// and the qualifier the act would carry.
 pub(crate) fn plan(
     store: &SqliteStore,
     run_id: &RunId,
     verb: &DispositionVerb,
-) -> Result<RunRecord, RunError> {
+) -> Result<(RunRecord, Option<String>), RunError> {
     let record = store
         .run_record(run_id)?
         .ok_or_else(|| RunError::NotFound {
@@ -219,7 +233,8 @@ pub(crate) fn plan(
     if let DispositionVerb::Reroute(Some(route)) = verb {
         check_route(store, &record, route)?;
     }
-    Ok(record)
+    let qualifier = qualifier(store, &record, verb)?;
+    Ok((record, qualifier))
 }
 
 /// The route a reroute names, checked: it exists, and a Run under custody
