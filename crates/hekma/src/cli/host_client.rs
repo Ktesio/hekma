@@ -110,6 +110,9 @@ pub(crate) struct HostClient {
     /// wait); `None` = unbounded (a single `stop` may hold its request for
     /// the whole ladder).
     bound: Option<Duration>,
+    /// The call only PLANS (a `dry_run`): a timeout says nothing was
+    /// changed, not that acts may still be committing.
+    planning: bool,
 }
 
 /// The `ureq` agent every call uses: status codes are answers (never
@@ -261,6 +264,7 @@ impl HostClient {
             hekma_version: discovery.hekma_version,
             state_root: state_root.to_path_buf(),
             bound: None,
+            planning: false,
         })
     }
 
@@ -270,6 +274,14 @@ impl HostClient {
     pub(crate) fn bounded(mut self, bound: Duration) -> Self {
         self.agent = agent(Some(bound));
         self.bound = Some(bound);
+        self
+    }
+
+    /// [`HostClient::bounded`] for a call that only plans (a `dry_run`): its
+    /// timeout says nothing was changed.
+    pub(crate) fn planning(mut self, bound: Duration) -> Self {
+        self = self.bounded(bound);
+        self.planning = true;
         self
     }
 
@@ -355,10 +367,14 @@ impl HostClient {
 
     fn transport_error(&self, err: ureq::Error) -> CallError {
         if let (ureq::Error::Timeout(ureq::Timeout::Global), Some(bound)) = (&err, self.bound) {
+            let after = if self.planning {
+                "nothing was changed"
+            } else {
+                "the acts may still be committing — check the Runs with: hekma ps --all"
+            };
             return CallError::Unavailable(format!(
                 "the local Service Host (pid {}) did not answer within {}s, so this command \
-                 stopped waiting; the acts may still be committing — check the Runs with: \
-                 hekma ps --all",
+                 stopped waiting; {after}",
                 self.pid,
                 bound.as_secs()
             ));
@@ -608,6 +624,28 @@ mod tests {
             HostClient::find(root.path()).is_some(),
             "a probe timeout never reads as an absent host"
         );
+    }
+
+    #[test]
+    fn a_planning_call_that_times_out_says_nothing_was_changed() {
+        // A dry run commits nothing: its timeout never says acts may still
+        // be committing.
+        let host = fake_host(|method, _| match method {
+            "GET" => Some((200, r#"{"api":"hekma-control-api"}"#)),
+            _ => None,
+        });
+        let root = discovery_at(host, env!("CARGO_PKG_VERSION"));
+        let client = HostClient::find(root.path())
+            .expect("a live host")
+            .planning(Duration::from_secs(1));
+        let body = serde_json::json!({});
+        match client.call("PATCH", "/v0/plan", Some(&body)) {
+            Err(CallError::Unavailable(message)) => {
+                assert!(message.contains("nothing was changed"), "{message}");
+                assert!(!message.contains("committing"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

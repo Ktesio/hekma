@@ -255,8 +255,9 @@ fn a_selector_dry_run_asks_the_host_or_says_once_that_it_could_not() {
 }
 
 /// A stand-in for a Service Host: it answers the version probe like the
-/// Control API and every `PATCH` with a 500, counting the `PATCH`es.
-fn failing_host(patches: Arc<AtomicUsize>) -> std::net::SocketAddr {
+/// Control API and every `PATCH` with `answer` (status and body), counting
+/// the `PATCH`es.
+fn stand_in_host(patches: Arc<AtomicUsize>, answer: (u16, &'static str)) -> std::net::SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -283,10 +284,7 @@ fn failing_host(patches: Arc<AtomicUsize>) -> std::net::SocketAddr {
                     (200, r#"{"api":"hekma-control-api"}"#)
                 } else {
                     patches.fetch_add(1, Ordering::SeqCst);
-                    (
-                        500,
-                        r#"{"error":{"kind":"internal","message":"the store is on fire"}}"#,
-                    )
+                    answer
                 };
                 let _ = write!(
                     stream,
@@ -299,8 +297,19 @@ fn failing_host(patches: Arc<AtomicUsize>) -> std::net::SocketAddr {
     addr
 }
 
-/// Point the state root's `control.json` at a stand-in host of `version`.
-fn discover(state_dir: &Path, addr: std::net::SocketAddr, version: &str) {
+/// A stand-in host whose store has failed: every `PATCH` is a 500.
+fn failing_host(patches: Arc<AtomicUsize>) -> std::net::SocketAddr {
+    stand_in_host(
+        patches,
+        (
+            500,
+            r#"{"error":{"kind":"internal","message":"the store is on fire"}}"#,
+        ),
+    )
+}
+
+/// Point the state root's `control.json` at a stand-in host.
+fn discover(state_dir: &Path, addr: std::net::SocketAddr) {
     hekma_host::write_discovery(
         state_dir,
         &hekma_host::Discovery {
@@ -308,7 +317,7 @@ fn discover(state_dir: &Path, addr: std::net::SocketAddr, version: &str) {
             pid: 4242,
             addr,
             token: "ab".repeat(32),
-            hekma_version: version.to_string(),
+            hekma_version: env!("CARGO_PKG_VERSION").to_string(),
             autostarted: true,
             metering_proxy_url: None,
             metering_proxy_public_url: None,
@@ -318,26 +327,21 @@ fn discover(state_dir: &Path, addr: std::net::SocketAddr, version: &str) {
 }
 
 #[test]
-fn a_host_that_cannot_give_a_plan_is_named_in_the_note() {
+fn a_host_that_cannot_give_a_plan_is_asked_once_and_named_once() {
     let ctx = TestContext::new();
-    let state = seeded(&[RUN]);
+    let state = seeded(&[RUN, RUN_TWO, STARTER]);
     let state_dir = state.project_dir.as_path();
     let patches = Arc::new(AtomicUsize::new(0));
-    discover(
-        state_dir,
-        failing_host(Arc::clone(&patches)),
-        env!("CARGO_PKG_VERSION"),
-    );
+    discover(state_dir, failing_host(Arc::clone(&patches)));
     let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
 
-    // Cites int-dhmjts#ac5: the host answers the probe and fails the plan:
-    // the dry run falls back, says why, and still succeeds.
+    // Cites int-dhmjts#ac5: one Run — the host answers the probe and fails
+    // the plan: the dry run falls back, says why, and still succeeds.
     let run = hekma(&lower_args(RUN, false));
     assert!(run.success, "{}", both(&run));
     assert_eq!(patches.load(Ordering::SeqCst), 1, "the host was asked");
     for needle in [
-        "the local Service Host (pid 4242) could not give a plan for Run",
-        RUN,
+        "the local Service Host (pid 4242) could not give a plan",
         "the store is on fire",
         "a Run with no agent is planned without the metering proxy",
     ] {
@@ -350,30 +354,100 @@ fn a_host_that_cannot_give_a_plan_is_named_in_the_note() {
         "stdout stays the document: {}",
         run.stdout
     );
+
+    // Cites int-dhmjts#ac5: a Selector over three Runs asks the failing
+    // host for the first only (not once per Run, each waiting its bound),
+    // and says so once.
+    patches.store(0, Ordering::SeqCst);
+    let run = hekma(&[
+        "budget",
+        "set",
+        "--selector",
+        "team=dry",
+        "--tokens-per-run",
+        "100",
+        "--dry-run",
+    ]);
+    assert!(run.success, "{}", both(&run));
+    assert_eq!(
+        run.stdout.matches("would be lowered").count(),
+        3,
+        "{}",
+        both(&run)
+    );
+    assert_eq!(
+        patches.load(Ordering::SeqCst),
+        1,
+        "asked once: {}",
+        both(&run)
+    );
+    assert_eq!(
+        run.stderr.matches("could not give a plan").count(),
+        1,
+        "one note: {}",
+        both(&run)
+    );
 }
 
 #[test]
-fn a_host_from_another_build_is_not_asked_and_the_note_says_so() {
+fn a_host_without_the_route_falls_back_with_the_note() {
     let ctx = TestContext::new();
     let state = seeded(&[RUN]);
     let state_dir = state.project_dir.as_path();
     let patches = Arc::new(AtomicUsize::new(0));
-    discover(state_dir, failing_host(Arc::clone(&patches)), "0.0.0-older");
+    // An older host answers the unknown route with a 404 envelope.
+    discover(
+        state_dir,
+        stand_in_host(
+            Arc::clone(&patches),
+            (
+                404,
+                r#"{"error":{"kind":"not_found","message":"no such route"}}"#,
+            ),
+        ),
+    );
     let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
 
-    // Cites int-dhmjts#ac5: an older host might not honour `dry_run` and
-    // WRITE; it is never sent the change.
+    // Cites int-dhmjts#ac5.
     let run = hekma(&lower_args(RUN, true));
     assert!(run.success, "{}", both(&run));
-    assert_eq!(patches.load(Ordering::SeqCst), 0, "no PATCH was sent");
+    assert_eq!(patches.load(Ordering::SeqCst), 1);
     for needle in [
-        "the local Service Host (pid 4242) is from hekma 0.0.0-older",
-        "so it is not asked for a plan",
+        "the local Service Host (pid 4242) could not give a plan (no such route)",
         "a Run with no agent is planned without the metering proxy",
     ] {
         assert!(run.stderr.contains(needle), "{needle}: {}", both(&run));
     }
     assert!(run.stdout.contains("would be lowered"), "{}", both(&run));
+}
+
+#[test]
+fn a_running_hosts_refusal_is_the_dry_runs_answer() {
+    let ctx = TestContext::new();
+    let state = seeded(&[STARTER]);
+    let state_dir = state.project_dir.as_path();
+    let _host = HostGuard(state_dir);
+    {
+        let conn = rusqlite::Connection::open(state_dir.join("state.db")).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, end_cause, created_at, updated_at, ended_at) \
+             VALUES (?1, 'announced', 0, 'ended', '', 0, 'closed', 't', 't', 't')",
+            [RUN],
+        )
+        .unwrap();
+    }
+    start_host(&ctx, state_dir);
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+
+    // Cites int-dhmjts#ac1: the host refuses a change to an ended Run, and
+    // the dry run shows that refusal (no note: nothing was left out).
+    let run = hekma(&lower_args(RUN, false));
+    assert_eq!(run.code, Some(4), "{}", both(&run));
+    let doc = json(&run);
+    assert_eq!(doc["results"][0]["outcome"], "refused", "{doc}");
+    assert_eq!(doc["results"][0]["error"]["code"], "run-ended", "{doc}");
+    assert!(!run.stderr.contains("metering proxy"), "{}", both(&run));
 }
 
 /// Stops the agent the test opened, then the host, on drop.

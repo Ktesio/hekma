@@ -15,7 +15,7 @@
 //!
 //! Writes route to the local Service Host (`PATCH /v0/runs/{id}/limits`,
 //! or one `POST /v0/runs/limits` over a selected set); `--dry-run` writes
-//! nothing and starts no host. It asks a host that is ALREADY running for
+//! nothing and starts no host to plan. It asks a host that is ALREADY running for
 //! its plan (only the host's engine serves the metering proxy that decides
 //! whether a Run with no agent breaches at once); with none, it plans on
 //! the read-only engine and says on stderr that such a Run's breach is not
@@ -25,7 +25,7 @@
 //! shows what fires and asks on a terminal (`--yes` skips the question; with
 //! no terminal it warns on stderr and goes ahead — see `breach_confirm`).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -417,26 +417,28 @@ fn host_answer(answered: Result<Option<Value>, CallError>) -> HostAnswer {
 /// Only the Service Host's engine serves the metering proxy, and that is
 /// what decides whether a lowering breaches a Run with no agent at once; the
 /// read-only engine has no proxy and clears such a Run's `fired`. So the
-/// dry run asks a host that is ALREADY running (found, never started: the
-/// dry run writes nothing and starts nothing) for its plan, as the question
-/// before a write does. When it cannot — no host is running, the host is
-/// from another build (an older one might not honour `dry_run` and WRITE),
-/// or it fails — the plan comes from the read-only engine, and for a Run
-/// with no agent, whose breach that plan cannot show, one stderr note says
-/// so and why (a Run with an agent is planned the same either way, so it
-/// gets none). Never silent: the omission is on the surface the operator
-/// watches.
+/// dry run asks a host that is ALREADY running (found, never started to
+/// plan: the dry run writes nothing) for its plan, as the question before a
+/// write does. When it cannot — no host is running, or the host fails or
+/// does not know the route — the plan comes from the read-only engine, and
+/// for a Run with no agent, whose breach that plan cannot show, one stderr
+/// note says so and why (a Run with an agent is planned the same either
+/// way, so it gets none). A host that failed once is not asked again for
+/// the rest of the command (a failing or busy host would otherwise make
+/// every Run of a Selector wait its bound). Never silent: the omission is
+/// on the surface the operator watches.
 #[derive(Default)]
 struct DryRunPlanner {
-    /// The host, found on the first plan (once per command).
-    host: OnceCell<Host>,
-    /// The notes already printed (one per reason, not one per Run).
+    /// The host, found on the first plan (once per command), or why it is
+    /// no longer asked.
+    host: RefCell<Option<Host>>,
+    /// The notes already printed (one per reason: the reasons carry no Run).
     noted: RefCell<BTreeSet<String>>,
 }
 
 /// The host a dry run may ask, or why it will not.
 enum Host {
-    /// A running host of this build, bounded.
+    /// A running host, bounded.
     Ask(HostClient),
     /// The reason none is asked.
     Absent(String),
@@ -445,18 +447,21 @@ enum Host {
 impl Host {
     /// Find the running host of the state root; never start one.
     fn find() -> Self {
-        let Some(host) = state_root().ok().and_then(|root| HostClient::find(&root)) else {
-            return Host::Absent("no Service Host is running".to_string());
-        };
-        match host.skewed_version() {
-            Some(version) => Host::Absent(format!(
-                "the local Service Host (pid {}) is from hekma {version}, this command is \
-                 hekma {}, so it is not asked for a plan",
-                host.pid,
-                env!("CARGO_PKG_VERSION")
-            )),
-            None => Host::Ask(host.bounded(DRY_RUN_PLAN_BOUND)),
+        match state_root().ok().and_then(|root| HostClient::find(&root)) {
+            Some(host) => Host::Ask(host.planning(DRY_RUN_PLAN_BOUND)),
+            None => Host::Absent("no Service Host is running".to_string()),
         }
+    }
+}
+
+/// Why a host that answered could not give a plan (no Run in it: it is
+/// said once per command). A transport failure's own message already
+/// names the host.
+fn unusable_reason(pid: u32, why: &str) -> String {
+    if why.starts_with("the local Service Host") {
+        why.to_string()
+    } else {
+        format!("the local Service Host (pid {pid}) could not give a plan ({why})")
     }
 }
 
@@ -471,22 +476,24 @@ impl DryRunPlanner {
         agent: Option<&str>,
         change: &RunLimitChange,
     ) -> Result<RunLimitsOutcome, Refusal> {
-        let reason = match self.host.get_or_init(Host::find) {
-            Host::Ask(host) => {
-                let mut body = change_body(change);
-                body["dry_run"] = json!(true);
-                let path = format!("/v0/runs/{}/limits", segment(run_id));
-                match host_answer(host.call("PATCH", &path, Some(&body))) {
-                    HostAnswer::Plan(outcome) => return Ok(*outcome),
-                    HostAnswer::Refused(refusal) => return Err(refusal),
-                    HostAnswer::Unusable(why) => format!(
-                        "the local Service Host (pid {}) could not give a plan for Run {run_id} \
-                         ({why})",
-                        host.pid
-                    ),
+        let reason = {
+            let mut slot = self.host.borrow_mut();
+            let host = slot.get_or_insert_with(Host::find);
+            let failed = match host {
+                Host::Ask(client) => {
+                    let mut body = change_body(change);
+                    body["dry_run"] = json!(true);
+                    let path = format!("/v0/runs/{}/limits", segment(run_id));
+                    match host_answer(client.call("PATCH", &path, Some(&body))) {
+                        HostAnswer::Plan(outcome) => return Ok(*outcome),
+                        HostAnswer::Refused(refusal) => return Err(refusal),
+                        HostAnswer::Unusable(why) => unusable_reason(client.pid, &why),
+                    }
                 }
-            }
-            Host::Absent(reason) => reason.clone(),
+                Host::Absent(reason) => reason.clone(),
+            };
+            *host = Host::Absent(failed.clone());
+            failed
         };
         let outcome = plan_outcome(engine, run_id, change)?;
         if agent.is_none() {
