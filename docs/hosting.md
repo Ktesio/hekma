@@ -191,7 +191,7 @@ The Control API listener also serves [`POST /v1/metrics`](telemetry.md#inbound-t
 
 ## Leases and the sweeper
 
-The Service Host that owns the metering proxy also runs its **sweeper**: every 5 seconds it marks `silent` (with the `going-silent` Anomaly) each [announced](announce.md) Run whose Lease lapsed and each wire Run without a Lease that had no traffic for 15 minutes, and ends each Run that stayed `silent` for 60 minutes (cause `silent-window`, its keys revoked), with every Run beneath it. It spares a Run while one beneath it is busy, held or paused ([a Run with work beneath it](announce.md#kept-runs)). Silence never stops, pauses or fences a Run, and a supervised agent's Run is never swept: its process is its heartbeat. A child Run opened with `hekma run open` holds no Lease and is not swept for inactivity unless the scope is widened, and then its calls and heartbeats keep it alive. A Run held or paused (an Operator's hold or pause, or a breach latched under `pause`, on it or on a Run above it) is never swept (beneath a hold or a breach's `pause`, a Run that can never reach the proxy is swept as usual; a `pause` latched on an agent's own Run covers every Run inside it until an Operator resumes the agent it paused, or, where the budget could not pause the agent, until the ceiling is raised or cleared), and is swept again from a fresh idle window once released ([held Runs](announce.md#held-runs)). Only the engine that owns the proxy sweeps: a read-only open, such as `hekma ps`, never does. Statuses are stored, so a host restarted after a crash resumes from them: a Run that went silent before the crash is still silent, with no second event.
+The Service Host that owns the metering proxy also runs its **sweeper**: every 5 seconds it marks `silent` (with the `going-silent` Anomaly) each [announced](announce.md) Run whose Lease lapsed and each wire Run without a Lease that had no traffic for 15 minutes, and ends each Run that stayed `silent` for 60 minutes (cause `silent-window`, its keys revoked), with every Run beneath it. It spares a Run while one beneath it is busy, held or paused ([a Run with work beneath it](announce.md#kept-runs)). Silence never stops, pauses or fences a Run, and a supervised agent's Run is never swept: its process is its heartbeat. A child Run opened with `hekma run open` holds no Lease and is not swept for inactivity unless the scope is widened, and then its calls and heartbeats keep it alive. A Run held or paused (an Operator's hold or pause, or a breach latched under `pause`, on it or on a Run above it) is never swept (beneath a hold or a breach's `pause`, a Run that can never reach the proxy is swept as usual; a `pause` latched on an agent's own Run covers every Run inside it until an Operator resumes the agent it paused or the ceiling is raised or cleared; where the budget could not pause the agent, only the ceiling lifts it), and is swept again from a fresh idle window once released ([held Runs](announce.md#held-runs)). Only the engine that owns the proxy sweeps: a read-only open, such as `hekma ps`, never does. Statuses are stored, so a host restarted after a crash resumes from them: a Run that went silent before the crash is still silent, with no second event.
 
 **Settings.** The idle window (900 seconds), the silent window (3,600 seconds) and the scope (`wire`, or `wire-and-children`) are Operator settings, stored in the state directory: read them with `hekma run sweep` (it starts nothing) and change them with `hekma run sweep --idle-secs N --silent-secs N --scope S` or `PATCH /v0/sweep`. The running sweeper reads the stored settings at every tick, so a change applies within 5 seconds, with no restart, and survives one. A window must be between the sweep interval and 30 days. A Host embedding the engine sets the starting values in `MeteringProxyOptions.leases` (`LeaseOptions { lease_secs, wire_inactivity_secs, silent_window_secs, sweep_interval_secs }`, defaults 60, 900, 3600 and 5); a stored setting wins over them, and the Lease length and the sweep interval are never stored. A read-only open (`hekma ps`, `hekma run show`) has no engine options, so it reports a `silent` Run's end time with the default windows until an Operator stores the setting: an embedder's non-default windows are shown by read-only engines only once they are stored. They are host settings, not Policy limits.
 
@@ -270,8 +270,8 @@ Reconnecting to detached starts is work of its own: it records the event even
 when nothing else happened, and the started notice names them (`reconnected
 to N detached agent(s) left running by the previous host: ...`); after an
 in-place upgrade the new host's `took over` notice names them instead. So each time a
-detached agent survives its host (a crash or a kill, or a release to its own
-Shim in Handoff Mode), the next host records one `recovery` event. A start that found nothing to adopt, reconnect to, clean up or
+detached agent survives its host (a crash or a kill, a stop that failed, or a
+release to its own Shim in Handoff Mode), the next host records one `recovery` event. A start that found nothing to adopt, reconnect to, clean up or
 close records none, and so does an in-place upgrade. `GET /v0/host`
 carries the event this start recorded as `recovery`, in the event's own shape
 with its `kind` (or `null`). It is on `GET /v0/events` and in the export like
@@ -287,8 +287,9 @@ bounded ladder, detached starts included, so there is usually nothing to
 reconcile. If a stop fails, the host prints `NOT stopped … it may still be
 running` for that agent and still exits `0`. A detached agent can then outlive
 the host, and the next host adopts it as after a crash, with the same
-`recovery` event. An agent the host holds directly is ended with the engine on
-its way out, without the ladder.
+`recovery` event. An agent in its own Shim whose stop failed keeps running the
+same way, and the next host stops it the ordinary way. An agent the host holds
+directly is ended with the engine on its way out, without the ladder.
 
 **What a crash can lose.** Everything a command or the Control API changes
 (a Run, a label, a limit, a Policy, a hold, a Lease, a revocation) is

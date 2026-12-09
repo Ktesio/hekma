@@ -6,7 +6,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 
 > **Unreleased — doc corrections: a budget pause that could not pause an agent, and a stop that failed.**
 >
-> - **An agent's budget `pause` lifts when its paused agent resumes or, where the budget could not pause the agent, when the ceiling is raised or cleared.** The hosting, metering-proxy and announce pages said "until a resume lifts it", which is not true of a `pause` that could not pause the agent: a resume of a still-running agent is refused.
+> - **An agent's budget `pause` lifts when an Operator resumes the agent it paused or the ceiling is raised or cleared; where the budget could not pause the agent, only the ceiling lifts it.** The hosting, metering-proxy and announce pages said "until a resume lifts it", which is not true of a `pause` that could not pause the agent: a resume of a still-running agent is refused.
 > - **A normal host stop stops every agent through the bounded ladder, but a stop that fails leaves the agent.** The host prints `NOT stopped … it may still be running` and still exits `0`; a detached agent can then outlive the host, and the next host adopts it as after a crash. The hosting page said a normal stop left no agent running.
 
 > **Unreleased — ending a Run ends every Run beneath it (hekma-engine 0.12.0).**
