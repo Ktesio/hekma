@@ -112,7 +112,7 @@ fn with_a_host_running_the_dry_run_lists_what_a_run_with_no_agent_would_breach()
     let pid = start_host(&ctx, state_dir);
     let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
 
-    // Cites int-dhmjts#ac1: the human line lists the breach; stderr has no
+    // Cites int-p4x0zk#ac1: the human line lists the breach; stderr has no
     // note.
     let run = hekma(&lower_args(RUN, true));
     assert!(run.success, "{}", both(&run));
@@ -124,7 +124,7 @@ fn with_a_host_running_the_dry_run_lists_what_a_run_with_no_agent_would_breach()
     );
     assert!(!run.stderr.contains("metering proxy"), "{}", both(&run));
 
-    // Cites int-dhmjts#ac1: `--json` carries `fired`, in the same shape.
+    // Cites int-p4x0zk#ac1: `--json` carries `fired`, in the same shape.
     let run = hekma(&lower_args(RUN, false));
     assert!(run.success, "{}", both(&run));
     let doc = json(&run);
@@ -137,7 +137,7 @@ fn with_a_host_running_the_dry_run_lists_what_a_run_with_no_agent_would_breach()
     assert_eq!(fired[0]["action"], "warn", "{doc}");
     assert!(!run.stderr.contains("metering proxy"), "{}", both(&run));
 
-    // Cites int-dhmjts#ac1: nothing was written and the host is the same one.
+    // Cites int-p4x0zk#ac1: nothing was written and the host is the same one.
     let run = hekma(&["budget", "show", RUN, "--json"]);
     assert_eq!(
         json(&run)["items"][0]["limits"],
@@ -156,7 +156,7 @@ fn with_no_host_the_dry_run_starts_none_and_says_a_breach_is_not_shown() {
     let _host = HostGuard(state_dir);
     let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
 
-    // Cites int-dhmjts#ac2: human.
+    // Cites int-p4x0zk#ac2: human.
     let run = hekma(&lower_args(RUN, true));
     assert!(run.success, "{}", both(&run));
     assert!(run.stdout.contains("would be lowered"), "{}", both(&run));
@@ -169,7 +169,7 @@ fn with_no_host_the_dry_run_starts_none_and_says_a_breach_is_not_shown() {
     );
     assert!(!run.stdout.contains(NO_HOST_NOTE), "{}", both(&run));
 
-    // Cites int-dhmjts#ac2: `--json` — the note is on stderr and stdout is
+    // Cites int-p4x0zk#ac2: `--json` — the note is on stderr and stdout is
     // the same document, with an empty `fired`.
     let run = hekma(&lower_args(RUN, false));
     assert!(run.success, "{}", both(&run));
@@ -187,7 +187,7 @@ fn with_no_host_the_dry_run_starts_none_and_says_a_breach_is_not_shown() {
     );
     assert!(!run.stdout.contains("metering proxy"), "{}", both(&run));
 
-    // Cites int-dhmjts#ac2: no host started, nothing written.
+    // Cites int-p4x0zk#ac2: no host started, nothing written.
     assert!(
         !state_dir.join("control.json").exists(),
         "the dry run starts no Service Host"
@@ -211,7 +211,7 @@ fn a_selector_dry_run_asks_the_host_or_says_once_that_it_could_not() {
         args
     };
 
-    // Cites int-dhmjts#ac3: no host — both Runs are planned, the note
+    // Cites int-p4x0zk#ac3: no host — both Runs are planned, the note
     // prints once (not once per Run), and nothing starts.
     let run = hekma(&selector(true));
     assert!(run.success, "{}", both(&run));
@@ -233,7 +233,7 @@ fn a_selector_dry_run_asks_the_host_or_says_once_that_it_could_not() {
     );
     assert!(!run.stdout.contains("would breach"), "{}", both(&run));
 
-    // Cites int-dhmjts#ac3: with a host, every Run lists its breach and
+    // Cites int-p4x0zk#ac3: with a host, every Run lists its breach and
     // there is no note.
     start_host(&ctx, state_dir);
     let run = hekma(&selector(true));
@@ -308,8 +308,13 @@ fn failing_host(patches: Arc<AtomicUsize>) -> std::net::SocketAddr {
     )
 }
 
-/// Point the state root's `control.json` at a stand-in host.
+/// Point the state root's `control.json` at a stand-in host of this build.
 fn discover(state_dir: &Path, addr: std::net::SocketAddr) {
+    discover_version(state_dir, addr, env!("CARGO_PKG_VERSION"));
+}
+
+/// Point the state root's `control.json` at a stand-in host of `version`.
+fn discover_version(state_dir: &Path, addr: std::net::SocketAddr, version: &str) {
     hekma_host::write_discovery(
         state_dir,
         &hekma_host::Discovery {
@@ -317,7 +322,7 @@ fn discover(state_dir: &Path, addr: std::net::SocketAddr) {
             pid: 4242,
             addr,
             token: "ab".repeat(32),
-            hekma_version: env!("CARGO_PKG_VERSION").to_string(),
+            hekma_version: version.to_string(),
             autostarted: true,
             metering_proxy_url: None,
             metering_proxy_public_url: None,
@@ -335,7 +340,7 @@ fn a_host_that_cannot_give_a_plan_is_asked_once_and_named_once() {
     discover(state_dir, failing_host(Arc::clone(&patches)));
     let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
 
-    // Cites int-dhmjts#ac5: one Run — the host answers the probe and fails
+    // Cites int-p4x0zk#ac5: one Run — the host answers the probe and fails
     // the plan: the dry run falls back, says why, and still succeeds.
     let run = hekma(&lower_args(RUN, false));
     assert!(run.success, "{}", both(&run));
@@ -355,7 +360,7 @@ fn a_host_that_cannot_give_a_plan_is_asked_once_and_named_once() {
         run.stdout
     );
 
-    // Cites int-dhmjts#ac5: a Selector over three Runs asks the failing
+    // Cites int-p4x0zk#ac5: a Selector over three Runs asks the failing
     // host for the first only (not once per Run, each waiting its bound),
     // and says so once.
     patches.store(0, Ordering::SeqCst);
@@ -402,52 +407,104 @@ fn a_host_without_the_route_falls_back_with_the_note() {
             Arc::clone(&patches),
             (
                 404,
-                r#"{"error":{"kind":"not_found","message":"no such route"}}"#,
+                r#"{"error":{"kind":"not_found","message":"no such route: /v0/runs/run_01JZ6Q9G3S8V2X7K4M1N5P0R2T/limits"}}"#,
             ),
         ),
     );
     let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
 
-    // Cites int-dhmjts#ac5.
+    // Cites int-p4x0zk#ac5.
     let run = hekma(&lower_args(RUN, true));
     assert!(run.success, "{}", both(&run));
     assert_eq!(patches.load(Ordering::SeqCst), 1);
     for needle in [
-        "the local Service Host (pid 4242) could not give a plan (no such route)",
+        "the local Service Host (pid 4242) could not give a plan (no such route: \
+         /v0/runs/<run-id>/limits)",
         "a Run with no agent is planned without the metering proxy",
     ] {
         assert!(run.stderr.contains(needle), "{needle}: {}", both(&run));
     }
     assert!(run.stdout.contains("would be lowered"), "{}", both(&run));
+    assert!(
+        !run.stderr.contains(RUN),
+        "no Run id in the note: {}",
+        both(&run)
+    );
 }
 
 #[test]
 fn a_running_hosts_refusal_is_the_dry_runs_answer() {
     let ctx = TestContext::new();
-    let state = seeded(&[STARTER]);
+    let state = seeded(&[RUN]);
     let state_dir = state.project_dir.as_path();
-    let _host = HostGuard(state_dir);
-    {
-        let conn = rusqlite::Connection::open(state_dir.join("state.db")).unwrap();
-        conn.execute(
-            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
-             process_owner, end_cause, created_at, updated_at, ended_at) \
-             VALUES (?1, 'announced', 0, 'ended', '', 0, 'closed', 't', 't', 't')",
-            [RUN],
-        )
-        .unwrap();
-    }
-    start_host(&ctx, state_dir);
+    let patches = Arc::new(AtomicUsize::new(0));
+    // The Run is active here (the read-only plan would accept the change),
+    // so only the host's refusal can produce this answer.
+    discover(
+        state_dir,
+        stand_in_host(
+            Arc::clone(&patches),
+            (
+                409,
+                r#"{"error":{"kind":"run","code":"run-ended","message":"the host says the Run has ended"}}"#,
+            ),
+        ),
+    );
     let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
 
-    // Cites int-dhmjts#ac1: the host refuses a change to an ended Run, and
-    // the dry run shows that refusal (no note: nothing was left out).
+    // Cites int-p4x0zk#ac7: the host's refusal is the answer, with its exit
+    // code, and no note says a breach is left out.
     let run = hekma(&lower_args(RUN, false));
     assert_eq!(run.code, Some(4), "{}", both(&run));
+    assert_eq!(patches.load(Ordering::SeqCst), 1, "the host was asked");
     let doc = json(&run);
     assert_eq!(doc["results"][0]["outcome"], "refused", "{doc}");
     assert_eq!(doc["results"][0]["error"]["code"], "run-ended", "{doc}");
+    assert!(
+        doc["results"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the host says the Run has ended"),
+        "{doc}"
+    );
     assert!(!run.stderr.contains("metering proxy"), "{}", both(&run));
+}
+
+#[test]
+fn a_host_of_another_version_is_asked_and_noted_once() {
+    let ctx = TestContext::new();
+    let state = seeded(&[RUN, RUN_TWO]);
+    let state_dir = state.project_dir.as_path();
+    let patches = Arc::new(AtomicUsize::new(0));
+    discover_version(
+        state_dir,
+        stand_in_host(Arc::clone(&patches), (404, r#"{"error":{"message":"x"}}"#)),
+        "0.0.0-older",
+    );
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+
+    // Cites int-p4x0zk#ac8: asked like the confirmation question asks, with
+    // the same one note naming both versions (here it then fails, so the
+    // other note follows).
+    let run = hekma(&[
+        "budget",
+        "set",
+        "--selector",
+        "team=dry",
+        "--tokens-per-run",
+        "100",
+        "--dry-run",
+    ]);
+    assert!(run.success, "{}", both(&run));
+    assert_eq!(patches.load(Ordering::SeqCst), 1, "the host was asked");
+    assert_eq!(
+        run.stderr
+            .matches("is from hekma 0.0.0-older, this command is hekma")
+            .count(),
+        1,
+        "{}",
+        both(&run)
+    );
 }
 
 /// Stops the agent the test opened, then the host, on drop.
@@ -498,7 +555,7 @@ fn a_run_with_an_agent_is_planned_the_same_with_no_host_and_gets_no_note_unix() 
     assert!(run.success, "{}", both(&run));
     seed_usage(state_dir, "capped", 300);
 
-    // Cites int-dhmjts#ac4: with the host running, the dry run lists the
+    // Cites int-p4x0zk#ac4: with the host running, the dry run lists the
     // breach and prints no note.
     let with_host = hekma(&lower_args("capped", true));
     assert!(with_host.success, "{}", both(&with_host));
@@ -515,7 +572,7 @@ fn a_run_with_an_agent_is_planned_the_same_with_no_host_and_gets_no_note_unix() 
         both(&with_host)
     );
 
-    // Cites int-dhmjts#ac4: with no host (killed; the detached agent
+    // Cites int-p4x0zk#ac4: with no host (killed; the detached agent
     // survives) the same line, from the read-only plan, and still no note:
     // nothing is left out for a Run with an agent.
     kill_host(state_dir);

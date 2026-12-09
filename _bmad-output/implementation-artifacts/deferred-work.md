@@ -1275,6 +1275,6 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   evidence: `crates/hekma-engine/src/domain/runs/ops.rs` (`move_to_with`), `domain/runs/lease.rs` (`SWEEP_BATCH`). Chunking would need the proxy to keep fencing the Runs not yet ended. Trigger: an Operator-built tree of many thousands of Runs.
 
 - **The Policy dry run plans a Run with no agent as breaching without asking whether the host serves the proxy.**
-  source_spec: intent int-dhmjts (checked while fixing the `budget set --dry-run` plan; the findings had not verified it)
+  source_spec: intent int-p4x0zk (checked while fixing the `budget set --dry-run` plan; the findings had not verified it)
   summary: unlike `hekma budget set --dry-run` (which left such a Run's breach out), `hekma policy create|change|delete --dry-run` lists a no-agent Run it would breach whenever its usage reaches the new ceiling, on the read-only engine, whether or not the Service Host's proxy bound. It can therefore over-warn (never omit) when the host's proxy failed to bind; the write then breaches nothing at once. No stderr note says so. `docs/commands.md` (`hekma policy`) says "each Run it would breach at once".
   evidence: `crates/hekma-engine/src/domain/policy_breach_plan.rs` (module doc, third bullet: "What it cannot see it plans as a breach"), `crates/hekma/src/cli/policy.rs` (`open_read_only_engine`). Trigger: a report of a Policy dry run warning where the write fired nothing.

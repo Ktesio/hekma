@@ -448,7 +448,12 @@ impl Host {
     /// Find the running host of the state root; never start one.
     fn find() -> Self {
         match state_root().ok().and_then(|root| HostClient::find(&root)) {
-            Some(host) => Host::Ask(host.planning(DRY_RUN_PLAN_BOUND)),
+            Some(host) => {
+                // Like every command that talks to a host: one note when it
+                // is from another version (it is asked as-is).
+                host.note_version_skew();
+                Host::Ask(host.planning(DRY_RUN_PLAN_BOUND))
+            }
             None => Host::Absent("no Service Host is running".to_string()),
         }
     }
@@ -487,7 +492,11 @@ impl DryRunPlanner {
                     match host_answer(client.call("PATCH", &path, Some(&body))) {
                         HostAnswer::Plan(outcome) => return Ok(*outcome),
                         HostAnswer::Refused(refusal) => return Err(refusal),
-                        HostAnswer::Unusable(why) => unusable_reason(client.pid, &why),
+                        // The host's message may name the route, and so the
+                        // Run: the note is said once for the command.
+                        HostAnswer::Unusable(why) => {
+                            unusable_reason(client.pid, &why.replace(run_id, "<run-id>"))
+                        }
                     }
                 }
                 Host::Absent(reason) => reason.clone(),
@@ -945,7 +954,7 @@ mod tests {
 
     #[test]
     fn a_hosts_answer_to_a_dry_run_is_a_plan_a_refusal_or_a_reason_it_gave_none() {
-        // Cites int-dhmjts#ac5.
+        // Cites int-p4x0zk#ac5.
         let unusable = |answer: HostAnswer| match answer {
             HostAnswer::Unusable(reason) => reason,
             HostAnswer::Plan(_) => panic!("a plan"),
@@ -976,6 +985,18 @@ mod tests {
             _ => panic!("a refusal"),
         }
         assert!(host_failed("service-host") && !host_failed("run-not-found"));
+    }
+
+    #[test]
+    fn a_hosts_failure_is_named_once_and_carries_no_run() {
+        // Cites int-p4x0zk#ac5.
+        assert_eq!(
+            unusable_reason(77, "the store is on fire"),
+            "the local Service Host (pid 77) could not give a plan (the store is on fire)"
+        );
+        // A transport failure's own message already names the host.
+        let own = "the local Service Host (pid 77) stopped answering: broken pipe";
+        assert_eq!(unusable_reason(77, own), own);
     }
 
     #[test]

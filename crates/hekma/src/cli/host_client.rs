@@ -212,7 +212,7 @@ impl HostClient {
 
     /// One stderr note when the host is from another hekma build (it is used
     /// as-is).
-    fn note_version_skew(&self) {
+    pub(crate) fn note_version_skew(&self) {
         if self.hekma_version != env!("CARGO_PKG_VERSION") {
             ui::note(format!(
                 "the local Service Host (pid {pid}) is from hekma {}, this command is hekma {}; \
