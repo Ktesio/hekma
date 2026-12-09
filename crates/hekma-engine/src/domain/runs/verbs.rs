@@ -212,10 +212,11 @@ pub fn verb_cell(verb: RunVerb, depth: ControlDepth, wire_path: bool) -> VerbCel
             "fails fast, unless an endpoint announce gave it a Run Key",
         ),
         (RunVerb::HoldReleaseRerouteReject, _) if !wire_path => cell(
-            Honored,
+            Qualified,
             true,
-            "honored while the Run reaches the proxy (an active Run Key or a Lease); \
-             otherwise refused, naming why",
+            "qualified: acts on the calls made through the proxy with its Run Key (or a \
+             Lease), not on calls sent straight to a provider; hold, reject and reroute are \
+             refused where nothing reaches the proxy",
         ),
         (RunVerb::HoldReleaseRerouteReject, _) => cell(Honored, true, "honored"),
 
@@ -536,10 +537,10 @@ mod tests {
 
     #[test]
     fn a_run_with_no_wire_path_is_held_where_its_key_or_lease_reaches_the_proxy() {
-        // Cites int-n64eqj#ac5
+        // Cites int-ryzd95#ac5
         for depth in [ControlDepth::Announced, ControlDepth::Supervised] {
             let cell = verb_cell(RunVerb::HoldReleaseRerouteReject, depth, false);
-            assert_eq!(cell.behavior, CellBehavior::Honored, "{depth:?}");
+            assert_eq!(cell.behavior, CellBehavior::Qualified, "{depth:?}");
             assert!(cell.available, "{depth:?}");
             assert!(
                 cell.note.contains("Run Key") && cell.note.contains("refused"),

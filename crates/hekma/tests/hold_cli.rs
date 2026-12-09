@@ -466,9 +466,9 @@ fn first_run(hekma: &dyn Fn(&[&str]) -> KtRun) -> String {
 /// parks the call made with that key at the proxy, `release` lets it
 /// through, `reject` refuses it; a Run with no key reaches nothing and each
 /// verb is refused, the dry run too.
-// Cites int-n64eqj#ac1
-// Cites int-n64eqj#ac2
-// Cites int-n64eqj#ac3
+// Cites int-ryzd95#ac1
+// Cites int-ryzd95#ac2
+// Cites int-ryzd95#ac3
 #[test]
 fn a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli() {
     let ctx = TestContext::new();
@@ -532,9 +532,31 @@ fn a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli() 
         "{}",
         both(&run)
     );
+    // Only the calls made through the proxy with its key are held.
+    assert!(
+        both(&run).contains("calls made through the metering proxy with its Run Key")
+            && both(&run).contains("straight to a provider"),
+        "{}",
+        both(&run)
+    );
     let (call_base, call_key) = (base.clone(), key.clone());
     let parked = std::thread::spawn(move || call_with_key(&call_base, Some(&call_key)));
-    std::thread::sleep(Duration::from_millis(1500));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let listing = json(&hekma(&["ps", "--all", "--json"]));
+        let held = listing["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["run_id"] == id))
+            .and_then(|item| item["held_calls"].as_u64());
+        if held == Some(1) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never parked: {listing}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(!parked.is_finished(), "the call with its Run Key is parked");
     // Released: the parked call goes on (its upstream is unreachable, so it
     // is answered with a gateway error rather than waiting).
@@ -565,11 +587,13 @@ fn a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli() 
         "--json",
     ]));
     let bare = bare["run"]["run_id"].as_str().unwrap().to_string();
-    for verb in ["hold", "release", "reject"] {
+    for verb in ["hold", "reject"] {
         let run = hekma(&[verb, &bare]);
         assert_eq!(run.code, Some(4), "{verb}: {}", both(&run));
         assert!(
-            both(&run).contains("no active Run Key") && both(&run).contains("no wire path"),
+            both(&run).contains("no active Run Key")
+                && both(&run).contains("no wire path")
+                && both(&run).contains("opened without a Run Key"),
             "{verb}: {}",
             both(&run)
         );
@@ -581,13 +605,54 @@ fn a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli() 
             both(&dry)
         );
     }
+    // A reroute to a route that does not exist is refused by the dry run as
+    // the act refuses it.
+    let dry = hekma(&["reroute", id, "--via", "openai/nope", "--dry-run"]);
+    assert!(
+        both(&dry).contains("would refuse") && both(&dry).contains("no route"),
+        "{}",
+        both(&dry)
+    );
+    // Releasing clears what is stored, so it is never refused for that: it
+    // says nothing reaches the proxy now.
+    let run = hekma(&["release", &bare]);
+    assert!(run.success, "{}", both(&run));
+    assert!(
+        both(&run).contains("reaches the metering proxy by no wire path"),
+        "{}",
+        both(&run)
+    );
+    let dry = hekma(&["release", &bare, "--dry-run"]);
+    assert!(
+        both(&dry).contains(&format!("Run {bare} would release")),
+        "{}",
+        both(&dry)
+    );
+    // A Run Key revoked while the Run is held: the hold still releases.
+    assert!(hekma(&["hold", id]).success);
+    let run = hekma(&["run", "revoke-keys", id]);
+    assert!(run.success, "{}", both(&run));
+    let run = hekma(&["hold", id, "--dry-run"]);
+    assert_eq!(run.code, Some(4), "{}", both(&run));
+    assert!(
+        both(&run).contains("its Run Key was revoked"),
+        "{}",
+        both(&run)
+    );
+    let run = hekma(&["release", id]);
+    assert!(run.success, "{}", both(&run));
+    assert!(
+        both(&run).contains(&format!("Run {id} released")),
+        "{}",
+        both(&run)
+    );
 }
 
 /// A self-reported agent's own Run reaches the proxy through its Run Key:
 /// while the agent is paused `release` on it says the calls stay parked, and
 /// on a child inside it (reached only by its Run Key) it is refused, naming
 /// the paused agent.
-// Cites int-n64eqj#ac4
+// Cites int-ryzd95#ac4
 #[test]
 fn releasing_a_self_reported_agents_runs_while_it_is_paused_says_so_or_names_the_agent() {
     let ctx = TestContext::new();
@@ -661,7 +726,9 @@ source = "self-reported"
     let run = hekma(&["release", owner]);
     assert!(run.success, "{}", both(&run));
     assert!(
-        both(&run).contains("stay parked") && both(&run).contains("hekma agent resume scribe"),
+        both(&run).contains(
+            "calls it makes through the metering proxy, with its Run Key included, stay parked"
+        ) && both(&run).contains("hekma agent resume scribe"),
         "{}",
         both(&run)
     );

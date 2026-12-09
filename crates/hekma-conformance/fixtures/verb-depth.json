@@ -278,9 +278,9 @@
     {
       "verb": "hold-release-reroute-reject",
       "column": "announced-no-wire",
-      "behavior": "honored",
+      "behavior": "qualified",
       "status": "tested",
-      "note": "honored while the Run reaches the proxy (an active Run Key or a Lease); otherwise refused, naming why"
+      "note": "qualified: acts on the calls made through the proxy with its Run Key (or a Lease), not on calls sent straight to a provider; hold, reject and reroute are refused where nothing reaches the proxy"
     },
     {
       "verb": "hold-release-reroute-reject",
@@ -292,9 +292,9 @@
     {
       "verb": "hold-release-reroute-reject",
       "column": "supervised-no-wire",
-      "behavior": "honored",
+      "behavior": "qualified",
       "status": "tested",
-      "note": "honored while the Run reaches the proxy (an active Run Key or a Lease); otherwise refused, naming why"
+      "note": "qualified: acts on the calls made through the proxy with its Run Key (or a Lease), not on calls sent straight to a provider; hold, reject and reroute are refused where nothing reaches the proxy"
     },
     {
       "verb": "breach-action-pause-stop-block",

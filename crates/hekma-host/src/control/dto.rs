@@ -1064,6 +1064,11 @@ pub(crate) struct DispositionDocument {
     /// `release` only: why the calls are parked all the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still_parked: Option<String>,
+    /// A Run with no wire path only: what the verb acts on (the calls made
+    /// through the metering proxy with its Run Key, not calls sent straight
+    /// to a provider).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<String>,
     /// What the verb does and does not do.
     pub note: &'static str,
 }
@@ -1247,6 +1252,9 @@ pub(crate) struct ActResult {
     /// A release or a resume only: why the calls are parked all the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still_parked: Option<String>,
+    /// A hold-family verb on a Run with no wire path only: what it acts on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<String>,
     /// A refusal: the error envelope's `error` object (`kind`, `code`,
     /// `message`, and `engine_error` when the instance verb failed).
     #[serde(skip_serializing_if = "Option::is_none")]

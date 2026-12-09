@@ -270,10 +270,11 @@ fn every_tested_cell_behaves_as_the_table_states() {
     assert_eq!(read.usage.input_tokens, 0);
     assert_eq!(read.limits.action(), BreachAction::Warn);
 
-    // hold/release/reject — announced (no wire): honored while the Run
-    // reaches the proxy. A child holding a Run Key does; one with no key, no
-    // Lease and no wire path is refused, naming why (the cell's note).
-    // Cites int-n64eqj#ac5
+    // hold/release/reject — announced (no wire): qualified, acting on the
+    // calls made through the proxy while the Run reaches it. A child holding
+    // a Run Key does; one with no key, no Lease and no wire path is refused,
+    // naming why (the cell's note), but may still be released.
+    // Cites int-ryzd95#ac5
     {
         let unreachable = child.record.run_id.as_str();
         match facade.set_disposition(unreachable, DispositionVerb::Hold, "operator") {
@@ -282,6 +283,9 @@ fn every_tested_cell_behaves_as_the_table_states() {
             }
             other => panic!("a child that reaches no proxy was held: {other:?}"),
         }
+        assert!(facade
+            .set_disposition(unreachable, DispositionVerb::Release, "operator")
+            .is_ok());
         let mut request = ChildRunRequest::under(RunParent::Instance("nowire".to_string()));
         request.issue_credentials = true;
         let keyed = facade
@@ -293,6 +297,7 @@ fn every_tested_cell_behaves_as_the_table_states() {
             .set_disposition(&keyed, DispositionVerb::Hold, "operator")
             .unwrap();
         assert_eq!(held.reasons, vec!["hold".to_string()]);
+        assert!(held.qualifier.is_some());
         assert_eq!(
             facade.run(&keyed).unwrap().record.status,
             hekma_engine::RunStatus::Held

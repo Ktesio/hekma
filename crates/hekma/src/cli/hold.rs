@@ -50,13 +50,13 @@ impl HoldVerb {
         }
     }
 
-    /// The engine's disposition verb, for planning (a reroute's route does
-    /// not matter to the gate).
-    fn planned(self) -> DispositionVerb {
+    /// The engine's disposition verb, for planning: a reroute names the
+    /// route it was given (`--via`), or none (`--off`).
+    fn planned(self, via: Option<&str>) -> DispositionVerb {
         match self {
             HoldVerb::Hold => DispositionVerb::Hold,
             HoldVerb::Release => DispositionVerb::Release,
-            HoldVerb::Reroute => DispositionVerb::Reroute(None),
+            HoldVerb::Reroute => DispositionVerb::Reroute(via.map(str::to_string)),
             HoldVerb::Reject => DispositionVerb::Reject,
         }
     }
@@ -98,12 +98,17 @@ const NOTE: &str = "this acts on the Run's model calls at the metering proxy: th
 /// One Run's dry run: what the verb would do, or the refusal the act would
 /// answer: the engine's own gate, read-only, so the plan and the act agree
 /// on which Runs reach the proxy (a wire path, a Lease or an active Run
-/// Key).
-fn plan_one(engine: &Engine, verb: HoldVerb, run: &RunRecord) -> Result<ActResult, Refusal> {
+/// Key, or a Run beneath that does), and on a route that does not exist.
+fn plan_one(
+    engine: &Engine,
+    verb: HoldVerb,
+    via: Option<&str>,
+    run: &RunRecord,
+) -> Result<ActResult, Refusal> {
     let run_id = run.run_id.as_str();
     engine
         .blocking()
-        .plan_disposition(run_id, verb.planned())
+        .plan_disposition(run_id, verb.planned(via))
         .map_err(Refusal::from_run_error)?;
     Ok(ActResult::ok(run_id, format!("would-{}", verb.name())))
 }
@@ -113,8 +118,10 @@ fn render(result: &ActResult) -> Option<String> {
         return Some(format!("Run {} would {verb}", result.run_id));
     }
     let mut line = format!("Run {} {}", result.run_id, result.outcome);
-    if let Some(why) = result.field("still_parked").and_then(Value::as_str) {
-        line.push_str(&format!(" ({why})"));
+    for key in ["still_parked", "qualifier"] {
+        if let Some(why) = result.field(key).and_then(Value::as_str) {
+            line.push_str(&format!(" ({why})"));
+        }
     }
     Some(line)
 }
@@ -148,7 +155,9 @@ pub fn run(verb: HoldVerb, args: HoldArgs) -> Result<(), Box<dyn std::error::Err
     let body = body(verb, &args)?;
     match target {
         Target::Selector(selector) => {
-            let plan = move |engine: &Engine, run: &RunRecord| plan_one(engine, verb, run);
+            let via = args.via.clone();
+            let plan =
+                move |engine: &Engine, run: &RunRecord| plan_one(engine, verb, via.as_deref(), run);
             let path = match verb {
                 HoldVerb::Hold => "/v0/runs/hold",
                 HoldVerb::Release => "/v0/runs/release",
@@ -191,7 +200,7 @@ fn single(
         .map_err(|err| run_error_class(&err, err.to_string()))?
         .record;
     if flags.dry_run {
-        return match plan_one(&engine, verb, &record) {
+        return match plan_one(&engine, verb, body["route"].as_str(), &record) {
             Ok(row) => fanout::finish(words, flags, 1, vec![row], None, &render),
             Err(refusal) => {
                 let row = ActResult::refused(run_id, &refusal);
@@ -232,9 +241,11 @@ fn single(
     let outcome = if changed { words.past } else { "unchanged" };
     // A release that leaves the calls parked says so, with the way out.
     let still_parked = document["still_parked"].as_str();
+    let qualifier = document["qualifier"].as_str();
     let row = ActResult::ok(run_id, outcome)
         .with("reasons", json!(reasons))
-        .with("still_parked", json!(still_parked));
+        .with("still_parked", json!(still_parked))
+        .with("qualifier", json!(qualifier));
     if flags.json {
         return fanout::finish(words, flags, 1, vec![row], None, &render);
     }
@@ -258,6 +269,9 @@ fn single(
     );
     if let Some(why) = still_parked {
         ui::note(format!("Run {run_id}: {why}"));
+    }
+    if let Some(what) = qualifier {
+        ui::note(format!("Run {run_id}: {what}"));
     }
     ui::note(NOTE);
     Ok(())

@@ -326,7 +326,7 @@ Run refusals carry a stable `error.code` beside the `kind`:
 | `run-ended` | 409 | The Run has ended, so it cannot change |
 | `run-compacted` | 409 | A reconciliation with a new reference on a compacted Run; a retry of a stored submission still replays, and `GET` still lists them |
 | `reconciliation-conflict` | 409 | A reconciliation reuses a reference the Run holds with different figures |
-| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (for `hold`, `release`, `reject` and `reroute`: one that reaches it by no wire path, no Lease and no active Run Key; a Run with no process acts on its calls otherwise); the message names the depth, or, for a child with no wire path, the parent that holds it |
+| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (for `hold`, `reject` and `reroute` to a route: one that, with every Run beneath it, reaches it by no wire path, no Lease and no active Run Key; a Run with no process acts on its calls otherwise); the message names the depth, or, for a child with no wire path, the parent that holds it |
 | `scope-unavailable` | 400 | A cumulative ceiling on a child Run (the cumulative scope is the agent's lifetime usage) |
 | `raise-forbidden` | 403 | A Caller loosening a limit (a Caller may only tighten) |
 | `too-many-runs` | 400 | A Selector matches more than 1000 Runs |
@@ -719,12 +719,17 @@ result. `POST /v0/instances/{name}/resume`, `POST /v0/runs/{id}/resume` and
 `POST /v0/runs/resume` add the same field for an agent whose budget `pause`
 could not pause it: its calls stay parked until the ceiling changes. Each verb sets
 or clears only its own reason. An unknown route, or a route that would take
-a held provider key off its origin, is `400 invalid-request`; a Run
-whose calls reach the metering proxy by no wire path, no Lease and no active Run
-Key (an `observed` Run known only from its telemetry, or one whose Run Key was
-revoked) is `409 verb-unavailable`, naming why; a Run that reaches it through its
-Run Key alone (a self-reported agent's Run, or a Run opened inside it) is acted
-on; an ended Run is `409 run-ended`. The set forms answer one result per Run,
+a held provider key off its origin, is `400 invalid-request`; `hold`, `reject`
+and `reroute` to a route are `409 verb-unavailable`, naming why, for a Run that,
+with every Run beneath it, reaches the metering proxy by no wire path, no Lease
+and no active Run Key (an `observed` Run known only from its telemetry, a Run
+opened without a Run Key, or one whose Run Key was revoked); `release` and
+`reroute` with `{"route": null}` only clear what is stored, so an open Run is
+never refused for them. A Run that reaches the proxy through its Run Key alone
+(a self-reported agent's Run, or a Run opened inside it) is acted on, and the
+answer then carries `qualifier`, a sentence saying that only the calls made
+through the proxy with its Run Key are affected (or, for a release or a
+reroute off where nothing reaches the proxy now, that nothing does); an ended Run is `409 run-ended`. The set forms answer one result per Run,
 like every set act. See [the metering proxy](metering-proxy.md#hold-release-reroute-and-reject)
 for what each reason does to a call.
 

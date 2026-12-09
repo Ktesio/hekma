@@ -645,7 +645,20 @@ impl RunSnapshot {
         if over.verb_hold {
             why.push("a Run above it is held (until that Run is released)".to_string());
         }
-        (!why.is_empty()).then(|| format!("its calls stay parked: {}", why.join("; ")))
+        // A Run with no wire path (a self-reported agent's own Run, a Run
+        // inside it) is reached only by calls made through the proxy with
+        // its Run Key: never stated as a fact about an agent that may make
+        // none (`ProxyReach::ByRunKey`).
+        let calls = match self.run(run_id) {
+            Some(entry) if !entry.record.wire_path => {
+                let calls = crate::ports::ProxyReach::ByRunKey
+                    .calls()
+                    .unwrap_or("its calls");
+                format!("{calls} stay parked")
+            }
+            _ => "its calls stay parked".to_string(),
+        };
+        (!why.is_empty()).then(|| format!("{calls}: {}", why.join("; ")))
     }
 
     /// The effective Scent-Check Mode for a call attributed to `run_id`
