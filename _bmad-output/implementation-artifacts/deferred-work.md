@@ -1317,3 +1317,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: intent int-p4x0zk (checked while fixing the `budget set --dry-run` plan; the findings had not verified it)
   summary: unlike `hekma budget set --dry-run` (which left such a Run's breach out), `hekma policy create|change|delete --dry-run` lists a no-agent Run it would breach whenever its usage reaches the new ceiling, on the read-only engine, whether or not the Service Host's proxy bound. It can therefore over-warn (never omit) when the host's proxy failed to bind; the write then breaches nothing at once. No stderr note says so. `docs/commands.md` (`hekma policy`) says "each Run it would breach at once".
   evidence: `crates/hekma-engine/src/domain/policy_breach_plan.rs` (module doc, third bullet: "What it cannot see it plans as a breach"), `crates/hekma/src/cli/policy.rs` (`open_read_only_engine`). Trigger: a report of a Policy dry run warning where the write fired nothing.
+
+## From the docs-port findings, item 29 (silent cause; intent int-18ddq3, 2026-12-10)
+
+- **The sweep recorded `lease-expired` for a Run that never held a Lease.**
+  source_spec: docs-port findings item 29 (point 6, ruling dec-jamv76)
+  summary: `runs_going_silent` merges the lapsed-Lease read and the no-Lease idle read, and the sweep marked both with the cause `lease-expired`, so a plain proxy client that went quiet was reported as having lost a Lease.
+  evidence: `crates/hekma-engine/src/domain/runs/lease.rs` (`sweep`), `crates/hekma-engine/src/store/runs_sqlite.rs` (`SWEEP_LEASE_SQL`, `SWEEP_INACTIVE_SQL`); `a_silent_mark_says_idle_without_a_lease_and_lease_expired_with_one` failed before the fix (`left: ["lease-expired"]`, `right: ["idle"]`).
+  resolved: a Run with no Lease is marked with cause `idle`; a lapsed Lease stays `lease-expired`; runs.md, announce.md and control-api.md name both. 2026-12-10

@@ -4,6 +4,10 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a quiet Run with no Lease is marked `silent` with cause `idle` (hekma-engine 0.12.0).**
+>
+> - **Fixed: the sweep recorded `lease-expired` for every Run it marked `silent`,** including a binding's Run, a hint child or an opened child that never held a Lease. The `status-changed` event's cause is now `idle` for a Run that holds no Lease, and stays `lease-expired` for a Run whose Lease lapsed. The windows, the statuses and the later causes (`silent-window`, `kept-by-child`) are unchanged. Runs are in no release yet, so no released consumer reads the old value.
+
 > **Unreleased — hold, release, reject and reroute work on any Run whose calls reach the proxy (hekma-engine 0.12.0).**
 >
 > - **Fixed: `hekma hold` and `hekma release` were refused on a self-reported agent's own Run and on the Runs inside it.** They were refused for any Run with no wire path, even though the Run's Run Key reaches the metering proxy and a pause above it already parked its calls. `hold`, `reject` and `reroute --via` now act on a Run with a wire path, a Lease or an active Run Key, or with such a Run beneath it (a grouping Run opened without a key can be held for the keyed Runs under it), so a call made with such a Run's key is parked by a hold and let through by a release. For a Run with no wire path they act only on the calls made through the proxy with its Run Key: a self-reported agent may send its calls straight to its provider, and every answer says that those are not held (`qualifier` in the Control API). A Run that reaches the proxy by none of those, such as an `observed` Run known only from its telemetry, and an ended Run are refused (exit 4), with the reason named; `--dry-run` shows the same refusal, and a reroute to a route that does not exist.

@@ -1481,3 +1481,59 @@ fn kept_runs_at_the_old_end_of_the_index_never_crowd_out_the_batch() {
     assert_eq!(changes.events.len(), SWEEP_BATCH, "then the rest");
     assert!(sweep_at(&store, NOW).events.is_empty());
 }
+
+#[test]
+fn a_silent_mark_says_idle_without_a_lease_and_lease_expired_with_one() {
+    // Cites int-18ddq3#ac1
+    // Cites int-18ddq3#ac2
+    // Cites int-18ddq3#ac3
+    // A wire Run and an opened child hold no Lease: they went quiet. An
+    // announced Run and a wire Run a heartbeat granted a Lease let one lapse.
+    for scope in SweepScope::ALL {
+        let store = store();
+        let wire = run(&store, "run_WIRE", None, RunStatus::Active, false);
+        let host = run(&store, "run_HOST", None, RunStatus::Active, true);
+        let opened = opened_at(&store, &host, "run_OPENED", LONG_AGO);
+        let announced = observed_child_of_nothing(&store, "run_ANNOUNCED");
+        store
+            .set_run_lease(&announced, Some(LONG_AGO), Some(LONG_AGO))
+            .unwrap();
+        let heartbeat = run(&store, "run_HEARTBEAT", None, RunStatus::Active, false);
+        note_activity(
+            &store,
+            &mut ops::RunChanges::default(),
+            &heartbeat,
+            &LeaseOptions::default(),
+            unix(LONG_AGO),
+            true,
+        )
+        .unwrap();
+
+        let options = LeaseOptions::default();
+        let marked = sweep(&store, &options, scope, unix(NOW)).unwrap();
+        assert_eq!(causes(&marked, &wire), ["idle"], "{scope:?}");
+        let child = match scope {
+            SweepScope::Wire => Vec::new(),
+            SweepScope::WireAndChildren => vec!["idle"],
+        };
+        assert_eq!(causes(&marked, &opened), child, "{scope:?}");
+        assert_eq!(causes(&marked, &announced), ["lease-expired"], "{scope:?}");
+        assert_eq!(causes(&marked, &heartbeat), ["lease-expired"], "{scope:?}");
+        for event in &marked.events {
+            assert_eq!(event.status, RunStatus::Silent, "{scope:?}");
+            assert_eq!(event.anomalies, vec![Anomaly::GoingSilent], "{scope:?}");
+            assert!(event.silent_ends_at.is_some(), "{scope:?}");
+        }
+
+        let ended = sweep(
+            &store,
+            &options,
+            scope,
+            unix(NOW) + options.silent_window_secs + 1,
+        )
+        .unwrap();
+        for id in [&wire, &announced, &heartbeat] {
+            assert_eq!(causes(&ended, id), ["silent-window"], "{scope:?} {id}");
+        }
+    }
+}
