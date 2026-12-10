@@ -313,21 +313,12 @@ env = "OPENAI_BASE_URL"
     assert!(run.success, "{}", both(&run));
 }
 
-/// A budget `pause` on an agent that cannot be paused: every resume path
-/// says its calls stay parked.
-// Cites int-n2jn9c#ac3
-// Cites int-n2jn9c#ac6
-#[test]
-fn resuming_an_agent_its_budget_could_not_pause_says_the_calls_stay_parked() {
-    let ctx = TestContext::new();
-    let state = TestContext::new();
-    let state_dir = state.project_dir.as_path();
-    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+/// An adapter whose agent the budget cannot pause (no pause capability) but
+/// an Operator still can (its own pause and resume commands).
+fn write_capped_manifest(project_dir: &Path) -> std::path::PathBuf {
     let exec = hekma_conformance::fake_agent_bin();
     let exec = exec.to_string_lossy();
-    // No pause capability (the budget cannot pause it), but its own pause
-    // commands, so an Operator can still pause and resume it.
-    let manifest = ctx.project_dir.join("capped-adapter");
+    let manifest = project_dir.join("capped-adapter");
     std::fs::create_dir_all(&manifest).unwrap();
     std::fs::write(
         manifest.join("adapter.toml"),
@@ -364,6 +355,20 @@ env = "OPENAI_BASE_URL"
         ),
     )
     .unwrap();
+    manifest
+}
+
+/// A budget `pause` on an agent that cannot be paused: every resume path
+/// says its calls stay parked.
+// Cites int-n2jn9c#ac3
+// Cites int-n2jn9c#ac6
+#[test]
+fn resuming_an_agent_its_budget_could_not_pause_says_the_calls_stay_parked() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let manifest = write_capped_manifest(&ctx.project_dir);
     let _host = HostGuard(state_dir);
     let hekma = |args: &[&str]| {
         let run = run_hekma_agent_with_env(
@@ -440,5 +445,190 @@ env = "OPENAI_BASE_URL"
             .is_some_and(|why| why.contains("stay parked")),
         "{document}"
     );
+    hekma(&["agent", "stop", "capped"]);
+}
+
+/// A `POST` to the state root's own Control API, answered whatever its status.
+fn post_api(state_dir: &Path, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+    let discovery = hekma_host::read_discovery(state_dir).expect("the host's control.json");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .into();
+    let mut answer = agent
+        .post(format!("http://{}{path}", discovery.addr))
+        .header("Authorization", format!("Bearer {}", discovery.token))
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .unwrap_or_else(|err| panic!("POST {path}: {err}"));
+    let status = answer.status().as_u16();
+    let text = answer.body_mut().read_to_string().unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or_else(|err| panic!("{err}: {text}")),
+    )
+}
+
+/// An agent the budget could not pause is `running`, so its resume is
+/// refused at the transition gate: on every route the refusal still exits 4
+/// (409 on the API) and now says what parks its calls, and that `hekma
+/// budget set` lifts it and `hekma agent resume` cannot. With no budget
+/// `pause` parking them, the refusal is as it always was.
+// Cites int-j3vt2e#ac3
+// Cites int-j3vt2e#ac4
+// Cites int-j3vt2e#ac2
+#[test]
+fn a_refused_resume_of_a_running_agent_its_budget_could_not_pause_says_what_parks_its_calls() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let manifest = write_capped_manifest(&ctx.project_dir);
+    let _host = HostGuard(state_dir);
+    let any = |args: &[&str]| {
+        run_hekma_agent_with_env(
+            args,
+            &ctx.project_dir,
+            state_dir,
+            &[("HEKMA_TEST_PROVIDER_KEY", "sk-test-held-provider-key")],
+        )
+    };
+    let hekma = |args: &[&str]| {
+        let run = any(args);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "agent",
+        "register",
+        "capped",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    for (key, value) in [
+        ("metering.upstream_base_url", "http://127.0.0.1:9/"),
+        ("provider.api_key", "secret:HEKMA_TEST_PROVIDER_KEY"),
+        ("provider.custody", "off"),
+        ("labels.team", "capped"),
+    ] {
+        hekma(&["agent", "config", "set", "capped", key, value]);
+    }
+    hekma(&["agent", "start", "capped"]);
+    let listing = json(&hekma(&["ps", "--all", "--json"]));
+    let owner = listing["items"][0]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_string();
+    let gate = "cannot resume an Agent Instance while it is 'running'";
+    let refused = |args: &[&str], parks: bool| {
+        let run = any(args);
+        assert_eq!(run.code, Some(4), "{args:?}: {}", both(&run));
+        let out = both(&run);
+        assert!(out.contains(gate), "{args:?}: {out}");
+        assert_eq!(
+            out.contains("stay parked")
+                && out.contains("hekma budget set capped")
+                && out.contains("`hekma agent resume` cannot lift"),
+            parks,
+            "{args:?}: {out}"
+        );
+        assert!(!parks || !out.contains("Resumed"), "{args:?}: {out}");
+        run
+    };
+    let by_name = ["agent", "resume", "capped"];
+    let by_run = ["agent", "resume", owner.as_str()];
+    let by_selector = ["agent", "resume", "--selector", "team=capped", "--yes"];
+    let by_run_json = ["agent", "resume", owner.as_str(), "--json"];
+    let by_selector_json = [
+        "agent",
+        "resume",
+        "--selector",
+        "team=capped",
+        "--yes",
+        "--json",
+    ];
+    // No ceiling, nothing parked: the refusal is what it always was.
+    for args in [&by_name[..], &by_run, &by_selector] {
+        refused(args, false);
+    }
+    // A ceiling of zero breaches at once; the pause cannot be honored.
+    hekma(&[
+        "budget",
+        "set",
+        "capped",
+        "--tokens-per-run",
+        "0",
+        "--breach-action",
+        "pause",
+    ]);
+    for args in [&by_name[..], &by_run, &by_selector] {
+        refused(args, true);
+    }
+    // `--json`: the row carries the refusal, with the sentence in its message.
+    for args in [&by_run_json[..], &by_selector_json] {
+        let run = refused(args, true);
+        let document = json(&run);
+        let row = &document["results"][0];
+        assert_eq!(row["outcome"], "refused", "{document}");
+        assert!(
+            row["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("hekma budget set capped")),
+            "{document}"
+        );
+    }
+    // The Control API: still 409 `conflict` with its engine error, and the
+    // sentence in `error.still_parked` and the message, on all three routes.
+    let sentence = |error: &serde_json::Value| {
+        let why = error["still_parked"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{error}"))
+            .to_string();
+        assert!(why.contains("hekma budget set capped"), "{why}");
+        assert!(
+            error["message"].as_str().unwrap().ends_with(&why),
+            "{error}"
+        );
+        assert_eq!(error["kind"], "conflict", "{error}");
+        assert_eq!(error["engine_error"]["variant"], "InvalidTransition");
+    };
+    for path in [
+        "/v0/instances/capped/resume".to_string(),
+        format!("/v0/runs/{owner}/resume"),
+    ] {
+        let (status, body) = post_api(state_dir, &path, &serde_json::json!({}));
+        assert_eq!(status, 409, "{path}: {body}");
+        sentence(&body["error"]);
+    }
+    let (status, selected) = post_api(
+        state_dir,
+        "/v0/runs/select",
+        &serde_json::json!({"selector": "team=capped"}),
+    );
+    assert_eq!(status, 200, "{selected}");
+    let (status, acted) = post_api(
+        state_dir,
+        "/v0/runs/resume",
+        &serde_json::json!({"set_token": selected["token"]}),
+    );
+    assert_eq!(status, 200, "{acted}");
+    assert_eq!(acted["results"][0]["outcome"], "refused", "{acted}");
+    sentence(&acted["results"][0]["error"]);
+    // Raising the ceiling lifts the latch: the refusal is bare again, and the
+    // API's answer carries no `still_parked`.
+    hekma(&["budget", "set", "capped", "--tokens-per-run", "1000000"]);
+    for args in [&by_name[..], &by_run, &by_selector] {
+        refused(args, false);
+    }
+    let (status, body) = post_api(
+        state_dir,
+        "/v0/instances/capped/resume",
+        &serde_json::json!({}),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].get("still_parked").is_none(), "{body}");
+    assert_eq!(body["error"]["message"], gate, "{body}");
     hekma(&["agent", "stop", "capped"]);
 }

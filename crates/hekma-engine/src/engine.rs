@@ -3595,6 +3595,62 @@ impl Engine {
     /// agent can reach the proxy. The store is read only when the published
     /// snapshot holds such a latch.
     pub async fn parked_after_resume(&self, name: &str) -> Option<String> {
+        let (calls, parking, unpaused) = self.budget_parking(name, false).await?;
+        let ceiling = format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
+        let why = if parking & !unpaused == 0 {
+            format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
+        } else if unpaused == 0 {
+            format!("a budget `pause` still holds them {ceiling}, or you pause it and resume it")
+        } else {
+            format!("a budget `pause` still holds them {ceiling}")
+        };
+        Some(format!("{calls} stay parked: {why}"))
+    }
+
+    /// What to add to a refused resume (`refusal`, from [`Engine::resume`]
+    /// or a Run's resume): when the agent is `running`, so there was
+    /// nothing to resume, and a budget `pause` still parks its calls (the
+    /// same test as [`Engine::parked_after_resume`]: a latch an Operator's
+    /// resume has not lifted, on an agent whose calls can reach the proxy),
+    /// say so and what lifts it: the ceiling, and for a latch still pending
+    /// (not one the pause could not pause the agent for) pausing the agent
+    /// then resuming it; a resume of the running agent never does. `None`
+    /// for any other refusal, when the agent no longer runs, and when
+    /// nothing parks the calls: the refusal then stands as it was.
+    pub async fn parked_when_resume_refused(
+        &self,
+        name: &str,
+        refusal: &EngineError,
+    ) -> Option<String> {
+        if !matches!(
+            refusal,
+            EngineError::InvalidTransition(crate::domain::LifecycleError::InvalidTransition {
+                from: LifecycleState::Running,
+                command: crate::domain::LifecycleCommand::Resume,
+            })
+        ) {
+            return None;
+        }
+        // The refusal was read at the transition gate; the agent may have
+        // been paused since, so the hint is read only while it still runs.
+        let (calls, parking, unpaused) = self.budget_parking(name, true).await?;
+        let why = resume_refusal_why(name, parking, unpaused);
+        Some(format!("{calls} stay parked: {why}"))
+    }
+
+    /// The calls to name as parked by a budget `pause` on `name`'s own Run,
+    /// with the latch bits that park them and those among them the pause
+    /// could not pause the agent for. `None` when no latch parks, or when no
+    /// call of the agent can reach the proxy. The store is read only when
+    /// the published snapshot holds such a latch.
+    ///
+    /// With `require_running`, also `None` unless the agent is `running`
+    /// under the same read of the registry as its reach.
+    async fn budget_parking(
+        &self,
+        name: &str,
+        require_running: bool,
+    ) -> Option<(&'static str, u8, u8)> {
         let (parking, unpaused) =
             self.inner
                 .run_snapshot
@@ -3609,29 +3665,33 @@ impl Engine {
         if parking == 0 {
             return None;
         }
+        // The latch bits above come from the published snapshot, which is
+        // not under the registry gate: a latch lifted or added between the
+        // two reads only changes a hint about calls whose parking is
+        // changing at that moment, and the refusal it rides on stays true.
         let inner = Arc::clone(&self.inner);
         let instance = crate::domain::InstanceName::new(name).ok()?;
         let reach = self
             .run_blocking(move || {
                 inner.registry.gate(|registry| {
                     use crate::ports::RunStore as _;
-                    registry
-                        .reader()
-                        .agent_proxy_reach(&instance)
-                        .unwrap_or(crate::ports::ProxyReach::ByRunKey)
+                    if require_running
+                        && registry
+                            .lookup(&instance)
+                            .map_or(true, |found| found.state != LifecycleState::Running)
+                    {
+                        return None;
+                    }
+                    Some(
+                        registry
+                            .reader()
+                            .agent_proxy_reach(&instance)
+                            .unwrap_or(crate::ports::ProxyReach::ByRunKey),
+                    )
                 })
             })
-            .await;
-        let calls = reach.calls()?;
-        let ceiling = format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
-        let why = if parking & !unpaused == 0 {
-            format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
-        } else if unpaused == 0 {
-            format!("a budget `pause` still holds them {ceiling}, or you pause it and resume it")
-        } else {
-            format!("a budget `pause` still holds them {ceiling}")
-        };
-        Some(format!("{calls} stay parked: {why}"))
+            .await?;
+        Some((reach.calls()?, parking, unpaused))
     }
 
     /// Hold, release, reroute or reject one Run's model calls at the shared
@@ -5214,6 +5274,13 @@ impl Blocking<'_> {
             .block_on(self.engine.parked_after_resume(name))
     }
 
+    /// Blocking twin of [`Engine::parked_when_resume_refused`].
+    pub fn parked_when_resume_refused(&self, name: &str, refusal: &EngineError) -> Option<String> {
+        self.engine
+            .rt
+            .block_on(self.engine.parked_when_resume_refused(name, refusal))
+    }
+
     /// Blocking twin of [`Engine::run_keys`].
     pub fn run_keys(
         &self,
@@ -5518,11 +5585,65 @@ impl EventSubscription {
     }
 }
 
+/// What lifts a budget `pause` that parks a running agent's calls, worded
+/// for the refusal of a resume of it. `parking` holds the latch bits that
+/// park, `unpaused` those among them the pause could not pause the agent
+/// for. A resume lifts a pending latch from `paused` (pause the agent, then
+/// resume it), never one the pause could not pause the agent for; a mix
+/// names only what lifts all of it.
+fn resume_refusal_why(name: &str, parking: u8, unpaused: u8) -> String {
+    let ceiling = format!("until the ceiling is raised or cleared with `hekma budget set {name}`");
+    if parking & !unpaused == 0 {
+        format!(
+            "the budget `pause` could not pause the agent, and holds them {ceiling}, which \
+             `hekma agent resume` cannot lift"
+        )
+    } else if unpaused == 0 {
+        format!(
+            "a budget `pause` holds them {ceiling}, or until you pause the agent and then \
+             resume it"
+        )
+    } else {
+        format!("a budget `pause` holds them {ceiling}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::NameError;
     use crate::ports::StoreError;
+
+    // Cites int-j3vt2e#ac1
+    #[test]
+    fn a_refused_resume_names_only_what_lifts_the_latches_that_park() {
+        // Every latch could not pause the agent: only the ceiling lifts it.
+        let all = resume_refusal_why("a", 0b1, 0b1);
+        assert!(
+            all.contains("could not pause the agent")
+                && all.ends_with("`hekma budget set a`, which `hekma agent resume` cannot lift"),
+            "{all}"
+        );
+        // Every latch pending: the ceiling, or pause then resume.
+        let pending = resume_refusal_why("a", 0b1, 0);
+        assert!(
+            pending
+                .contains("`hekma budget set a`, or until you pause the agent and then resume it")
+                && !pending.contains("cannot lift")
+                && !pending.contains("could not pause"),
+            "{pending}"
+        );
+        // A mix: only the ceiling lifts all of it, and a resume's reach is
+        // not claimed either way.
+        let mixed = resume_refusal_why("a", 0b11, 0b01);
+        assert!(
+            mixed.ends_with("`hekma budget set a`")
+                && !mixed.contains("cannot lift")
+                && !mixed.contains("resume it")
+                && !mixed.contains("could not pause"),
+            "{mixed}"
+        );
+    }
 
     #[test]
     fn the_sse_filter_resolves_an_open_run_without_the_registry_lock() {

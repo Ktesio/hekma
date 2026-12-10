@@ -33,7 +33,9 @@ use hekma_engine::{Engine, RunError, RunRecord, Selector};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use super::agent::{map_engine_error, open_read_only_engine, route, route_bounded, RoutedError};
+use super::agent::{
+    map_engine_error_parked, open_read_only_engine, route, route_bounded, RoutedError,
+};
 use super::host_client::CallError;
 use crate::cli::run::{looks_like_run_id, map_run_code, run_error_class};
 use crate::error::RunInvalid;
@@ -223,7 +225,9 @@ impl Refusal {
             .to_string();
         if let Some(decoded) = error.get("engine_error").and_then(hekma_host::wire::decode) {
             let diagnostic = match decoded {
-                hekma_host::wire::WireError::Engine(err) => map_engine_error(err),
+                hekma_host::wire::WireError::Engine(err) => {
+                    map_engine_error_parked(err, error["still_parked"].as_str())
+                }
                 other => RoutedError::Call(match other {
                     hekma_host::wire::WireError::Registry(err) => CallError::Registry(err),
                     hekma_host::wire::WireError::Config(err) => CallError::Config(err),
@@ -985,6 +989,40 @@ mod tests {
         assert_eq!(crate::exit_code::classify(&*decoded.diagnostic).code(), 4);
         let bare = Refusal::from_error_object(&json!({}));
         assert_eq!(bare.code, "refused");
+    }
+
+    // Cites int-j3vt2e#ac3
+    #[test]
+    fn a_refused_resume_row_says_what_parks_the_calls_and_keeps_exit_4() {
+        use hekma_engine::{EngineError, LifecycleCommand, LifecycleError, LifecycleState};
+        let engine = EngineError::InvalidTransition(LifecycleError::InvalidTransition {
+            from: LifecycleState::Running,
+            command: LifecycleCommand::Resume,
+        });
+        let object = |parked: Option<&str>| {
+            let mut error = json!({
+                "kind": "conflict",
+                "message": engine.to_string(),
+                "engine_error": hekma_host::wire::encode_engine(&engine),
+            });
+            if let Some(why) = parked {
+                error["still_parked"] = json!(why);
+            }
+            error
+        };
+        let told = Refusal::from_error_object(&object(Some(
+            "calls stay parked: use `hekma budget set a`",
+        )));
+        assert_eq!(crate::exit_code::classify(&*told.diagnostic).code(), 4);
+        assert!(
+            told.message
+                .contains("; calls stay parked: use `hekma budget set a`"),
+            "{}",
+            told.message
+        );
+        let plain = Refusal::from_error_object(&object(None));
+        assert_eq!(crate::exit_code::classify(&*plain.diagnostic).code(), 4);
+        assert!(!plain.message.contains("parked"), "{}", plain.message);
     }
 
     #[test]
