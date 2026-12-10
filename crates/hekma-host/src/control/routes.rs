@@ -2757,7 +2757,7 @@ fn proxy_document(state: &ApiState, settings: hekma_engine::ProxySettings) -> dt
 mod tests {
     use super::*;
 
-    // Cites int-emxx9f#ac4
+    // Cites int-0fwpsp#ac4
     #[test]
     fn a_committed_verb_whose_read_back_fails_is_still_an_act() {
         let document = acted(
@@ -3228,8 +3228,8 @@ mod tests {
         }
     }
 
-    // Cites int-emxx9f#ac1
-    // Cites int-emxx9f#ac2
+    // Cites int-0fwpsp#ac1
+    // Cites int-0fwpsp#ac2
     #[tokio::test]
     async fn every_set_row_for_a_run_with_no_process_says_it_acted_on_its_calls() {
         use hekma_engine::RunLifecycleVerb as Verb;

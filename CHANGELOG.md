@@ -6,8 +6,8 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 
 > **Unreleased — a Selector verb over Runs with no process says it acted on their model calls (hekma-engine 0.12.0).**
 >
-> - **Fixed: `hekma agent stop|pause|resume|drain --selector` printed `(agent ?: ?)` for a Run with no process.** The row now says what was acted on, `Run <id> stopped (its model calls; the process keeps running)`, naming the agent for a Run inside one. A `resume` row says `(its model calls)`, and the process clause is left out when the set also holds the agent's own Run. `--dry-run` rows say the verb would act on the model calls.
-> - **`--json` and the Control API carry `acts_on: "calls"`** on those rows (set and single-Run answers), with `agent` for a Run inside an agent. Both fields are new and additive.
+> - **Fixed: `hekma agent stop|pause|resume|drain --selector` printed `(agent ?: ?)` for a Run with no process.** The row now says what was acted on, `Run <id> stopped (its model calls; the process keeps running)`, naming the agent for a Run inside one. A `resume` row says `(its model calls)`. For a Run inside an agent the process clause is said only while that agent is `running`, in the rows and in the note on a single run id, which claimed it even for a paused agent. `--dry-run` rows say the verb would act on the model calls.
+> - **`--json` and the Control API carry `acts_on: "calls"`** on those rows, with `agent` for a Run inside an agent. `acts_on` is new on the Control API answers and the set rows (a single run id's `--json` already carried it), and `agent` is new on both; the fields are additive.
 > - **An agent that could not be read back after its verb is named,** with `hekma run show` as the way to check it, and its result carries `agent`.
 
 > **Unreleased — hold, release, reject and reroute work on any Run whose calls reach the proxy (hekma-engine 0.12.0).**

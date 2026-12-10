@@ -798,9 +798,9 @@ source = "self-reported"
 /// A Selector verb over Runs with no process says it acted on their model
 /// calls: a binding's Run and the Run opened inside it, one of them ended by
 /// the other's stop.
-// Cites int-emxx9f#ac1
-// Cites int-emxx9f#ac2
-// Cites int-emxx9f#ac5
+// Cites int-0fwpsp#ac1
+// Cites int-0fwpsp#ac2
+// Cites int-0fwpsp#ac5
 #[test]
 fn a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls() {
     let ctx = TestContext::new();
@@ -895,7 +895,7 @@ fn first_open_run(hekma: &dyn Fn(&[&str]) -> KtRun) -> String {
 /// A Run inside an agent is named with the agent, and the row claims the
 /// process keeps running only where the set does not hold the agent's own
 /// Run too.
-// Cites int-emxx9f#ac3
+// Cites int-0fwpsp#ac3
 #[test]
 fn a_selector_row_for_a_run_inside_an_agent_names_the_agent() {
     let ctx = TestContext::new();
@@ -993,6 +993,79 @@ fn a_selector_row_for_a_run_inside_an_agent_names_the_agent() {
         &stopped,
         format!("Run {owner} stopped (agent capped: stopped)"),
     );
+}
+
+/// A Run inside an agent that is already paused: neither a set row nor the
+/// single-Run note says the process keeps running. Once the agent runs
+/// again they do.
+// Cites int-0fwpsp#ac3
+#[test]
+fn a_run_inside_a_paused_agent_is_never_told_the_process_keeps_running() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let manifest = write_capped_manifest(&ctx.project_dir);
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| {
+        let run = run_hekma_agent_with_env(
+            args,
+            &ctx.project_dir,
+            state_dir,
+            &[("HEKMA_TEST_PROVIDER_KEY", "sk-test-held-provider-key")],
+        );
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "agent",
+        "register",
+        "capped",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    for (key, value) in [
+        ("metering.upstream_base_url", "http://127.0.0.1:9/"),
+        ("provider.api_key", "secret:HEKMA_TEST_PROVIDER_KEY"),
+        ("provider.custody", "off"),
+    ] {
+        hekma(&["agent", "config", "set", "capped", key, value]);
+    }
+    hekma(&["agent", "start", "capped"]);
+    let owner = first_run(&|args| hekma(args));
+    let opened = json(&hekma(&[
+        "run", "open", "--parent", &owner, "--label", "grp=kid", "--json",
+    ]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    hekma(&["agent", "pause", "capped"]);
+    let set_says_nothing = |verb: &str| {
+        let set = both(&hekma(&["agent", verb, "--selector", "grp=kid", "--yes"]));
+        assert!(
+            set.contains("(agent capped; its model calls)") && !set.contains("keeps running"),
+            "{verb}: {set}"
+        );
+    };
+    let note_says_nothing = |verb: &str| {
+        let single = both(&hekma(&["agent", verb, &child]));
+        assert!(
+            single.contains("its model calls at the metering proxy")
+                && single.contains("calls already sent complete")
+                && !single.contains("keeps running"),
+            "{verb}: {single}"
+        );
+    };
+    set_says_nothing("pause");
+    note_says_nothing("pause");
+    // A resume under the paused agent releases only a hold of its own.
+    note_says_nothing("resume");
+    // A drain ends the Run, so it comes last.
+    set_says_nothing("drain");
+    hekma(&["agent", "resume", "capped"]);
+    let opened = json(&hekma(&["run", "open", "--parent", &owner, "--json"]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    let single = both(&hekma(&["agent", "pause", &child]));
+    assert!(single.contains("the process keeps running"), "{single}");
+    hekma(&["agent", "stop", "capped"]);
 }
 
 /// A `POST` to the state root's own Control API, answered whatever its status.
