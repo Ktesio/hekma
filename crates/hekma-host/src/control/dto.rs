@@ -1176,19 +1176,31 @@ impl SetLimitsRequest {
     }
 }
 
+/// `acts_on`'s one value: a lifecycle verb on a Run with no process acted on
+/// its model calls at the metering proxy.
+pub(crate) const ACTS_ON_CALLS: &str = "calls";
+
 /// One Run-grain verb's answer (`POST /v0/runs/{id}/stop|pause|resume|drain`):
-/// the Run, the instance it acted on, and (drain) the composite's outcome.
+/// the Run, the instance it acted on or ([`ACTS_ON_CALLS`]) its model calls,
+/// and (drain) the composite's outcome.
 #[derive(Serialize)]
 pub(crate) struct RunActDocument {
     /// [`CONTROL_API_SCHEMA_VERSION`].
     pub schema_version: u32,
     /// The Run.
     pub run_id: String,
-    /// The instance's Fleet row after the verb — absent only when the verb
-    /// committed but the read-back failed (the act still happened: it is
-    /// never reported as refused).
+    /// The instance's Fleet row after the verb — absent when the verb acted
+    /// on the Run's calls (`acts_on`), or when it committed but the
+    /// read-back failed (the act still happened: it is never reported as
+    /// refused).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<hekma_engine::FleetEntry>,
+    /// [`ACTS_ON_CALLS`] on a Run with no process; absent on an agent verb.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acts_on: Option<&'static str>,
+    /// With no `instance` only: the agent the Run belongs to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// `drain` only: whether the bounded wait completed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed: Option<bool>,
@@ -1231,6 +1243,13 @@ pub(crate) struct ActResult {
     /// The instance's Fleet row after a lifecycle verb.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<hekma_engine::FleetEntry>,
+    /// A lifecycle verb on a Run with no process only: [`ACTS_ON_CALLS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acts_on: Option<&'static str>,
+    /// A lifecycle verb's row with no `instance` only: the agent the Run
+    /// belongs to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// `drain` only: whether the bounded wait completed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed: Option<bool>,

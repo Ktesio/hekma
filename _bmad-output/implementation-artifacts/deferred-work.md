@@ -1329,3 +1329,58 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings item 29 (found while verifying point 7)
   summary: the `reject` ends with the Run it was set on, and the next call under the same identity opens a fresh Run, so the client is served again. docs/announce.md says so for the silent window, not for `stop`; the CLI note says `stop rejects its model calls`.
   evidence: `crates/hekma-engine/src/domain/runs/wire.rs` (an ended Run's identity is released). Trigger: an Operator expecting `agent stop <run id>` to keep a binding's client out.
+
+## From the docs-port findings, item 29 (silent cause; intent int-18ddq3, 2026-12-10)
+
+- **The sweep recorded `lease-expired` for a Run that never held a Lease.**
+  source_spec: docs-port findings item 29 (point 6, ruling dec-jamv76)
+  summary: `runs_going_silent` merges the lapsed-Lease read and the no-Lease idle read, and the sweep marked both with the cause `lease-expired`, so a plain proxy client that went quiet was reported as having lost a Lease.
+  evidence: `crates/hekma-engine/src/domain/runs/lease.rs` (`sweep`), `crates/hekma-engine/src/store/runs_sqlite.rs` (`SWEEP_LEASE_SQL`, `SWEEP_INACTIVE_SQL`); `a_silent_mark_says_idle_without_a_lease_and_lease_expired_with_one` failed before the fix (`left: ["lease-expired"]`, `right: ["idle"]`).
+  resolved: a Run with no Lease is marked with cause `idle`; a lapsed Lease stays `lease-expired`; runs.md, announce.md and control-api.md name both. 2026-12-10
+
+## From the docs-port findings, item 29 (point 1, intent int-0fwpsp, ruling dec-vny56y) — 2026-12-10
+
+- **A Selector verb over Runs with no process printed `(agent ?: ?)`.**
+  source_spec: docs-port findings item 29 (point 1)
+  summary: the set rows of a verb that acted on a Run's model calls carry no `instance`, and the CLI filled the gap with `?`: pause, resume, stop and drain, the rows ended by another member, a child of an agent, and an agent whose read-back failed.
+  evidence: `crates/hekma/src/cli/lifecycle.rs` (`render`), `crates/hekma-host/src/control/routes.rs` (`act_one`, `settle`); the new tests failed before the fix with `Run run_A stopped (agent ?: ?)`.
+  resolved: the host marks the rows `acts_on: "calls"` (and `agent`), and the CLI says what was acted on. 2026-12-10
+- **A set `resume` can say a child's calls stay parked behind a Run the same set released.**
+  source_spec: docs-port findings item 29 (point 1, found on the way)
+  summary: a set's members act at once, so a child's release can be answered before its parent's lands; the child's row then carries `still_parked` ("a Run above it is held"), which is no longer true once the set has finished.
+  evidence: `crates/hekma-host/src/control/routes.rs` (`act_set`, `Drive::Concurrent`); seen in `a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls` (`crates/hekma/tests/hold_cli.rs`). Trigger: an operator told to release a Run that is already released.
+- **A child of an already paused agent was told the process keeps running.**
+  source_spec: docs-port findings item 29 (point 1, found on the way; review of int-0fwpsp)
+  summary: `pause`, `stop` and `drain` on a Run inside an agent someone had already paused said the process keeps running, but a paused process is not running. The single-Run note said the same.
+  evidence: `a_run_inside_a_paused_agent_is_never_told_the_process_keeps_running` (`crates/hekma/tests/hold_cli.rs`) failed before the fix with `paused (agent capped; its model calls; the process keeps running)`.
+  resolved: the rows and the note say it for a Run inside an agent only while that agent is `running` (dec-vny56y). 2026-12-10
+- **The `hold`, `release`, `reroute` and `reject` note says the process keeps running for any Run.**
+  source_spec: docs-port findings item 29 (point 1, found on the way)
+  summary: the shared note of the four disposition verbs claims the process keeps running without asking about the agent, so on a Run inside a paused agent it is false, as the lifecycle verbs' rows and note were.
+  evidence: `crates/hekma/src/cli/hold.rs` (`NOTE`), read from the code, not run. Trigger: an operator holding a Run inside a paused agent.
+
+## From the docs-port findings, item 29 (Websites & Content, ktesio.dev TODO, checked at cc2c7748 and 46b1cb31) — 2026-12-10
+
+- **The pages and one message said the per-root cap counts the Runs Callers created.**
+  source_spec: docs-port findings item 29 (point 2)
+  summary: `open_descendants` and `open_children` count every open Run whoever opened it; only a Caller's open, announce or hint is refused. Five pages and `RunError`'s message said otherwise.
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`open_descendants`, `open_children`), `domain/runs/mod.rs`.
+  resolved: pages, CHANGELOG, the message and the constant's doc say so. 2026-12-10
+- **"Returns to active at the next sweep tick" left out parked Runs and the batch cap.**
+  source_spec: docs-port findings item 29 (point 4)
+  summary: only kept, `silent`, not parked Runs are revived, at most 500 a pass.
+  evidence: `crates/hekma-engine/src/domain/runs/lease.rs` (`SWEEP_BATCH`).
+  resolved: announce.md, control-api.md and CHANGELOG say so. 2026-12-10
+- **Leftover wording about Runs beneath an ended Run.**
+  source_spec: docs-port findings item 29 (point 5)
+  summary: the CHANGELOG still said an agent's pause covers a Run beneath an ended one, and a conformance comment said a held Run's end frees the Runs beneath; since ending a Run ends every Run beneath it, neither can happen.
+  evidence: `crates/hekma-conformance/src/sm7.rs`.
+  resolved: both reworded. 2026-12-10
+- **A parked `silent` Run with nothing busy beneath it still shows an end time.**
+  source_spec: docs-port findings item 29 (found while checking point 4)
+  summary: `silent_ends_at` is hidden only for a Run kept because of a Run beneath; the sweep does not end a parked Run, so the time passes with nothing happening.
+  evidence: `crates/hekma-engine/src/domain/runs/listing.rs`, `ops.rs`, `lease.rs`.
+- **`stop` on a binding's or split Run does not keep refusing the client.**
+  source_spec: docs-port findings item 29 (found while checking point 7)
+  summary: the next call under the same identity opens a fresh Run, and the `reject` ends with the old one; announce.md says this for the silent window, not for `stop`.
+  evidence: `crates/hekma-engine/src/domain/runs/wire.rs` (releasing an ended Run's identity). Found from code only.

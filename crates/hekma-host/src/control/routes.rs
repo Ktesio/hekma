@@ -1670,6 +1670,8 @@ async fn act_one(
             schema_version: dto::CONTROL_API_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             instance: None,
+            acts_on: Some(dto::ACTS_ON_CALLS),
+            agent: record.instance,
             completed: None,
             waited_ms: None,
             still_parked,
@@ -1719,24 +1721,30 @@ async fn act_one(
         still_parked,
         ..acted(
             run_id,
+            instance.name.as_str(),
             read_back,
             drain.map(|outcome| (outcome.completed, outcome.waited_ms)),
         )
     })
 }
 
-/// The answer for a verb that COMMITTED on `run_id`: its Fleet row read
-/// back, when the read succeeded. A failed read-back drops only the row —
-/// the Run acted, so it is never reported as refused.
+/// The answer for a verb that COMMITTED on `run_id`, `agent`'s own: its
+/// Fleet row read back, when the read succeeded. A failed read-back drops
+/// only the row, keeping the agent's name — the Run acted, so it is never
+/// reported as refused.
 fn acted(
     run_id: &str,
+    agent: &str,
     read_back: ApiResult<hekma_engine::FleetEntry>,
     drain: Option<(bool, u64)>,
 ) -> dto::RunActDocument {
+    let instance = read_back.ok();
     dto::RunActDocument {
         schema_version: dto::CONTROL_API_SCHEMA_VERSION,
         run_id: run_id.to_string(),
-        instance: read_back.ok(),
+        agent: instance.is_none().then(|| agent.to_string()),
+        instance,
+        acts_on: None,
         completed: drain.map(|(completed, _)| completed),
         waited_ms: drain.map(|(_, waited_ms)| waited_ms),
         still_parked: None,
@@ -2116,16 +2124,25 @@ async fn settle(
                 run_id,
                 outcome: past_tense(verb).to_string(),
                 instance: document.instance,
+                acts_on: document.acts_on,
+                agent: document.agent,
                 completed: document.completed,
                 waited_ms: document.waited_ms,
                 still_parked: document.still_parked,
                 ..dto::ActResult::default()
             },
-            // As its own act on its calls answers: no instance, no drain
-            // figures.
+            // As its own act on its calls answers (only such a member is
+            // ever ended from above): no instance, no drain figures.
             Err(_) if ended_by_the_set => dto::ActResult {
-                run_id,
                 outcome: past_tense(verb).to_string(),
+                acts_on: Some(dto::ACTS_ON_CALLS),
+                agent: state
+                    .engine
+                    .run(&run_id)
+                    .await
+                    .ok()
+                    .and_then(|view| view.record.instance),
+                run_id,
                 ..dto::ActResult::default()
             },
             Err(error) => refused(run_id, error),
@@ -2750,10 +2767,12 @@ fn proxy_document(state: &ApiState, settings: hekma_engine::ProxySettings) -> dt
 mod tests {
     use super::*;
 
+    // Cites int-0fwpsp#ac4
     #[test]
     fn a_committed_verb_whose_read_back_fails_is_still_an_act() {
         let document = acted(
             "run_A",
+            "demo",
             Err(ApiError::new(
                 super::super::error::ApiErrorKind::Internal,
                 "the Fleet read failed".to_string(),
@@ -2765,6 +2784,9 @@ mod tests {
         let wire = serde_json::to_value(&document).unwrap();
         assert!(wire.get("instance").is_none(), "{wire}");
         assert!(wire.get("error").is_none(), "{wire}");
+        // It keeps the agent's name, and says nothing about calls.
+        assert_eq!(wire["agent"], "demo", "{wire}");
+        assert!(wire.get("acts_on").is_none(), "{wire}");
     }
 
     #[tokio::test]
@@ -3153,6 +3175,8 @@ mod tests {
             schema_version: dto::CONTROL_API_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             instance: None,
+            acts_on: Some(dto::ACTS_ON_CALLS),
+            agent: None,
             completed: None,
             waited_ms: None,
             still_parked: None,
@@ -3268,6 +3292,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Cites int-0fwpsp#ac1
+    // Cites int-0fwpsp#ac2
+    #[tokio::test]
+    async fn every_set_row_for_a_run_with_no_process_says_it_acted_on_its_calls() {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        for (turn, verb) in [Verb::Pause, Verb::Resume, Verb::Stop, Verb::Drain]
+            .into_iter()
+            .enumerate()
+        {
+            let parent = format!("run_C{turn}");
+            seed_wire_run(root.path(), &parent);
+            let child = under(&state, &parent).await;
+            // The parent's turn first, so a stop or drain ends the child
+            // before its own turn (`ended_by_the_set`).
+            let set = [parent, child];
+            let results = act_set(&state, verb, &set, None, None, Drive::InOrder(vec![0, 1])).await;
+            let rows = serde_json::to_value(&results).unwrap();
+            for row in rows.as_array().unwrap() {
+                assert_eq!(row["outcome"], past_tense(verb), "{verb:?}: {rows}");
+                assert_eq!(row["acts_on"], "calls", "{verb:?}: {rows}");
+                assert!(row.get("instance").is_none(), "{verb:?}: {rows}");
+                assert!(row.get("agent").is_none(), "no agent: {rows}");
+            }
+        }
+        // The single-Run route answers the same.
+        seed_wire_run(root.path(), "run_ONE");
+        let single = act_one(&state, Verb::Pause, "run_ONE", None, None)
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.error_object()));
+        let single = serde_json::to_value(&single).unwrap();
+        assert_eq!(single["acts_on"], "calls", "{single}");
     }
 
     #[test]
