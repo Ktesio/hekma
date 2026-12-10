@@ -80,15 +80,17 @@ pub const RUN_EVENT_SCHEMA_VERSION: u32 = 1;
 /// The deepest a Run tree may nest: the root is level 1 (PRD FR-49).
 pub const MAX_RUN_NESTING: usize = 8;
 
-/// The most open children one parent may have when a Caller opens them with
-/// a Run Key (story 22-1, threat T1.9: a Run Key can create Runs). The
-/// Operator and Host are not capped.
+/// The most open children one parent may have before a Caller's open with a
+/// Run Key is refused (story 22-1, threat T1.9: a Run Key can create Runs).
+/// Every open child counts, whoever opened it; the Operator and Host are
+/// never refused.
 pub const MAX_CALLER_OPEN_CHILDREN: u64 = 1000;
 
 /// The most open Runs one root's subtree may hold when Callers open,
 /// announce or hint them (story 23-2, threat T1.9 / L8: without it, a Run Key could
-/// fan out 1,000 children per level, seven levels deep). The Operator and
-/// Host are not capped.
+/// fan out 1,000 children per level, seven levels deep). Every open
+/// descendant counts, whoever opened it; the Operator and Host are never
+/// refused.
 pub const MAX_ROOT_OPEN_DESCENDANTS: u64 = 1000;
 
 /// Who acts on a Run (story 22-1, spine AD-20): the Operator, a Host, or a
@@ -1081,7 +1083,7 @@ pub enum RunError {
     /// A Caller opened more open children under one parent than
     /// [`MAX_CALLER_OPEN_CHILDREN`] (story 22-1).
     #[error(
-        "Run `{parent}` already has {max} open children opened with a Run Key — close some \
+        "Run `{parent}` already has {max} open children — close some \
          before opening more"
     )]
     TooManyChildren {
@@ -1093,7 +1095,7 @@ pub enum RunError {
     /// A Caller's open or announce found its scope full (story 23-2): a
     /// binding's announced identities, or a root's whole subtree.
     #[error(
-        "{scope} already holds {max} open Runs that Callers opened or announced — close some \
+        "{scope} already holds {max} open Runs — close some \
          before adding more"
     )]
     TooManyCallerRuns {
