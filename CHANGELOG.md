@@ -4,6 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a Selector verb over Runs with no process says it acted on their model calls (hekma-engine 0.12.0).**
+>
+> - **Fixed: `hekma agent stop|pause|resume|drain --selector` printed `(agent ?: ?)` for a Run with no process.** The row now says what was acted on, `Run <id> stopped (its model calls; the process keeps running)`, naming the agent for a Run inside one. A `resume` row says `(its model calls)`. For a Run inside an agent the process clause is said only while that agent is `running`, in the rows and in the note on a single run id, which claimed it even for a paused agent. `--dry-run` rows say the verb would act on the model calls.
+> - **`--json` and the Control API carry `acts_on: "calls"`** on those rows, with `agent` for a Run inside an agent. `acts_on` is new on the Control API answers and the set rows (a single run id's `--json` already carried it), and `agent` is new on both; the fields are additive.
+> - **An agent that could not be read back after its verb is named,** with `hekma run show` as the way to check it, and its result carries `agent`.
+
 > **Unreleased — doc corrections: the open-Run caps and when a kept Run returns to `active`.**
 >
 > - **A Run's subtree cap counts every open Run in it,** including Runs the Operator or a Host opened; only a Caller (an open, an announce or a parent hint, an agent's own included) is refused or kept on the parent. The pages and the `too-many-children` message said "Runs that Callers created".
