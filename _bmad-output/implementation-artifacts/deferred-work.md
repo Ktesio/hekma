@@ -316,6 +316,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `sprint-change-proposal-2026-10-23-adoptability.md` §4.6 (gallery install UX)
   summary: `hekma adapter add <name>` fetching checksummed gallery manifests is deferred; the gallery is a read-only docs catalog validated in CI for v1.
   evidence: FR-48's consequences (curated docs page + CI validation only). Trigger: gallery traffic justifies a submission + install flow.
+
 ## Deferred from: review round 1 of spec-18-1 (2026-10-24)
 
 - source_spec: `spec-18-1-readiness-probes.md` (review round 1, 2026-10-24)
@@ -376,6 +377,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-20-3-adapter-gallery.md` (review finding: same comment error upstream)
   summary: crates/hekma-engine/tests/hermes.rs carries the same misattributed SAFETY comment ("edition 2024 requires the unsafe block") — fixed in the gallery test, deferred there (untouched file).
   evidence: set_var/remove_var are unsafe on all editions since Rust 1.82; the workspace is edition 2021. Trigger: any change touching that block.
+
 ## Deferred from: implementation of spec-20-2-agents-in-ci (2026-10-24)
 
 - source_spec: `spec-20-2-agents-in-ci.md` (installer version pin / musl target knob)
@@ -1286,3 +1288,20 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: intent int-ryzd95 (found on the way)
   summary: `disposition_for` (`domain/runs/verbs.rs`) maps those lifecycle verbs onto hold, release and reject only for a Run with a wire path, so a Run reached only by its Run Key (a child of a self-reported agent) is refused there while `hekma hold <run id>` now works on it. docs/commands.md says a Run whose calls skip the proxy is refused for these verbs.
   evidence: `crates/hekma-engine/src/domain/runs/verbs.rs` (`disposition_for`, `run_verb_target`). Trigger: an Operator asking why `agent pause <run id>` is refused where `hold` works.
+
+## From the docs-port findings, item 28 (Websites & Content, ktesio.dev TODO, checked at 86b9cdd and cc2c7748) — 2026-12-09
+
+- **Docs said an agent's budget `pause` lasts until a resume lifts it.**
+  source_spec: docs-port findings item 28 (point 3, intent int-jt96q3)
+  summary: a latch recorded `unpaused` (the pause could not pause the agent) is lifted only by a raised or cleared ceiling: `resume_pause_latches` touches only a latch with no outcome stored, and a `running` agent cannot be resumed anyway. hosting.md, metering-proxy.md and announce.md said "until a resume lifts it".
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`PARKED_RUNS_SQL`), `crates/hekma-engine/src/store/run_store_sqlite.rs` (`resume_pause_latches`).
+  resolved: the three pages and the two code comments say a resume of the paused agent or, where the budget could not pause it, a raised or cleared ceiling. 2026-12-09
+- **hosting.md said a normal stop "left no agent running".**
+  source_spec: docs-port findings item 28 (point 4, intent int-jt96q3)
+  summary: an agent whose stop failed (`StopResult::Failed`) survives a normal stop: the host prints `NOT stopped … it may still be running` and exits 0, and a detached agent can outlive the host for the next host to adopt.
+  evidence: `crates/hekma-engine/src/shutdown.rs` (`stop_one`, the roll-up after two passes), `crates/hekma-host/src/drain.rs`.
+  resolved: hosting.md, commands.md and troubleshooting.md say so. 2026-12-09
+- **The Policy dry run plans a Run with no agent as breaching without asking whether the host serves the proxy.**
+  source_spec: intent int-p4x0zk (checked while fixing the `budget set --dry-run` plan; the findings had not verified it)
+  summary: unlike `hekma budget set --dry-run` (which left such a Run's breach out), `hekma policy create|change|delete --dry-run` lists a no-agent Run it would breach whenever its usage reaches the new ceiling, on the read-only engine, whether or not the Service Host's proxy bound. It can therefore over-warn (never omit) when the host's proxy failed to bind; the write then breaches nothing at once. No stderr note says so. `docs/commands.md` (`hekma policy`) says "each Run it would breach at once".
+  evidence: `crates/hekma-engine/src/domain/policy_breach_plan.rs` (module doc, third bullet: "What it cannot see it plans as a breach"), `crates/hekma/src/cli/policy.rs` (`open_read_only_engine`). Trigger: a report of a Policy dry run warning where the write fired nothing.
