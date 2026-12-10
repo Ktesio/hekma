@@ -5,7 +5,9 @@
 //! succeeds with a visible qualifier (the FR-7 honesty rule). [`verb_cell`]
 //! transcribes the table once, in the domain core, so every verb consults the
 //! same data. The `supervised (no wire)` column is FR-49's ruling: wire-only
-//! cells fail fast naming the Metering Source.
+//! cells fail fast naming the Metering Source, except hold, release, reroute
+//! and reject, which (Islam, 2026-12-09) act on any Run whose calls reach the
+//! proxy, a Run Key or a Lease included.
 //!
 //! [`VerbCell::available`] says whether the engine delivers the cell today.
 //! Later stories flip cells as they build each verb at each depth; the
@@ -204,12 +206,19 @@ pub fn verb_cell(verb: RunVerb, depth: ControlDepth, wire_path: bool) -> VerbCel
         ),
         (RunVerb::SendAttach, _) => cell(FailsFast, false, "fails fast"),
 
-        (RunVerb::HoldReleaseRerouteReject, ControlDepth::Observed) => {
-            cell(FailsFast, false, "fails fast")
-        }
-        (RunVerb::HoldReleaseRerouteReject, _) if no_wire => {
-            cell(FailsFast, false, "fails fast, naming the Metering Source")
-        }
+        (RunVerb::HoldReleaseRerouteReject, ControlDepth::Observed) => cell(
+            FailsFast,
+            false,
+            "hold, reject and reroute --via fail fast, unless an endpoint announce gave it a \
+             Run Key; release and reroute --off only clear what is stored",
+        ),
+        (RunVerb::HoldReleaseRerouteReject, _) if !wire_path => cell(
+            Qualified,
+            true,
+            "qualified: acts on the calls made through the proxy with its Run Key (or a \
+             Lease), not on calls sent straight to a provider; hold, reject and reroute --via \
+             are refused where nothing reaches the proxy",
+        ),
         (RunVerb::HoldReleaseRerouteReject, _) => cell(Honored, true, "honored"),
 
         (RunVerb::BreachActionPauseStopBlock, ControlDepth::Observed) => cell(
@@ -528,14 +537,24 @@ mod tests {
     }
 
     #[test]
-    fn wire_only_cells_fail_fast_without_a_wire_path() {
-        let cell = verb_cell(
+    fn a_run_with_no_wire_path_is_held_where_its_key_or_lease_reaches_the_proxy() {
+        // Cites int-ryzd95#ac5
+        for depth in [ControlDepth::Announced, ControlDepth::Supervised] {
+            let cell = verb_cell(RunVerb::HoldReleaseRerouteReject, depth, false);
+            assert_eq!(cell.behavior, CellBehavior::Qualified, "{depth:?}");
+            assert!(cell.available, "{depth:?}");
+            assert!(
+                cell.note.contains("Run Key") && cell.note.contains("refused"),
+                "{}",
+                cell.note
+            );
+        }
+        let observed = verb_cell(
             RunVerb::HoldReleaseRerouteReject,
-            ControlDepth::Supervised,
+            ControlDepth::Observed,
             false,
         );
-        assert_eq!(cell.behavior, CellBehavior::FailsFast);
-        assert!(cell.note.contains("Metering Source"));
+        assert_eq!(observed.behavior, CellBehavior::FailsFast);
         assert_eq!(
             verb_cell(
                 RunVerb::BreachActionPauseStopBlock,

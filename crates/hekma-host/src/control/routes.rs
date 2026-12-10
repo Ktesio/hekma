@@ -1147,6 +1147,7 @@ async fn disposition_one(
         changed: outcome.changed,
         reasons: outcome.reasons,
         still_parked: outcome.still_parked,
+        qualifier: outcome.qualifier,
         note: dto::DISPOSITION_NOTE,
     })
 }
@@ -1225,6 +1226,7 @@ async fn set_disposition(
                     run_id,
                     outcome: if outcome.changed { name } else { "unchanged" }.to_string(),
                     still_parked: outcome.still_parked,
+                    qualifier: outcome.qualifier,
                     ..dto::ActResult::default()
                 },
                 Err(error) => refused(run_id, error.into()),

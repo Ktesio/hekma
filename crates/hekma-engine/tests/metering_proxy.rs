@@ -5091,3 +5091,223 @@ fn closing_a_parent_answers_the_calls_parked_on_the_runs_beneath_it() {
     }
     assert_eq!(upstream.served().len(), served, "never forwarded");
 }
+
+// Cites int-ryzd95#ac1
+// Cites int-ryzd95#ac2
+#[test]
+fn a_run_reached_only_by_its_run_key_is_held_rejected_and_rerouted_by_its_own_verbs() {
+    use hekma_engine::{DispositionVerb, RouteSpec};
+    // A child of a self-reported agent has no wire path: its calls reach the
+    // proxy only through its Run Key. Hold, reject and reroute act on that
+    // call all the same, by themselves and with the agent running.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let backup = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let facade = engine.blocking();
+    facade
+        .put_binding_route(
+            "openai",
+            RouteSpec {
+                name: "backup".to_string(),
+                upstream: backup.base(),
+                custodied_key: None,
+            },
+        )
+        .unwrap();
+    let _owner = start_self_reported(&engine, "keyed", manifest.path(), None);
+    let (child, key) = child_with_key(&engine, hekma_engine::RunParent::Instance("keyed".into()));
+    assert!(!listed(&engine, &child).record.wire_path);
+    let route = "/openai/chat".to_string();
+
+    // Hold: the call with the child's key parks, and nothing is forwarded.
+    let held = facade
+        .set_disposition(&child, DispositionVerb::Hold, "operator")
+        .unwrap();
+    assert!(held.changed && held.reasons == vec!["hold".to_string()]);
+    assert!(
+        held.qualifier
+            .as_deref()
+            .is_some_and(|said| said.contains("straight to a provider")),
+        "{:?}",
+        held.qualifier
+    );
+    let served = upstream.served().len();
+    let parked = call_in_background(port, route.clone(), Some(key.clone()));
+    wait_for_held(&engine, &child, 1);
+    assert_eq!(upstream.served().len(), served, "forwarded while held");
+    // Release: the parked call is forwarded and answered.
+    facade
+        .set_disposition(&child, DispositionVerb::Release, "operator")
+        .unwrap();
+    let answer = parked.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(upstream.served().len(), served + 1);
+
+    // Reroute: the next call goes to the route's upstream, and back.
+    facade
+        .set_disposition(
+            &child,
+            DispositionVerb::Reroute(Some("openai/backup".to_string())),
+            "operator",
+        )
+        .unwrap();
+    wait_until("the reroute reaches the proxy", || {
+        let answer = post(port, &route, &[("x-hekma-run-key", &key)]);
+        answer.status == 200 && !backup.served().is_empty()
+    });
+    facade
+        .set_disposition(&child, DispositionVerb::Reroute(None), "operator")
+        .unwrap();
+    let before = backup.served().len();
+    wait_until("the reroute is lifted", || {
+        let served = upstream.served().len();
+        let answer = post(port, &route, &[("x-hekma-run-key", &key)]);
+        answer.status == 200 && upstream.served().len() == served + 1
+    });
+    assert_eq!(backup.served().len(), before, "still rerouted");
+
+    // Reject: the next call is refused at the proxy and never forwarded.
+    facade
+        .set_disposition(&child, DispositionVerb::Reject, "operator")
+        .unwrap();
+    wait_until("the reject reaches the proxy", || {
+        post(port, &route, &[("x-hekma-run-key", &key)]).status == 402
+    });
+    let served = upstream.served().len();
+    let refused = post(port, &route, &[("x-hekma-run-key", &key)]);
+    assert_eq!(refused.error_type(), "hekma_run_reject");
+    assert_eq!(upstream.served().len(), served, "a rejected call went out");
+    facade.stop("keyed", Some(Duration::from_secs(5))).unwrap();
+}
+
+// Cites int-ryzd95#ac1
+// Cites int-ryzd95#ac4
+#[test]
+fn a_self_reported_agents_own_run_is_held_by_itself_and_its_release_in_a_pause_says_so() {
+    use hekma_engine::DispositionVerb;
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let dump = state.path().join("own.dump");
+    let owner = start_self_reported(&engine, "own", manifest.path(), Some(&dump));
+    let facade = engine.blocking();
+    let read_key = || {
+        std::fs::read_to_string(&dump).ok().and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("env=HEKMA_RUN_KEY="))
+                .map(str::to_string)
+        })
+    };
+    wait_until("the agent dumps its environment", || read_key().is_some());
+    let key = read_key().unwrap();
+
+    // A hold of the agent's own Run parks the calls made with its own key
+    // (the agent is running; only the Run is held), and a release frees them.
+    facade
+        .set_disposition(&owner, DispositionVerb::Hold, "operator")
+        .unwrap();
+    let parked = call_in_background(port, "/openai/chat".to_string(), Some(key.clone()));
+    wait_for_held(&engine, &owner, 1);
+    let released = facade
+        .set_disposition(&owner, DispositionVerb::Release, "operator")
+        .unwrap();
+    assert!(released.changed && released.still_parked.is_none());
+    let answer = parked.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(answer.status, 200, "{}", answer.body);
+
+    // Paused: the agent's own Run has no hold to release, and the release
+    // says its calls stay parked, naming the resume.
+    let (child, child_key) =
+        child_with_key(&engine, hekma_engine::RunParent::Instance("own".into()));
+    facade.pause("own").unwrap();
+    let released = facade
+        .set_disposition(&owner, DispositionVerb::Release, "operator")
+        .unwrap();
+    assert!(!released.changed);
+    let why = released.still_parked.expect("the pause still parks them");
+    assert!(
+        why.starts_with("calls it makes through the metering proxy, with its Run Key included,")
+            && why.contains("hekma agent resume own"),
+        "{why}"
+    );
+    // A child inside the paused agent, reached only by its Run Key, holds
+    // nothing of its own: refused, naming the paused agent.
+    let parked = call_in_background(port, "/openai/chat".to_string(), Some(child_key));
+    wait_for_held(&engine, &child, 1);
+    let err = facade
+        .set_disposition(&child, DispositionVerb::Release, "operator")
+        .unwrap_err();
+    assert_eq!(err.code(), "verb-unavailable", "{err}");
+    let text = err.to_string();
+    assert!(
+        text.contains(&format!("parent Run `{owner}` is paused"))
+            && text.contains("hekma agent resume own"),
+        "{text}"
+    );
+    facade.resume("own").unwrap();
+    assert_eq!(
+        parked.recv_timeout(Duration::from_secs(10)).unwrap().status,
+        200
+    );
+    facade.stop("own", Some(Duration::from_secs(5))).unwrap();
+}
+
+// Cites int-ryzd95#ac8
+#[test]
+fn a_hold_is_released_after_its_run_key_is_revoked() {
+    use hekma_engine::DispositionVerb;
+    // The key that reached the proxy goes away while the Run stays held: the
+    // Operator can still release it, and the Run is `active` again.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let (engine, port) = open(&state, true);
+    bind(&engine, "openai", "/openai", &upstream.base(), &[]);
+    let _owner = start_self_reported(&engine, "revoker", manifest.path(), None);
+    let served = upstream.served().len();
+    let (child, key) = child_with_key(&engine, hekma_engine::RunParent::Instance("revoker".into()));
+    let facade = engine.blocking();
+    facade
+        .set_disposition(&child, DispositionVerb::Hold, "operator")
+        .unwrap();
+    let parked = call_in_background(port, "/openai/chat".to_string(), Some(key));
+    wait_for_held(&engine, &child, 1);
+    facade.revoke_run_keys(&child, false).unwrap();
+    // Starting to refuse calls nothing can send is refused; clearing is not.
+    let refused = facade
+        .set_disposition(&child, DispositionVerb::Reject, "operator")
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("its Run Key was revoked"),
+        "{refused}"
+    );
+    let released = facade
+        .set_disposition(&child, DispositionVerb::Release, "operator")
+        .unwrap();
+    assert!(released.changed);
+    assert!(
+        released.qualifier.as_deref().is_some_and(|said| said
+            .contains("no wire path, Lease or active Run Key now")
+            && said.contains("is refused")),
+        "{:?}",
+        released.qualifier
+    );
+    assert_eq!(listed(&engine, &child).record.status.as_str(), "active");
+    // The call that waited is answered one way or the other, not left parked.
+    let answer = parked.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(answer.status, 401, "{}", answer.body);
+    assert_eq!(answer.error_type(), "hekma_credential_revoked");
+    assert_eq!(
+        upstream.served().len(),
+        served,
+        "a revoked call was forwarded"
+    );
+    facade
+        .stop("revoker", Some(Duration::from_secs(5)))
+        .unwrap();
+}

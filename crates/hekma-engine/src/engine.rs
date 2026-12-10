@@ -3301,6 +3301,28 @@ impl Engine {
         .await
     }
 
+    /// Whether the disposition verb `verb` (`hold`, `release`, `reroute`,
+    /// `reject`) would act on Run `run_id`: the Run's row with the qualifier the
+    /// act would carry, or the refusal
+    /// the act would answer ([`RunError::RunEnded`], or
+    /// [`RunError::VerbUnavailable`] for a Run whose calls reach the
+    /// metering proxy by no wire path, no Lease and no active Run Key, or a
+    /// child held only by a Run above it). Reads only — the `--dry-run`
+    /// planner.
+    pub async fn plan_disposition(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+    ) -> Result<(RunRecord, Option<String>), RunError> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.plan_disposition(&run_id, &verb)
+        })
+        .await
+    }
+
     /// The instance a Run-grain verb acts on, checked and acted under the
     /// SAME locks (so a Run that ends — and a fresh start that replaces it
     /// — between the check and the act cannot redirect the verb onto
@@ -5077,6 +5099,17 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.plan_run_verb(run_id, verb))
+    }
+
+    /// Blocking twin of [`Engine::plan_disposition`].
+    pub fn plan_disposition(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+    ) -> Result<(RunRecord, Option<String>), RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.plan_disposition(run_id, verb))
     }
 
     /// Blocking twin of [`Engine::stop_run`].

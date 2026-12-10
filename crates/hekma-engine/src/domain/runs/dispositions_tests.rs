@@ -308,6 +308,7 @@ fn a_child_under_a_run_held_by_nothing_releases_for_real_whatever_that_run_statu
     );
 }
 
+// Cites int-ryzd95#ac3
 #[test]
 fn the_gate_refuses_observed_no_wire_ended_and_unknown_runs() {
     let store = store();
@@ -322,7 +323,11 @@ fn the_gate_refuses_observed_no_wire_ended_and_unknown_runs() {
     record.control_depth = ControlDepth::Supervised;
     store.save_run(&record).unwrap();
     let refused = apply(&store, &run, &DispositionVerb::Reject, "operator", "t").unwrap_err();
-    assert!(matches!(refused, RunError::VerbUnavailable { reason, .. } if reason.contains("skip")));
+    assert!(matches!(
+        refused,
+        RunError::VerbUnavailable { reason, .. }
+            if reason.contains("no wire path") && reason.contains("no active Run Key")
+    ));
     record.status = RunStatus::Ended;
     record.ended_at = Some("t".into());
     store.save_run(&record).unwrap();
@@ -406,4 +411,467 @@ fn a_reroute_needs_a_route_and_never_takes_a_held_key_off_its_origin() {
         .reroute
         .unwrap();
     assert_eq!(target.custodied_key.as_deref(), Some("secret:OTHER"));
+}
+
+/// A Run with no wire path (a self-reported agent's own Run or a child of
+/// one), in `depth`, holding nothing that reaches the proxy yet.
+fn no_wire_run(
+    store: &SqliteStore,
+    name: &str,
+    parent: Option<&RunId>,
+    depth: ControlDepth,
+) -> RunId {
+    let run_id = RunId::from_wire(name);
+    store
+        .insert_run(&crate::ports::NewRun {
+            record: RunRecord {
+                run_id: run_id.clone(),
+                control_depth: depth,
+                wire_path: false,
+                status: RunStatus::Active,
+                anomalies: Vec::new(),
+                parent_run_id: parent.cloned(),
+                instance: None,
+                process_owner: false,
+                end_cause: None,
+                created_at: "t".into(),
+                updated_at: "t".into(),
+                ended_at: None,
+            },
+            labels: Vec::new(),
+            limits: crate::domain::runs::RunLimits::default(),
+            identity: None,
+        })
+        .unwrap();
+    run_id
+}
+
+/// An active Run Key for `run_id`.
+fn run_key_for(store: &SqliteStore, run_id: &RunId) {
+    let hash = crate::domain::credential::TokenHash::of(run_id.as_str());
+    store
+        .insert_token(&crate::ports::TokenRow {
+            hash,
+            token_id: hash.token_id(),
+            class: crate::domain::credential::TokenClass::RunKey,
+            run_id: run_id.clone(),
+            launch_generation: None,
+            paired_hash: None,
+            issued_by_hash: None,
+            custody_eligible: false,
+            state: crate::domain::credential::TokenState::Active,
+            issued_at: "t".into(),
+            revoked_at: None,
+            revoke_cause: None,
+        })
+        .unwrap();
+}
+
+// Cites int-ryzd95#ac1
+// Cites int-ryzd95#ac2
+// Cites int-ryzd95#ac3
+#[test]
+fn the_gate_accepts_a_run_whose_calls_reach_the_proxy_by_key_or_lease_only() {
+    let store = store();
+    // Nothing reaches the proxy: the verbs that start parking or refusing
+    // calls are refused, naming why; a release and a reroute off only clear
+    // what is stored, so they are never refused for it.
+    let bare = no_wire_run(&store, "run_BARE", None, ControlDepth::Announced);
+    for verb in [
+        DispositionVerb::Hold,
+        DispositionVerb::Reject,
+        DispositionVerb::Reroute(Some("openai/backup".into())),
+    ] {
+        let err = apply(&store, &bare, &verb, "operator", "t").unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(err, RunError::VerbUnavailable { .. })
+                && text.contains("no wire path")
+                && text.contains("no Lease")
+                && text.contains("no active Run Key")
+                && text.contains("nor do those of any Run beneath it"),
+            "{text}"
+        );
+    }
+    for verb in [DispositionVerb::Release, DispositionVerb::Reroute(None)] {
+        assert!(!act(&store, &bare, verb).0.changed);
+    }
+    // Its Run Key reaches it: every verb is accepted (a child of a
+    // self-reported agent, `announced (no wire)`).
+    run_key_for(&store, &bare);
+    let (held, _) = act(&store, &bare, DispositionVerb::Hold);
+    assert!(held.changed && held.reasons == vec!["hold".to_string()]);
+    assert_eq!(status_of(&store, &bare), RunStatus::Held);
+    let (released, _) = act(&store, &bare, DispositionVerb::Release);
+    assert!(released.changed && released.reasons.is_empty());
+    assert_eq!(status_of(&store, &bare), RunStatus::Active);
+    act(&store, &bare, DispositionVerb::Reject);
+    let (rerouted, _) = act(
+        &store,
+        &bare,
+        DispositionVerb::Reroute(Some("openai/backup".into())),
+    );
+    assert_eq!(
+        rerouted.reasons,
+        vec!["reject".to_string(), "reroute openai/backup".to_string()]
+    );
+    // A Lease alone reaches it too (an announced Run between Run Keys).
+    let leased = no_wire_run(&store, "run_LEASED", None, ControlDepth::Announced);
+    store
+        .set_run_lease(&leased, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    assert!(act(&store, &leased, DispositionVerb::Hold).0.changed);
+    // The revoked Run Key stops reaching it.
+    let revoked = no_wire_run(&store, "run_REVOKED", None, ControlDepth::Supervised);
+    run_key_for(&store, &revoked);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(revoked.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let text = apply(&store, &revoked, &DispositionVerb::Hold, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains("no active Run Key") && text.contains("its Run Key was revoked"),
+        "{text}"
+    );
+}
+
+// Cites int-ryzd95#ac8
+#[test]
+fn a_hold_is_released_after_the_run_key_that_reached_the_proxy_is_gone() {
+    // The key can go away while the Run stays open and held (`run
+    // revoke-keys`, a key seen in a URL, an agent that crashed): calls
+    // parked before stay parked, so the Operator must still be able to
+    // release (and clear a reroute) though nothing reaches the proxy now.
+    let store = store();
+    let run = no_wire_run(&store, "run_KEYED", None, ControlDepth::Announced);
+    run_key_for(&store, &run);
+    act(&store, &run, DispositionVerb::Hold);
+    act(
+        &store,
+        &run,
+        DispositionVerb::Reroute(Some("openai/backup".into())),
+    );
+    assert_eq!(status_of(&store, &run), RunStatus::Held);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(run.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    // Starting to park or refuse is refused now ...
+    assert!(apply(&store, &run, &DispositionVerb::Reject, "operator", "t").is_err());
+    // ... clearing is not.
+    let (released, _) = act(&store, &run, DispositionVerb::Release);
+    assert!(released.changed);
+    assert_eq!(status_of(&store, &run), RunStatus::Active);
+    let (off, _) = act(&store, &run, DispositionVerb::Reroute(None));
+    assert!(off.changed && off.reasons.is_empty());
+    // The plan says the same.
+    assert!(plan(&store, &run, &DispositionVerb::Release).is_ok());
+    assert!(plan(&store, &run, &DispositionVerb::Hold).is_err());
+}
+
+// Cites int-ryzd95#ac9
+#[test]
+fn a_run_with_no_key_of_its_own_is_held_when_a_run_beneath_it_reaches_the_proxy() {
+    // A grouping Run opened without a key: holding it parks the calls of
+    // the keyed Runs beneath it, so it is not refused.
+    let store = store();
+    let group = no_wire_run(&store, "run_GROUP", None, ControlDepth::Announced);
+    let lone = no_wire_run(&store, "run_LONE", None, ControlDepth::Announced);
+    let keyless = no_wire_run(&store, "run_KEYLESS", Some(&lone), ControlDepth::Announced);
+    for verb in [
+        DispositionVerb::Hold,
+        DispositionVerb::Reject,
+        DispositionVerb::Reroute(Some("openai/backup".into())),
+    ] {
+        let err = apply(&store, &lone, &verb, "operator", "t").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("nor do those of any Run beneath it"),
+            "{err}"
+        );
+    }
+    let keyed = no_wire_run(&store, "run_KEYED", Some(&group), ControlDepth::Announced);
+    run_key_for(&store, &keyed);
+    // Two levels down counts too.
+    let middle = no_wire_run(&store, "run_MIDDLE", Some(&lone), ControlDepth::Announced);
+    let deep = no_wire_run(&store, "run_DEEP", Some(&middle), ControlDepth::Announced);
+    run_key_for(&store, &deep);
+    assert!(act(&store, &lone, DispositionVerb::Hold).0.changed);
+    act(&store, &lone, DispositionVerb::Release);
+    store.execute_batch_for_test("UPDATE runs SET status = 'ended' WHERE run_id = 'run_DEEP'");
+    let (held, _) = act(&store, &group, DispositionVerb::Hold);
+    assert!(held.changed);
+    assert_eq!(status_of(&store, &keyed), RunStatus::Held);
+    act(&store, &group, DispositionVerb::Reject);
+    act(
+        &store,
+        &group,
+        DispositionVerb::Reroute(Some("openai/backup".into())),
+    );
+    // A release of a keyless child inside a held parent names the parent,
+    // not the proxy.
+    store.execute_batch_for_test("UPDATE runs SET status = 'held' WHERE run_id = 'run_KEYLESS'");
+    store.execute_batch_for_test(
+        "UPDATE runs SET parent_run_id = 'run_GROUP' WHERE run_id = 'run_KEYLESS'",
+    );
+    let text = apply(&store, &keyless, &DispositionVerb::Release, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains("parent Run `run_GROUP` is held"), "{text}");
+    // An ended Run beneath does not count.
+    let ended = no_wire_run(&store, "run_ENDED", Some(&lone), ControlDepth::Announced);
+    run_key_for(&store, &ended);
+    store.execute_batch_for_test("UPDATE runs SET status = 'ended' WHERE run_id = 'run_ENDED'");
+    assert!(apply(&store, &lone, &DispositionVerb::Hold, "operator", "t").is_err());
+}
+
+// Cites int-ryzd95#ac3
+#[test]
+fn the_refusal_says_which_of_the_cases_it_is_and_the_way_out() {
+    let store = store();
+    let text = |run: &RunId| {
+        apply(&store, run, &DispositionVerb::Hold, "operator", "t")
+            .unwrap_err()
+            .to_string()
+    };
+    let never = no_wire_run(&store, "run_NEVER", None, ControlDepth::Announced);
+    let said = text(&never);
+    assert!(
+        said.contains("opened without a Run Key") && said.contains("--print-key"),
+        "{said}"
+    );
+    assert!(!said.contains("adapter"), "{said}");
+    let telemetry = no_wire_run(&store, "run_TEL", None, ControlDepth::Observed);
+    let said = text(&telemetry);
+    assert!(
+        said.contains("known only from its telemetry") && said.contains("observed Run"),
+        "{said}"
+    );
+    // An endpoint announce whose key was revoked is not "telemetry only".
+    let announced = no_wire_run(&store, "run_ANN", None, ControlDepth::Observed);
+    run_key_for(&store, &announced);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(announced.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let said = text(&announced);
+    assert!(
+        said.contains("its Run Key was revoked") && !said.contains("telemetry"),
+        "{said}"
+    );
+}
+
+// Cites int-ryzd95#ac3
+#[test]
+fn the_plan_checks_a_reroute_target_as_the_act_does() {
+    let store = store();
+    let run = wire_run(&store);
+    let bad = plan(
+        &store,
+        &run,
+        &DispositionVerb::Reroute(Some("openai/nope".into())),
+    );
+    assert!(matches!(bad, Err(RunError::Invalid { .. })), "{bad:?}");
+    assert!(plan(
+        &store,
+        &run,
+        &DispositionVerb::Reroute(Some("openai/backup".into()))
+    )
+    .is_ok());
+    assert!(plan(&store, &run, &DispositionVerb::Reroute(None)).is_ok());
+}
+
+// Cites int-ryzd95#ac1
+#[test]
+fn a_verb_on_a_run_with_no_wire_path_says_what_it_acts_on() {
+    let store = store();
+    let run = no_wire_run(&store, "run_KEYED", None, ControlDepth::Supervised);
+    run_key_for(&store, &run);
+    let (held, _) = act(&store, &run, DispositionVerb::Hold);
+    let said = held.qualifier.expect("qualified");
+    assert!(
+        said.contains("calls made through the metering proxy with its Run Key")
+            && said.contains("straight to a provider"),
+        "{said}"
+    );
+    // A Run with a wire path needs none.
+    let wired = wire_run(&store);
+    assert!(act(&store, &wired, DispositionVerb::Hold)
+        .0
+        .qualifier
+        .is_none());
+    // A release where nothing reaches the proxy now says so.
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(run.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let (released, _) = act(&store, &run, DispositionVerb::Release);
+    let said = released.qualifier.expect("said");
+    assert!(
+        said.contains("reaches the metering proxy by no wire path")
+            && said.contains("release")
+            && said.contains("is refused")
+            && !said.contains("let through"),
+        "{said}"
+    );
+}
+
+// Cites int-ryzd95#ac3
+#[test]
+fn an_observed_run_is_held_only_by_a_run_key_never_by_its_telemetry_lease() {
+    let store = store();
+    // A telemetry Run: observed, a Lease, no Run Key. Its calls never pass
+    // through the proxy, so a hold would park nothing and say nothing.
+    let telemetry = no_wire_run(&store, "run_TEL", None, ControlDepth::Observed);
+    store
+        .set_run_lease(&telemetry, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    let err = apply(&store, &telemetry, &DispositionVerb::Hold, "operator", "t").unwrap_err();
+    assert!(
+        matches!(&err, RunError::VerbUnavailable { depth, .. } if depth == "observed"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("observed Run"), "{err}");
+    // An endpoint-announced Run before its first call: observed, a Lease and
+    // a Run Key. Its first call can be the one parked, so it may be held.
+    let announced = no_wire_run(&store, "run_ANN", None, ControlDepth::Observed);
+    store
+        .set_run_lease(&announced, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    run_key_for(&store, &announced);
+    assert!(act(&store, &announced, DispositionVerb::Hold).0.changed);
+    assert!(act(&store, &announced, DispositionVerb::Release).0.changed);
+}
+
+// Cites int-ryzd95#ac4
+#[test]
+fn a_key_only_child_inside_a_held_parent_is_refused_naming_it_and_its_own_hold_releases() {
+    let store = store();
+    let top = no_wire_run(&store, "run_TOP", None, ControlDepth::Announced);
+    run_key_for(&store, &top);
+    act(&store, &top, DispositionVerb::Hold);
+    // A key-only child opened under the held parent starts `held` with no
+    // hold of its own: release names the parent, not the proxy.
+    let child = no_wire_run(&store, "run_KID", Some(&top), ControlDepth::Announced);
+    run_key_for(&store, &child);
+    store.execute_batch_for_test("UPDATE runs SET status = 'held' WHERE run_id = 'run_KID'");
+    let text = apply(&store, &child, &DispositionVerb::Release, "operator", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains(&format!("parent Run `{}` is held", top.as_str()))
+            && text.contains("hekma release run_TOP"),
+        "{text}"
+    );
+    act(&store, &top, DispositionVerb::Release);
+    assert_eq!(status_of(&store, &child), RunStatus::Active);
+}
+
+// Cites int-ryzd95#ac3
+// Cites int-ryzd95#ac4
+#[test]
+fn the_plan_answers_what_the_act_would_without_writing() {
+    let store = store();
+    let missing = plan(
+        &store,
+        &RunId::from_wire("run_NONE"),
+        &DispositionVerb::Hold,
+    );
+    assert!(matches!(missing, Err(RunError::NotFound { .. })));
+    // Nothing reaches the proxy: the act's refusal, and nothing written.
+    let bare = no_wire_run(&store, "run_BARE", None, ControlDepth::Announced);
+    let refused = plan(&store, &bare, &DispositionVerb::Reject).unwrap_err();
+    assert!(
+        matches!(&refused, RunError::VerbUnavailable { verb, .. } if verb == "reject"),
+        "{refused}"
+    );
+    // A Run Key reaches it: the plan is the Run's row, and writes nothing.
+    run_key_for(&store, &bare);
+    assert_eq!(
+        plan(&store, &bare, &DispositionVerb::Hold)
+            .unwrap()
+            .0
+            .run_id,
+        bare
+    );
+    assert!(store.run_dispositions(&bare).unwrap().is_empty());
+    // A child held only by the Run above it: a release is planned refused,
+    // naming that Run; its own hold plans as a release.
+    let top = no_wire_run(&store, "run_TOP", None, ControlDepth::Announced);
+    run_key_for(&store, &top);
+    act(&store, &top, DispositionVerb::Hold);
+    let kid = no_wire_run(&store, "run_KID", Some(&top), ControlDepth::Announced);
+    run_key_for(&store, &kid);
+    store.execute_batch_for_test("UPDATE runs SET status = 'held' WHERE run_id = 'run_KID'");
+    let refused = plan(&store, &kid, &DispositionVerb::Release).unwrap_err();
+    assert!(
+        refused.to_string().contains("hekma release run_TOP"),
+        "{refused}"
+    );
+    act(&store, &kid, DispositionVerb::Hold);
+    assert!(plan(&store, &kid, &DispositionVerb::Release).is_ok());
+}
+
+// Cites int-ryzd95#ac3
+#[test]
+fn the_way_out_a_refusal_names_fits_the_run() {
+    let store = store();
+    let said = |run: &RunId| {
+        apply(&store, run, &DispositionVerb::Hold, "operator", "t")
+            .unwrap_err()
+            .to_string()
+    };
+    // An agent's own Run: its launch issues the key, not `run open`.
+    let owner = no_wire_run(&store, "run_OWNER", None, ControlDepth::Supervised);
+    store.execute_batch_for_test("UPDATE runs SET process_owner = 1 WHERE run_id = 'run_OWNER'");
+    let text = said(&owner);
+    assert!(
+        text.contains("hold it once the agent has a Run Key again")
+            && !text.contains("--print-key"),
+        "{text}"
+    );
+    store.execute_batch_for_test(
+        "INSERT INTO agent_instances (name, kind, state, agent_home, created_at, updated_at) \
+         VALUES ('scribe', 'mock', 'running', '/h', 't', 't'); \
+         UPDATE runs SET instance_id = (SELECT id FROM agent_instances WHERE name = 'scribe') \
+         WHERE run_id = 'run_OWNER'",
+    );
+    let text = said(&owner);
+    assert!(text.contains("`hekma agent pause scribe`"), "{text}");
+    // Any other Run: open it with a key.
+    let other = no_wire_run(&store, "run_OTHER", None, ControlDepth::Announced);
+    assert!(said(&other).contains("hekma run open --print-key"));
+}
+
+// Cites int-ryzd95#ac1
+#[test]
+fn the_plan_carries_the_qualifier_the_act_would() {
+    let store = store();
+    let keyed = no_wire_run(&store, "run_KEYED", None, ControlDepth::Announced);
+    run_key_for(&store, &keyed);
+    let (_, qualifier) = plan(&store, &keyed, &DispositionVerb::Hold).unwrap();
+    assert!(qualifier.is_some_and(|said| said.contains("straight to a provider")));
+    let wired = wire_run(&store);
+    assert!(plan(&store, &wired, &DispositionVerb::Hold)
+        .unwrap()
+        .1
+        .is_none());
 }

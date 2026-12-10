@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use hekma_engine::{ControlDepth, Engine, RunRecord};
+use hekma_engine::{DispositionVerb, Engine, RunRecord};
 use serde_json::{json, Value};
 
 use super::agent::{open_read_only_engine, route, RoutedError};
@@ -50,6 +50,17 @@ impl HoldVerb {
         }
     }
 
+    /// The engine's disposition verb, for planning: a reroute names the
+    /// route it was given (`--via`), or none (`--off`).
+    fn planned(self, via: Option<&str>) -> DispositionVerb {
+        match self {
+            HoldVerb::Hold => DispositionVerb::Hold,
+            HoldVerb::Release => DispositionVerb::Release,
+            HoldVerb::Reroute => DispositionVerb::Reroute(via.map(str::to_string)),
+            HoldVerb::Reject => DispositionVerb::Reject,
+        }
+    }
+
     fn words(self) -> VerbWords {
         match self {
             HoldVerb::Hold => VerbWords {
@@ -85,41 +96,36 @@ const NOTE: &str = "this acts on the Run's model calls at the metering proxy: th
                     running, and calls already sent complete and are billed";
 
 /// One Run's dry run: what the verb would do, or the refusal the act would
-/// answer (the engine's own gate, read-only).
-fn plan_one(verb: HoldVerb, run: &RunRecord) -> Result<ActResult, Refusal> {
+/// answer: the engine's own gate, read-only, so the plan and the act agree
+/// on which Runs reach the proxy (a wire path, a Lease or an active Run
+/// Key, or a Run beneath that does), and on a route that does not exist.
+fn plan_one(
+    engine: &Engine,
+    verb: HoldVerb,
+    via: Option<&str>,
+    run: &RunRecord,
+) -> Result<ActResult, Refusal> {
     let run_id = run.run_id.as_str();
-    let reason = if run.is_ended() {
-        Some(("run-ended", format!("Run {run_id} has ended")))
-    } else if run.control_depth == ControlDepth::Observed {
-        Some((
-            "verb-unavailable",
-            format!("Run {run_id} is observed: its calls do not pass through the metering proxy"),
-        ))
-    } else if !run.wire_path {
-        Some((
-            "verb-unavailable",
-            format!("Run {run_id}'s model calls skip the metering proxy"),
-        ))
-    } else {
-        None
-    };
-    match reason {
-        Some((code, message)) => Err(Refusal {
-            code: code.to_string(),
-            diagnostic: map_run_code(code, message.clone()),
-            message,
-        }),
-        None => Ok(ActResult::ok(run_id, format!("would-{}", verb.name()))),
-    }
+    let (_, qualifier) = engine
+        .blocking()
+        .plan_disposition(run_id, verb.planned(via))
+        .map_err(Refusal::from_run_error)?;
+    Ok(ActResult::ok(run_id, format!("would-{}", verb.name())).with("qualifier", json!(qualifier)))
 }
 
 fn render(result: &ActResult) -> Option<String> {
     if let Some(verb) = result.outcome.strip_prefix("would-") {
-        return Some(format!("Run {} would {verb}", result.run_id));
+        let mut line = format!("Run {} would {verb}", result.run_id);
+        if let Some(what) = result.field("qualifier").and_then(Value::as_str) {
+            line.push_str(&format!(" ({what})"));
+        }
+        return Some(line);
     }
     let mut line = format!("Run {} {}", result.run_id, result.outcome);
-    if let Some(why) = result.field("still_parked").and_then(Value::as_str) {
-        line.push_str(&format!(" ({why})"));
+    for key in ["still_parked", "qualifier"] {
+        if let Some(why) = result.field(key).and_then(Value::as_str) {
+            line.push_str(&format!(" ({why})"));
+        }
     }
     Some(line)
 }
@@ -153,7 +159,9 @@ pub fn run(verb: HoldVerb, args: HoldArgs) -> Result<(), Box<dyn std::error::Err
     let body = body(verb, &args)?;
     match target {
         Target::Selector(selector) => {
-            let plan = move |_: &Engine, run: &RunRecord| plan_one(verb, run);
+            let via = args.via.clone();
+            let plan =
+                move |engine: &Engine, run: &RunRecord| plan_one(engine, verb, via.as_deref(), run);
             let path = match verb {
                 HoldVerb::Hold => "/v0/runs/hold",
                 HoldVerb::Release => "/v0/runs/release",
@@ -195,9 +203,8 @@ fn single(
         .run(run_id)
         .map_err(|err| run_error_class(&err, err.to_string()))?
         .record;
-    drop(engine);
     if flags.dry_run {
-        return match plan_one(verb, &record) {
+        return match plan_one(&engine, verb, body["route"].as_str(), &record) {
             Ok(row) => fanout::finish(words, flags, 1, vec![row], None, &render),
             Err(refusal) => {
                 let row = ActResult::refused(run_id, &refusal);
@@ -212,6 +219,7 @@ fn single(
             }
         };
     }
+    drop(engine);
     let routed = match route(
         "POST",
         &format!("/v0/runs/{}/{}", segment(run_id), verb.name()),
@@ -237,9 +245,11 @@ fn single(
     let outcome = if changed { words.past } else { "unchanged" };
     // A release that leaves the calls parked says so, with the way out.
     let still_parked = document["still_parked"].as_str();
+    let qualifier = document["qualifier"].as_str();
     let row = ActResult::ok(run_id, outcome)
         .with("reasons", json!(reasons))
-        .with("still_parked", json!(still_parked));
+        .with("still_parked", json!(still_parked))
+        .with("qualifier", json!(qualifier));
     if flags.json {
         return fanout::finish(words, flags, 1, vec![row], None, &render);
     }
@@ -263,6 +273,9 @@ fn single(
     );
     if let Some(why) = still_parked {
         ui::note(format!("Run {run_id}: {why}"));
+    }
+    if let Some(what) = qualifier {
+        ui::note(format!("Run {run_id}: {what}"));
     }
     ui::note(NOTE);
     Ok(())

@@ -6876,6 +6876,67 @@ fn resuming_or_releasing_a_wire_child_held_by_its_paused_parent_is_refused_namin
     server.stop().unwrap();
 }
 
+// Cites int-ryzd95#ac1
+// Cites int-ryzd95#ac3
+// Cites int-ryzd95#ac8
+#[test]
+fn a_hold_on_a_run_with_no_wire_path_says_what_it_acts_on_and_a_release_is_never_refused_for_reach()
+{
+    let state = tempfile::tempdir().unwrap();
+    drop(hekma_engine::Engine::open(Some(state.path().to_path_buf())).unwrap());
+    {
+        let conn = rusqlite::Connection::open(state.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, lease_expires_at, created_at, updated_at) \
+             VALUES ('run_LEASED', 'announced', 0, 'active', '', 0, '2999-01-01T00:00:00Z', 't', 't'); \
+             INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+             process_owner, created_at, updated_at) \
+             VALUES ('run_BARE', 'announced', 0, 'active', '', 0, 't', 't');",
+        )
+        .unwrap();
+    }
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle.clone());
+    let client = client();
+    let url = |run: &str, verb: &str| format!("http://{}/v0/runs/{run}/{verb}", server.addr);
+    // Reached by its Lease: held, and the answer says what it acts on.
+    let mut response = call(&client, "POST", &url("run_LEASED", "hold"), None);
+    assert_eq!(response.status(), StatusCode::OK);
+    let held = json_body(&mut response);
+    assert_eq!(held["changed"], true, "{held}");
+    assert!(
+        held["qualifier"]
+            .as_str()
+            .is_some_and(|said| said.contains("straight to a provider")),
+        "{held}"
+    );
+    // Reached by nothing: a hold is `409 verb-unavailable`, naming why.
+    let mut response = call(&client, "POST", &url("run_BARE", "hold"), None);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let refused = json_body(&mut response);
+    assert_eq!(refused["error"]["code"], "verb-unavailable", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|said| said.contains("opened without a Run Key")),
+        "{refused}"
+    );
+    // A release only clears what is stored: answered, saying nothing
+    // reaches the proxy now.
+    let mut response = call(&client, "POST", &url("run_BARE", "release"), None);
+    assert_eq!(response.status(), StatusCode::OK);
+    let released = json_body(&mut response);
+    assert_eq!(released["changed"], false, "{released}");
+    assert!(
+        released["qualifier"]
+            .as_str()
+            .is_some_and(|said| said.contains("no wire path, Lease or active Run Key now")),
+        "{released}"
+    );
+    server.stop().unwrap();
+}
+
 #[test]
 fn resuming_or_releasing_a_held_wire_child_whose_parent_is_no_longer_held_releases_it() {
     // The Operator held a wire Run, a child was opened under it (so it

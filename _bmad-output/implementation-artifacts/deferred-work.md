@@ -316,6 +316,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `sprint-change-proposal-2026-10-23-adoptability.md` §4.6 (gallery install UX)
   summary: `hekma adapter add <name>` fetching checksummed gallery manifests is deferred; the gallery is a read-only docs catalog validated in CI for v1.
   evidence: FR-48's consequences (curated docs page + CI validation only). Trigger: gallery traffic justifies a submission + install flow.
+
 ## Deferred from: review round 1 of spec-18-1 (2026-10-24)
 
 - source_spec: `spec-18-1-readiness-probes.md` (review round 1, 2026-10-24)
@@ -376,6 +377,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 - source_spec: `spec-20-3-adapter-gallery.md` (review finding: same comment error upstream)
   summary: crates/hekma-engine/tests/hermes.rs carries the same misattributed SAFETY comment ("edition 2024 requires the unsafe block") — fixed in the gallery test, deferred there (untouched file).
   evidence: set_var/remove_var are unsafe on all editions since Rust 1.82; the workspace is edition 2021. Trigger: any change touching that block.
+
 ## Deferred from: implementation of spec-20-2-agents-in-ci (2026-10-24)
 
 - source_spec: `spec-20-2-agents-in-ci.md` (installer version pin / musl target knob)
@@ -1273,6 +1275,19 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: intent int-0m56ax (both review passes)
   summary: a Run's end ends its whole open subtree in the same writer job, and a sweep pass limits the Runs it ends, not the Runs beneath them. Callers are capped at 1,000 open Runs per root; the Operator and a Host are not.
   evidence: `crates/hekma-engine/src/domain/runs/ops.rs` (`move_to_with`), `domain/runs/lease.rs` (`SWEEP_BATCH`). Chunking would need the proxy to keep fencing the Runs not yet ended. Trigger: an Operator-built tree of many thousands of Runs.
+
+
+## From the docs-port findings, item 28.1 (int-ryzd95, 2026-12-09)
+
+- **`hold`, `release`, `reject` and `reroute` were refused on any Run with no wire path.**
+  source_spec: intent int-ryzd95 (Islam's ruling, 2026-12-09: make it work)
+  summary: `gate()` in `dispositions.rs` and the CLI planner `plan_one` tested only `wire_path`, while the sweep and `hold_beneath` use the broader reaches-the-proxy test (wire path, Lease or active Run Key). A self-reported agent's own Run, the Runs inside it and an endpoint-announced Run before its first call could not be held or released, though a pause above them parked their calls.
+  evidence: `crates/hekma-engine/src/domain/runs/dispositions.rs` (`gate`, `plan`, `qualifier`), `crates/hekma/src/cli/hold.rs` (`plan_one`), `verbs.rs` (the `supervised (no wire)` and `announced-no-wire` cells), `verb-depth.json`; tests in `dispositions_tests.rs`, `metering_proxy.rs`, `verb_depth.rs`, `hold_cli.rs`.
+  resolved: `hold`, `reject` and `reroute --via` use the same test over the Run and the Runs beneath it (an `observed` Run counts only with a wire path or an active Run Key: its telemetry Lease is not a way to the proxy; a narrowing of the ruling put to Islam), `release` and `reroute --off` are never refused for reach, and a Run with no wire path is qualified in every answer; the CLI plans through `Engine::plan_disposition`; the table cells and the conformance fixture say it, and the conformance test now probes `announced-no-wire` 2026-12-09
+- **`hekma agent pause|resume|stop|drain <run id>` still need a wire path on a Run that owns no process.**
+  source_spec: intent int-ryzd95 (found on the way)
+  summary: `disposition_for` (`domain/runs/verbs.rs`) maps those lifecycle verbs onto hold, release and reject only for a Run with a wire path, so a Run reached only by its Run Key (a child of a self-reported agent) is refused there while `hekma hold <run id>` now works on it. docs/commands.md says a Run whose calls skip the proxy is refused for these verbs.
+  evidence: `crates/hekma-engine/src/domain/runs/verbs.rs` (`disposition_for`, `run_verb_target`). Trigger: an Operator asking why `agent pause <run id>` is refused where `hold` works.
 
 ## From the docs-port findings, item 28 (resume refusal; intent int-j3vt2e superseding int-f2yxaq, 2026-12-09)
 

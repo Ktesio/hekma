@@ -7,9 +7,11 @@
 //! hold > reroute > pass). Breach reasons stay latch-derived and clear only
 //! through a re-arm.
 //!
-//! A verb needs a wire path: an `observed` Run fails fast naming its depth,
-//! a supervised Run whose calls skip the proxy names its Metering Source,
-//! and an ended Run is refused.
+//! A verb needs a Run whose calls reach the proxy (a wire path, a Lease or an
+//! active Run Key, the test the sweep uses): one that reaches it by none of
+//! them (an `observed` Run known only from its telemetry, a self-reported
+//! agent's Run whose Run Key was revoked) is refused naming why, and so is
+//! an ended Run.
 
 use super::ops::{self, RunChanges};
 use super::{RunError, RunId, RunRecord, RunStatus};
@@ -57,31 +59,196 @@ pub struct DispositionOutcome {
     /// held) and what lifts it. `None` when the release freed them, and for
     /// every other verb.
     pub still_parked: Option<String>,
+    /// For a Run with no wire path of its own: what the verb acts on (the
+    /// calls made through the metering proxy with its Run Key, not calls
+    /// sent straight to a provider), or, for a release or a reroute off
+    /// where nothing reaches the proxy now, that nothing does. `None` for a
+    /// Run with a wire path.
+    pub qualifier: Option<String>,
 }
 
-/// The verb × depth gate: a Run the proxy can act on.
-fn gate(record: &RunRecord, verb: &DispositionVerb) -> Result<(), RunError> {
+/// Whether a Run's own model calls can reach the metering proxy, so a verb
+/// there can act on one: the test the sweep and [`hold_beneath`] use
+/// ([`crate::ports::RunRecords::reaches_proxy`]: a wire path, a Lease or an
+/// active Run Key). An `observed` Run is the exception: the Lease it holds
+/// is its telemetry's heartbeat, and a hold would park nothing of it, so
+/// only a wire path or an active Run Key counts (an endpoint announce's
+/// Run, before its first call, has a Run Key).
+fn reaches_proxy(store: &SqliteStore, record: &RunRecord) -> Result<bool, RunError> {
+    use super::ControlDepth;
+    if record.control_depth != ControlDepth::Observed {
+        return Ok(store.reaches_proxy(&record.run_id)?);
+    }
+    Ok(record.wire_path || has_run_key(store, record, true)?)
+}
+
+/// Whether the Run holds a Run Key: an active one, or (`active` false) any.
+fn has_run_key(store: &SqliteStore, record: &RunRecord, active: bool) -> Result<bool, RunError> {
+    use crate::domain::credential::TokenClass;
+    let tokens = if active {
+        store.active_tokens(&record.run_id)?
+    } else {
+        store.run_tokens(&record.run_id)?
+    };
+    Ok(tokens.iter().any(|token| token.class == TokenClass::RunKey))
+}
+
+/// Whether the Run, or any open Run beneath it, can send a call through the
+/// proxy: what a hold, a reject or a reroute can act on, since each applies
+/// to every open Run beneath its Run ([`hold_beneath`] walks the same Runs).
+fn reaches_proxy_below(store: &SqliteStore, record: &RunRecord) -> Result<bool, RunError> {
+    if reaches_proxy(store, record)? {
+        return Ok(true);
+    }
+    // One read over the Runs beneath (the same walk, capped at the nesting
+    // depth), however many there are: it runs inside the writer job.
+    Ok(store.any_open_descendant_reaches_proxy(&record.run_id)?)
+}
+
+/// Whether `verb` starts parking, refusing or steering calls, so it needs a
+/// call to act on. A release, and a reroute off, only clear what is stored:
+/// the key that reached the proxy can be revoked while calls stay parked
+/// there, and the Operator must still be able to free them.
+fn needs_reach(verb: &DispositionVerb) -> bool {
+    !matches!(
+        verb,
+        DispositionVerb::Release | DispositionVerb::Reroute(None)
+    )
+}
+
+/// The verb × depth gate: a Run the proxy can act on, for the verbs that
+/// start acting (see [`needs_reach`]). An ended Run is refused for every
+/// verb; a Run that, with every Run beneath it, reaches the proxy by no wire
+/// path, no Lease and no active Run Key is refused naming why.
+fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Result<(), RunError> {
     use super::ControlDepth;
     if record.is_ended() {
         return Err(RunError::RunEnded {
             run_id: record.run_id.as_str().to_string(),
         });
     }
-    let reason = if record.control_depth == ControlDepth::Observed {
-        "an observed Run is known only from its telemetry; its calls do not pass through \
-         the metering proxy, so they cannot be held, rerouted or rejected"
-    } else if !record.wire_path {
-        "this Run's model calls skip the metering proxy (its adapter reports usage itself), \
-         so they cannot be held, rerouted or rejected"
-    } else {
+    if !needs_reach(verb) || reaches_proxy_below(store, record)? {
         return Ok(());
+    }
+    let way_out = if record.process_owner {
+        // An agent's own Run: its launch issues the Run Key.
+        match record.instance.as_deref() {
+            Some(agent) => format!(
+                "hold it once the agent has a Run Key again (a relaunch issues one), or pause \
+                 the agent meanwhile (`hekma agent pause {agent}`)"
+            ),
+            None => {
+                "hold it once the agent has a Run Key again (a relaunch issues one)".to_string()
+            }
+        }
+    } else {
+        "open the Run with a Run Key (`hekma run open --print-key`), or act on a Run that \
+         reaches the proxy"
+            .to_string()
+    };
+    let why = if has_run_key(store, record, false)? {
+        "its Run Key was revoked"
+    } else if record.control_depth == ControlDepth::Observed {
+        "an observed Run is known only from its telemetry and holds no Run Key"
+    } else {
+        "it was opened without a Run Key"
     };
     Err(RunError::VerbUnavailable {
         run_id: record.run_id.as_str().to_string(),
         verb: verb.as_str().to_string(),
         depth: record.control_depth.display_with_wire(record.wire_path),
-        reason: reason.to_string(),
+        reason: format!(
+            "none of its model calls can reach the metering proxy, so there is nothing to {} \
+             (it has no wire path, no Lease and no active Run Key: {why}; nor do those of any \
+             Run beneath it) - {way_out}",
+            verb.as_str()
+        ),
     })
+}
+
+/// What the Operator is told about a Run with no wire path of its own: the
+/// verb acts on the calls made through the metering proxy with its Run Key
+/// (or one beneath it), never on calls its agent sends straight to its
+/// provider (the reach of a self-reported agent is only ever conditional).
+/// For a release or a reroute off where nothing reaches the proxy now, that
+/// nothing does. `None` for a Run with a wire path.
+fn qualifier(
+    store: &SqliteStore,
+    record: &RunRecord,
+    verb: &DispositionVerb,
+) -> Result<Option<String>, RunError> {
+    if record.wire_path {
+        return Ok(None);
+    }
+    if !needs_reach(verb) && !reaches_proxy_below(store, record)? {
+        return Ok(Some(format!(
+            "this Run reaches the metering proxy by no wire path, Lease or active Run Key now (nor \
+             does any Run beneath it): the {} clears what was stored. Any call still parked there \
+             was made with a Run Key since revoked, and is refused (`401 \
+             hekma_credential_revoked`) once released; a Run Key issued later is not held by it",
+            verb.as_str()
+        )));
+    }
+    Ok(Some(format!(
+        "this Run has no wire path: the {} acts on the calls made through the metering proxy \
+         with its Run Key (or the Run Key of a Run beneath it); calls sent straight to a \
+         provider are not affected",
+        verb.as_str()
+    )))
+}
+
+/// Whether `verb` would act on `run_id`, read-only: the refusal the act
+/// would answer: an ended Run, calls that cannot reach the proxy, a
+/// `release` of a Run held only by a Run above it, a reroute to a route
+/// that does not exist or that would take a held key off its origin. The
+/// `--dry-run` planner; an act can still meet a race. Answers the Run's row
+/// and the qualifier the act would carry.
+pub(crate) fn plan(
+    store: &SqliteStore,
+    run_id: &RunId,
+    verb: &DispositionVerb,
+) -> Result<(RunRecord, Option<String>), RunError> {
+    let record = store
+        .run_record(run_id)?
+        .ok_or_else(|| RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })?;
+    gate(store, &record, verb)?;
+    if *verb == DispositionVerb::Release
+        && !record.process_owner
+        && record.status == RunStatus::Held
+        && !store
+            .run_disposition_reasons(run_id)?
+            .iter()
+            .any(|reason| reason == "hold")
+    {
+        if let Some(ancestor) = super::verbs::held_ancestor(store, &record)? {
+            return Err(super::verbs::held_by_parent(
+                &record,
+                Some(&ancestor),
+                verb.as_str(),
+            ));
+        }
+    }
+    if let DispositionVerb::Reroute(Some(route)) = verb {
+        check_route(store, &record, route)?;
+    }
+    let qualifier = qualifier(store, &record, verb)?;
+    Ok((record, qualifier))
+}
+
+/// The route a reroute names, checked: it exists, and a Run under custody
+/// is not taken off its key's origin.
+fn check_route(store: &SqliteStore, record: &RunRecord, route: &str) -> Result<(), RunError> {
+    let target = store
+        .reroute_target(route)?
+        .ok_or_else(|| RunError::Invalid {
+            field: "route".to_string(),
+            reason: format!(
+                "no route `{route}`: name one as <binding>/<route> (`hekma binding route add`)"
+            ),
+        })?;
+    check_route_key(store, record, &target)
 }
 
 /// The reroute key rule (T3.10, R2.6): a route with its own custodied key
@@ -146,7 +313,7 @@ pub(crate) fn apply(
         .ok_or_else(|| RunError::NotFound {
             run_id: run_id.as_str().to_string(),
         })?;
-    gate(&record, verb)?;
+    gate(store, &record, verb)?;
     // A release may free the Run and the Runs beneath it: read which are
     // parked or held now, so only they restart their idle window.
     let lifted = if *verb == DispositionVerb::Release {
@@ -193,15 +360,7 @@ pub(crate) fn apply(
             (!has("reject"), "reject".to_string())
         }
         DispositionVerb::Reroute(Some(route)) => {
-            let target = store
-                .reroute_target(route)?
-                .ok_or_else(|| RunError::Invalid {
-                    field: "route".to_string(),
-                    reason: format!(
-                    "no route `{route}`: name one as <binding>/<route> (`hekma binding route add`)"
-                ),
-                })?;
-            check_route_key(store, &record, &target)?;
+            check_route(store, &record, route)?;
             let same = before
                 .iter()
                 .any(|row| row.reason == "reroute" && row.route.as_deref() == Some(route));
@@ -277,6 +436,7 @@ pub(crate) fn apply(
             changed,
             reasons,
             still_parked: None,
+            qualifier: qualifier(store, &record, verb)?,
         },
         changes,
     ))
