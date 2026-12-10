@@ -270,7 +270,7 @@ One interaction with detach is worth knowing — **what happens to a paused deta
 | Argument / flag | Meaning |
 |---|---|
 | `<name>` | An agent: today's command, unchanged |
-| `<run-id>` | A Run: on the Run that owns an agent's process the verb is the agent's own; on a Run with no process whose calls pass through the metering proxy, `pause` holds its calls, `resume` releases them, and `stop` and `drain` reject them and end the Run; any other Run is refused, naming its depth. A registered agent whose name has an older run id's shape (`run-<digits>-<digits>`) is read as that agent |
+| `<run-id>` | A Run: on the Run that owns an agent's process the verb is the agent's own; on a Run with no process whose calls pass through the metering proxy, `pause` holds its calls, `resume` releases them, and `stop` and `drain` reject them and end the Run (end cause `stopped` or `drained`); any other Run is refused, naming its depth. A registered agent whose name has an older run id's shape (`run-<digits>-<digits>`) is read as that agent |
 | `--selector key=value[,key=value...]` | Every open Run carrying all these labels, bound or caller (at most 1000) |
 | `--dry-run` | Show each Run's planned outcome (`would-stop`, or the refusal and its code); change nothing and start no Service Host |
 | `--yes` | Do not ask before acting on several Runs |
@@ -764,7 +764,7 @@ hekma reject run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --json
 - `--selector`, `--dry-run`, `--yes` and `--json` work as for every set-taking verb: the set is listed and confirmed when it holds more than one Run, and each Run reports its own result.
 - Exit `3` for an unknown Run, `4` for a Run whose state refuses the verb (ended; for `hold`, `reject` and `reroute --via`, one that reaches the metering proxy by no wire path, Lease or Run Key; for `release`, a child held only by a Run above it), `2` for an invalid request.
 
-`hekma agent pause`, `resume`, `stop` and `drain` given such a Run's id act on its calls the same way (`pause` holds, `resume` releases, `stop` and `drain` reject and end the Run), with a note saying so.
+`hekma agent pause`, `resume`, `stop` and `drain` given such a Run's id act on its calls the same way (`pause` holds, `resume` releases, `stop` and `drain` reject and end the Run with cause `stopped` or `drained`), with a note saying so.
 
 ## `hekma budget show|set <run-id|agent|--selector <selector>> [flags] [--dry-run] [--yes] [--json]`
 

@@ -288,6 +288,17 @@ impl RunLifecycleVerb {
         Self::ALL.into_iter().find(|verb| verb.as_str() == raw)
     }
 
+    /// The end cause the verb records on a Run that owns no process:
+    /// `stopped` or `drained`. `None` for `pause` and `resume`, which end
+    /// nothing. A process-owning Run records its agent's transition cause.
+    pub fn end_cause(&self) -> Option<&'static str> {
+        match self {
+            RunLifecycleVerb::Stop => Some("stopped"),
+            RunLifecycleVerb::Drain => Some("drained"),
+            RunLifecycleVerb::Pause | RunLifecycleVerb::Resume => None,
+        }
+    }
+
     /// The FR-49 table row the verb is answered from (a drain ends in a
     /// stop, so it is served where `stop` is).
     pub fn table_row(&self) -> RunVerb {

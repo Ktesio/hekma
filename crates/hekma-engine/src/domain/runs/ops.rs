@@ -1452,6 +1452,18 @@ pub(crate) fn close<S: RunRecords + ?Sized>(
     run_id: &RunId,
     at: &str,
 ) -> Result<RunChanges, RunError> {
+    end(store, run_id, "closed", at)
+}
+
+/// [`close`] under another end cause: an Operator's `stop` or `drain` of a
+/// Run that owns no process names the verb
+/// ([`super::RunLifecycleVerb::end_cause`]).
+pub(crate) fn end<S: RunRecords + ?Sized>(
+    store: &S,
+    run_id: &RunId,
+    cause: &str,
+    at: &str,
+) -> Result<RunChanges, RunError> {
     let mut changes = RunChanges::default();
     let record = store
         .run_record(run_id)?
@@ -1474,7 +1486,7 @@ pub(crate) fn close<S: RunRecords + ?Sized>(
         record,
         RunStatus::Ended,
         anomalies,
-        Some("closed".to_string()),
+        Some(cause.to_string()),
         at,
     )?;
     Ok(changes)

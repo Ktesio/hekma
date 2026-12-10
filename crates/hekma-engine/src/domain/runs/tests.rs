@@ -1683,3 +1683,30 @@ fn every_anomaly_has_one_spelling_in_events_and_in_storage() {
         vec![Anomaly::Breach, Anomaly::UnscentedCall, Anomaly::Bypass]
     );
 }
+
+#[test]
+fn ending_a_run_for_a_verb_names_it_on_the_record_and_the_event() {
+    // Cites int-tmzkm9#ac1
+    // Cites int-tmzkm9#ac3
+    let (_tmp, store) = store();
+    let owner = RunId::mint();
+    ops::ensure_supervised(&store, &supervised(&owner, true, true), AT).unwrap();
+    for verb in [RunLifecycleVerb::Stop, RunLifecycleVerb::Drain] {
+        let cause = verb.end_cause().unwrap();
+        let c = child(&store, RunParent::Run(owner.clone())).unwrap();
+        let g = child(&store, RunParent::Run(c.clone())).unwrap();
+        let changes = ops::end(&store, &c, cause, AT).unwrap();
+        let said: Vec<_> = changes
+            .events
+            .iter()
+            .map(|event| (event.run_id.clone(), event.cause.as_deref()))
+            .collect();
+        assert_eq!(
+            said,
+            vec![(c.clone(), Some(cause)), (g, Some("parent-ended"))]
+        );
+        assert_eq!(status(&store, &c).2.as_deref(), Some(cause));
+    }
+    assert_eq!(RunLifecycleVerb::Pause.end_cause(), None);
+    assert_eq!(RunLifecycleVerb::Resume.end_cause(), None);
+}

@@ -3023,6 +3023,33 @@ impl Engine {
         .await
     }
 
+    /// End a Run that owns no process because an Operator's `stop` or
+    /// `drain` of it does: [`Engine::close_run`] with the end cause naming
+    /// the verb (`stopped`, `drained`). The caller rejects its calls first
+    /// ([`Engine::set_disposition`]). `pause` and `resume` end no Run and
+    /// are refused ([`RunError::Invalid`]).
+    pub async fn end_run_for_verb(
+        &self,
+        run_id: &str,
+        verb: RunLifecycleVerb,
+    ) -> Result<RunView, RunError> {
+        let Some(cause) = verb.end_cause() else {
+            return Err(RunError::Invalid {
+                field: "verb".to_string(),
+                reason: format!("`{}` ends no Run", verb.as_str()),
+            });
+        };
+        self.refuse_if_read_only().map_err(RunError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
+            supervisor.end_run(&registry, &run_id, cause)
+        })
+        .await
+    }
+
     /// Read one Run (story 21-2): its row, labels, limits, subtree usage and
     /// open children. Reads only (registry lock, read-only connection).
     pub async fn run(&self, run_id: &str) -> Result<RunView, RunError> {
@@ -4985,6 +5012,17 @@ impl Blocking<'_> {
     /// Blocking twin of [`Engine::close_run`].
     pub fn close_run(&self, run_id: &str) -> Result<RunView, RunError> {
         self.engine.rt.block_on(self.engine.close_run(run_id))
+    }
+
+    /// Blocking twin of [`Engine::end_run_for_verb`].
+    pub fn end_run_for_verb(
+        &self,
+        run_id: &str,
+        verb: RunLifecycleVerb,
+    ) -> Result<RunView, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.end_run_for_verb(run_id, verb))
     }
 
     /// Blocking twin of [`Engine::run`].

@@ -987,6 +987,22 @@ impl Supervisor {
         registry.run_view(run_id)
     }
 
+    /// [`Self::close_run`] under another end cause ([`ops::end`]).
+    pub(crate) fn end_run(
+        &self,
+        registry: &Registry,
+        run_id: &RunId,
+        cause: &'static str,
+    ) -> Result<RunView, RunError> {
+        let id = run_id.clone();
+        let ((), events) = registry.run_job(move |store| {
+            let changes = ops::end(store, &id, cause, &crate::time::now_rfc3339())?;
+            Ok(((), changes))
+        })?;
+        self.publish_run_events(events);
+        registry.run_view(run_id)
+    }
+
     /// The label verb (story 21-9): bind and unbind labels on one Run as the
     /// Operator, as one writer job, and publish its `labels-changed` event.
     /// A process-owning Run's configuration labels are resolved first (here,

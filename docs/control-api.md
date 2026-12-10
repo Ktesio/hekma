@@ -169,7 +169,7 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/runs/{id}/keys` | A Run's credentials by token id, class, state and launch generation, never a value (Operator only, below) | 200 |
 | `GET` | `/v0/runs/{id}/labels` | One Run's labels, bound and caller, each with its `source` and (bound) `origin` | 200 |
 | `PATCH` | `/v0/runs/{id}/labels` | Bind and unbind labels as the Operator (below): `{"set": {…}, "remove": […], "dry_run": bool}` | 200 + the labels after |
-| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run and every Run beneath it; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
+| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and end the Run (cause `stopped` or `drained`) and every Run beneath it; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
 | `GET` | `/v0/runs/{id}/limits` | One Run's budget read: the limits set on it, the resolved limits with their sources, usage, headroom and latches | 200 |
 | `PATCH` | `/v0/runs/{id}/limits` | Set or clear limits on one Run (below): `{"tokens_per_run"?, "tokens_cumulative"?, "dollars_per_run"?, "dollars_cumulative"?, "breach_action"?, "scent_check"?, "clear": […], "dry_run": bool}` (`scent_check` is the Run's own Caller's, to tighten its [Scent-Check Mode](run-keys.md#scent-check-modes); a lower value is `403 raise-forbidden`, and the Operator gets `400 invalid-request` naming the Policy surface; `scent_check` alone in the body is a complete change, and a mode cannot be cleared) | 200 + the outcome |
 | `POST` | `/v0/runs/select` | Resolve a Selector into a set to act on: `{"selector": "team=core"}` (below) | 200 + `{"schema_version", "token", "runs", "matched", "expires_at"}` |
@@ -683,9 +683,10 @@ that owns an agent's supervised process exactly as the instance routes do —
 same ladder, same bounds, same refusals — and answer with the run id and the
 instance's read-back. On a Run that owns no process and has a wire path,
 they act on its model calls at the metering proxy: `pause` holds them,
-`resume` releases them, `stop` and `drain` reject them and close the Run and
-every Run beneath it (on the set forms, a member that the act on a Run above
-it ended first is answered `stopped` or `drained`);
+`resume` releases them, `stop` and `drain` reject them and end the Run (end
+cause `stopped` or `drained`; `POST /v0/runs/{id}/close` keeps `closed`) and
+every Run beneath it, `parent-ended` (on the set forms, a member that the act
+on a Run above it ended first is answered `stopped` or `drained`);
 the answer carries no instance. Any other depth is a `409 verb-unavailable`
 naming it. A child of either kind that is `held` only because an ancestor is
 held or paused (`parent-paused`) has no hold of its own: `resume` (and

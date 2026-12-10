@@ -4,6 +4,11 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — `stop` and `drain` of a Run with no process end it `stopped` or `drained` (hekma-engine 0.12.0).**
+>
+> - **The end cause now names the Operator's verb.** `hekma agent stop` and `drain` on a Run that owns no process (by run id, through a Selector, or over the Control API) rejected its calls and ended it with cause `closed`, the same as a client closing its own Run. It now records `stopped` or `drained`; `hekma run close` and the close routes still record `closed`, and the Runs beneath still end `parent-ended`. Runs are in no release yet.
+> - **Engine surface within the unreleased `hekma-engine` 0.12.0:** additive, `Engine::end_run_for_verb` (and its blocking twin) and `RunLifecycleVerb::end_cause`.
+
 > **Unreleased — hold, release, reject and reroute work on any Run whose calls reach the proxy (hekma-engine 0.12.0).**
 >
 > - **Fixed: `hekma hold` and `hekma release` were refused on a self-reported agent's own Run and on the Runs inside it.** They were refused for any Run with no wire path, even though the Run's Run Key reaches the metering proxy and a pause above it already parked its calls. `hold`, `reject` and `reroute --via` now act on a Run with a wire path, a Lease or an active Run Key, or with such a Run beneath it (a grouping Run opened without a key can be held for the keyed Runs under it), so a call made with such a Run's key is parked by a hold and let through by a release. For a Run with no wire path they act only on the calls made through the proxy with its Run Key: a self-reported agent may send its calls straight to its provider, and every answer says that those are not held (`qualifier` in the Control API). A Run that reaches the proxy by none of those, such as an `observed` Run known only from its telemetry, and an ended Run are refused (exit 4), with the reason named; `--dry-run` shows the same refusal, and a reroute to a route that does not exist.
