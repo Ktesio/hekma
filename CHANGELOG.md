@@ -6,7 +6,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 
 > **Unreleased — a quiet Run with no Lease is marked `silent` with cause `idle` (hekma-engine 0.12.0).**
 >
-> - **Fixed: the sweep recorded `lease-expired` for every Run it marked `silent`,** including a binding's Run, a hint child or an opened child that never held a Lease. The `status-changed` event's cause is now `idle` for a Run that holds no Lease, and stays `lease-expired` for a Run whose Lease lapsed. The windows, the statuses and the later causes (`silent-window`, `kept-by-child`) are unchanged. Runs are in no release yet, so no released consumer reads the old value.
+> - **Fixed: the sweep recorded `lease-expired` for every Run it marked `silent`,** including a binding's Run, a hint child or an opened child (swept only under the `wire-and-children` scope) that never held a Lease. The `status-changed` event's cause is now `idle` for a Run that holds no Lease, and stays `lease-expired` for a Run whose Lease lapsed. The windows, the statuses and the later causes (`silent-window`, `kept-by-child`) are unchanged. Runs are in no release yet, so no released consumer reads the old value.
 
 > **Unreleased — hold, release, reject and reroute work on any Run whose calls reach the proxy (hekma-engine 0.12.0).**
 >

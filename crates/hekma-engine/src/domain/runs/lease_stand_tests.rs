@@ -1488,16 +1488,23 @@ fn a_silent_mark_says_idle_without_a_lease_and_lease_expired_with_one() {
     // Cites int-18ddq3#ac2
     // Cites int-18ddq3#ac3
     // A wire Run and an opened child hold no Lease: they went quiet. An
-    // announced Run and a wire Run a heartbeat granted a Lease let one lapse.
+    // announced Run (before its first call, depth `observed`; after it,
+    // `announced`) and a wire Run a heartbeat granted a Lease let one lapse.
     for scope in SweepScope::ALL {
         let store = store();
         let wire = run(&store, "run_WIRE", None, RunStatus::Active, false);
         let host = run(&store, "run_HOST", None, RunStatus::Active, true);
         let opened = opened_at(&store, &host, "run_OPENED", LONG_AGO);
-        let announced = observed_child_of_nothing(&store, "run_ANNOUNCED");
-        store
-            .set_run_lease(&announced, Some(LONG_AGO), Some(LONG_AGO))
-            .unwrap();
+        let observed = observed_child_of_nothing(&store, "run_OBSERVED");
+        let announced = run(&store, "run_ANNOUNCED", None, RunStatus::Active, false);
+        let mut row = store.run_record(&announced).unwrap().unwrap();
+        row.control_depth = ControlDepth::Announced;
+        store.save_run(&row).unwrap();
+        for id in [&observed, &announced] {
+            store
+                .set_run_lease(id, Some(LONG_AGO), Some(LONG_AGO))
+                .unwrap();
+        }
         let heartbeat = run(&store, "run_HEARTBEAT", None, RunStatus::Active, false);
         note_activity(
             &store,
@@ -1517,6 +1524,7 @@ fn a_silent_mark_says_idle_without_a_lease_and_lease_expired_with_one() {
             SweepScope::WireAndChildren => vec!["idle"],
         };
         assert_eq!(causes(&marked, &opened), child, "{scope:?}");
+        assert_eq!(causes(&marked, &observed), ["lease-expired"], "{scope:?}");
         assert_eq!(causes(&marked, &announced), ["lease-expired"], "{scope:?}");
         assert_eq!(causes(&marked, &heartbeat), ["lease-expired"], "{scope:?}");
         for event in &marked.events {
@@ -1532,7 +1540,7 @@ fn a_silent_mark_says_idle_without_a_lease_and_lease_expired_with_one() {
             unix(NOW) + options.silent_window_secs + 1,
         )
         .unwrap();
-        for id in [&wire, &announced, &heartbeat] {
+        for id in [&wire, &observed, &announced, &heartbeat] {
             assert_eq!(causes(&ended, id), ["silent-window"], "{scope:?} {id}");
         }
     }
