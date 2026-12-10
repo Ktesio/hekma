@@ -1317,3 +1317,19 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: intent int-p4x0zk (checked while fixing the `budget set --dry-run` plan; the findings had not verified it)
   summary: unlike `hekma budget set --dry-run` (which left such a Run's breach out), `hekma policy create|change|delete --dry-run` lists a no-agent Run it would breach whenever its usage reaches the new ceiling, on the read-only engine, whether or not the Service Host's proxy bound. It can therefore over-warn (never omit) when the host's proxy failed to bind; the write then breaches nothing at once. No stderr note says so. `docs/commands.md` (`hekma policy`) says "each Run it would breach at once".
   evidence: `crates/hekma-engine/src/domain/policy_breach_plan.rs` (module doc, third bullet: "What it cannot see it plans as a breach"), `crates/hekma/src/cli/policy.rs` (`open_read_only_engine`). Trigger: a report of a Policy dry run warning where the write fired nothing.
+
+## From the docs-port findings, item 29 (point 1, intent int-emxx9f, ruling dec-yg53ka) — 2026-12-10
+
+- **A Selector verb over Runs with no process printed `(agent ?: ?)`.**
+  source_spec: docs-port findings item 29 (point 1)
+  summary: the set rows of a verb that acted on a Run's model calls carry no `instance`, and the CLI filled the gap with `?`: pause, resume, stop and drain, the rows ended by another member, a child of an agent, and an agent whose read-back failed.
+  evidence: `crates/hekma/src/cli/lifecycle.rs` (`render`), `crates/hekma-host/src/control/routes.rs` (`act_one`, `settle`); the new tests failed before the fix with `Run run_A stopped (agent ?: ?)`.
+  resolved: the host marks the rows `acts_on: "calls"` (and `agent`), and the CLI says what was acted on. 2026-12-10
+- **A set `resume` can say a child's calls stay parked behind a Run the same set released.**
+  source_spec: docs-port findings item 29 (point 1, found on the way)
+  summary: a set's members act at once, so a child's release can be answered before its parent's lands; the child's row then carries `still_parked` ("a Run above it is held"), which is no longer true once the set has finished.
+  evidence: `crates/hekma-host/src/control/routes.rs` (`act_set`, `Drive::Concurrent`); seen in `a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls` (`crates/hekma/tests/hold_cli.rs`). Trigger: an operator told to release a Run that is already released.
+- **A child of an already paused agent is told the process keeps running.**
+  source_spec: docs-port findings item 29 (point 1, found on the way)
+  summary: `pause`, `stop` and `drain` on a Run inside an agent someone had already paused say the process keeps running (the verb does not touch it), but a paused process is not running. The single-Run note says the same.
+  evidence: `crates/hekma/src/cli/lifecycle.rs` (`render_with`, `single`). Trigger: an operator reading it as the agent being awake.

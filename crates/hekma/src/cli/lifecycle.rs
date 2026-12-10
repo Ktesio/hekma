@@ -13,6 +13,8 @@
 //! and there is nothing to start, and `send` carries content to one agent's
 //! input channel.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use hekma_engine::{Engine, RunLifecycleVerb, RunRecord};
@@ -138,6 +140,18 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
                 RunLifecycleVerb::Resume => "/v0/runs/resume",
                 RunLifecycleVerb::Drain => "/v0/runs/drain",
             };
+            // The agents whose own Run is in the set: the act reaches their
+            // process too, so no row of theirs claims it keeps running.
+            let owners = RefCell::new(HashSet::new());
+            let note_owners = |runs: &[RunRecord]| {
+                owners.borrow_mut().extend(
+                    runs.iter()
+                        .filter(|run| run.process_owner)
+                        .filter_map(|run| run.instance.clone()),
+                );
+                Ok(true)
+            };
+            let render_in_set = |result: &ActResult| render_with(&owners.borrow(), result);
             fanout::run_selector(
                 &selector,
                 &words,
@@ -148,17 +162,17 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
                     path,
                     body,
                     per_run,
-                    render: &render,
+                    render: &render_in_set,
                     decorate: &fanout::as_answered,
-                    before_act: None,
+                    before_act: Some(&note_owners),
                 },
             )
         }
     }
 }
 
-/// One Run's dry run: `would-<verb>` (naming the agent) or the refusal the
-/// act would answer. Planned, subject to the act: the instance verb's own
+/// One Run's dry run: `would-<verb>` (naming the agent, and `acts_on` where
+/// the verb would act on calls) or the refusal the act would answer. Planned, subject to the act: the instance verb's own
 /// refusals (capability, a race with another command) surface only there.
 fn plan_one(
     engine: &Engine,
@@ -169,9 +183,11 @@ fn plan_one(
         .blocking()
         .plan_run_verb(run.run_id.as_str(), verb)
         .map_err(Refusal::from_run_error)?;
+    let acts_on = hekma_engine::disposition_for(verb, &record).map(|_| "calls");
     Ok(
         ActResult::ok(record.run_id.as_str(), format!("would-{}", verb.as_str()))
-            .with("agent", json!(record.instance)),
+            .with("agent", json!(record.instance))
+            .with("acts_on", json!(acts_on)),
     )
 }
 
@@ -269,6 +285,7 @@ fn single(
         let still_parked = document["still_parked"].as_str();
         let row = ActResult::ok(run_id, words.past)
             .with("acts_on", json!("calls"))
+            .with("agent", json!(record.instance))
             .with("still_parked", json!(still_parked));
         if flags.json {
             return fanout::finish(words, flags, 1, vec![row], None, &render);
@@ -351,35 +368,69 @@ fn capitalized(word: &str) -> String {
     }
 }
 
-/// One human line per acted (or planned) Run.
+/// One human line per acted (or planned) Run, for a single target (the set
+/// form is [`render_with`]).
 fn render(result: &ActResult) -> Option<String> {
+    render_with(&HashSet::new(), result)
+}
+
+/// One human line per acted (or planned) Run: what was acted on is the
+/// agent (its name and state) or, on a Run with no process (`acts_on`), the
+/// Run's model calls. `owners` are the agents whose own Run the set holds.
+fn render_with(owners: &HashSet<String>, result: &ActResult) -> Option<String> {
+    let text = |key: &str| result.field(key).and_then(Value::as_str);
+    let on_calls = text("acts_on") == Some("calls");
+    let agent = text("agent");
+    let named = agent.map(|agent| format!("agent {agent}"));
     if let Some(verb) = result.outcome.strip_prefix("would-") {
-        let agent = result
-            .field("agent")
-            .and_then(Value::as_str)
-            .map(|agent| format!(" (agent {agent})"))
-            .unwrap_or_default();
-        return Some(format!("Run {} would {verb}{agent}", result.run_id));
+        let said: Vec<String> = named
+            .into_iter()
+            .chain(on_calls.then(|| "its model calls".to_string()))
+            .collect();
+        let said = if said.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", said.join("; "))
+        };
+        return Some(format!("Run {} would {verb}{said}", result.run_id));
     }
-    let instance = result.field("instance");
-    let name = instance
-        .and_then(|instance| instance["name"].as_str())
-        .unwrap_or("?");
-    let state = instance
-        .and_then(|instance| instance["state"].as_str())
-        .unwrap_or("?");
+    let instance = result.field("instance").and_then(|instance| {
+        Some(format!(
+            "agent {}: {}",
+            instance["name"].as_str()?,
+            instance["state"].as_str()?
+        ))
+    });
+    let said = match instance {
+        Some(read_back) => read_back,
+        None if on_calls => {
+            // A resume releases calls; it says nothing about a process.
+            let kept =
+                result.outcome != "resumed" && !agent.is_some_and(|agent| owners.contains(agent));
+            named
+                .into_iter()
+                .chain(Some("its model calls".to_string()))
+                .chain(kept.then(|| "the process keeps running".to_string()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+        // The agent's verb committed, but its read-back did not.
+        None => format!(
+            "{} could not be read; check it with: hekma run show {}",
+            named.unwrap_or_else(|| "its agent".to_string()),
+            result.run_id
+        ),
+    };
     let timed_out = if result.field("completed").and_then(Value::as_bool) == Some(false) {
         " — the bounded wait timed out; stopped anyway"
     } else {
         ""
     };
-    let parked = result
-        .field("still_parked")
-        .and_then(Value::as_str)
+    let parked = text("still_parked")
         .map(|why| format!(" — but {why}"))
         .unwrap_or_default();
     Some(ui::success_text(format!(
-        "Run {} {} (agent {name}: {state}){timed_out}{parked}",
+        "Run {} {} ({said}){timed_out}{parked}",
         result.run_id, result.outcome
     )))
 }
@@ -531,5 +582,64 @@ mod tests {
         assert!(render_close(&ActResult::ok("r", "closed"))
             .unwrap()
             .contains("Run r closed"));
+    }
+
+    // Cites int-emxx9f#ac1
+    // Cites int-emxx9f#ac3
+    // Cites int-emxx9f#ac5
+    #[test]
+    fn a_row_for_a_run_with_no_process_says_it_acted_on_its_model_calls() {
+        let calls = |outcome: &str| ActResult::ok("run_A", outcome).with("acts_on", json!("calls"));
+        for past in ["stopped", "drained", "paused"] {
+            let line = render(&calls(past)).unwrap();
+            assert!(
+                line.ends_with(&format!(
+                    "Run run_A {past} (its model calls; the process keeps running)"
+                )),
+                "{line}"
+            );
+            let line = render(&calls(past).with("agent", json!("demo"))).unwrap();
+            assert!(
+                line.ends_with(&format!(
+                    "Run run_A {past} (agent demo; its model calls; the process keeps running)"
+                )),
+                "{line}"
+            );
+        }
+        // A resume releases calls: it says nothing about a process.
+        let line = render(&calls("resumed").with("still_parked", json!("they wait"))).unwrap();
+        assert!(
+            line.ends_with("Run run_A resumed (its model calls) \u{2014} but they wait"),
+            "{line}"
+        );
+        // The dry run claims nothing about a process either.
+        assert_eq!(
+            render(&calls("would-stop")).unwrap(),
+            "Run run_A would stop (its model calls)"
+        );
+        assert_eq!(
+            render(&calls("would-pause").with("agent", json!("demo"))).unwrap(),
+            "Run run_A would pause (agent demo; its model calls)"
+        );
+    }
+
+    // Cites int-emxx9f#ac4
+    #[test]
+    fn a_row_whose_agent_could_not_be_read_says_so_and_never_prints_a_question_mark() {
+        let row = ActResult::ok("run_A", "stopped").with("agent", json!("demo"));
+        let line = render(&row).unwrap();
+        assert!(
+            line.ends_with(
+                "Run run_A stopped (agent demo could not be read; check it with: \
+                 hekma run show run_A)"
+            ),
+            "{line}"
+        );
+        // A row that names nothing at all says that, rather than guessing.
+        let line = render(&ActResult::ok("run_A", "paused")).unwrap();
+        assert!(
+            line.contains("could not be read") && !line.contains('?'),
+            "{line}"
+        );
     }
 }

@@ -4,6 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a Selector verb over Runs with no process says it acted on their model calls (hekma-engine 0.12.0).**
+>
+> - **Fixed: `hekma agent stop|pause|resume|drain --selector` printed `(agent ?: ?)` for a Run with no process.** The row now says what was acted on, `Run <id> stopped (its model calls; the process keeps running)`, naming the agent for a Run inside one. A `resume` row says `(its model calls)`, and the process clause is left out when the set also holds the agent's own Run. `--dry-run` rows say the verb would act on the model calls.
+> - **`--json` and the Control API carry `acts_on: "calls"`** on those rows (set and single-Run answers), with `agent` for a Run inside an agent. Both fields are new and additive.
+> - **An agent that could not be read back after its verb is named,** with `hekma run show` as the way to check it, and its result carries `agent`.
+
 > **Unreleased — hold, release, reject and reroute work on any Run whose calls reach the proxy (hekma-engine 0.12.0).**
 >
 > - **Fixed: `hekma hold` and `hekma release` were refused on a self-reported agent's own Run and on the Runs inside it.** They were refused for any Run with no wire path, even though the Run's Run Key reaches the metering proxy and a pause above it already parked its calls. `hold`, `reject` and `reroute --via` now act on a Run with a wire path, a Lease or an active Run Key, or with such a Run beneath it (a grouping Run opened without a key can be held for the keyed Runs under it), so a call made with such a Run's key is parked by a hold and let through by a release. For a Run with no wire path they act only on the calls made through the proxy with its Run Key: a self-reported agent may send its calls straight to its provider, and every answer says that those are not held (`qualifier` in the Control API). A Run that reaches the proxy by none of those, such as an `observed` Run known only from its telemetry, and an ended Run are refused (exit 4), with the reason named; `--dry-run` shows the same refusal, and a reroute to a route that does not exist.
