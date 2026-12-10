@@ -3023,29 +3023,30 @@ impl Engine {
         .await
     }
 
-    /// End a Run that owns no process because an Operator's `stop` or
-    /// `drain` of it does: [`Engine::close_run`] with the end cause naming
-    /// the verb (`stopped`, `drained`). The caller rejects its calls first
-    /// ([`Engine::set_disposition`]). `pause` and `resume` end no Run and
-    /// are refused ([`RunError::Invalid`]).
+    /// An Operator's or Host's `stop` or `drain` of a Run that owns no
+    /// process: reject its model calls and end it with the end cause naming
+    /// the verb (`stopped`, `drained`), in one writer job, so neither happens
+    /// without the other. Every Run beneath ends with it (`parent-ended`).
+    /// `set_by` is recorded on the reject (`operator`, `host`).
+    ///
+    /// Refused as [`Engine::plan_run_verb`] refuses it (an ended Run, a depth
+    /// the verb does not act on), and also: a process-owning Run is stopped
+    /// through its agent ([`RunError::OwnsProcess`], [`Engine::stop_run`]),
+    /// and `pause` and `resume` end nothing ([`RunError::Invalid`]).
     pub async fn end_run_for_verb(
         &self,
         run_id: &str,
         verb: RunLifecycleVerb,
-    ) -> Result<RunView, RunError> {
-        let Some(cause) = verb.end_cause() else {
-            return Err(RunError::Invalid {
-                field: "verb".to_string(),
-                reason: format!("`{}` ends no Run", verb.as_str()),
-            });
-        };
+        set_by: &str,
+    ) -> Result<(), RunError> {
         self.refuse_if_read_only().map_err(RunError::Store)?;
         let inner = Arc::clone(&self.inner);
         let run_id = RunId::from_wire(run_id);
+        let set_by = set_by.to_string();
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             let supervisor = inner.supervisor.after(&registry);
-            supervisor.end_run(&registry, &run_id, cause)
+            supervisor.end_run_for_verb(&registry, &run_id, verb, &set_by)
         })
         .await
     }
@@ -5019,10 +5020,11 @@ impl Blocking<'_> {
         &self,
         run_id: &str,
         verb: RunLifecycleVerb,
-    ) -> Result<RunView, RunError> {
+        set_by: &str,
+    ) -> Result<(), RunError> {
         self.engine
             .rt
-            .block_on(self.engine.end_run_for_verb(run_id, verb))
+            .block_on(self.engine.end_run_for_verb(run_id, verb, set_by))
     }
 
     /// Blocking twin of [`Engine::run`].
@@ -5957,6 +5959,74 @@ mod tests {
                 "no writer job ran for an unresolvable credential"
             );
         });
+    }
+
+    #[test]
+    fn ending_a_run_for_a_verb_rejects_its_calls_and_refuses_what_the_verb_cannot_act_on() {
+        // Cites int-tmzkm9#ac1
+        // Cites int-tmzkm9#ac4
+        use crate::domain::RunLifecycleVerb as Verb;
+        let tmp = tempfile::TempDir::new().unwrap();
+        drop(Engine::open(Some(tmp.path().to_path_buf())).unwrap());
+        rusqlite::Connection::open(tmp.path().join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 process_owner, created_at, updated_at) VALUES \
+                 ('run_WIRE', 'wire', 1, 'active', '', 0, 't', 't'), \
+                 ('run_SEEN', 'observed', 0, 'active', '', 0, 't', 't');",
+            )
+            .unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+
+        for never in [Verb::Pause, Verb::Resume] {
+            let refused = facade.end_run_for_verb("run_WIRE", never, "host");
+            assert!(
+                matches!(refused, Err(RunError::Invalid { .. })),
+                "{never:?}"
+            );
+        }
+        // A Run the verb does not act on is refused, and left as it was.
+        let refused = facade.end_run_for_verb("run_SEEN", Verb::Stop, "host");
+        assert!(
+            matches!(refused, Err(RunError::VerbUnavailable { .. })),
+            "{refused:?}"
+        );
+        let seen = facade.run("run_SEEN").unwrap();
+        assert!(!seen.record.is_ended() && seen.dispositions.is_empty());
+        let refused = facade.end_run_for_verb("run_none", Verb::Stop, "host");
+        assert!(matches!(refused, Err(RunError::NotFound { .. })));
+
+        // The reject and the end are one write: when the end cannot be
+        // stored, the Run is not left open with its calls refused.
+        let fault = rusqlite::Connection::open(tmp.path().join("state.db")).unwrap();
+        fault
+            .execute_batch(
+                "CREATE TRIGGER no_end BEFORE UPDATE ON runs WHEN NEW.end_cause = 'drained' \
+                 BEGIN SELECT RAISE(ABORT, 'no end'); END;",
+            )
+            .unwrap();
+        let failed = facade.end_run_for_verb("run_WIRE", Verb::Drain, "host");
+        assert!(matches!(failed, Err(RunError::Store(_))), "{failed:?}");
+        let open = facade.run("run_WIRE").unwrap();
+        assert!(!open.record.is_ended() && open.dispositions.is_empty());
+        fault.execute_batch("DROP TRIGGER no_end;").unwrap();
+
+        facade
+            .end_run_for_verb("run_WIRE", Verb::Drain, "host")
+            .unwrap();
+        let ended = facade.run("run_WIRE").unwrap();
+        assert_eq!(ended.record.end_cause.as_deref(), Some("drained"));
+        assert_eq!(ended.dispositions, ["reject"]);
+        let again = facade.end_run_for_verb("run_WIRE", Verb::Stop, "host");
+        assert!(matches!(again, Err(RunError::RunEnded { .. })), "{again:?}");
+
+        let read_only = Engine::open_read_only(Some(tmp.path().to_path_buf())).unwrap();
+        let refused = read_only
+            .blocking()
+            .end_run_for_verb("run_SEEN", Verb::Stop, "host");
+        assert!(matches!(refused, Err(RunError::Store(_))), "{refused:?}");
     }
 
     /// A state directory holding one open, announced Run `run_ROOT` — the

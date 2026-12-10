@@ -6,8 +6,9 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 
 > **Unreleased — `stop` and `drain` of a Run with no process end it `stopped` or `drained` (hekma-engine 0.12.0).**
 >
-> - **The end cause now names the Operator's verb.** `hekma agent stop` and `drain` on a Run that owns no process (by run id, through a Selector, or over the Control API) rejected its calls and ended it with cause `closed`, the same as a client closing its own Run. It now records `stopped` or `drained`; `hekma run close` and the close routes still record `closed`, and the Runs beneath still end `parent-ended`. Runs are in no release yet.
-> - **Engine surface within the unreleased `hekma-engine` 0.12.0:** additive, `Engine::end_run_for_verb` (and its blocking twin) and `RunLifecycleVerb::end_cause`.
+> - **The end cause now names the Operator's verb.** `hekma agent stop` and `drain` on a Run that owns no process (by run id, through a Selector, or over the Control API) rejected its calls and ended it with cause `closed`, the same as a client closing its own Run. It now records `stopped` or `drained`; `hekma run close` and the close routes still record `closed`, and a Run beneath that the stop ends reads `parent-ended`. Runs are in no release yet.
+> - **The reject and the end are one write.** A `stop` or `drain` can no longer leave the Run open with its calls refused, or answer `stopped` for a Run that something else had just ended.
+> - **Engine surface within the unreleased `hekma-engine` 0.12.0:** additive, `Engine::end_run_for_verb` (and its blocking twin), which rejects and ends in one write, and `RunLifecycleVerb::end_cause`.
 
 > **Unreleased — hold, release, reject and reroute work on any Run whose calls reach the proxy (hekma-engine 0.12.0).**
 >

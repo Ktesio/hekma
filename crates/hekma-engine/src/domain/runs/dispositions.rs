@@ -14,7 +14,7 @@
 //! an ended Run.
 
 use super::ops::{self, RunChanges};
-use super::{RunError, RunId, RunRecord, RunStatus};
+use super::{RunError, RunId, RunLifecycleVerb, RunRecord, RunStatus};
 use crate::ports::RunRecords as _;
 
 use crate::store::SqliteStore;
@@ -287,6 +287,40 @@ fn check_route_key(
             target.binding, target.route
         ),
     })
+}
+
+/// The writer job for an Operator's or Host's `stop` or `drain` of a Run that
+/// owns no process: its calls are rejected and it ends with the verb's cause
+/// ([`RunLifecycleVerb::end_cause`]), both or neither. Every refusal comes
+/// before the first write: `pause` and `resume` end nothing, an ended Run and
+/// a Run the verb does not act on are refused as the plan refuses them, and a
+/// process-owning Run is its agent's to stop.
+pub(crate) fn end_for_verb(
+    store: &SqliteStore,
+    run_id: &RunId,
+    verb: RunLifecycleVerb,
+    set_by: &str,
+    at: &str,
+) -> Result<RunChanges, RunError> {
+    let cause = verb.end_cause().ok_or_else(|| RunError::Invalid {
+        field: "verb".to_string(),
+        reason: format!("`{}` ends no Run", verb.as_str()),
+    })?;
+    let record = store
+        .run_record(run_id)?
+        .ok_or_else(|| RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })?;
+    if super::verbs::disposition_for(verb, &record).is_none() {
+        let instance = super::verbs::run_verb_target(verb, &record)?;
+        return Err(RunError::OwnsProcess {
+            run_id: run_id.as_str().to_string(),
+            instance,
+        });
+    }
+    let (_, mut changes) = apply(store, run_id, &DispositionVerb::Reject, set_by, at)?;
+    changes.extend(ops::end(store, run_id, cause, at)?);
+    Ok(changes)
 }
 
 /// The writer job for one verb on one Run (see the module docs). Holding

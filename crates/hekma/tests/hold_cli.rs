@@ -212,13 +212,23 @@ fn the_hold_family_acts_on_a_wire_runs_calls_by_id_and_through_a_selector() {
     // Selector, and close the one after it, which stays a close.
     let base = json(&hekma(&["binding", "show", "openai", "--json"]));
     let base = base["client_base_url"].as_str().expect("a recorded port");
+    // The one open Run carrying the binding's label.
     let open_run = || {
         call_through(base);
-        let listing = json(&hekma(&["ps", "--all", "--json"]));
+        let listing = json(&hekma(&[
+            "ps",
+            "--all",
+            "--selector",
+            "team=core",
+            "--json",
+        ]));
         let items = listing["items"].as_array().expect("items");
-        let open = items.iter().find(|item| item["status"] != "ended");
-        let open = open.unwrap_or_else(|| panic!("{listing}"));
-        open["run_id"].as_str().expect("an id").to_string()
+        let open: Vec<_> = items
+            .iter()
+            .filter(|item| item["status"] != "ended")
+            .collect();
+        assert_eq!(open.len(), 1, "{listing}");
+        open[0]["run_id"].as_str().expect("an id").to_string()
     };
     let drained = open_run();
     let run = hekma(&["agent", "drain", "--selector", "team=core", "--yes"]);

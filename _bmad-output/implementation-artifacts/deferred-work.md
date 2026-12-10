@@ -1321,12 +1321,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
 ## From the docs-port findings, item 29 (stop and drain end cause; intent int-tmzkm9, 2026-12-10)
 
 - **An Operator's `stop` or `drain` of a Run with no process recorded the end cause `closed`.**
-  source_spec: docs-port findings item 29 (point 7, ruling dec-afcs7w)
+  source_spec: docs-port findings item 29 (point 7, ruling dec-z7th03)
   summary: the act rejects the Run's calls and then closed it through the plain close, so an Operator's stop and a client's own close read the same on `run show`, the `ended` event and the compacted summary.
   evidence: `crates/hekma-host/src/control/routes.rs` (`act_one`), `crates/hekma-engine/src/domain/runs/ops.rs` (`close`); `an_operators_stop_or_drain_of_a_run_with_no_process_names_it_as_the_end_cause` and `the_hold_family_acts_on_a_wire_runs_calls_by_id_and_through_a_selector` failed before the fix (`left: "closed"`, `right: "stopped"`).
-  resolved: `Engine::end_run_for_verb` records `stopped` or `drained`; a close keeps `closed`; Runs beneath keep `parent-ended`. 2026-12-10
+  resolved: `Engine::end_run_for_verb` plans, rejects and ends in one writer job and records `stopped` or `drained`; a close keeps `closed`; Runs beneath keep `parent-ended`. 2026-12-10
 - **`stop` on a binding's Run or a hint split refuses nothing after the end.**
   source_spec: docs-port findings item 29 (found while verifying point 7)
   summary: the `reject` ends with the Run it was set on, and the next call under the same identity opens a fresh Run, so the client is served again. docs/announce.md says so for the silent window, not for `stop`; the CLI note says `stop rejects its model calls`.
   evidence: `crates/hekma-engine/src/domain/runs/wire.rs` (an ended Run's identity is released). Trigger: an Operator expecting `agent stop <run id>` to keep a binding's client out.
-
