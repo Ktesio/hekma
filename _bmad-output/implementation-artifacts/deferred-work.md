@@ -1289,6 +1289,18 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: `disposition_for` (`domain/runs/verbs.rs`) maps those lifecycle verbs onto hold, release and reject only for a Run with a wire path, so a Run reached only by its Run Key (a child of a self-reported agent) is refused there while `hekma hold <run id>` now works on it. docs/commands.md says a Run whose calls skip the proxy is refused for these verbs.
   evidence: `crates/hekma-engine/src/domain/runs/verbs.rs` (`disposition_for`, `run_verb_target`). Trigger: an Operator asking why `agent pause <run id>` is refused where `hold` works.
 
+## From the docs-port findings, item 28 (resume refusal; intent int-j3vt2e superseding int-f2yxaq, 2026-12-09)
+
+- **A refused resume of a running agent said nothing about the budget `pause` that parks its calls, and the docs said every resume does.**
+  source_spec: docs-port findings item 28 (item 2, ruling dec-tfgtat)
+  summary: an agent a budget `pause` could not pause stays `running`, and a resume is refused at the transition gate (exit 4, HTTP 409) before `parked_after_resume` is read, so the headline case of "the budget could not pause it" never got the note docs/commands.md, docs/metering-proxy.md, docs/control-api.md and the CHANGELOG said every resume gave.
+  evidence: `crates/hekma-engine/src/domain/supervisor/lifecycle.rs` (`suspend_or_resume`'s transition gate), `crates/hekma-engine/src/domain/transition.rs`; the new tests failed before the fix (`a_refused_resume_of_a_running_agent_its_budget_could_not_pause_says_what_parks_its_calls` in `crates/hekma/tests/hold_cli.rs`: the refusal had no `stay parked`).
+  resolved: `Engine::parked_when_resume_refused` shares `parked_after_resume`'s test (`budget_parking`); the Control API's 409 carries `error.still_parked` and ends `error.message` with it on the instance, Run and Selector routes; the CLI says it beside its exit-4 diagnostic (`CallError::EngineParked`); the docs say a resume that goes through says so 2026-12-09. Review fix (dec-r9yn40, superseding dec-tfgtat): the refusal said a resume cannot lift the latch even for a pending one, which pausing the agent and resuming it does lift; it now says so by latch state (`resume_refusal_why`: could-not-pause, pending, mixed), and reads the hint only while the agent still runs, under the same registry read as its reach (test `a_refused_resume_of_an_agent_with_a_pending_budget_pause_does_not_say_it_could_not_pause` failed before with the "cannot lift" ending) 2026-12-09
+- **A `--dry-run` resume of a running agent does not predict the refusal.**
+  source_spec: docs-port findings item 28 (found on the way)
+  summary: `hekma agent resume --dry-run` reports `would-resume` for a Run whose agent is `running`; the transition gate's refusal (and its parked-calls sentence) surfaces only in the act, as the dry run's own comment says of the instance verb's refusals.
+  evidence: `crates/hekma/src/cli/lifecycle.rs` (`plan_one` plans only the Run-level refusals). Trigger: an operator surprised by the refusal after a clean dry run.
+
 ## From the docs-port findings, item 28 (Websites & Content, ktesio.dev TODO, checked at 86b9cdd and cc2c7748) — 2026-12-09
 
 - **Docs said an agent's budget `pause` lasts until a resume lifts it.**

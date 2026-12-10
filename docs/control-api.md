@@ -716,8 +716,13 @@ leaves the Run's calls parked (its agent is paused, a budget `pause` holds
 them, or a Run above it is held) adds `still_parked`, a sentence saying why
 and what lifts it; so does a `resume` of a Run's calls, and each set
 result. `POST /v0/instances/{name}/resume`, `POST /v0/runs/{id}/resume` and
-`POST /v0/runs/resume` add the same field for an agent whose budget `pause`
-could not pause it: its calls stay parked until the ceiling changes. Each verb sets
+`POST /v0/runs/resume` add the same field when the resume goes through for an
+agent whose budget `pause` still parks its calls: where it could not pause the
+agent they stay parked until the ceiling changes, and a `pause` still pending
+is lifted by that or by pausing the agent and resuming it. A resume of an agent that is still `running` does not go
+through: it is a `409 conflict`, and when a budget `pause` still parks its
+calls the `error` object adds `still_parked` (the same kind of sentence) and
+ends its `message` with it ([Errors](#errors)). Each verb sets
 or clears only its own reason. An unknown route, or a route that would take
 a held provider key off its origin, is `400 invalid-request`; `hold`, `reject`
 and `reroute` to a route are `409 verb-unavailable`, naming why, for a Run that,
@@ -892,6 +897,18 @@ value and renders exactly what it would have rendered in-process:
 the engine's error type (nested parts — a store or process-control cause —
 are `{"variant","fields"}` objects; an I/O cause is carried as its message).
 A client that does not know a variant falls back to `kind` and `message`.
+
+A resume of an agent that is `running` is refused as `409 conflict` (an
+`InvalidTransition` engine error): there is nothing to resume. When a budget
+`pause` on the agent's own Run still parks its calls, the `error` object
+also carries `still_parked`, a sentence saying so and that raising or
+clearing the ceiling lifts it (`hekma budget set`), and ends its `message`
+with the same sentence. The sentence has three wordings: where the budget
+could not pause the agent it names the ceiling and says `hekma agent resume`
+cannot lift it; where every `pause` is still pending it names the ceiling, or
+pausing the agent and then resuming it; with a mix it names the ceiling only. It is on `POST /v0/instances/{name}/resume`,
+`POST /v0/runs/{id}/resume` and each refused result of `POST /v0/runs/resume`;
+it is absent on any other refusal, and on a running agent nothing parks.
 
 That promise covers the ROUTING and EXTRACTION failures too: an unmatched path
 is an envelope `404` (`not_found`), a known path with an unsupported method is
