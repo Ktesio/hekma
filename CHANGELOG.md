@@ -4,6 +4,11 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — `hekma budget set --dry-run` shows what a Run with no agent would breach (hekma-engine 0.12.0).**
+>
+> - **Fixed: the dry run left out the breach for a Run with no agent.** A lowering that would breach a binding's, announced or wire Run at once printed only "would be lowered", and the real write then paused or blocked it. Only a Service Host serves the metering proxy that decides this. The dry run now asks a Service Host that is already running for its plan and lists what would fire (`would breach: tokens per-run at 300 (ceiling 100, pause)`, and `fired` in `--json`, over one Run or a Selector). It starts no host to plan (the first command after an upgrade may start one to migrate the state database, as every read-only command does) and still writes nothing.
+> - **With no Service Host running, the dry run says what it leaves out.** It plans from the state directory alone and prints one note on stderr: a Run with no agent is planned without the metering proxy, so a breach it would fire is not shown. The same note names the reason when a host is running but could not give a plan (it is then not asked again for the rest of the command, so a Selector does not wait on it Run by Run). The note appears whenever a Run with no agent was planned without a host, even for a change that could not breach it; a Run with an agent is planned the same with or without a host. `--json` output has the same shape.
+
 > **Unreleased — doc corrections: a budget pause that could not pause an agent, and a stop that failed.**
 >
 > - **An agent's budget `pause` lifts when an Operator resumes the agent it paused or the ceiling is raised or cleared; where the budget could not pause the agent, only the ceiling lifts it.** The hosting, metering-proxy and announce pages said "until a resume lifts it", which is not true of a `pause` that could not pause the agent: a resume of a still-running agent is refused.
@@ -46,7 +51,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > **Unreleased — budget changes act at once on a Run with no agent (hekma-engine 0.12.0).**
 >
 > - **Fixed: a breach latched under `pause` or `block` on a Run with no agent of its own (a binding's Run, an announced or wire Run) was never lifted.** Raising its ceiling (`hekma budget set`), clearing the ceiling (`--clear`), or a Policy change that raised or removed it, all left the latch in place, so new calls stayed parked under `pause` until they timed out, or were refused `402` under `block`. The Run stayed stuck until it ended. A raise or a clear now lifts the latch, as it always did for a Run with an agent; the next call is served.
-> - **Fixed: a ceiling lowered to or below such a Run's usage fired only after its next call.** That call was forwarded and billed before the Run was paused or blocked. The lowering now breaches at once, as it does for a Run with an agent, and its dry run says so.
+> - **Fixed: a ceiling lowered to or below such a Run's usage fired only after its next call.** That call was forwarded and billed before the Run was paused or blocked. The lowering now breaches at once, as it does for a Run with an agent, and its dry run lists that breach (`hekma budget set --dry-run` does when a Service Host is running, and says on stderr that it cannot when none is).
 
 > **Unreleased — a compacted Run keeps whether it was priced (hekma-engine 0.12.0).**
 >
