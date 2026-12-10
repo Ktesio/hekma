@@ -392,8 +392,8 @@ descendant (the child's labels are caller labels, and its own pair comes back
 once), close a descendant, and tighten limits on its subtree — never raise
 one (`403 raise-forbidden`). Any other Run is `403 run-out-of-scope`. A Run
 Key cannot open another child once its parent has 1000 open children, or once
-the Run's whole subtree holds 1000 open Runs, counting those the operator
-bearer opened (`409 too-many-children`); the operator bearer itself is not
+the root Run's whole tree holds 1000 open Runs beneath it, counting those the
+operator bearer opened (`409 too-many-children`); the operator bearer itself is not
 capped. A supervised agent's
 key, and its refresh credential, are refused (`401 unauthorized`) on a
 `--listen` listener that is not loopback; a listener bound to `0.0.0.0`

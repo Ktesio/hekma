@@ -80,9 +80,10 @@ pub const RUN_EVENT_SCHEMA_VERSION: u32 = 1;
 /// The deepest a Run tree may nest: the root is level 1 (PRD FR-49).
 pub const MAX_RUN_NESTING: usize = 8;
 
-/// The most open children one parent may have when a Caller opens them with
-/// a Run Key (story 22-1, threat T1.9: a Run Key can create Runs). The
-/// Operator and Host are not capped.
+/// The most open children one parent may have before a Caller's open with a
+/// Run Key is refused (story 22-1, threat T1.9: a Run Key can create Runs).
+/// Every open child counts, whoever opened it; the Operator and Host are
+/// never refused.
 pub const MAX_CALLER_OPEN_CHILDREN: u64 = 1000;
 
 /// The most open Runs one root's subtree may hold when Callers open,
@@ -1082,7 +1083,7 @@ pub enum RunError {
     /// A Caller opened more open children under one parent than
     /// [`MAX_CALLER_OPEN_CHILDREN`] (story 22-1).
     #[error(
-        "Run `{parent}` already has {max} open children opened with a Run Key — close some \
+        "Run `{parent}` already has {max} open children — close some \
          before opening more"
     )]
     TooManyChildren {
