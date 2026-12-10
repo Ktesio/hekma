@@ -565,9 +565,10 @@ pub(crate) fn kept_in_force<S: RunRecords + ?Sized>(
     kept_from_below(store, &options, now_unix, &store.parked_runs()?)
 }
 
-/// One sweep (story 23-2): Runs whose Lease expired, or that hold none, are
-/// in `scope` and were idle past the inactivity window, go `silent` with the
-/// `going-silent` Anomaly (naming when they will end); Runs `silent` past
+/// One sweep (story 23-2): Runs whose Lease expired (cause `lease-expired`),
+/// or that hold none, are in `scope` and were idle past the inactivity window
+/// (cause `idle`), go `silent` with the `going-silent` Anomaly (naming when
+/// they will end); Runs `silent` past
 /// the silent window end (`silent-window`). Process-owning Runs are never
 /// read (the predicates exclude them), and under [`SweepScope::Wire`] neither
 /// are child Runs opened over the Control API. A Run the sweep ends takes
@@ -662,6 +663,12 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
         };
         let mut anomalies = record.anomalies.clone();
         anomalies.push(Anomaly::GoingSilent);
+        // The two reads behind `runs_going_silent` are exclusive (a lapsed
+        // Lease, or no Lease), so the stored Lease says why the Run is quiet.
+        let cause = match store.run_lease(&run_id)?.0 {
+            Some(_) => "lease-expired",
+            None => "idle",
+        };
         let first_event = changes.events.len();
         move_to(
             store,
@@ -669,7 +676,7 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
             record,
             RunStatus::Silent,
             anomalies,
-            Some("lease-expired".to_string()),
+            Some(cause.to_string()),
             &at,
         )?;
         // The marking's own event names when the Run will end.

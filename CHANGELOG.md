@@ -4,6 +4,10 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a quiet Run with no Lease is marked `silent` with cause `idle` (hekma-engine 0.12.0).**
+>
+> - **Fixed: the sweep recorded `lease-expired` for every Run it marked `silent`,** including a binding's Run, a hint child or an opened child (swept only under the `wire-and-children` scope) that never held a Lease. The `status-changed` event's cause is now `idle` for a Run that holds no Lease, and stays `lease-expired` for a Run whose Lease lapsed. The windows, the statuses and the later causes (`silent-window`, `kept-by-child`) are unchanged. Runs are in no release yet, so no released consumer reads the old value.
+
 > **Unreleased — a Selector verb over Runs with no process says it acted on their model calls (hekma-engine 0.12.0).**
 >
 > - **Fixed: `hekma agent stop|pause|resume|drain --selector` printed `(agent ?: ?)` for a Run with no process.** The row now says what was acted on, `Run <id> stopped (its model calls; the process keeps running)`, naming the agent for a Run inside one. A `resume` row says `(its model calls)`. For a Run inside an agent the process clause is said only while that agent is `running`, in the rows and in the note on a single run id, which claimed it even for a paused agent. `--dry-run` rows say the verb would act on the model calls.

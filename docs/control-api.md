@@ -641,7 +641,9 @@ interval or past 2,592,000 seconds (30 days), an unknown scope, or a body
 that names nothing is `400` with code `invalid-sweep`; a wrong type is `422`.
 The settings are stored and the sweeper reads them at its next tick, within
 `sweep_interval_secs`. `updated_at` is absent until a setting is first
-changed. A Run the sweep marks `silent` carries the `going-silent` Anomaly,
+changed. A Run the sweep marks `silent` (event cause `lease-expired` for a
+lapsed Lease, `idle` for a Run that holds none) carries the `going-silent`
+Anomaly,
 and its `status-changed` event and Run documents carry `silent_ends_at`, the
 time it ends if nothing renews it. A Run with work beneath it is
 [not swept](announce.md#kept-runs): one that was `silent` returns to `active`

@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — a quiet Run with no Lease is marked `silent` with cause `idle` (hekma-engine 0.12.0).** The sweep recorded `lease-expired` for every Run it marked `silent`, even one that never held a Lease (a binding's Run, a hint child, or, under the `wire-and-children` sweep scope, an opened child). The `status-changed` event's cause is now `idle` for those; a Run whose Lease lapsed still reads `lease-expired`. Nothing else about the sweep changes.
+
 > **Unreleased — a Selector verb over Runs with no process says it acted on their model calls (hekma-engine 0.12.0).** `hekma agent stop|pause|resume|drain --selector` printed `(agent ?: ?)` for a Run with no process. The row now reads, for example, `Run <id> stopped (its model calls; the process keeps running)`, naming the agent for a Run inside one, and `--json` and the Control API carry `acts_on: "calls"` (and `agent`) on it. An agent that could not be read back after its verb is named rather than printed as `?`.
 
 > **Unreleased — doc corrections: the open-Run caps and when a kept Run returns to `active`.** A Run's subtree cap counts every open Run in it, whoever opened it (only a Caller is refused), and the `too-many-children` message no longer says the Runs were all Callers'. A kept `silent` Run returns to `active` at a following sweep tick, at most 500 a pass, unless its own calls are parked.
