@@ -1285,3 +1285,20 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings item 28 (found on the way)
   summary: `hekma agent resume --dry-run` reports `would-resume` for a Run whose agent is `running`; the transition gate's refusal (and its parked-calls sentence) surfaces only in the act, as the dry run's own comment says of the instance verb's refusals.
   evidence: `crates/hekma/src/cli/lifecycle.rs` (`plan_one` plans only the Run-level refusals). Trigger: an operator surprised by the refusal after a clean dry run.
+
+## From the docs-port findings, item 28 (Websites & Content, ktesio.dev TODO, checked at 86b9cdd and cc2c7748) — 2026-12-09
+
+- **Docs said an agent's budget `pause` lasts until a resume lifts it.**
+  source_spec: docs-port findings item 28 (point 3, intent int-jt96q3)
+  summary: a latch recorded `unpaused` (the pause could not pause the agent) is lifted only by a raised or cleared ceiling: `resume_pause_latches` touches only a latch with no outcome stored, and a `running` agent cannot be resumed anyway. hosting.md, metering-proxy.md and announce.md said "until a resume lifts it".
+  evidence: `crates/hekma-engine/src/store/runs_sqlite.rs` (`PARKED_RUNS_SQL`), `crates/hekma-engine/src/store/run_store_sqlite.rs` (`resume_pause_latches`).
+  resolved: the three pages and the two code comments say a resume of the paused agent or, where the budget could not pause it, a raised or cleared ceiling. 2026-12-09
+- **hosting.md said a normal stop "left no agent running".**
+  source_spec: docs-port findings item 28 (point 4, intent int-jt96q3)
+  summary: an agent whose stop failed (`StopResult::Failed`) survives a normal stop: the host prints `NOT stopped … it may still be running` and exits 0, and a detached agent can outlive the host for the next host to adopt.
+  evidence: `crates/hekma-engine/src/shutdown.rs` (`stop_one`, the roll-up after two passes), `crates/hekma-host/src/drain.rs`.
+  resolved: hosting.md, commands.md and troubleshooting.md say so. 2026-12-09
+- **The Policy dry run plans a Run with no agent as breaching without asking whether the host serves the proxy.**
+  source_spec: intent int-p4x0zk (checked while fixing the `budget set --dry-run` plan; the findings had not verified it)
+  summary: unlike `hekma budget set --dry-run` (which left such a Run's breach out), `hekma policy create|change|delete --dry-run` lists a no-agent Run it would breach whenever its usage reaches the new ceiling, on the read-only engine, whether or not the Service Host's proxy bound. It can therefore over-warn (never omit) when the host's proxy failed to bind; the write then breaches nothing at once. No stderr note says so. `docs/commands.md` (`hekma policy`) says "each Run it would breach at once".
+  evidence: `crates/hekma-engine/src/domain/policy_breach_plan.rs` (module doc, third bullet: "What it cannot see it plans as a breach"), `crates/hekma/src/cli/policy.rs` (`open_read_only_engine`). Trigger: a report of a Policy dry run warning where the write fired nothing.
