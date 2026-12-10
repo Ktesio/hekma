@@ -169,7 +169,7 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/runs/{id}/keys` | A Run's credentials by token id, class, state and launch generation, never a value (Operator only, below) | 200 |
 | `GET` | `/v0/runs/{id}/labels` | One Run's labels, bound and caller, each with its `source` and (bound) `origin` | 200 |
 | `PATCH` | `/v0/runs/{id}/labels` | Bind and unbind labels as the Operator (below): `{"set": {…}, "remove": […], "dry_run": bool}` | 200 + the labels after |
-| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run and every Run beneath it; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`) |
+| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and close the Run and every Run beneath it; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`; `agent`, the agent's name, replaces `instance` if it cannot be read back after the verb), or, for a Run with no process, `{"schema_version", "run_id", "acts_on": "calls"}` with `agent` when it is inside one |
 | `GET` | `/v0/runs/{id}/limits` | One Run's budget read: the limits set on it, the resolved limits with their sources, usage, headroom and latches | 200 |
 | `PATCH` | `/v0/runs/{id}/limits` | Set or clear limits on one Run (below): `{"tokens_per_run"?, "tokens_cumulative"?, "dollars_per_run"?, "dollars_cumulative"?, "breach_action"?, "scent_check"?, "clear": […], "dry_run": bool}` (`scent_check` is the Run's own Caller's, to tighten its [Scent-Check Mode](run-keys.md#scent-check-modes); a lower value is `403 raise-forbidden`, and the Operator gets `400 invalid-request` naming the Policy surface; `scent_check` alone in the body is a complete change, and a mode cannot be cleared) | 200 + the outcome |
 | `POST` | `/v0/runs/select` | Resolve a Selector into a set to act on: `{"selector": "team=core"}` (below) | 200 + `{"schema_version", "token", "runs", "matched", "expires_at"}` |
@@ -391,9 +391,10 @@ as its Run's **Caller**: it may open a child under its own Run or a
 descendant (the child's labels are caller labels, and its own pair comes back
 once), close a descendant, and tighten limits on its subtree — never raise
 one (`403 raise-forbidden`). Any other Run is `403 run-out-of-scope`. A Run
-Key may keep at most 1000 open children under one parent, and a Run's whole
-subtree at most 1000 open Runs that Callers opened or announced (`409
-too-many-children`); the operator bearer is not capped. A supervised agent's
+Key cannot open another child once its parent has 1000 open children, or once
+the root Run's whole tree holds 1000 open Runs beneath it, counting those the
+operator bearer opened (`409 too-many-children`); the operator bearer itself is not
+capped. A supervised agent's
 key, and its refresh credential, are refused (`401 unauthorized`) on a
 `--listen` listener that is not loopback; a listener bound to `0.0.0.0`
 counts as beyond loopback, whatever address a request arrives from. Every Run Key request re-checks the key inside its own write, so a
@@ -646,7 +647,8 @@ Anomaly,
 and its `status-changed` event and Run documents carry `silent_ends_at`, the
 time it ends if nothing renews it. A Run with work beneath it is
 [not swept](announce.md#kept-runs): one that was `silent` returns to `active`
-(cause `kept-by-child`), and its documents carry no `silent_ends_at`.
+(cause `kept-by-child`) at a following sweep tick, unless its own calls are
+parked, and its documents carry no `silent_ends_at`.
 
 ### Retention
 
@@ -683,12 +685,15 @@ until then.
 `POST /v0/runs/{id}/stop`, `/pause`, `/resume` and `/drain` act on the Run
 that owns an agent's supervised process exactly as the instance routes do —
 same ladder, same bounds, same refusals — and answer with the run id and the
-instance's read-back. On a Run that owns no process and has a wire path,
+instance's read-back (if the verb committed but the agent cannot be read
+back, the answer carries its name as `agent` instead). On a Run that owns no process and has a wire path,
 they act on its model calls at the metering proxy: `pause` holds them,
 `resume` releases them, `stop` and `drain` reject them and close the Run and
 every Run beneath it (on the set forms, a member that the act on a Run above
 it ended first is answered `stopped` or `drained`);
-the answer carries no instance. Any other depth is a `409 verb-unavailable`
+the answer carries no `instance` but `"acts_on": "calls"`, and, for a Run
+inside an agent, that agent's name as `agent`. Each set result says the
+same, a member ended from above included. Any other depth is a `409 verb-unavailable`
 naming it. A child of either kind that is `held` only because an ancestor is
 held or paused (`parent-paused`) has no hold of its own: `resume` (and
 `release`) on it is a `409 verb-unavailable` naming that ancestor and the verb
@@ -814,7 +819,9 @@ route would have answered (including `engine_error` when the agent's own
 verb refused). A Run that ended since the selection is its own `run-ended`
 refusal; the rest act. A Run whose verb committed is never reported as
 refused: if its Fleet row cannot be read back, its result carries no
-`instance`. Stops and drains run their windows one after another, so a set's
+`instance` but the agent's name as `agent`. A lifecycle result with
+`"acts_on": "calls"` acted on the Run's model calls only (see [lifecycle
+verbs on a Run](#lifecycle-verbs-on-a-run)). Stops and drains run their windows one after another, so a set's
 worst case is the sum of its windows.
 
 ## Documents and versions

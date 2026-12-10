@@ -795,6 +795,279 @@ source = "self-reported"
     assert!(run.success, "{}", both(&run));
 }
 
+/// A Selector verb over Runs with no process says it acted on their model
+/// calls: a binding's Run and the Run opened inside it, one of them ended by
+/// the other's stop.
+// Cites int-0fwpsp#ac1
+// Cites int-0fwpsp#ac2
+// Cites int-0fwpsp#ac5
+#[test]
+fn a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| {
+        let run = run_hekma_agent(args, &ctx.project_dir, state_dir);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "binding",
+        "create",
+        "openai",
+        "--prefix",
+        "/openai",
+        "--upstream",
+        "http://127.0.0.1:9/v1",
+        "--label",
+        "team=core",
+    ]);
+    let shown = json(&hekma(&["binding", "show", "openai", "--json"]));
+    let base = shown["client_base_url"]
+        .as_str()
+        .expect("a recorded port")
+        .to_string();
+    call_through(&base);
+    let parent = first_run(&|args| hekma(args));
+    hekma(&["run", "open", "--parent", &parent, "--label", "team=core"]);
+    let set = |verb: &str, extra: &[&str]| {
+        let mut args = vec!["agent", verb, "--selector", "team=core", "--yes"];
+        args.extend_from_slice(extra);
+        hekma(&args)
+    };
+    let rows = |run: &KtRun, past: &str, said: &str| {
+        let out = both(run);
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|line| line.contains(&format!(" {past} (")))
+            .collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        for line in lines {
+            // A set's members act at once, so a child's `resume` may still
+            // add that the Run above is held; what was acted on comes first.
+            let said_first = line.split(" \u{2014} but ").next().unwrap_or(line);
+            assert!(said_first.ends_with(said), "{out}");
+        }
+        assert!(!out.contains('?'), "{out}");
+    };
+    let json_rows = |run: &KtRun| {
+        let document = json(run);
+        let results = document["results"].as_array().unwrap().clone();
+        assert_eq!(results.len(), 2, "{document}");
+        for row in results {
+            assert_eq!(row["acts_on"], "calls", "{document}");
+        }
+    };
+    let kept = "(its model calls; the process keeps running)";
+    let dry = set("stop", &["--dry-run"]);
+    assert_eq!(
+        both(&dry).matches("would stop (its model calls)").count(),
+        2,
+        "{}",
+        both(&dry)
+    );
+    json_rows(&set("stop", &["--dry-run", "--json"]));
+    rows(&set("pause", &[]), "paused", kept);
+    rows(&set("resume", &[]), "resumed", "(its model calls)");
+    json_rows(&set("pause", &["--json"]));
+    json_rows(&set("resume", &["--json"]));
+    rows(&set("stop", &[]), "stopped", kept);
+    // The next call under the binding opens a fresh Run.
+    call_through(&base);
+    let parent = first_open_run(&|args| hekma(args));
+    hekma(&["run", "open", "--parent", &parent, "--label", "team=core"]);
+    rows(&set("drain", &[]), "drained", kept);
+}
+
+/// The first Run `hekma ps --all` lists that has not ended.
+fn first_open_run(hekma: &dyn Fn(&[&str]) -> KtRun) -> String {
+    let listing = json(&hekma(&["ps", "--all", "--json"]));
+    listing["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["status"] != "ended"))
+        .and_then(|item| item["run_id"].as_str())
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_string()
+}
+
+/// A Run inside an agent is named with the agent, and the row claims the
+/// process keeps running only where the set does not hold the agent's own
+/// Run too.
+// Cites int-0fwpsp#ac3
+#[test]
+fn a_selector_row_for_a_run_inside_an_agent_names_the_agent() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let manifest = write_capped_manifest(&ctx.project_dir);
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| {
+        let run = run_hekma_agent_with_env(
+            args,
+            &ctx.project_dir,
+            state_dir,
+            &[("HEKMA_TEST_PROVIDER_KEY", "sk-test-held-provider-key")],
+        );
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "agent",
+        "register",
+        "capped",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    for (key, value) in [
+        ("metering.upstream_base_url", "http://127.0.0.1:9/"),
+        ("provider.api_key", "secret:HEKMA_TEST_PROVIDER_KEY"),
+        ("provider.custody", "off"),
+        ("labels.team", "capped"),
+    ] {
+        hekma(&["agent", "config", "set", "capped", key, value]);
+    }
+    hekma(&["agent", "start", "capped"]);
+    let owner = first_run(&|args| hekma(args));
+    let opened = json(&hekma(&[
+        "run",
+        "open",
+        "--parent",
+        &owner,
+        "--label",
+        "team=capped",
+        "--label",
+        "grp=kid",
+        "--json",
+    ]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    let says = |run: &KtRun, line: String| {
+        let out = both(run);
+        assert!(
+            out.lines().any(|said| said.ends_with(&line)),
+            "{line}: {out}"
+        );
+        assert!(!out.contains('?'), "{out}");
+    };
+    let kid = |verb: &str, extra: &[&str]| {
+        let mut args = vec!["agent", verb, "--selector", "grp=kid", "--yes"];
+        args.extend_from_slice(extra);
+        hekma(&args)
+    };
+    says(
+        &kid("pause", &[]),
+        format!("Run {child} paused (agent capped; its model calls; the process keeps running)"),
+    );
+    says(
+        &kid("resume", &[]),
+        format!("Run {child} resumed (agent capped; its model calls)"),
+    );
+    let document = json(&kid("pause", &["--json"]));
+    assert_eq!(document["results"][0]["acts_on"], "calls", "{document}");
+    assert_eq!(document["results"][0]["agent"], "capped", "{document}");
+    kid("resume", &[]);
+    // By run id, --json names the agent too.
+    let document = json(&hekma(&["agent", "pause", &child, "--json"]));
+    assert_eq!(document["results"][0]["agent"], "capped", "{document}");
+    hekma(&["agent", "resume", &child]);
+    // The set holds the agent's own Run too: it acts on the process, so the
+    // child's row claims nothing about it.
+    let both_runs = ["agent", "pause", "--selector", "team=capped", "--yes"];
+    let paused = hekma(&both_runs);
+    says(
+        &paused,
+        format!("Run {child} paused (agent capped; its model calls)"),
+    );
+    says(
+        &paused,
+        format!("Run {owner} paused (agent capped: paused)"),
+    );
+    let stopped = hekma(&["agent", "stop", "--selector", "team=capped", "--yes"]);
+    says(
+        &stopped,
+        format!("Run {child} stopped (agent capped; its model calls)"),
+    );
+    says(
+        &stopped,
+        format!("Run {owner} stopped (agent capped: stopped)"),
+    );
+}
+
+/// A Run inside an agent that is already paused: neither a set row nor the
+/// single-Run note says the process keeps running. Once the agent runs
+/// again they do.
+// Cites int-0fwpsp#ac3
+#[test]
+fn a_run_inside_a_paused_agent_is_never_told_the_process_keeps_running() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let manifest = write_capped_manifest(&ctx.project_dir);
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| {
+        let run = run_hekma_agent_with_env(
+            args,
+            &ctx.project_dir,
+            state_dir,
+            &[("HEKMA_TEST_PROVIDER_KEY", "sk-test-held-provider-key")],
+        );
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "agent",
+        "register",
+        "capped",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    for (key, value) in [
+        ("metering.upstream_base_url", "http://127.0.0.1:9/"),
+        ("provider.api_key", "secret:HEKMA_TEST_PROVIDER_KEY"),
+        ("provider.custody", "off"),
+    ] {
+        hekma(&["agent", "config", "set", "capped", key, value]);
+    }
+    hekma(&["agent", "start", "capped"]);
+    let owner = first_run(&|args| hekma(args));
+    let opened = json(&hekma(&[
+        "run", "open", "--parent", &owner, "--label", "grp=kid", "--json",
+    ]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    hekma(&["agent", "pause", "capped"]);
+    let set_says_nothing = |verb: &str| {
+        let set = both(&hekma(&["agent", verb, "--selector", "grp=kid", "--yes"]));
+        assert!(
+            set.contains("(agent capped; its model calls)") && !set.contains("keeps running"),
+            "{verb}: {set}"
+        );
+    };
+    let note_says_nothing = |verb: &str| {
+        let single = both(&hekma(&["agent", verb, &child]));
+        assert!(
+            single.contains("its model calls at the metering proxy")
+                && single.contains("calls already sent complete")
+                && !single.contains("keeps running"),
+            "{verb}: {single}"
+        );
+    };
+    set_says_nothing("pause");
+    note_says_nothing("pause");
+    // A resume under the paused agent releases only a hold of its own.
+    note_says_nothing("resume");
+    // A drain ends the Run, so it comes last.
+    set_says_nothing("drain");
+    hekma(&["agent", "resume", "capped"]);
+    let opened = json(&hekma(&["run", "open", "--parent", &owner, "--json"]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    let single = both(&hekma(&["agent", "pause", &child]));
+    assert!(single.contains("the process keeps running"), "{single}");
+    hekma(&["agent", "stop", "capped"]);
+}
+
 /// A `POST` to the state root's own Control API, answered whatever its status.
 fn post_api(state_dir: &Path, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
     let discovery = hekma_host::read_discovery(state_dir).expect("the host's control.json");

@@ -60,7 +60,7 @@ Two request headers refine the Run. Neither is ever an identity on its own.
 | A binding with labels | **Splits** the binding: each id gets its own top-level Run carrying the binding's labels, so a per-run budget caps each split Run, not their sum. | The same. |
 | The unattributed Run | Nothing. The hint is ignored and counted, so nobody on loopback can mint Runs without your setup. | Ignored. |
 
-An id is at most 128 visible ASCII characters, and a hint carries at most 16 labels, each checked like any label. A hint's labels apply when it creates the Run; later different labels are ignored. Each parent or binding holds at most 1,000 open hint Runs, and a Run's whole subtree at most 1,000 open Runs that Callers created. Past either cap, or past 8 levels of nesting, calls stay on the parent, still attributed, and a diagnostic says so at most once a minute.
+An id is at most 128 visible ASCII characters, and a hint carries at most 16 labels, each checked like any label. A hint's labels apply when it creates the Run; later different labels are ignored. A hint creates no Run once its parent has 1,000 open children, its binding 1,000 open announced or split Runs, or the Run's whole tree 1,000 open Runs, counting those you or a Host opened. Past any of these caps, or past 8 levels of nesting, calls stay on the parent, still attributed, and a diagnostic says so at most once a minute.
 
 The first call for a new Run waits up to one second for the Run to be created. Past that it is refused with `503 hekma_run_unavailable` (retryable) and not forwarded.
 
