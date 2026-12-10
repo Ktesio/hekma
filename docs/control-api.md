@@ -391,9 +391,10 @@ as its Run's **Caller**: it may open a child under its own Run or a
 descendant (the child's labels are caller labels, and its own pair comes back
 once), close a descendant, and tighten limits on its subtree — never raise
 one (`403 raise-forbidden`). Any other Run is `403 run-out-of-scope`. A Run
-Key may keep at most 1000 open children under one parent, and a Run's whole
-subtree at most 1000 open Runs that Callers opened or announced (`409
-too-many-children`); the operator bearer is not capped. A supervised agent's
+Key cannot open another child once its parent has 1000 open children, or once
+the Run's whole subtree holds 1000 open Runs, counting those the operator
+bearer opened (`409 too-many-children`); the operator bearer itself is not
+capped. A supervised agent's
 key, and its refresh credential, are refused (`401 unauthorized`) on a
 `--listen` listener that is not loopback; a listener bound to `0.0.0.0`
 counts as beyond loopback, whatever address a request arrives from. Every Run Key request re-checks the key inside its own write, so a
@@ -644,7 +645,8 @@ changed. A Run the sweep marks `silent` carries the `going-silent` Anomaly,
 and its `status-changed` event and Run documents carry `silent_ends_at`, the
 time it ends if nothing renews it. A Run with work beneath it is
 [not swept](announce.md#kept-runs): one that was `silent` returns to `active`
-(cause `kept-by-child`), and its documents carry no `silent_ends_at`.
+(cause `kept-by-child`) at a following sweep tick, unless its own calls are
+parked, and its documents carry no `silent_ends_at`.
 
 ### Retention
 

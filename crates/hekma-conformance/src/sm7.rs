@@ -221,8 +221,8 @@ mod tests {
                 transition("running", "paused", json!({"kind": "pause-cooperative"})),
             ),
             // A hold cascades `held` to the Runs beneath its Run, and a
-            // release (or the held Run's end) frees them: consequences of
-            // the one hold above (seq 10), never actions of their own.
+            // release frees them: consequences of the one hold above
+            // (seq 10), never actions of their own.
             (
                 15,
                 json!({"kind": "run", "change": "status-changed", "run_id": "kid",

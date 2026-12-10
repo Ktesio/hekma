@@ -87,8 +87,9 @@ pub const MAX_CALLER_OPEN_CHILDREN: u64 = 1000;
 
 /// The most open Runs one root's subtree may hold when Callers open,
 /// announce or hint them (story 23-2, threat T1.9 / L8: without it, a Run Key could
-/// fan out 1,000 children per level, seven levels deep). The Operator and
-/// Host are not capped.
+/// fan out 1,000 children per level, seven levels deep). Every open
+/// descendant counts, whoever opened it; the Operator and Host are never
+/// refused.
 pub const MAX_ROOT_OPEN_DESCENDANTS: u64 = 1000;
 
 /// Who acts on a Run (story 22-1, spine AD-20): the Operator, a Host, or a
@@ -1093,7 +1094,7 @@ pub enum RunError {
     /// A Caller's open or announce found its scope full (story 23-2): a
     /// binding's announced identities, or a root's whole subtree.
     #[error(
-        "{scope} already holds {max} open Runs that Callers opened or announced — close some \
+        "{scope} already holds {max} open Runs — close some \
          before adding more"
     )]
     TooManyCallerRuns {
