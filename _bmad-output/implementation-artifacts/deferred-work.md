@@ -1421,6 +1421,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: where nothing reaches the proxy, `release` and `reroute --off` said an observed Run has no Lease, though it holds a heartbeat Lease, and told a Run that never held a Run Key that a parked call was made with a key since revoked.
   evidence: `a_release_where_nothing_reaches_the_proxy_says_what_the_run_holds` failed on the telemetry Run's qualifier.
   resolved: the qualifier calls an observed Run's Lease a heartbeat and, for a Run that never held a key, says a parked call can only be one a Run beneath it made. 2026-12-11
+- **Two doc pages listed an observed Run among Runs with no Lease, and an older changelog entry outlived its fact.**
+  source_spec: docs-port findings item 31 (points 3 and 4, intent int-jbt3br)
+  summary: docs/commands.md and docs/control-api.md said an `observed` Run reaches the proxy by no wire path, no Lease and no active Run Key, though it holds a heartbeat Lease; the Selectors CHANGELOG entry still said a child's calls cannot be held or rejected.
+  evidence: read against `gate()` in `crates/hekma-engine/src/domain/runs/dispositions.rs` and the later hold, release, reroute and reject CHANGELOG entry.
+  resolved: the pages state the observed exception as docs/metering-proxy.md does, and the entry points at the metering proxy. 2026-12-11
 - **A set `resume` or `release` told a Run it stayed parked for a hold the same set lifted.**
   source_spec: docs-port findings item 31 (point 1, intent int-sm5vxj)
   summary: each member's `still_parked` was worded right after its own act, from the state then, while a set acts concurrently (`resume`) or one Run at a time in set order (`release`). A child could answer "a Run above it is held" though the set resumed or released its parent, and `hekma run show` read it `active`. Islam's ruling (2026-12-11, dec-j6cet5): the acts stay as they are and each sentence is written after the whole set has acted.
