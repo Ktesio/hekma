@@ -1003,6 +1003,26 @@ fn a_lifecycle_verb_on_a_keyed_run_with_no_wire_path_names_the_hold_family() {
             "{args:?}: {said}"
         );
     }
+    // Its key revoked while held, nothing reaches the proxy, but the hold is
+    // its own and `release` still frees it: never "held by its parent".
+    let revoked_held = hekma(&["run", "revoke-keys", &keyed]);
+    assert!(revoked_held.success, "{}", both(&revoked_held));
+    for args in [
+        vec!["agent", "resume", keyed.as_str()],
+        vec!["agent", "resume", keyed.as_str(), "--dry-run"],
+    ] {
+        let run = hekma(&args);
+        assert_eq!(run.code, Some(4), "{args:?}: {}", both(&run));
+        let said = both(&run);
+        assert!(
+            said.contains(&format!("hekma release {keyed}"))
+                && !said.contains("parent-paused")
+                && !said.contains("resume its parent"),
+            "{args:?}: {said}"
+        );
+    }
+    let dry = hekma(&["release", &keyed, "--dry-run"]);
+    assert!(both(&dry).contains("would release"), "{}", both(&dry));
     assert!(hekma(&["release", &keyed]).success);
 
     // A keyless Run with a keyed Run beneath it is held for that Run's calls,
@@ -1032,6 +1052,22 @@ fn a_lifecycle_verb_on_a_keyed_run_with_no_wire_path_names_the_hold_family() {
             "{verb}: {said}"
         );
     }
+    // Held for the keyed Run beneath it, whose key is then revoked: nothing
+    // reaches the proxy now, the hold is the Run's own, `release` frees it.
+    assert!(hekma(&["hold", &group]).success);
+    let child = json(&beneath)["run"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(hekma(&["run", "revoke-keys", &child]).success);
+    let run = hekma(&["agent", "resume", &group]);
+    assert_eq!(run.code, Some(4), "{}", both(&run));
+    assert!(
+        both(&run).contains(&format!("hekma release {group}"))
+            && !both(&run).contains("parent-paused"),
+        "{}",
+        both(&run)
+    );
 }
 
 /// A Selector verb over Runs with no process says it acted on their model

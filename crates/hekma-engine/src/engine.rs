@@ -5906,6 +5906,19 @@ mod tests {
                 "{route}: {said}"
             );
         }
+        // Its key revoked while it is held, nothing reaches the proxy, but the
+        // hold stands and `release` frees it: still not "held by its parent".
+        facade.revoke_run_keys(&keyed, false).unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &keyed) {
+            if route.ends_with("resume") {
+                assert!(
+                    said.contains(&format!("hekma release {keyed}"))
+                        && !said.contains("parent-paused")
+                        && !said.contains("resume its parent"),
+                    "{route}: {said}"
+                );
+            }
+        }
         facade
             .set_disposition(&keyed, crate::domain::DispositionVerb::Release, "operator")
             .unwrap();
@@ -5914,9 +5927,13 @@ mod tests {
         let group = open(false);
         let mut request = ChildRunRequest::under(RunParent::Run(RunId::from_wire(&group)));
         request.issue_credentials = true;
-        facade
+        let beneath = facade
             .open_child_run_as(RunActor::Operator, request)
-            .unwrap();
+            .unwrap()
+            .view
+            .record
+            .run_id
+            .to_string();
         for (route, said) in lifecycle_refusals(&facade, &group) {
             assert!(
                 said.contains(&format!("{} {group}", counterpart(&route)))
@@ -5924,6 +5941,21 @@ mod tests {
                     && !said.contains("nothing to hold"),
                 "{route}: {said}"
             );
+        }
+        // Held, then the Run Key beneath it revoked: nothing reaches the proxy
+        // now, and the hold is the Run's own, so `release` still frees it.
+        facade
+            .set_disposition(&group, crate::domain::DispositionVerb::Hold, "operator")
+            .unwrap();
+        facade.revoke_run_keys(&beneath, false).unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &group) {
+            if route.ends_with("resume") {
+                assert!(
+                    said.contains(&format!("hekma release {group}"))
+                        && !said.contains("parent-paused"),
+                    "{route}: {said}"
+                );
+            }
         }
         // No key, a revoked key and an observed Run reach nothing.
         facade.revoke_run_keys(&keyed, false).unwrap();

@@ -497,18 +497,29 @@ pub(crate) fn run_verb_target(
             )
         })
         .unwrap_or_else(|| "the agent that hosts it".to_string());
-    // A held Run that owns no process, whose calls do not reach the proxy
-    // (a Run with a wire path never gets `reaches_proxy`), has nothing of its
-    // own to release: it is held by its parent. One whose calls reach the
-    // proxy can hold itself (`hekma hold`), so its `release` is real; the
-    // engine routes have already refused a resume under an ancestor that
-    // really holds it ([`held_ancestor`]).
+    // A held Run that owns no process reaches here only after the engine
+    // routes have refused a resume under an ancestor that really holds it
+    // ([`held_ancestor`], [`held_by_parent`]), so nothing above holds it: it
+    // holds itself (`hekma hold`), or carries a hold whose way to the proxy is
+    // gone. Either way `hekma release` frees it, and a release is never refused
+    // for reach.
     if verb == RunLifecycleVerb::Resume
         && record.status == super::RunStatus::Held
         && !record.process_owner
+        && !record.wire_path
         && !reaches_proxy
     {
-        return Err(held_by_parent(record, None, "resume"));
+        return Err(super::RunError::VerbUnavailable {
+            run_id: run_id.clone(),
+            verb: verb.as_str().to_string(),
+            depth,
+            reason: format!(
+                "it is held and no Run above it holds it, so it holds a hold of its own \
+                 (nothing reaches the proxy now: no wire path, no active Run Key, and none \
+                 beneath it) — release it with `hekma release {run_id}`, or end the Run with \
+                 `hekma run close {run_id}`"
+            ),
+        });
     }
     let own_verb = match verb {
         RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => "stop",
@@ -683,19 +694,17 @@ mod tests {
         }
         assert_eq!(RunLifecycleVerb::from_wire("start"), None);
         assert_eq!(RunLifecycleVerb::Drain.table_row(), RunVerb::Stop);
-        // A held child's resume names the parent that holds it.
-        let err = run_verb_target(
-            RunLifecycleVerb::Resume,
-            &record(false, RunStatus::Held),
-            false,
-        )
-        .unwrap_err()
-        .to_string();
+        // A held Run with no wire path that nothing above holds (the engine
+        // routes ruled out an ancestor first) is released by its own `release`.
+        let mut held = record(false, RunStatus::Held);
+        held.wire_path = false;
+        let err = run_verb_target(RunLifecycleVerb::Resume, &held, false)
+            .unwrap_err()
+            .to_string();
         assert!(
-            err.contains("parent Run `run_P`") && err.contains("parent-paused"),
+            err.contains("`hekma release run_X`") && !err.contains("parent-paused"),
             "{err}"
         );
-        assert!(err.contains("hekma agent resume agent"), "{err}");
         // A process-owning Run without an agent is a typed refusal.
         let mut orphan = record(true, RunStatus::Active);
         orphan.instance = None;
@@ -705,13 +714,6 @@ mod tests {
                 .code(),
             "invalid-request"
         );
-        let mut hostless = record(false, RunStatus::Held);
-        hostless.instance = None;
-        hostless.parent_run_id = None;
-        let err = run_verb_target(RunLifecycleVerb::Resume, &hostless, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("resume its parent"), "{err}");
         assert!(run_verb_target(
             RunLifecycleVerb::Stop,
             &{
@@ -824,7 +826,7 @@ mod tests {
                 "{text}"
             );
             // Held by `hekma hold`, it is not held by its parent: `release`
-            // frees it. A Run that reaches nothing and is held is the parent's.
+            // frees it, whether or not its calls still reach the proxy.
             if verb == RunLifecycleVerb::Resume {
                 let mut held = keyed.clone();
                 held.status = super::super::RunStatus::Held;
@@ -834,7 +836,10 @@ mod tests {
                     "{text}"
                 );
                 let text = run_verb_target(verb, &held, false).unwrap_err().to_string();
-                assert!(text.contains("parent-paused"), "{text}");
+                assert!(
+                    text.contains("`hekma release run_X`") && !text.contains("parent-paused"),
+                    "{text}"
+                );
             }
             // Where they reach it by no way at all: nothing to hold or refuse.
             let text = run_verb_target(verb, &keyed, false)
