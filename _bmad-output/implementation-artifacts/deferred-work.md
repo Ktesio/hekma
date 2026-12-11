@@ -1384,3 +1384,20 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings item 29 (found while checking point 7)
   summary: the next call under the same identity opens a fresh Run, and the `reject` ends with the old one; announce.md says this for the silent window, not for `stop`.
   evidence: `crates/hekma-engine/src/domain/runs/wire.rs` (releasing an ended Run's identity). Found from code only.
+
+## From the docs-port findings, item 30 (Websites & Content, ktesio.dev TODO, checked at 46b1cb3) — 2026-12-11
+
+- **The pages read as if a raised ceiling frees an agent the budget paused.**
+  source_spec: docs-port findings item 30 (point 1)
+  summary: a raised or cleared ceiling re-arms the latch but leaves the agent paused, so its calls stay parked until `hekma agent resume`. hosting.md, metering-proxy.md, announce.md, CHANGELOG and RELEASE_NOTES said otherwise.
+  evidence: `crates/hekma-engine/src/domain/runs/limits.rs` (`re_arm`); the finding's re-run.
+  resolved: all five say so. 2026-12-11
+- **Docs and a doc comment kept the old behaviour for observed Runs, refusals and a failed stop.**
+  source_spec: docs-port findings item 30 (point 4)
+  summary: runs.md said every acting verb fails fast on an `observed` Run; control-api.md and `set_disposition`'s comment said a refusal names the depth; control-api.md and commands.md said a normal host stop stops a detached agent, with no word of a failed stop.
+  evidence: `crates/hekma-engine/src/domain/runs/dispositions.rs` (`needs_reach`, `gate`).
+  resolved: all say what the code does. 2026-12-11
+- **`hekma budget set` does not say a budget-paused agent stays paused after a raise.**
+  source_spec: docs-port findings item 30 (review of point 1)
+  summary: the answer to a raise or clear says nothing about `hekma agent resume`, so an Operator can expect the parked calls to flow.
+  evidence: `crates/hekma/src/cli/budget.rs` (the set rows' rendering). Found from code only.
