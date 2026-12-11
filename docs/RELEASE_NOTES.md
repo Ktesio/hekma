@@ -11,6 +11,8 @@ The tag workflow updates the GitHub Release immediately and then opens a pull re
 
 > **Unreleased — a set `resume` or `release` says what still parks a Run after the whole set has acted.** Each Run's `still_parked` is written once every Run of the set has acted, so a Run is no longer told its calls stay parked for a hold or a pause the same set lifted (the single-Run answers are unchanged). Engine surface within the unreleased `hekma-engine` 0.12.0: additive, `Engine::parked_now`.
 
+> **Unreleased — what `release` and `reroute --off` say when nothing reaches the proxy.** `release` and `reroute --off` no longer say an `observed` Run has no Lease (its Lease is only a heartbeat), and a Run that never held a Run Key is no longer told a parked call was made with its key.
+
 > **Unreleased — two refusal messages of `hold`, `reject` and `reroute` corrected.** An `observed` Run's refusal no longer says it holds no Lease (its Lease is only a heartbeat), and on an agent's own Run the way out names the verb typed.
 
 > **Unreleased — a refused hold under `--json` prints the results document.** A `hekma hold|release|reject|reroute <run-id> --json` the Service Host refused printed only the error on stderr; it now prints the document with one `refused` row, and keeps the exit code.

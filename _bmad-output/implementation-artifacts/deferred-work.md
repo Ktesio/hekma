@@ -1416,6 +1416,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   source_spec: docs-port findings item 30 (review of point 1)
   summary: the answer to a raise or clear says nothing about `hekma agent resume`, so an Operator can expect the parked calls to flow.
   evidence: `crates/hekma/src/cli/budget.rs` (the set rows' rendering). Found from code only.
+- **A release's qualifier misdescribed an observed Run and a Run with no key of its own.**
+  source_spec: docs-port findings item 31 (point 2, intent int-6cv5ce)
+  summary: where nothing reaches the proxy, `release` and `reroute --off` said an observed Run has no Lease, though it holds a heartbeat Lease, and told a Run that never held a Run Key that a parked call was made with a key since revoked.
+  evidence: `a_release_where_nothing_reaches_the_proxy_says_what_the_run_holds` failed on the telemetry Run's qualifier.
+  resolved: the qualifier calls an observed Run's Lease a heartbeat and, for a Run that never held a key, says a parked call can only be one a Run beneath it made. 2026-12-11
 - **A set `resume` or `release` told a Run it stayed parked for a hold the same set lifted.**
   source_spec: docs-port findings item 31 (point 1, intent int-sm5vxj)
   summary: each member's `still_parked` was worded right after its own act, from the state then, while a set acts concurrently (`resume`) or one Run at a time in set order (`release`). A child could answer "a Run above it is held" though the set resumed or released its parent, and `hekma run show` read it `active`. Islam's ruling (2026-12-11, dec-j6cet5): the acts stay as they are and each sentence is written after the whole set has acted.

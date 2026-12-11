@@ -9,6 +9,11 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Fixed: a Selector's `resume` or `release` (and the Control API's `POST /v0/runs/resume` and `POST /v0/runs/release`) could tell a Run its calls stay parked for a reason the same set then lifted.** Over a held Run and its held child, the child could answer "a Run above it is held" although the set resumed the parent and `hekma run show` read the child `active`; a `release` that listed a child before its parent said the same, and a Run inside an agent could be told "its agent is paused" while the set resumed the agent's own Run. Each Run's `still_parked` is now written from what stands once the whole set has acted. A Run acted on through its calls that stays parked still says why, and a refused Run keeps its refusal. An agent's own Run, resumed as the agent, still words only the budget `pause`, as a single Run's answer does. A single Run's answer is unchanged.
 > - **Engine surface within the unreleased `hekma-engine` 0.12.0:** additive, `Engine::parked_now` (and its blocking twin), which words what parks a Run's calls from the current state.
 
+> **Unreleased — what `release` and `reroute --off` say when nothing reaches the proxy.**
+>
+> - **Fixed: on an `observed` Run, `release` and `reroute --off` said it reaches the metering proxy by "no wire path, Lease or active Run Key now".** It holds a Lease (its telemetry's, or its announce's), which no call goes through; the answer now says that Lease is only a heartbeat.
+> - **Fixed: a Run that never held a Run Key was told a call still parked there "was made with a Run Key since revoked".** An `observed` Run known only from its telemetry, or a Run opened without a key, is now told no call of its own is parked there, and that a call a Run beneath it made with a key since revoked is refused once released. A Run whose own key was revoked is answered as before.
+
 > **Unreleased — two refusal messages of `hold`, `reject` and `reroute` corrected.**
 >
 > - **An `observed` Run's refusal said it holds no Lease.** It holds one, a heartbeat that no call goes through (its telemetry's, or its announce's); the message now says so.
