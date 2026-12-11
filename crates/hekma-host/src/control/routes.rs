@@ -1226,7 +1226,6 @@ async fn set_disposition(
 
 /// A hold-family verb on every Run of a set, one at a time in set order: one
 /// result per Run.
-///
 async fn disposition_set(
     state: &ApiState,
     name: &'static str,
@@ -2195,7 +2194,8 @@ async fn settle(
 
 /// What still parks a resumed member's calls, read after the whole set has
 /// acted. A Run that acted on its calls reads the published snapshot; one that
-/// resumed its agent reads the agent's budget latch, as its own act did.
+/// resumed its agent reads the agent's budget latch, as its own act did; one
+/// that says neither reads the snapshot too, never its own older sentence.
 async fn parked_after_set(state: &ApiState, answer: &dto::RunActDocument) -> Option<String> {
     if answer.acts_on == Some(dto::ACTS_ON_CALLS) {
         return state.engine.parked_now(&answer.run_id).await;
@@ -2203,7 +2203,7 @@ async fn parked_after_set(state: &ApiState, answer: &dto::RunActDocument) -> Opt
     match (&answer.instance, &answer.agent) {
         (Some(entry), _) => state.engine.parked_after_resume(entry.name.as_str()).await,
         (None, Some(agent)) => state.engine.parked_after_resume(agent).await,
-        (None, None) => answer.still_parked.clone(),
+        (None, None) => state.engine.parked_now(&answer.run_id).await,
     }
 }
 
@@ -3353,6 +3353,25 @@ mod tests {
         .await;
         let why = results[0].still_parked.as_deref().expect("still parked");
         assert!(why.contains("a Run above it is held"), "{why}");
+        // A Run held only by its held parent has nothing of its own to
+        // resume: the plan refuses it, and the refusal stands, though its
+        // calls really are parked.
+        seed_wire_run(root.path(), "run_TOP");
+        let held_by_parent = under(&state, "run_TOP").await;
+        hold(&state, "run_TOP").await;
+        assert!(state.engine.parked_now(&held_by_parent).await.is_some());
+        let results = act_set(
+            &state,
+            Verb::Resume,
+            std::slice::from_ref(&held_by_parent),
+            None,
+            None,
+            Drive::InOrder(vec![0]),
+        )
+        .await;
+        assert_eq!(results[0].outcome, "refused");
+        assert!(results[0].error.is_some());
+        assert_eq!(parked(&results), vec![None]);
     }
 
     // Cites int-sm5vxj#ac2
@@ -3408,9 +3427,26 @@ mod tests {
         .await;
         let why = results[0].still_parked.as_deref().expect("still parked");
         assert!(why.contains("a Run above it is held"), "{why}");
+        // A Run held only by its held parent has no hold of its own to
+        // release: the engine refuses it, and the refusal stands, though its
+        // calls really are parked.
+        seed_wire_run(root.path(), "run_TOP");
+        let held_by_parent = under(&state, "run_TOP").await;
+        hold(&state, "run_TOP").await;
+        assert!(state.engine.parked_now(&held_by_parent).await.is_some());
+        let results = disposition_set(
+            &state,
+            "release",
+            |_| hekma_engine::DispositionVerb::Release,
+            None,
+            vec![held_by_parent],
+        )
+        .await;
+        assert_eq!(results[0].outcome, "refused");
+        assert!(results[0].error.is_some());
+        assert_eq!(parked(&results), vec![None]);
     }
 
-    // Cites int-sm5vxj#ac1
     #[tokio::test]
     async fn a_set_resume_words_an_agents_own_run_from_the_agent_after_the_set_acted() {
         use hekma_engine::RunLifecycleVerb as Verb;
@@ -3479,7 +3515,86 @@ mod tests {
         for document in &documents {
             words.push(parked_after_set(&state, document).await);
         }
-        assert_eq!(words, vec![None, None, Some("stale".to_string())]);
+        // The older sentence never stands in for a fresh one.
+        assert_eq!(words, vec![None, None, None]);
+        state
+            .engine
+            .stop("racer", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+    }
+
+    // Cites int-sm5vxj#ac5
+    #[tokio::test]
+    async fn a_set_resume_of_a_run_inside_an_agent_and_its_own_run_does_not_say_the_agent_is_paused(
+    ) {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        if hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+            // The manifest fake agent is the POSIX shape.
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let manifest = tempfile::TempDir::new().unwrap();
+        hekma_conformance::test_support::ManifestFixture::new("capped", &["--linger-ms", "600000"])
+            .guaranteed_on_all_oses("pause")
+            .guaranteed_on_all_oses("interaction")
+            .write(manifest.path());
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        state
+            .engine
+            .register_with_adapter(
+                "capped",
+                &AdapterRef::Manifest(manifest.path().to_path_buf()),
+            )
+            .await
+            .unwrap();
+        state.engine.start("capped").await.unwrap();
+        // This agent reports its own usage, so give its Run the wire path an
+        // engine-observed one has: the Run opened inside it then takes the
+        // verb on its calls.
+        let first = opened(&state, RunParent::Instance("capped".to_string())).await;
+        let owner = state
+            .engine
+            .run(&first)
+            .await
+            .unwrap()
+            .record
+            .parent_run_id
+            .unwrap()
+            .to_string();
+        rusqlite::Connection::open(root.path().join("state.db"))
+            .unwrap()
+            .execute("UPDATE runs SET wire_path = 1 WHERE run_id = ?1", [&owner])
+            .unwrap();
+        let inside = under(&state, &owner).await;
+        // Both orders: the inner Run acts while the agent is still paused (the
+        // stale case), and after it.
+        for order in [[0, 1], [1, 0]] {
+            hold(&state, &inside).await;
+            state.engine.pause("capped").await.unwrap();
+            let set = [inside.clone(), owner.clone()];
+            let results = act_set(
+                &state,
+                Verb::Resume,
+                &set,
+                None,
+                None,
+                Drive::InOrder(order.to_vec()),
+            )
+            .await;
+            assert_eq!(
+                answers(&results),
+                vec![done(&inside, "resumed"), done(&owner, "resumed")],
+                "{order:?}"
+            );
+            assert_eq!(parked(&results), vec![None, None], "{order:?}");
+        }
+        state
+            .engine
+            .stop("capped", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
     }
 
     // Cites int-rd9ajj#ac1

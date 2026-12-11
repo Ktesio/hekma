@@ -3661,7 +3661,7 @@ impl Engine {
     /// from the published snapshot as it stands: a paused agent, a budget
     /// `pause`, a held Run above it. `None` when its calls are not parked.
     /// A set `resume` or `release` reads it again once the whole set has
-    /// acted, so each Run's sentence is what holds when the answer is sent.
+    /// acted, so each Run's sentence is written from what stands then.
     pub async fn parked_now(&self, run_id: &str) -> Option<String> {
         self.inner
             .run_snapshot

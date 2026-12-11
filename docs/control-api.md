@@ -727,7 +727,8 @@ them, or a Run above it is held) adds `still_parked`, a sentence saying why
 and what lifts it; so does a `resume` of a Run's calls, and each set
 result. A set result's `still_parked` is written once the whole set has
 acted, so a Run that another member of the same set released or resumed is
-not told it stays parked for what that member lifted. `POST /v0/instances/{name}/resume`, `POST /v0/runs/{id}/resume` and
+not told it stays parked for what that member lifted.
+`POST /v0/instances/{name}/resume`, `POST /v0/runs/{id}/resume` and
 `POST /v0/runs/resume` add the same field when the resume goes through for an
 agent whose budget `pause` still parks its calls: where it could not pause the
 agent they stay parked until the ceiling changes, and a `pause` still pending

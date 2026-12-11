@@ -15,3 +15,4 @@ ac1: A set `resume` over a held Run and its held child answers the child with no
 ac2: A set `release` listing a held child before its held parent answers the child with no `still_parked`; a Run that stays parked still says why, and a refused Run keeps its refusal.
 ac3: docs/control-api.md and docs/commands.md say a set result's `still_parked` is written once the whole set has acted.
 ac4: CHANGELOG and RELEASE_NOTES say it; no planning ids.
+ac5: A set `resume` over a Run inside an agent and the agent's own Run answers the inner Run with no `still_parked` in either order, not "its agent is paused".
