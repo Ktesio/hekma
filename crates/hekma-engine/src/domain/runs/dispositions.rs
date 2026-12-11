@@ -63,8 +63,10 @@ pub struct DispositionOutcome {
     /// For a Run with no wire path of its own: what the verb acts on (the
     /// calls made through the metering proxy with its Run Key, not calls
     /// sent straight to a provider), or, for a release or a reroute off
-    /// where nothing reaches the proxy now, that nothing does. `None` for a
-    /// Run with a wire path.
+    /// where nothing reaches the proxy now, that nothing does. For a
+    /// reroute off on any Run, also that a Run above is still set to send
+    /// its calls to a route. `None` for a Run with a wire path when no Run
+    /// above reroutes it.
     pub qualifier: Option<String>,
 }
 
@@ -190,8 +192,9 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
 /// nothing does, and whether calls made later with a new Run Key are held:
 /// they are while a hold still stands on this Run or on a Run above it, as
 /// the verb leaves it (`planned`: the verb has not acted yet, so a `release`
-/// is counted as having deleted this Run's own hold). `None` for a Run with
-/// a wire path.
+/// is counted as having deleted this Run's own hold). A `reroute` off on any
+/// Run also says a Run above is still set to send its calls to a route (the
+/// proxy uses the nearest). `None` for a Run with a wire path otherwise.
 fn qualifier(
     store: &SqliteStore,
     record: &RunRecord,
@@ -331,7 +334,7 @@ fn new_key_calls(
         }
     }
     Ok(match parks.split_last() {
-        None => "no hold stands on it or above it, so a hold does not park calls made later \
+        None => "no Operator hold or agent pause stands on it or above it, so none parks calls made later \
                  with a new Run Key"
             .to_string(),
         Some((only, [])) => {
@@ -358,12 +361,31 @@ fn reroute_above(store: &SqliteStore, record: &RunRecord) -> Result<Option<Strin
         if let Some(route) = route {
             let above = ancestor.run_id.as_str();
             return Ok(Some(format!(
-                "A Run above it still reroutes its calls: Run `{above}` sends them to `{route}` \
-                 (`hekma reroute {above} --off` clears that)"
+                "A Run above it is set to send its calls to a route: Run `{above}` sends them to \
+                 `{route}` (`hekma reroute {above} --off` clears that)"
             )));
         }
     }
     Ok(None)
+}
+
+/// The qualifier `verb` would carry on `run_id` as the state stands now,
+/// read-only and with planned semantics (the verb's own act already done: a
+/// release has deleted the Run's own hold), without the refusals
+/// [`plan`] answers. A set re-words each row with it once every Run has
+/// acted, so a row whose re-plan would be refused (a Run still held from
+/// above) is still worded from what holds it now.
+pub(crate) fn planned_qualifier(
+    store: &SqliteStore,
+    run_id: &RunId,
+    verb: &DispositionVerb,
+) -> Result<Option<String>, RunError> {
+    let record = store
+        .run_record(run_id)?
+        .ok_or_else(|| RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })?;
+    qualifier(store, &record, verb, true)
 }
 
 /// Whether `verb` would act on `run_id`, read-only: the refusal the act

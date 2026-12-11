@@ -1453,7 +1453,7 @@ fn reroute_off_says_the_reroute_was_cleared_or_that_there_was_none() {
     let run = hekma(&["reroute", id, "--off"]);
     assert!(run.success, "{}", both(&run));
     let run = hekma(&["reroute", child, "--off"]);
-    assert!(!both(&run).contains("still reroutes"), "{}", both(&run));
+    assert!(!both(&run).contains("is set to send"), "{}", both(&run));
     let run = hekma(&["reroute", id, "--via", "openai/backup"]);
     assert!(run.success, "{}", both(&run));
     let document = json(&hekma(&["reroute", id, "--off", "--json"]));

@@ -1043,8 +1043,8 @@ fn paused_agent_run(store: &SqliteStore, name: &str, instance: &str) -> RunId {
     run_id
 }
 
-const NO_HOLD: &str =
-    "no hold stands on it or above it, so a hold does not park calls made later with a new Run Key";
+const NO_HOLD: &str = "no Operator hold or agent pause stands on it or above it, so none parks \
+                       calls made later with a new Run Key";
 const HELD_TOO: &str = "calls made later with a new Run Key are held too, by ";
 
 // Cites int-jf9y6t#ac1
@@ -1238,7 +1238,7 @@ fn a_reroute_off_says_which_run_above_still_reroutes_the_run() {
         assert_eq!(acted.qualifier.as_deref(), Some(planned.as_str()));
         // Another verb says nothing of it.
         let released = plan(&store, run, &DispositionVerb::Release).unwrap().1;
-        assert!(released.is_none_or(|said| !said.contains("reroutes its calls")));
+        assert!(released.is_none_or(|said| !said.contains("is set to send its calls")));
     }
     // The Run's own reroute is cleared, and the one above is still named.
     store
@@ -1266,5 +1266,8 @@ fn a_reroute_off_says_which_run_above_still_reroutes_the_run() {
     .unwrap()
     .0;
     assert!(outcome.changed);
-    assert!(!outcome.qualifier.unwrap().contains("reroutes its calls"));
+    assert!(!outcome
+        .qualifier
+        .unwrap()
+        .contains("is set to send its calls"));
 }
