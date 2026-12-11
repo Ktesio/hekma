@@ -987,6 +987,26 @@ impl Supervisor {
         registry.run_view(run_id)
     }
 
+    /// The `stop` or `drain` of a Run that owns no process, as one writer
+    /// job ([`runs::dispositions::end_for_verb`]), and its events.
+    pub(crate) fn end_run_for_verb(
+        &self,
+        registry: &Registry,
+        run_id: &RunId,
+        verb: crate::domain::RunLifecycleVerb,
+        set_by: &str,
+    ) -> Result<(), RunError> {
+        let id = run_id.clone();
+        let set_by = set_by.to_string();
+        let ((), events) = registry.run_job(move |store| {
+            let at = crate::time::now_rfc3339();
+            let changes = runs::dispositions::end_for_verb(store, &id, verb, &set_by, &at)?;
+            Ok(((), changes))
+        })?;
+        self.publish_run_events(events);
+        Ok(())
+    }
+
     /// The label verb (story 21-9): bind and unbind labels on one Run as the
     /// Operator, as one writer job, and publish its `labels-changed` event.
     /// A process-owning Run's configuration labels are resolved first (here,

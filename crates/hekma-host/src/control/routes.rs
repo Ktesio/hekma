@@ -1646,16 +1646,26 @@ async fn act_one(
     use hekma_engine::RunLifecycleVerb as Verb;
     // Story 23-4: on a wire Run the verb acts on its model calls at the
     // metering proxy — pause holds them, resume releases them, stop and
-    // drain reject them and end the Run, with every Run beneath it.
+    // drain reject them and end the Run (`stopped`, `drained`), with every
+    // Run beneath it, in one engine job.
     let record = state.engine.plan_run_verb(run_id, verb).await?;
     if let Some(disposition) = hekma_engine::disposition_for(verb, &record) {
-        let outcome = state
-            .engine
-            .set_disposition(run_id, disposition, "operator")
-            .await?;
-        if matches!(verb, Verb::Stop | Verb::Drain) {
-            state.engine.close_run(run_id).await?;
-        }
+        let still_parked = match verb {
+            Verb::Stop | Verb::Drain => {
+                state
+                    .engine
+                    .end_run_for_verb(run_id, verb, "operator")
+                    .await?;
+                None
+            }
+            Verb::Pause | Verb::Resume => {
+                state
+                    .engine
+                    .set_disposition(run_id, disposition, "operator")
+                    .await?
+                    .still_parked
+            }
+        };
         return Ok(dto::RunActDocument {
             schema_version: dto::CONTROL_API_SCHEMA_VERSION,
             run_id: run_id.to_string(),
@@ -1664,7 +1674,7 @@ async fn act_one(
             agent: record.instance,
             completed: None,
             waited_ms: None,
-            still_parked: outcome.still_parked,
+            still_parked,
         });
     }
     let (instance, drain) = match verb {
@@ -2999,6 +3009,64 @@ mod tests {
         );
     }
 
+    // Cites int-tmzkm9#ac1
+    // Cites int-tmzkm9#ac2
+    // Cites int-tmzkm9#ac3
+    // Cites int-tmzkm9#ac4
+    #[tokio::test]
+    async fn an_operators_stop_or_drain_of_a_run_with_no_process_names_it_as_the_end_cause() {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        async fn cause(state: &ApiState, run_id: &str) -> String {
+            let view = state.engine.run(run_id).await.unwrap();
+            view.record.end_cause.unwrap_or_default()
+        }
+        for (verb, word) in [(Verb::Stop, "stopped"), (Verb::Drain, "drained")] {
+            // The per-Run route: the Run it names, and the one beneath it.
+            let named = format!("run_ONE_{word}");
+            seed_wire_run(root.path(), &named);
+            let child = under(&state, &named).await;
+            assert!(act_one(&state, verb, &named, None, None).await.is_ok());
+            assert_eq!(cause(&state, &named).await, word);
+            assert_eq!(cause(&state, &child).await, "parent-ended");
+
+            // The set form. A Run the set also holds ends by whichever act
+            // reaches it first: the one above it, or its own.
+            for (way, order, child_cause) in [(0, [0, 1], "parent-ended"), (1, [1, 0], word)] {
+                let parent = format!("run_SET_{word}{way}");
+                seed_wire_run(root.path(), &parent);
+                let child = under(&state, &parent).await;
+                let set = [parent.clone(), child.clone()];
+                let drive = Drive::InOrder(order.to_vec());
+                let results = act_set(&state, verb, &set, None, None, drive).await;
+                assert_eq!(
+                    answers(&results),
+                    vec![done(&parent, word), done(&child, word)]
+                );
+                assert_eq!(cause(&state, &parent).await, word);
+                assert_eq!(cause(&state, &child).await, child_cause);
+            }
+
+            // `pause` and `resume` end no Run.
+            for never in [Verb::Pause, Verb::Resume] {
+                let refused = state.engine.end_run_for_verb(&child, never, "operator");
+                let refused = refused.await;
+                assert!(
+                    matches!(refused, Err(hekma_engine::RunError::Invalid { .. })),
+                    "{never:?}"
+                );
+            }
+
+            // A close is a close, not a stop.
+            let closed = format!("run_CLOSE_{word}");
+            seed_wire_run(root.path(), &closed);
+            state.engine.close_run(&closed).await.unwrap();
+            assert_eq!(cause(&state, &closed).await, "closed");
+        }
+    }
+
     // Cites int-rd9ajj#ac1
     #[tokio::test]
     async fn a_set_whose_member_ended_by_some_other_hand_still_refuses_it() {
@@ -3118,11 +3186,10 @@ mod tests {
     // Cites int-rd9ajj#ac1
     #[tokio::test]
     async fn every_step_that_can_meet_the_ended_run_settles_the_same() {
-        // The parent's act can land before the member's plan, between the
-        // plan and the reject, or between the reject and the close. The
-        // first two refuse the member's own act `run-ended`; the last
-        // answers (a close of an ended Run is a no-op).
-        use hekma_engine::{DispositionVerb, RunLifecycleVerb as Verb};
+        // The parent's act can land before the member's plan, or between
+        // the plan and its act (one job: the reject and the end). Either
+        // refuses the member's own act `run-ended`.
+        use hekma_engine::RunLifecycleVerb as Verb;
         let root = tempfile::TempDir::new().unwrap();
         let (state, _shutdown) =
             super::super::test_support::writable_api_state_at(root.path().to_path_buf());
@@ -3130,15 +3197,14 @@ mod tests {
         let child = under(&state, "run_P").await;
         let parent = member(&state, Verb::Stop, "run_P", None, None, None).await;
         let planned = state.engine.plan_run_verb(&child, Verb::Stop).await;
-        let rejected = state
+        let acted = state
             .engine
-            .set_disposition(&child, DispositionVerb::Reject, "operator")
+            .end_run_for_verb(&child, Verb::Stop, "operator")
             .await;
-        assert!(state.engine.close_run(&child).await.is_ok(), "a no-op");
         let set = ["run_P".to_string(), child.clone()];
         for refusal in [
             ApiError::from(planned.expect_err("ended")),
-            ApiError::from(rejected.expect_err("ended")),
+            ApiError::from(acted.expect_err("ended")),
         ] {
             assert_eq!(refusal.error_object()["code"], "run-ended");
             let turns = vec![Ok(succeeded("run_P")), Err(refusal)];

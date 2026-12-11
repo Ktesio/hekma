@@ -201,6 +201,45 @@ fn the_hold_family_acts_on_a_wire_runs_calls_by_id_and_through_a_selector() {
     assert!(both(&run).contains("has ended"), "{}", both(&run));
     let run = hekma(&["hold", id]);
     assert!(!run.success, "{}", both(&run));
+    // The end cause names the verb the Operator used.
+    // Cites int-tmzkm9#ac1
+    // Cites int-tmzkm9#ac2
+    // Cites int-tmzkm9#ac4
+    let shown = json(&hekma(&["run", "show", id, "--json"]));
+    assert_eq!(shown["run"]["end_cause"], "stopped", "{shown}");
+
+    // The binding's next call opens a new Run: drain that one through the
+    // Selector, and close the one after it, which stays a close.
+    let base = json(&hekma(&["binding", "show", "openai", "--json"]));
+    let base = base["client_base_url"].as_str().expect("a recorded port");
+    // The one open Run carrying the binding's label.
+    let open_run = || {
+        call_through(base);
+        let listing = json(&hekma(&[
+            "ps",
+            "--all",
+            "--selector",
+            "team=core",
+            "--json",
+        ]));
+        let items = listing["items"].as_array().expect("items");
+        let open: Vec<_> = items
+            .iter()
+            .filter(|item| item["status"] != "ended")
+            .collect();
+        assert_eq!(open.len(), 1, "{listing}");
+        open[0]["run_id"].as_str().expect("an id").to_string()
+    };
+    let drained = open_run();
+    let run = hekma(&["agent", "drain", "--selector", "team=core", "--yes"]);
+    assert!(run.success, "{}", both(&run));
+    let shown = json(&hekma(&["run", "show", &drained, "--json"]));
+    assert_eq!(shown["run"]["end_cause"], "drained", "{shown}");
+    let closed = open_run();
+    let run = hekma(&["run", "close", &closed]);
+    assert!(run.success, "{}", both(&run));
+    let shown = json(&hekma(&["run", "show", &closed, "--json"]));
+    assert_eq!(shown["run"]["end_cause"], "closed", "{shown}");
 }
 
 // Cites int-n2jn9c#ac6
