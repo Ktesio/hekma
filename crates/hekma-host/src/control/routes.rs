@@ -1213,6 +1213,12 @@ async fn set_disposition(
             "route applies to reroute only, not {name}"
         )));
     }
+    let acted = match name {
+        "hold" => "held",
+        "release" => "released",
+        "reject" => "rejected",
+        _ => "rerouted",
+    };
     let run_ids = consume_set(&state, credential, &request.set_token)?;
     let mut results = Vec::with_capacity(run_ids.len());
     for run_id in run_ids {
@@ -1224,7 +1230,9 @@ async fn set_disposition(
             {
                 Ok(outcome) => dto::ActResult {
                     run_id,
-                    outcome: if outcome.changed { name } else { "unchanged" }.to_string(),
+                    // The past tense, as one Run's answer and every other
+                    // verb's set say it.
+                    outcome: if outcome.changed { acted } else { "unchanged" }.to_string(),
                     still_parked: outcome.still_parked,
                     qualifier: outcome.qualifier,
                     ..dto::ActResult::default()

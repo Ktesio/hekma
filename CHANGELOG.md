@@ -4,6 +4,10 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a hold-family set answers `held`, `released`, `rejected` and `rerouted`.**
+>
+> - **A Selector's `hold`, `release`, `reject` or `reroute`, and the Control API's set routes, used the bare verb as each row's `outcome`** (`Run <id> hold`), unlike one Run's answer and every other set. They now answer in the past tense.
+
 > **Unreleased — doc corrections: a raised ceiling does not resume a paused agent, and what a refused hold says.**
 >
 > - **Raising or clearing the ceiling does not resume an agent a budget `pause` paused:** it drops the breach, and the agent stays paused with its calls parked until `hekma agent resume`. The hosting, metering-proxy and announce pages read as if the ceiling freed the calls.

@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — a hold-family set answers `held`, `released`, `rejected` and `rerouted`.** A Selector's hold, release, reject or reroute, and the Control API's set routes, used the bare verb as each row's `outcome`; they now answer in the past tense, as one Run does.
+
 > **Unreleased — doc corrections: a raised ceiling does not resume a paused agent.** Raising or clearing the ceiling of an agent a budget `pause` paused drops the breach but leaves it paused, its calls parked until `hekma agent resume`. The pages also now say what `release` does on an `observed` Run, what a refused hold names, and that a failed host stop can leave a detached agent running.
 
 > **Unreleased — `stop` and `drain` of a Run with no process end it `stopped` or `drained` (hekma-engine 0.12.0).** `hekma agent stop` and `drain` on a Run that owns no process (a child Run, a binding's Run, an announced client) used to record the end cause `closed`, the same as a client closing its own Run, so the two could not be told apart. They now record `stopped` and `drained`, by run id, through a Selector and over the Control API. A `run close` still records `closed`, and a Run beneath that the stop ends reads `parent-ended`. The reject and the end are now one write. Additive engine surface: `Engine::end_run_for_verb` (and its blocking twin), `RunLifecycleVerb::end_cause`.

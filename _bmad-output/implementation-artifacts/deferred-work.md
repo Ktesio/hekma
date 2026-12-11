@@ -1397,6 +1397,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: runs.md said every acting verb fails fast on an `observed` Run; control-api.md and `set_disposition`'s comment said a refusal names the depth; control-api.md and commands.md said a normal host stop stops a detached agent, with no word of a failed stop.
   evidence: `crates/hekma-engine/src/domain/runs/dispositions.rs` (`needs_reach`, `gate`).
   resolved: all say what the code does. 2026-12-11
+- **A hold-family set answered the bare verb as each row's outcome.**
+  source_spec: docs-port findings item 30 (point 2, intent int-gkew53)
+  summary: `set_disposition` in `routes.rs` wrote `hold`/`release`/`reject`/`reroute`, while one Run and every other set answer the past tense.
+  evidence: `the_hold_family_routes_act_on_wire_runs_and_refuse_everything_else` failed with `left: "reject" right: "rejected"`.
+  resolved: the rows say held, released, rejected, rerouted. 2026-12-11
 - **`hekma budget set` does not say a budget-paused agent stays paused after a raise.**
   source_spec: docs-port findings item 30 (review of point 1)
   summary: the answer to a raise or clear says nothing about `hekma agent resume`, so an Operator can expect the parked calls to flow.
