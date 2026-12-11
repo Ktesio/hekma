@@ -383,6 +383,28 @@ pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
     Ok(None)
 }
 
+/// The Run that keeps `record` held, and how many Runs sit above `record`:
+/// the ancestor a `held by parent` refusal of its `resume` or `release` names
+/// ([`held_ancestor`]), when `record` is such a Run: `held`, owning no
+/// process, with no `hold` of its own. `None` for any other Run, and for one
+/// nothing above holds.
+pub(crate) fn holder_of<S: crate::ports::RunRecords + ?Sized>(
+    store: &S,
+    record: &super::RunRecord,
+) -> Result<Option<(super::RunRecord, usize)>, crate::ports::StoreError> {
+    if record.status != super::RunStatus::Held
+        || record.process_owner
+        || store
+            .run_disposition_reasons(&record.run_id)?
+            .iter()
+            .any(|reason| reason == "hold")
+    {
+        return Ok(None);
+    }
+    let above = store.run_chain(&record.run_id)?.len().saturating_sub(1);
+    Ok(held_ancestor(store, record)?.map(|holder| (holder, above)))
+}
+
 /// The refusal of `verb` (`resume` or `release`) on a child Run that is
 /// `held` only because an ancestor is held (`parent-paused`): nothing of its
 /// own to release, so it names that ancestor (story 21-6's shape, for a

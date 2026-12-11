@@ -230,7 +230,7 @@ pub use domain::{
 };
 pub use engine::{
     Blocking, DrainReport, Engine, EngineOptions, EventSubscription, ExportCounters,
-    HandoffPosture, HostRecovery, InstanceStatus, PreviousHost,
+    HandoffPosture, HoldingRun, HostRecovery, InstanceStatus, PreviousHost,
 };
 // Story 22-1: Run Keys — the credential classes, the one-time issued pair,
 // the snapshot's match, the metadata listing and revocation report, the

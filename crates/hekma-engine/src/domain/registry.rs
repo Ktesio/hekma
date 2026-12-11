@@ -814,6 +814,17 @@ impl Registry {
             .snapshot(|store| crate::domain::runs::verbs::held_ancestor(store, record))?)
     }
 
+    /// The Run that keeps `record` held, with the number of Runs above
+    /// `record` ([`crate::domain::runs::verbs::holder_of`]).
+    pub(crate) fn holder_of(
+        &self,
+        record: &crate::domain::RunRecord,
+    ) -> Result<Option<(crate::domain::RunRecord, usize)>, crate::domain::RunError> {
+        Ok(self
+            .store
+            .snapshot(|store| crate::domain::runs::verbs::holder_of(store, record))?)
+    }
+
     /// Plan a disposition verb on the read-only connection: the Run's row
     /// when `verb` would act on it, else the refusal its act would answer
     /// ([`crate::domain::runs::dispositions::plan`]).
@@ -824,6 +835,21 @@ impl Registry {
     ) -> Result<(crate::domain::RunRecord, Option<String>), crate::domain::RunError> {
         self.store
             .snapshot(|store| Ok(crate::domain::runs::dispositions::plan(store, run_id, verb)))?
+    }
+
+    /// [`Registry::plan_disposition`] for a Run the Run holding it is about to
+    /// lift: the refusal of a held ancestor is left out
+    /// ([`crate::domain::runs::dispositions::plan_lifted`]).
+    pub(crate) fn plan_disposition_lifted(
+        &self,
+        run_id: &crate::domain::RunId,
+        verb: &crate::domain::DispositionVerb,
+    ) -> Result<(crate::domain::RunRecord, Option<String>), crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::plan_lifted(
+                store, run_id, verb,
+            ))
+        })?
     }
 
     /// The instance's open process-owning Run, read on the read-only

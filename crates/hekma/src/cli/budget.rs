@@ -212,7 +212,7 @@ pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
     if let Target::Selector(selector) = &target {
         let planned = change.clone();
         let planner = DryRunPlanner::default();
-        let plan = move |engine: &Engine, run: &RunRecord| {
+        let plan = move |engine: &Engine, run: &RunRecord, _set: &[String]| {
             planner
                 .plan(
                     engine,

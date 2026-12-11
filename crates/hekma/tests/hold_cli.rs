@@ -965,6 +965,143 @@ fn a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls(
     rows(&set("drain", &[]), "drained", kept);
 }
 
+/// A set `resume` or `release` over a held Run and a child held only by it
+/// lifts the child too (exit 0, `resumed` / `released`, the child `active`
+/// after), the dry run plans it so, and a child whose holder is not in the set
+/// is still refused (exit 4).
+// Cites int-2278v7#ac1
+// Cites int-2278v7#ac2
+// Cites int-2278v7#ac3
+// Cites int-2278v7#ac4
+#[test]
+fn a_set_resume_or_release_lifts_a_child_whose_holder_the_same_set_lifts() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+    let ok = |args: &[&str]| {
+        let run = hekma(args);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    ok(&[
+        "binding",
+        "create",
+        "openai",
+        "--prefix",
+        "/openai",
+        "--upstream",
+        "http://127.0.0.1:9/v1",
+        "--label",
+        "team=core",
+    ]);
+    let shown = json(&ok(&["binding", "show", "openai", "--json"]));
+    let base = shown["client_base_url"]
+        .as_str()
+        .expect("a recorded port")
+        .to_string();
+    call_through(&base);
+    let parent = first_run(&|args| hekma(args));
+    let opened = json(&ok(&[
+        "run",
+        "open",
+        "--parent",
+        &parent,
+        "--label",
+        "team=core",
+        "--label",
+        "grp=kid",
+        "--json",
+    ]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    let status = |run_id: &str| {
+        let shown = json(&ok(&["run", "show", run_id, "--json"]));
+        shown["run"]["status"].as_str().unwrap().to_string()
+    };
+    // Holding the parent holds the child beneath it, which has no hold of its
+    // own.
+    let hold_parent = || {
+        ok(&["hold", &parent]);
+        assert_eq!(status(&child), "held");
+    };
+    let outcomes = |run: &KtRun| -> Vec<(String, String)> {
+        json(run)["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["run_id"].as_str().unwrap().to_string(),
+                    row["outcome"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    for (verb, past) in [("resume", "resumed"), ("release", "released")] {
+        let set = |extra: &[&str]| {
+            let mut args = if verb == "resume" {
+                vec!["agent", "resume"]
+            } else {
+                vec!["release"]
+            };
+            args.extend_from_slice(&["--selector", "team=core"]);
+            args.extend_from_slice(extra);
+            hekma(&args)
+        };
+        hold_parent();
+        // The dry run plans both Runs as acting, as the act does.
+        let dry = set(&["--dry-run", "--json"]);
+        assert!(dry.success, "{verb}: {}", both(&dry));
+        for (run_id, outcome) in outcomes(&dry) {
+            assert_eq!(outcome, format!("would-{verb}"), "{run_id}: {}", both(&dry));
+        }
+        assert_eq!(status(&child), "held", "a dry run changes nothing");
+        // The act lifts both, and the child reads `active` after.
+        let run = set(&["--yes", "--json"]);
+        assert!(run.success && run.code == Some(0), "{verb}: {}", both(&run));
+        let mut rows = outcomes(&run);
+        rows.sort();
+        let mut want = vec![
+            (parent.clone(), past.to_string()),
+            (child.clone(), past.to_string()),
+        ];
+        want.sort();
+        assert_eq!(rows, want, "{verb}: {}", both(&run));
+        assert_eq!(status(&child), "active", "{verb}");
+        // Only the child in the set: its holder is outside it, so it is
+        // refused as ever (exit 4), the dry run says so, and it stays held.
+        hold_parent();
+        let kid = |extra: &[&str]| {
+            let mut args = if verb == "resume" {
+                vec!["agent", "resume"]
+            } else {
+                vec!["release"]
+            };
+            args.extend_from_slice(&["--selector", "grp=kid"]);
+            args.extend_from_slice(extra);
+            hekma(&args)
+        };
+        let dry = kid(&["--dry-run"]);
+        assert!(
+            both(&dry).contains("would refuse (verb-unavailable)"),
+            "{verb}: {}",
+            both(&dry)
+        );
+        let run = kid(&["--yes"]);
+        assert_eq!(run.code, Some(4), "{verb}: {}", both(&run));
+        assert!(
+            run.stderr.contains(&format!("parent Run `{parent}`")),
+            "{verb}: {}",
+            both(&run)
+        );
+        assert_eq!(status(&child), "held", "{verb}");
+        ok(&["release", &parent]);
+        assert_eq!(status(&child), "active", "{verb}");
+    }
+}
+
 /// The first Run `hekma ps --all` lists that has not ended.
 fn first_open_run(hekma: &dyn Fn(&[&str]) -> KtRun) -> String {
     let listing = json(&hekma(&["ps", "--all", "--json"]));

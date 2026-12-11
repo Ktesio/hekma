@@ -133,7 +133,9 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
             single(verb, &engine, &run_id, &words, flags, body)
         }
         Target::Selector(selector) => {
-            let plan = move |engine: &Engine, run: &RunRecord| plan_one(engine, verb, run);
+            let plan = move |engine: &Engine, run: &RunRecord, set: &[String]| {
+                plan_one(engine, verb, run, set)
+            };
             let path = match verb {
                 RunLifecycleVerb::Stop => "/v0/runs/stop",
                 RunLifecycleVerb::Pause => "/v0/runs/pause",
@@ -172,14 +174,17 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
 /// One Run's dry run: `would-<verb>` (naming the agent, and `acts_on` where
 /// the verb would act on calls) or the refusal the act would answer. Planned, subject to the act: the instance verb's own
 /// refusals (capability, a race with another command) surface only there.
+/// `set` is every Run of the set (just this one for a single Run): a `resume`
+/// of a child whose holder the set resumes is planned as acting.
 fn plan_one(
     engine: &Engine,
     verb: RunLifecycleVerb,
     run: &RunRecord,
+    set: &[String],
 ) -> Result<ActResult, Refusal> {
     let record = engine
         .blocking()
-        .plan_run_verb(run.run_id.as_str(), verb)
+        .plan_run_verb_in_set(run.run_id.as_str(), verb, set)
         .map_err(Refusal::from_run_error)?;
     let acts_on = hekma_engine::disposition_for(verb, &record).map(|_| "calls");
     Ok(
@@ -205,7 +210,7 @@ fn single(
         .map_err(|err| run_error_class(&err, err.to_string()))?
         .record;
     if flags.dry_run {
-        return match plan_one(engine, verb, &record) {
+        return match plan_one(engine, verb, &record, &[]) {
             Ok(row) => fanout::finish(words, flags, 1, vec![row], None, &render),
             Err(refusal) => {
                 let row = ActResult::refused(run_id, &refusal);
@@ -467,7 +472,7 @@ pub fn close(args: LifecycleArgs) -> Result<(), Box<dyn std::error::Error>> {
         question: "Close",
         imperative: "close",
     };
-    let plan = |engine: &Engine, run: &RunRecord| plan_close(engine, run);
+    let plan = |engine: &Engine, run: &RunRecord, _set: &[String]| plan_close(engine, run);
     match target {
         Target::Selector(selector) => fanout::run_selector(
             &selector,
