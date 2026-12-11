@@ -514,9 +514,8 @@ pub(crate) fn run_verb_target(
             verb: verb.as_str().to_string(),
             depth,
             reason: format!(
-                "it is held and no Run above it holds it, so it holds a hold of its own \
-                 (nothing reaches the proxy now: no wire path, no active Run Key, and none \
-                 beneath it) — release it with `hekma release {run_id}`, or end the Run with \
+                "it is held and nothing above it holds it (nothing reaches the proxy now: no \
+                 wire path, no active Run Key, and none beneath it) — release it with `hekma release {run_id}`, or end the Run with \
                  `hekma run close {run_id}`"
             ),
         });
