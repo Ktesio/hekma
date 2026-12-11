@@ -914,3 +914,84 @@ fn the_plan_carries_the_qualifier_the_act_would() {
         .1
         .is_none());
 }
+
+// Cites int-6cv5ce#ac1
+// Cites int-6cv5ce#ac2
+#[test]
+fn a_release_where_nothing_reaches_the_proxy_says_what_the_run_holds() {
+    let store = store();
+    let qualifier = |run: &RunId, verb: DispositionVerb| {
+        apply(&store, run, &verb, "operator", "t")
+            .unwrap()
+            .0
+            .qualifier
+            .unwrap()
+    };
+    // A telemetry Run: observed, a Lease (a heartbeat), never a Run Key.
+    let telemetry = no_wire_run(&store, "run_TEL", None, ControlDepth::Observed);
+    store
+        .set_run_lease(&telemetry, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    for verb in [DispositionVerb::Release, DispositionVerb::Reroute(None)] {
+        let said = qualifier(&telemetry, verb);
+        assert!(
+            said.contains("only a heartbeat") && !said.contains("Lease or active Run Key now"),
+            "{said}"
+        );
+        assert!(
+            said.contains("never held a Run Key")
+                && said.contains("a Run beneath it made with a Run Key since revoked")
+                && !said.contains("was made with a Run Key since revoked"),
+            "{said}"
+        );
+    }
+    // An endpoint announce whose Run Key was revoked: its own key, and a
+    // Lease that is a heartbeat.
+    let announced = no_wire_run(&store, "run_ANN", None, ControlDepth::Observed);
+    store
+        .set_run_lease(&announced, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    run_key_for(&store, &announced);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(announced.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let said = qualifier(&announced, DispositionVerb::Release);
+    assert!(
+        said.contains("only a heartbeat")
+            && said.contains("was made with a Run Key since revoked")
+            && !said.contains("never held"),
+        "{said}"
+    );
+    // A Run opened without a Run Key: no Lease either, and no key of its own.
+    let bare = no_wire_run(&store, "run_BARE", None, ControlDepth::Announced);
+    let said = qualifier(&bare, DispositionVerb::Release);
+    assert!(
+        said.contains("no wire path, Lease or active Run Key now")
+            && said.contains("This Run never held a Run Key")
+            && !said.contains("was made with a Run Key since revoked"),
+        "{said}"
+    );
+    // A Run whose own key was revoked keeps the revoked-key sentence.
+    let revoked = no_wire_run(&store, "run_REV", None, ControlDepth::Announced);
+    run_key_for(&store, &revoked);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(revoked.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let said = qualifier(&revoked, DispositionVerb::Release);
+    assert!(
+        said.contains("no wire path, Lease or active Run Key now")
+            && said.contains("was made with a Run Key since revoked")
+            && said.contains("is refused"),
+        "{said}"
+    );
+}

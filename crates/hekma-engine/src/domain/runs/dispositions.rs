@@ -194,11 +194,35 @@ fn qualifier(
         return Ok(None);
     }
     if !needs_reach(verb) && !reaches_proxy_below(store, record)? {
+        use super::ControlDepth;
+        let observed = record.control_depth == ControlDepth::Observed;
+        // An observed Run holds a Lease (its telemetry's, or its endpoint
+        // announce's): a heartbeat, which no call goes through.
+        let reaches = if observed {
+            "this Run reaches the metering proxy by no wire path or active Run Key now, and the \
+             Lease an observed Run holds is only a heartbeat"
+        } else {
+            "this Run reaches the metering proxy by no wire path, Lease or active Run Key now"
+        };
+        // A parked call came through a Run Key since revoked: this Run's own
+        // only if it ever held one.
+        let parked = if has_run_key(store, record, false)? {
+            "Any call still parked there was made with a Run Key since revoked".to_string()
+        } else {
+            let never = if observed {
+                "An observed Run known only from its telemetry never held a Run Key"
+            } else {
+                "This Run never held a Run Key"
+            };
+            format!(
+                "{never}, so a call still parked there can only be one a Run beneath it made \
+                 with a Run Key since revoked"
+            )
+        };
         return Ok(Some(format!(
-            "this Run reaches the metering proxy by no wire path, Lease or active Run Key now (nor \
-             does any Run beneath it): the {} clears what was stored. Any call still parked there \
-             was made with a Run Key since revoked, and is refused (`401 \
-             hekma_credential_revoked`) once released; a Run Key issued later is not held by it",
+            "{reaches} (nor does any Run beneath it): the {} clears what was stored. {parked}, \
+             and is refused (`401 hekma_credential_revoked`) once released; a Run Key issued \
+             later is not held by it",
             verb.as_str()
         )));
     }

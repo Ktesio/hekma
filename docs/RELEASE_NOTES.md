@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — what a release says of an `observed` Run that reaches the proxy by nothing.** `release` and `reroute --off` no longer say an `observed` Run has no Lease (its Lease is only a heartbeat), and a Run that never held a Run Key is no longer told a parked call was made with its key.
+
 > **Unreleased — two refusal messages of `hold`, `reject` and `reroute` corrected.** An `observed` Run's refusal no longer says it holds no Lease (its Lease is only a heartbeat), and on an agent's own Run the way out names the verb typed.
 
 > **Unreleased — a refused hold under `--json` prints the results document.** A `hekma hold|release|reject|reroute <run-id> --json` the Service Host refused printed only the error on stderr; it now prints the document with one `refused` row, and keeps the exit code.
