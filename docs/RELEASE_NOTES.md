@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — `hekma agent pause|resume|stop|drain` on a Run reached only by its Run Key says what acts on its calls.** The refusal no longer says none of the Run's calls pass through the metering proxy (they do, with its Run Key): it says the verb acts on a Run's calls only for a Run with a wire path, and names `hekma hold`, `release` or `reject`, which act on those calls. The exit code is unchanged. The commands, runs and Control API pages say the same.
+
 > **Unreleased — a set `resume` or `release` says what still parks a Run after the whole set has acted.** Each Run's `still_parked` is written once every Run of the set has acted, so a Run is no longer told its calls stay parked for a hold or a pause the same set lifted (the single-Run answers are unchanged). Engine surface within the unreleased `hekma-engine` 0.12.0: additive, `Engine::parked_now`.
 
 > **Unreleased — doc corrections: an `observed` Run's Lease, and the Selectors entry.** The commands reference, the Control API page and the runs page no longer list an `observed` Run among Runs with no Lease (it holds one, a heartbeat that a hold does not count), and the Selectors entry no longer says a child Run's calls cannot be held or rejected.

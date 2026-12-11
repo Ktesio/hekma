@@ -74,12 +74,25 @@ pub struct DispositionOutcome {
 /// is its telemetry's heartbeat, and a hold would park nothing of it, so
 /// only a wire path or an active Run Key counts (an endpoint announce's
 /// Run, before its first call, has a Run Key).
-fn reaches_proxy(store: &SqliteStore, record: &RunRecord) -> Result<bool, RunError> {
+pub(crate) fn reaches_proxy(store: &SqliteStore, record: &RunRecord) -> Result<bool, RunError> {
     use super::ControlDepth;
     if record.control_depth != ControlDepth::Observed {
         return Ok(store.reaches_proxy(&record.run_id)?);
     }
     Ok(record.wire_path || has_run_key(store, record, true)?)
+}
+
+/// The instance a lifecycle `verb` acts on for `record`, or the per-Run
+/// refusal ([`super::verbs::run_verb_target`]), told whether the Run's own
+/// calls reach the metering proxy so a Run with no wire path is refused with
+/// the true reason: [`reaches_proxy`] read here, only where it matters.
+pub(crate) fn lifecycle_target(
+    store: &SqliteStore,
+    verb: RunLifecycleVerb,
+    record: &RunRecord,
+) -> Result<String, RunError> {
+    let reaches = !record.wire_path && !record.is_ended() && reaches_proxy(store, record)?;
+    super::verbs::run_verb_target(verb, record, reaches)
 }
 
 /// Whether the Run holds a Run Key: an active one, or (`active` false) any.
@@ -344,7 +357,7 @@ pub(crate) fn end_for_verb(
             run_id: run_id.as_str().to_string(),
         })?;
     if super::verbs::disposition_for(verb, &record).is_none() {
-        let instance = super::verbs::run_verb_target(verb, &record)?;
+        let instance = lifecycle_target(store, verb, &record)?;
         return Err(RunError::OwnsProcess {
             run_id: run_id.as_str().to_string(),
             instance,
