@@ -285,6 +285,7 @@ Each row says what was acted on:
 | Owns an agent's process | `Run <id> stopped (agent demo: stopped)` | `instance` |
 | Owns no process | `Run <id> stopped (its model calls; the process keeps running)` | `acts_on: "calls"` |
 | Owns no process, inside an agent | `Run <id> stopped (agent demo; its model calls; the process keeps running)` | `acts_on: "calls"`, `agent` |
+| Owns no process and has no wire path, inside an agent that the same set resumes (it was held only by that agent's pause) | `Run <id> resumed (agent demo: running)` | `instance` |
 | Owns an agent's process, but the agent could not be read back after the verb | `Run <id> stopped (agent demo could not be read; check it with: hekma run show <id>)` | `agent` |
 
 A `resume` row ends at `its model calls)`: releasing calls says nothing about a process. For a Run inside an agent, `the process keeps running` is said only while that agent is `running` after the act, so it is left out when the agent was already paused or the same set paused or stopped it; the note on a single run id follows the same rule. With `--dry-run`, a Run with no process reads `Run <id> would stop (its model calls)` and carries `acts_on` too.

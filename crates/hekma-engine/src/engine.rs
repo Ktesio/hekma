@@ -279,10 +279,25 @@ fn plan_in_set<T>(
         .collect();
     match (standing.first(), holders.first()) {
         (None, Some(_)) => plan(run_id, true),
-        (Some(nearest), Some(first)) if nearest.run_id != first.run_id => {
+        (Some(nearest), Some(_)) => {
+            // A paused agent's Run that the set resumes, whose own hold stays,
+            // is held (not paused) once the set has acted: the refusal is
+            // worded as the act words it then, with `hekma release` as the
+            // remedy, not a resume the set already makes.
+            let mut holder = (*nearest).clone();
+            if !release
+                && holder.process_owner
+                && holder.status == crate::domain::RunStatus::Held
+                && members
+                    .iter()
+                    .any(|member| member == holder.run_id.as_str())
+                && plan(&holder.run_id, false).is_ok()
+            {
+                holder.status = crate::domain::RunStatus::Active;
+            }
             Err(crate::domain::runs::verbs::held_by_parent(
                 &record,
-                Some(nearest),
+                Some(&holder),
                 if release { "release" } else { "resume" },
             ))
         }

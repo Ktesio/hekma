@@ -654,6 +654,21 @@ mod tests {
         );
     }
 
+    // Cites int-2278v7#ac1
+    #[test]
+    fn a_resumed_run_with_no_wire_path_freed_with_its_agent_shows_the_agents_state() {
+        // The set resumed the agent that held it: its row reads the agent back
+        // and claims nothing failed to read.
+        let row = ActResult::ok("run_A", "resumed")
+            .with("instance", json!({"name": "pq", "state": "running"}));
+        let line = render(&row).unwrap();
+        assert!(
+            line.ends_with("Run run_A resumed (agent pq: running)"),
+            "{line}"
+        );
+        assert!(!line.contains("could not be read"), "{line}");
+    }
+
     // Cites int-0fwpsp#ac4
     #[test]
     fn a_row_whose_agent_could_not_be_read_says_so_and_never_prints_a_question_mark() {

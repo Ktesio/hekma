@@ -2244,8 +2244,11 @@ async fn act_set(
     settle(state, verb, run_ids, &passed, answers).await
 }
 
-/// The answer for a Run the set freed that no verb of its own acts on: its id
-/// and the agent that hosts it, as a Run's act answers on its calls.
+/// The answer for a Run the set freed that no verb of its own acts on (it has
+/// no wire path): its hosting agent's row read back, as an agent's own Run is
+/// answered. The read-back is the true thing to say: the Run is resumed
+/// because its agent is, and the row shows the agent's state. When the read
+/// fails, the row names the agent only, and says so.
 async fn freed_document(state: &ApiState, run_id: &str) -> dto::RunActDocument {
     let agent = state
         .engine
@@ -2253,15 +2256,25 @@ async fn freed_document(state: &ApiState, run_id: &str) -> dto::RunActDocument {
         .await
         .ok()
         .and_then(|view| view.record.instance);
-    dto::RunActDocument {
-        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
-        run_id: run_id.to_string(),
-        instance: None,
-        acts_on: None,
-        agent,
-        completed: None,
-        waited_ms: None,
-        still_parked: None,
+    match agent {
+        Some(agent) => {
+            let read_back = state
+                .engine
+                .fleet_entry(&agent)
+                .await
+                .map_err(ApiError::from);
+            acted(run_id, &agent, read_back, None)
+        }
+        None => dto::RunActDocument {
+            schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+            run_id: run_id.to_string(),
+            instance: None,
+            acts_on: None,
+            agent: None,
+            completed: None,
+            waited_ms: None,
+            still_parked: None,
+        },
     }
 }
 
@@ -4040,6 +4053,12 @@ mod tests {
                 "{listed:?}"
             );
             assert_eq!(status_of(&state, &child).await, "active", "{listed:?}");
+            // Its row reads its agent back, as an agent's own Run's does.
+            let row =
+                serde_json::to_value(&results[listed.iter().position(|at| *at == 0).unwrap()])
+                    .unwrap();
+            assert_eq!(row["instance"]["name"], "nowire", "{row}");
+            assert!(row.get("agent").is_none(), "{row}");
         }
         // Alone, with its agent left paused, it is refused naming the agent's Run.
         state.engine.pause("nowire").await.unwrap();
@@ -4188,7 +4207,7 @@ mod tests {
             .engine
             .plan_run_verb_in_set(&child, Verb::Resume, &set)
             .await;
-        assert!(planned.unwrap_err().to_string().contains(&owner));
+        let planned = planned.unwrap_err().to_string();
         let results = act_set(&state, Verb::Resume, &set, None, None, Drive::Concurrent).await;
         assert_eq!(
             answers(&results),
@@ -4198,6 +4217,15 @@ mod tests {
             ]
         );
         assert_eq!(status_of(&state, &child).await, "held");
+        // The dry run says what the act says: the agent's Run is held, to be
+        // released, not paused, which the set resumes.
+        let said = results[1].error.as_ref().unwrap()["message"].as_str();
+        assert_eq!(said, Some(planned.as_str()));
+        assert!(
+            planned.contains(&format!("hekma release {owner}")),
+            "{planned}"
+        );
+        assert!(!planned.contains("hekma agent resume"), "{planned}");
         // A release does lift the hold of an agent's running Run, in either
         // set order, and frees the child.
         for listed in [[0, 1], [1, 0]] {
