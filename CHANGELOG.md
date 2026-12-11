@@ -4,6 +4,11 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — two refusal messages of `hold`, `reject` and `reroute` corrected.**
+>
+> - **An `observed` Run's refusal said it holds no Lease.** It holds one, a heartbeat that no call goes through (its telemetry's, or its announce's); the message now says so.
+> - **On an agent's own Run without a Run Key, `reject` and `reroute` were told to "hold it once" the agent has a key.** The way out now names the verb typed, and a `reject` offers stopping the agent instead, which ends the Run.
+
 > **Unreleased — a refused hold under `--json` prints the results document.**
 >
 > - **Fixed: a `hekma hold|release|reject|reroute <run-id> --json` the Service Host refused printed only the error on stderr,** so a script reading the document got nothing. It now prints it, with one `refused` row carrying the code and message, as a refused `hekma agent resume --json` does. The exit code is unchanged.

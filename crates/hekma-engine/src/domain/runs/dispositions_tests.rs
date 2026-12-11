@@ -673,6 +673,10 @@ fn the_refusal_says_which_of_the_cases_it_is_and_the_way_out() {
         said.contains("its Run Key was revoked") && !said.contains("telemetry"),
         "{said}"
     );
+    assert!(
+        said.contains("only a heartbeat") && !said.contains("no Lease"),
+        "{said}"
+    );
 }
 
 // Cites int-ryzd95#ac3
@@ -856,9 +860,44 @@ fn the_way_out_a_refusal_names_fits_the_run() {
     );
     let text = said(&owner);
     assert!(text.contains("`hekma agent pause scribe`"), "{text}");
+    // The way out names the verb typed, and a reject suggests a stop.
+    // Cites int-epmfjm#ac2
+    for (verb, once, instead) in [
+        (
+            DispositionVerb::Reject,
+            "reject it once",
+            "stop the agent instead (`hekma agent stop scribe`)",
+        ),
+        (
+            DispositionVerb::Reroute(Some("openai/backup".to_string())),
+            "reroute it once",
+            "`hekma agent pause scribe`",
+        ),
+    ] {
+        let text = apply(&store, &owner, &verb, "operator", "t")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains(once) && text.contains(instead) && !text.contains("hold it once"),
+            "{text}"
+        );
+    }
     // Any other Run: open it with a key.
     let other = no_wire_run(&store, "run_OTHER", None, ControlDepth::Announced);
-    assert!(said(&other).contains("hekma run open --print-key"));
+    let text = said(&other);
+    assert!(text.contains("hekma run open --print-key"), "{text}");
+    assert!(text.contains("no Lease"), "{text}");
+    // An observed Run holds a Lease, its telemetry's: never "no Lease".
+    // Cites int-epmfjm#ac1
+    let observed = no_wire_run(&store, "run_SEEN", None, ControlDepth::Observed);
+    store.execute_batch_for_test(
+        "UPDATE runs SET lease_expires_at = '2099-01-01T00:00:00Z' WHERE run_id = 'run_SEEN'",
+    );
+    let text = said(&observed);
+    assert!(
+        text.contains("only a heartbeat") && !text.contains("no Lease"),
+        "{text}"
+    );
 }
 
 // Cites int-ryzd95#ac1
