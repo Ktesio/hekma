@@ -1387,33 +1387,73 @@ fn reroute_off_says_the_reroute_was_cleared_or_that_there_was_none() {
     // One Run: no reroute stored, then one stored and cleared, then none.
     says(
         &["reroute", id, "--off"],
-        &format!("Run {id} had no reroute; nothing changed"),
+        &format!("Run {id} had no reroute of its own; nothing changed"),
     );
     let run = hekma(&["reroute", id, "--via", "openai/backup"]);
     assert!(run.success, "{}", both(&run));
     says(
         &["reroute", id, "--off", "--dry-run"],
-        &format!("Run {id} would clear its reroute"),
+        &format!("Run {id} would clear its own reroute, if one is stored"),
     );
     says(
         &["reroute", id, "--off"],
-        &format!("Run {id} reroute cleared"),
+        &format!("Run {id} cleared its own reroute"),
     );
     says(
         &["reroute", id, "--off"],
-        &format!("Run {id} had no reroute; nothing changed"),
+        &format!("Run {id} had no reroute of its own; nothing changed"),
     );
 
     // A set reads the same, and `--json` keeps its wire tokens.
     let run = hekma(&["reroute", id, "--via", "openai/backup"]);
     assert!(run.success, "{}", both(&run));
     let set = ["reroute", "--selector", "team=core", "--off", "--yes"];
-    says(&set, &format!("Run {id} reroute cleared"));
-    says(&set, &format!("Run {id} had no reroute; nothing changed"));
+    says(&set, &format!("Run {id} cleared its own reroute"));
+    says(
+        &set,
+        &format!("Run {id} had no reroute of its own; nothing changed"),
+    );
     says(
         &["reroute", "--selector", "team=core", "--off", "--dry-run"],
-        &format!("Run {id} would clear its reroute"),
+        &format!("Run {id} would clear its own reroute, if one is stored"),
     );
+    let run = hekma(&["reroute", id, "--via", "openai/backup"]);
+    assert!(run.success, "{}", both(&run));
+    // A Run above that reroutes it: `--off` clears only the Run's own
+    // reroute, and says which Run above still steers its calls.
+    let run = hekma(&["reroute", id, "--off"]);
+    assert!(run.success, "{}", both(&run));
+    let opened = json(&hekma(&["run", "open", "--parent", id, "--json"]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    let child = child.as_str();
+    let run = hekma(&["reroute", id, "--via", "openai/backup"]);
+    assert!(run.success, "{}", both(&run));
+    let above = format!(
+        "Run `{id}` sends them to `openai/backup` (`hekma reroute {id} --off` clears that)"
+    );
+    for (args, says) in [
+        (
+            vec!["reroute", child, "--off"],
+            format!("Run {child} had no reroute of its own; nothing changed"),
+        ),
+        (
+            vec!["reroute", child, "--off", "--dry-run"],
+            format!("Run {child} would clear its own reroute, if one is stored"),
+        ),
+    ] {
+        let run = hekma(&args);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        let out = both(&run);
+        assert!(!out.contains("rerouted"), "{args:?}: {out}");
+        assert!(
+            out.contains(&says) && out.contains(&above),
+            "{args:?}: {out}"
+        );
+    }
+    let run = hekma(&["reroute", id, "--off"]);
+    assert!(run.success, "{}", both(&run));
+    let run = hekma(&["reroute", child, "--off"]);
+    assert!(!both(&run).contains("still reroutes"), "{}", both(&run));
     let run = hekma(&["reroute", id, "--via", "openai/backup"]);
     assert!(run.success, "{}", both(&run));
     let document = json(&hekma(&["reroute", id, "--off", "--json"]));

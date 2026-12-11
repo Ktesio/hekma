@@ -129,12 +129,15 @@ fn plan_one(
 
 /// One row's human line. `off` is `reroute --off`: the outcome tokens
 /// (`rerouted`, `unchanged`, `would-reroute`) are the `--json` wire
-/// vocabulary and stay; the line says a reroute was cleared, or that there
-/// was none.
+/// vocabulary and stay; the line says the Run's own reroute was cleared, or
+/// that it had none (a Run above may still reroute it: the qualifier says).
 fn render(result: &ActResult, off: bool) -> Option<String> {
     if let Some(verb) = result.outcome.strip_prefix("would-") {
         let mut line = if off {
-            format!("Run {} would clear its reroute", result.run_id)
+            format!(
+                "Run {} would clear its own reroute, if one is stored",
+                result.run_id
+            )
         } else {
             format!("Run {} would {verb}", result.run_id)
         };
@@ -144,8 +147,11 @@ fn render(result: &ActResult, off: bool) -> Option<String> {
         return Some(line);
     }
     let mut line = match (off, result.outcome.as_str()) {
-        (true, "rerouted") => format!("Run {} reroute cleared", result.run_id),
-        (true, "unchanged") => format!("Run {} had no reroute; nothing changed", result.run_id),
+        (true, "rerouted") => format!("Run {} cleared its own reroute", result.run_id),
+        (true, "unchanged") => format!(
+            "Run {} had no reroute of its own; nothing changed",
+            result.run_id
+        ),
         _ => format!("Run {} {}", result.run_id, result.outcome),
     };
     for key in ["still_parked", "qualifier"] {
@@ -307,13 +313,15 @@ fn single(
         return fanout::finish(words, flags, 1, vec![row], None, &render);
     }
     if changed && off {
-        ui::success(format!("Run {run_id} reroute cleared"));
+        ui::success(format!("Run {run_id} cleared its own reroute"));
     } else if changed {
         ui::success(format!("Run {run_id} {}", words.past));
     } else if still_parked.is_some() {
         ui::note(format!("Run {run_id} has no hold to release"));
     } else if off {
-        ui::note(format!("Run {run_id} had no reroute; nothing changed"));
+        ui::note(format!(
+            "Run {run_id} had no reroute of its own; nothing changed"
+        ));
     } else {
         ui::note(format!(
             "Run {run_id} was already {}; nothing changed",

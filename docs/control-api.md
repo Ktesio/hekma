@@ -748,7 +748,7 @@ never refused for want of a way to the proxy. A Run that reaches the proxy throu
 (a self-reported agent's Run, or a Run opened inside it) is acted on, and the
 answer then carries `qualifier`, a sentence saying that only the calls made
 through the proxy with its Run Key are affected (or, for a release or a
-reroute off where nothing reaches the proxy now, that nothing does, and for a Run whose own Run Key was revoked, whether calls made later with a new Run Key are held: they are, until the hold is released, while a hold still stands on the Run or on a Run above it, and are not otherwise; a `--dry-run` words what will stand after the verb); an ended Run is `409 run-ended`. The set forms answer one result per Run,
+reroute off where nothing reaches the proxy now, that nothing does; for a Run whose own Run Key was revoked, each hold or pause that still parks calls made later with a new Run Key, with what lifts it, or that no hold does; and, for a `reroute` off, a Run above that still reroutes the Run); a set `release` or `reroute` off words each Run's `qualifier` once every Run of the set has acted; an ended Run is `409 run-ended`. The set forms answer one result per Run,
 like every set act. See [the metering proxy](metering-proxy.md#hold-release-reroute-and-reject)
 for what each reason does to a call.
 

@@ -363,24 +363,52 @@ pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
     store: &S,
     record: &super::RunRecord,
 ) -> Result<Option<super::RunRecord>, crate::ports::StoreError> {
+    Ok(holders_above(store, record)?
+        .into_iter()
+        .next()
+        .map(|holder| holder.run))
+}
+
+/// A Run above another that parks the calls beneath it: why, so each can be
+/// named with its own way out.
+pub(crate) struct Holder {
+    pub run: super::RunRecord,
+    /// A process-owning Run that is `held`: its agent is paused.
+    pub paused: bool,
+    /// The Run's own `hold` disposition stands.
+    pub held: bool,
+}
+
+/// Every ancestor of `record` that holds it, nearest first, by the walk
+/// [`held_ancestor`] describes (which answers the first of them): an
+/// ancestor's own `hold` counts up to an ended Run, a paused agent's Run
+/// counts through one. One ancestor can be both.
+pub(crate) fn holders_above<S: crate::ports::RunRecords + ?Sized>(
+    store: &S,
+    record: &super::RunRecord,
+) -> Result<Vec<Holder>, crate::ports::StoreError> {
     let mut past_ended = false;
+    let mut holders = Vec::new();
     for ancestor in store.run_chain(&record.run_id)?.into_iter().skip(1) {
         if ancestor.is_ended() {
             past_ended = true;
             continue;
         }
-        let paused_owner = ancestor.process_owner && ancestor.status == super::RunStatus::Held;
-        if paused_owner
-            || (!past_ended
-                && store
-                    .run_disposition_reasons(&ancestor.run_id)?
-                    .iter()
-                    .any(|reason| reason == "hold"))
-        {
-            return Ok(Some(ancestor));
+        let paused = ancestor.process_owner && ancestor.status == super::RunStatus::Held;
+        let held = !past_ended
+            && store
+                .run_disposition_reasons(&ancestor.run_id)?
+                .iter()
+                .any(|reason| reason == "hold");
+        if paused || held {
+            holders.push(Holder {
+                run: ancestor,
+                paused,
+                held,
+            });
         }
     }
-    Ok(None)
+    Ok(holders)
 }
 
 /// The refusal of `verb` (`resume` or `release`) on a child Run that is

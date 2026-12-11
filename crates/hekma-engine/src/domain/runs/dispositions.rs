@@ -198,6 +198,27 @@ fn qualifier(
     verb: &DispositionVerb,
     planned: bool,
 ) -> Result<Option<String>, RunError> {
+    let reach = reach_qualifier(store, record, verb, planned)?;
+    // A reroute off clears only this Run's own reroute: one above it still
+    // steers its calls, whatever the Run's reach.
+    let above = if *verb == DispositionVerb::Reroute(None) {
+        reroute_above(store, record)?
+    } else {
+        None
+    };
+    Ok(match (reach, above) {
+        (Some(reach), Some(above)) => Some(format!("{reach}. {above}")),
+        (reach, above) => reach.or(above),
+    })
+}
+
+/// The part of [`qualifier`] about what the Run reaches the proxy by.
+fn reach_qualifier(
+    store: &SqliteStore,
+    record: &RunRecord,
+    verb: &DispositionVerb,
+    planned: bool,
+) -> Result<Option<String>, RunError> {
     if record.wire_path {
         return Ok(None);
     }
@@ -218,8 +239,7 @@ fn qualifier(
         let parked = if has_run_key(store, record, false)? {
             format!(
                 "Any call still parked there was made with a Run Key since revoked, and is \
-                 refused (`401 hekma_credential_revoked`) once released; calls made later with a \
-                 new Run Key {}",
+                 refused (`401 hekma_credential_revoked`) once released; {}",
                 new_key_calls(store, record, verb, planned)?
             )
         } else {
@@ -241,48 +261,109 @@ fn qualifier(
     )))
 }
 
-/// Whether calls made later with a new Run Key on `record` are held, for the
-/// qualifier: "are not held", or "are held too" with the hold that parks them
-/// and the command that lifts it. A hold on the Run itself stands unless the
-/// verb is the `release` that deletes it; a hold (or a pause) on a Run above
-/// it stands whatever the verb does.
+/// What parks calls made later with a new Run Key on `record`, for the
+/// qualifier: every hold or pause that stands after the verb, each with the
+/// command that lifts it, or that none does. A hold on the Run itself stands
+/// unless the verb is the `release` that deletes it; a hold on a Run above
+/// it, and a paused agent's Run in the chain or hosting the Run, stand
+/// whatever the verb does. A budget `pause` is not named here: a release's
+/// `still_parked` says that.
 fn new_key_calls(
     store: &SqliteStore,
     record: &RunRecord,
     verb: &DispositionVerb,
     planned: bool,
 ) -> Result<String, RunError> {
-    let own = store
+    let id = record.run_id.as_str();
+    let resume = |run: &RunRecord| match run.instance.as_deref() {
+        Some(agent) => format!("`hekma agent resume {agent}`"),
+        None => "a resume of the agent".to_string(),
+    };
+    let mut parks: Vec<String> = Vec::new();
+    let own_hold = store
         .run_disposition_reasons(&record.run_id)?
         .iter()
         .any(|reason| reason == "hold")
         && !(planned && *verb == DispositionVerb::Release);
-    let above = super::verbs::held_ancestor(store, record)?;
-    let own_release = format!("`hekma release {}`", record.run_id.as_str());
-    // The ancestor: a paused agent's Run is lifted by resuming the agent,
-    // any other holds on its own, and `release` lifts that.
-    let above = above.map(|ancestor| {
-        let id = ancestor.run_id.as_str();
-        if ancestor.process_owner && ancestor.status == RunStatus::Held {
-            let resume = match ancestor.instance.as_deref() {
-                Some(agent) => format!("`hekma agent resume {agent}`"),
-                None => "`hekma agent resume`".to_string(),
-            };
-            format!("the agent that hosts Run `{id}` above it is resumed ({resume})")
-        } else {
-            format!("the hold on Run `{id}` above it is released (`hekma release {id}`)")
+    if own_hold {
+        parks.push(format!(
+            "the hold on this Run (lifted by `hekma release {id}`)"
+        ));
+    }
+    let mut paused: Vec<RunRecord> = Vec::new();
+    if record.process_owner && record.status == RunStatus::Held {
+        parks.push(format!(
+            "the pause of the agent that hosts this Run (lifted by {})",
+            resume(record)
+        ));
+        paused.push(record.clone());
+    }
+    for holder in super::verbs::holders_above(store, record)? {
+        let above = holder.run.run_id.as_str();
+        if holder.held {
+            parks.push(format!(
+                "the hold on Run `{above}` above it (lifted by `hekma release {above}`)"
+            ));
         }
-    });
-    Ok(match (own, above) {
-        (false, None) => "are not held".to_string(),
-        (true, None) => {
-            format!("are held too, until the hold on this Run is released ({own_release})")
+        if holder.paused {
+            parks.push(format!(
+                "the pause of the agent that hosts Run `{above}` above it (lifted by {})",
+                resume(&holder.run)
+            ));
+            paused.push(holder.run);
         }
-        (false, Some(above)) => format!("are held too, until {above}"),
-        (true, Some(above)) => format!(
-            "are held too, until the hold on this Run is released ({own_release}) and {above}"
+    }
+    // The proxy reads the agent's own Run whatever the chain between: a Run
+    // inside a paused agent is parked too.
+    if let Some(owner) = record
+        .instance
+        .as_deref()
+        .and_then(|instance| crate::domain::InstanceName::new(instance).ok())
+        .map(|instance| store.open_process_run(&instance))
+        .transpose()?
+        .flatten()
+    {
+        if owner.status == RunStatus::Held && !paused.iter().any(|run| run.run_id == owner.run_id) {
+            parks.push(format!(
+                "the pause of the agent that hosts it (lifted by {})",
+                resume(&owner)
+            ));
+        }
+    }
+    Ok(match parks.split_last() {
+        None => "no hold stands on it or above it, so a hold does not park calls made later \
+                 with a new Run Key"
+            .to_string(),
+        Some((only, [])) => {
+            format!("calls made later with a new Run Key are held too, by {only}")
+        }
+        Some((last, rest)) => format!(
+            "calls made later with a new Run Key are held too, by {} and {last}",
+            rest.join(", ")
         ),
     })
+}
+
+/// The nearest Run above `record` that reroutes it, read as the proxy does
+/// (the nearest reroute up the open chain wins), and the way to clear it.
+fn reroute_above(store: &SqliteStore, record: &RunRecord) -> Result<Option<String>, RunError> {
+    for ancestor in store.run_chain(&record.run_id)?.into_iter().skip(1) {
+        if ancestor.is_ended() {
+            break;
+        }
+        let route = store
+            .run_disposition_reasons(&ancestor.run_id)?
+            .into_iter()
+            .find_map(|reason| reason.strip_prefix("reroute ").map(str::to_string));
+        if let Some(route) = route {
+            let above = ancestor.run_id.as_str();
+            return Ok(Some(format!(
+                "A Run above it still reroutes its calls: Run `{above}` sends them to `{route}` \
+                 (`hekma reroute {above} --off` clears that)"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `verb` would act on `run_id`, read-only: the refusal the act
