@@ -3658,6 +3658,18 @@ impl Engine {
         Some(format!("{calls} stay parked: {why}"))
     }
 
+    /// Why `run_id`'s calls are parked now, with what lifts each reason, read
+    /// from the published snapshot as it stands: a paused agent, a budget
+    /// `pause`, a held Run above it. `None` when its calls are not parked.
+    /// A set `resume` or `release` reads it again once the whole set has
+    /// acted, so each Run's sentence is written from what stands then.
+    pub async fn parked_now(&self, run_id: &str) -> Option<String> {
+        self.inner
+            .run_snapshot
+            .current()
+            .still_parked(&RunId::from_wire(run_id))
+    }
+
     /// What to add to a refused resume (`refusal`, from [`Engine::resume`]
     /// or a Run's resume): when the agent is `running`, so there was
     /// nothing to resume, and a budget `pause` still parks its calls (the
@@ -5349,6 +5361,11 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.parked_after_resume(name))
+    }
+
+    /// Blocking twin of [`Engine::parked_now`].
+    pub fn parked_now(&self, run_id: &str) -> Option<String> {
+        self.engine.rt.block_on(self.engine.parked_now(run_id))
     }
 
     /// Blocking twin of [`Engine::parked_when_resume_refused`].

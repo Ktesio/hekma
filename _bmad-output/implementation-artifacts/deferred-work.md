@@ -1426,3 +1426,16 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: docs/commands.md and docs/control-api.md said an `observed` Run reaches the proxy by no wire path, no Lease and no active Run Key, though it holds a heartbeat Lease; the Selectors CHANGELOG entry still said a child's calls cannot be held or rejected.
   evidence: read against `gate()` in `crates/hekma-engine/src/domain/runs/dispositions.rs` and the later hold, release, reroute and reject CHANGELOG entry.
   resolved: the pages state the observed exception as docs/metering-proxy.md does, and the entry points at the metering proxy. 2026-12-11
+- **A set `resume` or `release` told a Run it stayed parked for a hold the same set lifted.**
+  source_spec: docs-port findings item 31 (point 1, intent int-sm5vxj)
+  summary: each member's `still_parked` was worded right after its own act, from the state then, while a set acts concurrently (`resume`) or one Run at a time in set order (`release`). A child could answer "a Run above it is held" though the set resumed or released its parent, and `hekma run show` read it `active`. Islam's ruling (2026-12-11, dec-j6cet5): the acts stay as they are and each sentence is written after the whole set has acted.
+  evidence: `a_set_resume_does_not_tell_a_run_it_stays_parked_for_a_hold_the_set_lifts` failed with `left: [Some("its calls stay parked: a Run above it is held (until that Run is released)"), None] right: [None, None]`, and `a_set_release_listing_a_child_first_does_not_tell_it_a_parent_the_set_releases_is_held` with the same sentence on the child.
+  resolved: `settle` (resume) and `disposition_set` (release) read each acted member's sentence again from the published snapshot (`Engine::parked_now`) once the set is done. 2026-12-11
+- **A set resume or release refuses, at plan time, a child held only by its parent, even when the same set resumes that parent.**
+  source_spec: docs-port findings item 31 (point 1 review, intent int-sm5vxj)
+  summary: a child held with no hold of its own under a held ancestor is refused "held by parent … until that ancestor resumes" when the set plans, from the state before any member acts. If the same set resumes or releases that ancestor, the child ends `active` under a `refused` row (exit 4): the same stale answer the `still_parked` fix removed, on a refused row. The ruling kept refusals as they are, so this needs Islam's call.
+  evidence: `crates/hekma-engine/src/engine.rs` (`plan_run_verb`, the held-ancestor refusal) and `crates/hekma-engine/src/domain/runs/dispositions.rs` (`apply`, the release arm). Found from code only.
+- **A resumed agent's own Run that an Operator hold still parks answers `resumed` with no `still_parked`.**
+  source_spec: docs-port findings item 31 (point 1 review, intent int-sm5vxj)
+  summary: the row of an agent's own Run, resumed as the agent, words only the agent's budget latch (`parked_after_resume`). A hold on that Run through its Run Key, or on a Run above it, still parks its keyed calls, and the row says nothing of it. The single-Run route and the set route answer the same.
+  evidence: `act_one` and `parked_after_set` in `crates/hekma-host/src/control/routes.rs` (the agent branches); `Engine::parked_after_resume`. Found from code only.

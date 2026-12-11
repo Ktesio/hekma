@@ -4562,6 +4562,7 @@ fn an_agent_whose_only_way_to_the_proxy_is_its_run_key_is_told_what_would_be_par
     assert_eq!(text.matches(conditional).count(), 2, "{text}");
     assert!(!text.contains("its model calls"), "{text}");
     let why = facade.parked_after_resume("keyed").expect("said");
+    assert!(facade.parked_now(owner.as_str()).is_some());
     assert!(
         why.starts_with(conditional) && why.contains("hekma budget set keyed"),
         "{why}"
@@ -4803,6 +4804,8 @@ fn a_refused_resume_after_an_operators_resume_lifted_the_budget_pause_is_not_tol
     let facade = engine.blocking();
     facade.resume("lifted").unwrap();
     assert_eq!(facade.parked_after_resume("lifted"), None);
+    // Read from the snapshot as it stands: the same answer for the Run.
+    assert_eq!(facade.parked_now(owner.as_str()), None);
     let refusal = refused_resume(&facade, "lifted");
     assert_eq!(facade.parked_when_resume_refused("lifted", &refusal), None);
     facade.stop("lifted", Some(Duration::from_secs(5))).unwrap();
