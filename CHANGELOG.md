@@ -4,6 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — doc corrections: a raised ceiling does not resume a paused agent, and what a refused hold says.**
+>
+> - **Raising or clearing the ceiling does not resume an agent a budget `pause` paused:** it drops the breach, and the agent stays paused with its calls parked until `hekma agent resume`. The hosting, metering-proxy and announce pages read as if the ceiling freed the calls.
+> - **`observed` Runs:** `release` and `reroute --off` succeed there; the runs page said every acting verb fails fast. A refused `hold`, `reject` or `reroute` says why nothing reaches the proxy rather than naming a depth.
+> - **A stop that fails** is named where the Control API and the commands page said a normal host stop stops a detached agent.
+
 > **Unreleased — `stop` and `drain` of a Run with no process end it `stopped` or `drained` (hekma-engine 0.12.0).**
 >
 > - **The end cause now names the Operator's verb.** `hekma agent stop` and `drain` on a Run that owns no process (by run id, through a Selector, or over the Control API) rejected its calls and ended it with cause `closed`, the same as a client closing its own Run. It now records `stopped` or `drained`; `hekma run close` and the close routes still record `closed`, and a Run beneath that the stop ends reads `parent-ended`. Runs are in no release yet.
@@ -39,7 +45,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 
 > **Unreleased — doc corrections: a budget pause that could not pause an agent, and a stop that failed.**
 >
-> - **An agent's budget `pause` lifts when an Operator resumes the agent it paused or the ceiling is raised or cleared; where the budget could not pause the agent, only the ceiling lifts it.** The hosting, metering-proxy and announce pages said "until a resume lifts it", which is not true of a `pause` that could not pause the agent: a resume of a still-running agent is refused.
+> - **An agent's budget `pause` lifts when an Operator resumes the agent it paused; where the budget could not pause the agent, when the ceiling is raised or cleared.** Raising the ceiling of an agent the budget did pause leaves it paused, its calls parked until `hekma agent resume`. The hosting, metering-proxy and announce pages said "until a resume lifts it", which is not true of a `pause` that could not pause the agent: a resume of a still-running agent is refused.
 > - **A normal host stop stops every agent through the bounded ladder, but a stop that fails leaves the agent.** The host prints `NOT stopped … it may still be running` and still exits `0`; a detached agent can then outlive the host, and the next host adopts it as after a crash. The hosting page said a normal stop left no agent running.
 
 > **Unreleased — ending a Run ends every Run beneath it (hekma-engine 0.12.0).**

@@ -3748,8 +3748,11 @@ impl Engine {
     /// Metering Proxy (story 23-4). Each verb sets or clears only its own
     /// reason; the proxy acts on the strongest over the Run's ancestor chain
     /// (reject > hold > reroute > pass) from the next published snapshot.
-    /// A Run with no wire path fails fast naming its depth or Metering
-    /// Source. `set_by` is recorded (`operator`, `host`).
+    /// `hold`, `reject` and a reroute to a route are refused, naming why,
+    /// when neither the Run nor any Run beneath it reaches the proxy (a wire
+    /// path, a Lease or an active Run Key; an `observed` Run's telemetry
+    /// Lease does not count). A release and a reroute off only clear what is
+    /// stored. `set_by` is recorded (`operator`, `host`).
     pub async fn set_disposition(
         &self,
         run_id: &str,
