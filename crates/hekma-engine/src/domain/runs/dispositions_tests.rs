@@ -939,8 +939,8 @@ fn a_release_where_nothing_reaches_the_proxy_says_what_the_run_holds() {
             "{said}"
         );
         assert!(
-            said.contains("never held a Run Key")
-                && said.contains("a Run beneath it made with a Run Key since revoked")
+            said.contains("This Run never held a Run Key")
+                && said.contains("no call of its own is parked there")
                 && !said.contains("was made with a Run Key since revoked"),
             "{said}"
         );

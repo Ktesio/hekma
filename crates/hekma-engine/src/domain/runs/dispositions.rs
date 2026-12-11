@@ -199,30 +199,25 @@ fn qualifier(
         // An observed Run holds a Lease (its telemetry's, or its endpoint
         // announce's): a heartbeat, which no call goes through.
         let reaches = if observed {
-            "this Run reaches the metering proxy by no wire path or active Run Key now, and the \
-             Lease an observed Run holds is only a heartbeat"
+            "this Run reaches the metering proxy by no wire path or active Run Key now, nor does \
+             any Run beneath it (the Lease an observed Run holds is only a heartbeat)"
         } else {
-            "this Run reaches the metering proxy by no wire path, Lease or active Run Key now"
+            "this Run reaches the metering proxy by no wire path, Lease or active Run Key now, \
+             nor does any Run beneath it"
         };
         // A parked call came through a Run Key since revoked: this Run's own
-        // only if it ever held one.
+        // only if it ever held one (token rows are never deleted).
         let parked = if has_run_key(store, record, false)? {
-            "Any call still parked there was made with a Run Key since revoked".to_string()
+            "Any call still parked there was made with a Run Key since revoked, and is refused \
+             (`401 hekma_credential_revoked`) once released; calls made later with a new Run Key \
+             are not held"
         } else {
-            let never = if observed {
-                "An observed Run known only from its telemetry never held a Run Key"
-            } else {
-                "This Run never held a Run Key"
-            };
-            format!(
-                "{never}, so a call still parked there can only be one a Run beneath it made \
-                 with a Run Key since revoked"
-            )
+            "This Run never held a Run Key, so no call of its own is parked there; a call a Run \
+             beneath it made with a Run Key since revoked is refused (`401 \
+             hekma_credential_revoked`) once released"
         };
         return Ok(Some(format!(
-            "{reaches} (nor does any Run beneath it): the {} clears what was stored. {parked}, \
-             and is refused (`401 hekma_credential_revoked`) once released; a Run Key issued \
-             later is not held by it",
+            "{reaches}: the {} clears what was stored. {parked}",
             verb.as_str()
         )));
     }
