@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — doc corrections: an `observed` Run's Lease, and the Selectors entry.** The commands reference, the Control API page and the runs page no longer list an `observed` Run among Runs with no Lease (it holds one, a heartbeat that a hold does not count), and the Selectors entry no longer says a child Run's calls cannot be held or rejected.
+
 > **Unreleased — what a release says of an `observed` Run that reaches the proxy by nothing.** `release` and `reroute --off` no longer say an `observed` Run has no Lease (its Lease is only a heartbeat), and a Run that never held a Run Key is no longer told a parked call was made with its key.
 
 > **Unreleased — two refusal messages of `hold`, `reject` and `reroute` corrected.** An `observed` Run's refusal no longer says it holds no Lease (its Lease is only a heartbeat), and on an agent's own Run the way out names the verb typed.

@@ -737,10 +737,9 @@ or clears only its own reason. An unknown route, or a route that would take
 a held provider key off its origin, is `400 invalid-request`; `hold`, `reject`
 and `reroute` to a route are `409 verb-unavailable`, naming why, for a Run that,
 with every Run beneath it, reaches the metering proxy by no wire path, no Lease
-and no active Run Key (a Run opened without a Run Key, or one whose Run Key was
-revoked), and for an `observed` Run that, with every Run beneath it, has no wire
-path and no active Run Key (one known only from its telemetry: the Lease an
-`observed` Run holds is only a heartbeat, not a way to the proxy); `release` and
+and no active Run Key, where the Lease an `observed` Run holds does not count,
+being only a heartbeat (such as an `observed` Run known only from its
+telemetry, a Run opened without a Run Key, or one whose Run Key was revoked); `release` and
 `reroute` with `{"route": null}` only clear what is stored, so an open Run is
 never refused for want of a way to the proxy. A Run that reaches the proxy through its Run Key alone
 (a self-reported agent's Run, or a Run opened inside it) is acted on, and the

@@ -153,7 +153,7 @@ Which verbs work depends on the depth; “no” means the verb fails at once wit
 | `send`, `attach` | no | no | no | as the adapter declares |
 | hold, release, reroute, reject | `hold`, `reject` and `reroute --via` fail unless it holds an active Run Key (an endpoint announce, before its first call) or a Run beneath it reaches the proxy; `release` and `reroute --off` only clear what is stored | yes | yes | yes |
 
-For a Run with no wire path (`supervised (no wire)`, or a child opened inside such an agent) the hold, release, reroute and reject are qualified: they act on the calls made through the metering proxy with the Run's Run Key, not on calls the agent sends straight to its provider, and a Run that reaches the proxy by none of a wire path, a Lease or a Run Key (nor does any Run beneath it) is refused for `hold`, `reject` and `reroute --via` ([the metering proxy](metering-proxy.md#hold-release-reroute-and-reject)).
+For a Run with no wire path (`supervised (no wire)`, or a child opened inside such an agent) the hold, release, reroute and reject are qualified: they act on the calls made through the metering proxy with the Run's Run Key, not on calls the agent sends straight to its provider, and a Run that reaches the proxy by none of a wire path, a Lease or an active Run Key (nor does any Run beneath it; the Lease an `observed` Run holds does not count) is refused for `hold`, `reject` and `reroute --via` ([the metering proxy](metering-proxy.md#hold-release-reroute-and-reject)).
 
 `hekma run show --json` also carries the Run's resolved [Policy](policies.md)
 limits — each with its source (the Run, the agent's configuration, a Policy
