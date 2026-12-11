@@ -4633,6 +4633,142 @@ fn a_resumed_agent_is_told_an_operator_hold_on_its_run_still_parks_its_keyed_cal
         .unwrap();
 }
 
+// Cites int-fm79jv#ac5
+#[test]
+fn a_resume_does_not_say_calls_are_parked_that_a_reject_or_a_refusing_breach_refuses() {
+    // A reject (and a breach latched under `block` or `stop`) wins over a
+    // hold and a budget `pause`: the calls get an error, not a wait, and a
+    // release changes nothing. Neither sentence claims them parked.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let said = Said::default();
+    let (engine, _port) = open_saying(&state, &said);
+    let owner = start_self_reported(&engine, "rejected", manifest.path(), None);
+    let facade = engine.blocking();
+    facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Hold, "operator")
+        .unwrap();
+    facade.pause("rejected").unwrap();
+    facade.resume("rejected").unwrap();
+    assert!(facade.parked_after_resume("rejected").is_some());
+    // The hold still stands, and now a reject refuses the calls too.
+    facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Reject, "operator")
+        .unwrap();
+    assert!(facade.parked_now(&owner).is_none());
+    facade.pause("rejected").unwrap();
+    facade.resume("rejected").unwrap();
+    assert_eq!(facade.parked_after_resume("rejected"), None);
+    // The budget `pause` sentence is guarded the same way.
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    assert_eq!(facade.parked_after_resume("rejected"), None);
+    facade
+        .stop("rejected", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+// Cites int-fm79jv#ac6
+#[test]
+fn a_refused_resume_of_a_running_agent_says_an_operator_hold_still_parks_its_calls() {
+    // The agent is `running` (nothing to resume), so its resume is refused.
+    // An Operator hold on its Run parks its keyed calls all the same, and
+    // the refusal says so, beside a budget `pause` or alone.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let said = Said::default();
+    let (engine, _port) = open_saying(&state, &said);
+    let owner = start_self_reported(&engine, "running-held", manifest.path(), None);
+    let facade = engine.blocking();
+    let conditional = "calls it makes through the metering proxy, with its Run Key included,";
+    let hold = format!(
+        "an Operator hold on its Run `{owner}` holds them (until it is released: \
+         `hekma release {owner}`)"
+    );
+    // Nothing parks: the refusal stands as it was.
+    let refusal = refused_resume(&facade, "running-held");
+    assert_eq!(
+        facade.parked_when_resume_refused("running-held", &refusal),
+        None
+    );
+    // Only the hold.
+    facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Hold, "operator")
+        .unwrap();
+    let refusal = refused_resume(&facade, "running-held");
+    assert_eq!(
+        facade.parked_when_resume_refused("running-held", &refusal),
+        Some(format!("{conditional} stay parked: {hold}"))
+    );
+    // The hold and a budget `pause` the agent could not be paused for.
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    let refusal = refused_resume(&facade, "running-held");
+    let both = facade
+        .parked_when_resume_refused("running-held", &refusal)
+        .expect("said");
+    assert!(
+        both.starts_with(conditional)
+            && both.contains("`hekma agent resume` cannot lift")
+            && both.ends_with(&hold),
+        "{both}"
+    );
+    // A reject refuses the calls instead of parking them.
+    facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Reject, "operator")
+        .unwrap();
+    assert_eq!(
+        facade.parked_when_resume_refused("running-held", &refusal),
+        None
+    );
+    facade
+        .stop("running-held", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+// Cites int-fm79jv#ac1
+#[test]
+fn a_resumed_agent_on_a_metered_route_is_told_its_calls_stay_parked_by_an_operator_hold() {
+    // An engine-observed agent's own Run has a wire path, so the sentence
+    // names its calls through the metering proxy, not only those made with
+    // its Run Key.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    let owner = start_agent(
+        &engine,
+        port,
+        "metered",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    let facade = engine.blocking();
+    facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Hold, "operator")
+        .unwrap();
+    facade.pause("metered").unwrap();
+    facade.resume("metered").unwrap();
+    assert_eq!(
+        facade.parked_after_resume("metered"),
+        Some(format!(
+            "its calls through the metering proxy stay parked: an Operator hold on its Run \
+             `{owner}` holds them (until it is released: `hekma release {owner}`)"
+        ))
+    );
+    facade
+        .stop("metered", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
 // Cites int-n2jn9c#ac6
 #[test]
 fn a_self_reported_agents_run_key_children_are_said_to_be_parked_too() {
@@ -5271,12 +5407,12 @@ fn a_self_reported_agents_own_run_is_held_by_itself_and_its_release_in_a_pause_s
     // A hold of the agent's own Run parks the calls made with its own key
     // (the agent is running; only the Run is held), and a release frees them.
     facade
-        .set_disposition(&owner, hekma_engine::DispositionVerb::Hold, "operator")
+        .set_disposition(&owner, DispositionVerb::Hold, "operator")
         .unwrap();
     let parked = call_in_background(port, "/openai/chat".to_string(), Some(key.clone()));
     wait_for_held(&engine, &owner, 1);
     let released = facade
-        .set_disposition(&owner, hekma_engine::DispositionVerb::Release, "operator")
+        .set_disposition(&owner, DispositionVerb::Release, "operator")
         .unwrap();
     assert!(released.changed && released.still_parked.is_none());
     let answer = parked.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -5288,7 +5424,7 @@ fn a_self_reported_agents_own_run_is_held_by_itself_and_its_release_in_a_pause_s
         child_with_key(&engine, hekma_engine::RunParent::Instance("own".into()));
     facade.pause("own").unwrap();
     let released = facade
-        .set_disposition(&owner, hekma_engine::DispositionVerb::Release, "operator")
+        .set_disposition(&owner, DispositionVerb::Release, "operator")
         .unwrap();
     assert!(!released.changed);
     let why = released.still_parked.expect("the pause still parks them");

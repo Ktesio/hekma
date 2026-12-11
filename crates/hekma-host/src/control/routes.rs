@@ -2194,10 +2194,10 @@ async fn settle(
 
 /// What still parks a resumed member's calls, read after the whole set has
 /// acted. A Run that acted on its calls reads the published snapshot; one that
-/// resumed its agent reads the agent's budget latch, as its own act did; one
-/// that says neither (no act answers so) is said to have nothing parked rather
-/// than worded from a snapshot that could misname its own hold, and never
-/// keeps its own older sentence.
+/// resumed its agent reads what parks the agent's calls (its budget latch, an
+/// Operator hold on its own Run), as its own act did; one that says neither
+/// (no act answers so) is said to have nothing parked rather than worded from
+/// a read of a Run it did not act on, and never keeps its own older sentence.
 async fn parked_after_set(state: &ApiState, answer: &dto::RunActDocument) -> Option<String> {
     if answer.acts_on == Some(dto::ACTS_ON_CALLS) {
         return state.engine.parked_now(&answer.run_id).await;

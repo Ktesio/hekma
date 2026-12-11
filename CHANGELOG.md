@@ -4,11 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
-> **Unreleased — a resumed agent's answer says an Operator `hold` on its Run still parks its calls (hekma-engine 0.12.0).**
+> **Unreleased — a resume says an Operator `hold` on the agent's Run still parks its calls (hekma-engine 0.12.0).**
 >
-> - **Fixed: `hekma agent resume` (by name, by the agent's own Run id or in a Selector set, and the Control API's `POST /v0/instances/{name}/resume`, `POST /v0/runs/{id}/resume` and `POST /v0/runs/resume`) answered `resumed` with no `still_parked` while an Operator `hold` on the agent's own Run, or on a Run above it, still parked its calls.** Only a `release` deletes a hold, so the calls made through the metering proxy with the Run's Run Key stayed parked. The answer now says so, names the Run and gives `hekma release <run-id>`, beside the budget `pause` sentence when that stands too. With no hold standing, the answer is unchanged.
-> - **Fixed: a Run's own hold was worded "a Run above it is held".** A `still_parked` sentence for a Run whose own hold parks its calls now names that hold and its `hekma release <run-id>`.
-> - **Engine surface within the unreleased `hekma-engine` 0.12.0:** no new items; `Engine::parked_after_resume` now words an Operator hold too.
+> - **Fixed: `hekma agent resume` (by name, by the agent's own Run id or in a Selector set, and the Control API's `POST /v0/instances/{name}/resume`, `POST /v0/runs/{id}/resume` and `POST /v0/runs/resume`) answered `resumed` with no `still_parked` while an Operator `hold` on the agent's own Run still parked its calls.** Only a `release` deletes a hold, so the agent's calls through the metering proxy stayed parked. The answer now says so, names the Run and gives `hekma release <run-id>`, beside the budget `pause` sentence when that stands too. Where only the agent's own Run Key reaches the proxy it says the calls the agent makes with that key stay parked; where the agent reaches the proxy by a metered route, that its calls do. With no hold standing, the answer is unchanged.
+> - **Fixed: the same answer no longer says the calls are parked when a reject, or a breach latched under `block` or `stop`, refuses them.** Those win over a hold and a budget `pause`: the calls get an error, not a wait, and a `release` changes nothing. The resume now says nothing of them, for the budget `pause` sentence as well.
+> - **Fixed: a refused resume of a running agent (exit `4`, HTTP `409`) said nothing of an Operator `hold` on its Run.** Where the budget could not pause the agent, the refusal named the ceiling but not the hold, so raising the ceiling left every call parked unnoticed. The refusal (and the `409`'s `error.still_parked`) now adds the hold and `hekma release <run-id>`, beside the budget sentence or alone when only the hold parks the calls.
+> - **Engine surface within the unreleased `hekma-engine` 0.12.0:** none new; `Engine::parked_after_resume` and `Engine::parked_when_resume_refused` word the hold too.
 
 > **Unreleased — a set `resume` or `release` says what still parks a Run after the whole set has acted (hekma-engine 0.12.0).**
 >

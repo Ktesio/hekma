@@ -3641,30 +3641,23 @@ impl Engine {
     /// the agent holds them until the ceiling is raised or cleared (an
     /// Operator's resume overrides only a cap that did pause it); one still
     /// pending is lifted by pausing and resuming it too; and an Operator
-    /// `hold` on the agent's own Run, or on a Run above it, holds them until
-    /// it is released (a resume never lifts a hold: only `hekma release`
-    /// deletes one). Both are said when both stand. Where the agent's own Run
-    /// Key is its only way to the proxy, the words say what would be parked.
-    /// `None` when nothing holds them, or when no call of the agent can reach
-    /// the proxy. The store is read only when the published snapshot holds
-    /// such a latch or hold.
+    /// `hold` on the agent's own Run holds them until it is released (a
+    /// resume never lifts a hold: only `hekma release` deletes one). Both
+    /// are said when both stand. Where the agent's own Run Key is its only
+    /// way to the proxy, the words say what would be parked. `None` when
+    /// nothing holds them, when a reject or a refusing breach refuses them
+    /// instead (they are not parked then), or when no call of the agent can
+    /// reach the proxy. The store is read only when the published snapshot
+    /// holds such a latch or hold.
     pub async fn parked_after_resume(&self, name: &str) -> Option<String> {
-        let snapshot = self.inner.run_snapshot.current();
-        let owner = snapshot.owner_of(name)?;
-        let parking = owner.disposition.breach_pause;
-        let unpaused = owner.disposition.breach_pause_unpaused;
-        let hold = snapshot.hold_over(&owner.record.run_id);
-        if parking == 0 && hold.is_none() {
-            return None;
-        }
-        let calls = self.agent_calls(name, false).await?;
+        let parking = self.agent_parking(name, false).await?;
         let mut why = Vec::new();
-        if parking != 0 {
+        if parking.budget != 0 {
             let ceiling =
                 format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
-            why.push(if parking & !unpaused == 0 {
+            why.push(if parking.budget & !parking.unpaused == 0 {
                 format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
-            } else if unpaused == 0 {
+            } else if parking.unpaused == 0 {
                 format!(
                     "a budget `pause` still holds them {ceiling}, or you pause it and resume it"
                 )
@@ -3672,15 +3665,14 @@ impl Engine {
                 format!("a budget `pause` still holds them {ceiling}")
             });
         }
-        if let Some(hold) = hold {
-            why.push(hold.words("its Run", &owner.record.run_id));
-        }
-        Some(format!("{calls} stay parked: {}", why.join("; ")))
+        why.extend(parking.hold);
+        Some(format!("{} stay parked: {}", parking.calls, why.join("; ")))
     }
 
     /// Why `run_id`'s calls are parked now, with what lifts each reason, read
     /// from the published snapshot as it stands: a paused agent, a budget
-    /// `pause`, a held Run above it. `None` when its calls are not parked.
+    /// `pause`, an Operator hold on the Run or on a Run above it. `None`
+    /// when its calls are not parked.
     /// A set `resume` or `release` reads it again once the whole set has
     /// acted, so each Run's sentence is written from what stands then.
     pub async fn parked_now(&self, run_id: &str) -> Option<String> {
@@ -3692,13 +3684,15 @@ impl Engine {
 
     /// What to add to a refused resume (`refusal`, from [`Engine::resume`]
     /// or a Run's resume): when the agent is `running`, so there was
-    /// nothing to resume, and a budget `pause` still parks its calls (the
-    /// same test as [`Engine::parked_after_resume`]: a latch an Operator's
-    /// resume has not lifted, on an agent whose calls can reach the proxy),
-    /// say so and what lifts it: the ceiling, and for a latch still pending
-    /// (not one the pause could not pause the agent for) pausing the agent
-    /// then resuming it; a resume of the running agent never does. `None`
-    /// for any other refusal, when the agent no longer runs, and when
+    /// nothing to resume, and something still parks its calls (the same
+    /// test as [`Engine::parked_after_resume`], on an agent whose calls can
+    /// reach the proxy), say so and what lifts it. A budget `pause` a resume
+    /// has not lifted: the ceiling, and for a latch still pending (not one
+    /// the pause could not pause the agent for) pausing the agent then
+    /// resuming it; a resume of the running agent never does. An Operator
+    /// `hold` on the agent's own Run: `hekma release`, said beside the
+    /// budget `pause` when both stand, and alone when only the hold does.
+    /// `None` for any other refusal, when the agent no longer runs, and when
     /// nothing parks the calls: the refusal then stands as it was.
     pub async fn parked_when_resume_refused(
         &self,
@@ -3716,40 +3710,51 @@ impl Engine {
         }
         // The refusal was read at the transition gate; the agent may have
         // been paused since, so the hint is read only while it still runs.
-        let (calls, parking, unpaused) = self.budget_parking(name, true).await?;
-        let why = resume_refusal_why(name, parking, unpaused);
-        Some(format!("{calls} stay parked: {why}"))
+        let parking = self.agent_parking(name, true).await?;
+        let mut why = Vec::new();
+        if parking.budget != 0 {
+            why.push(resume_refusal_why(name, parking.budget, parking.unpaused));
+        }
+        why.extend(parking.hold);
+        Some(format!("{} stay parked: {}", parking.calls, why.join("; ")))
     }
 
-    /// The calls to name as parked by a budget `pause` on `name`'s own Run,
-    /// with the latch bits that park them and those among them the pause
-    /// could not pause the agent for. `None` when no latch parks, or when no
-    /// call of the agent can reach the proxy. The store is read only when
-    /// the published snapshot holds such a latch.
+    /// What parks `name`'s calls at the metering proxy now: the budget
+    /// `pause` bits on its own Run (and those among them the pause could not
+    /// pause the agent for), an Operator `hold` on that Run (already worded),
+    /// and the calls to name as parked. An agent's own Run has no parent, so
+    /// a hold above it cannot stand. `None` when neither parks, when the
+    /// Run's calls are refused (a reject, or a breach latched under `block`
+    /// or `stop`, wins over a hold and a `pause`, as the snapshot's
+    /// `still_parked` reads it), or when no call of the agent can reach the
+    /// proxy. The store is read only when the published snapshot parks.
     ///
     /// With `require_running`, also `None` unless the agent is `running`
     /// under the same read of the registry as its reach.
-    async fn budget_parking(
-        &self,
-        name: &str,
-        require_running: bool,
-    ) -> Option<(&'static str, u8, u8)> {
-        let (parking, unpaused) =
-            self.inner
-                .run_snapshot
-                .current()
-                .owner_of(name)
-                .map(|owner| {
-                    (
-                        owner.disposition.breach_pause,
-                        owner.disposition.breach_pause_unpaused,
-                    )
-                })?;
-        if parking == 0 {
+    async fn agent_parking(&self, name: &str, require_running: bool) -> Option<AgentParking> {
+        use crate::domain::runs::snapshot::{Effective, HoldAt};
+        let snapshot = self.inner.run_snapshot.current();
+        let owner = snapshot.owner_of(name)?;
+        let run_id = owner.record.run_id.clone();
+        if snapshot.disposition_over(&run_id).effective() != Effective::Hold {
+            return None;
+        }
+        let budget = owner.disposition.breach_pause;
+        let unpaused = owner.disposition.breach_pause_unpaused;
+        let hold = owner
+            .disposition
+            .verb_hold
+            .then(|| HoldAt::OnIt.words("its Run", &run_id));
+        if budget == 0 && hold.is_none() {
             return None;
         }
         let calls = self.agent_calls(name, require_running).await?;
-        Some((calls, parking, unpaused))
+        Some(AgentParking {
+            calls,
+            budget,
+            unpaused,
+            hold,
+        })
     }
 
     /// The calls to name as parked for `name`, from how they can reach the
@@ -5706,6 +5711,19 @@ impl EventSubscription {
     pub fn try_recv(&mut self) -> Result<EngineEvent, broadcast::error::TryRecvError> {
         self.rx.try_recv()
     }
+}
+
+/// What parks an agent's calls ([`Engine::agent_parking`]).
+struct AgentParking {
+    /// The calls to name as parked.
+    calls: &'static str,
+    /// The budget `pause` bits that park them.
+    budget: u8,
+    /// Those of `budget` the pause could not pause the agent for.
+    unpaused: u8,
+    /// An Operator hold on the agent's own Run, worded; `None` when there is
+    /// none.
+    hold: Option<String>,
 }
 
 /// What lifts a budget `pause` that parks a running agent's calls, worded

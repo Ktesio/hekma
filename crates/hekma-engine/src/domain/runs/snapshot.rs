@@ -682,6 +682,8 @@ impl RunSnapshot {
                     .to_string(),
             );
         }
+        // A Run's own hold is named on the Run (a release deletes it before
+        // its own answer is read, so only a read of a held Run shows it).
         if let Some(held) = self.hold_over(run_id) {
             why.push(held.words("this Run", run_id));
         }
