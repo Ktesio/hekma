@@ -15,5 +15,5 @@ ac1: `hekma agent resume <name>` (and `POST /v0/instances/{name}/resume`) over a
 ac2: The same holds for a resume through the agent's own Run id and in a Selector set (`POST /v0/runs/resume`).
 ac3: With no hold standing, the answer is unchanged: the budget `pause` sentence alone, or no `still_parked`. With both, both are said.
 ac4: docs/commands.md and docs/control-api.md say it, and CHANGELOG and RELEASE_NOTES say it with no planning ids; the unreleased CHANGELOG sentence that said an agent's own Run still words only the budget `pause` is corrected.
-ac5: A reject, or a breach latched under `block` or `stop`, refuses the agent's calls instead of parking them, so the resume's answer says nothing of them (neither the hold nor the budget `pause` sentence).
+ac5: A reject, or a breach latched under `block`, refuses the agent's calls instead of parking them, so the resume's answer says nothing of them (neither the hold nor the budget `pause` sentence).
 ac6: A refused resume of a running agent (exit 4, HTTP 409) says an Operator hold on its Run still parks its calls, beside the budget `pause` sentence or alone.

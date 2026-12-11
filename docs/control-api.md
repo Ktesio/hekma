@@ -739,7 +739,7 @@ metering proxy, names the Run, and gives `hekma release <run-id>`, which lifts
 it. Where only the agent's own Run Key reaches the proxy it says the calls the
 agent makes with that key stay parked; where the agent reaches it by a metered
 route, that its calls do. It sits beside the budget sentence when both stand,
-and is absent when a reject or a breach latched under `block` or `stop` refuses
+and is absent when a reject or a breach latched under `block` refuses
 the calls instead. A resume of an agent that is still `running` does not go
 through: it is a `409 conflict`, and when a budget `pause` or an Operator
 `hold` still parks its calls the `error` object adds `still_parked` (the same kind of sentence) and

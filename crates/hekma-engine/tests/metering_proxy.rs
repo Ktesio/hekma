@@ -4671,6 +4671,62 @@ fn a_resume_does_not_say_calls_are_parked_that_a_reject_or_a_refusing_breach_ref
         .unwrap();
 }
 
+// Cites int-fm79jv#ac5
+#[test]
+fn a_resume_says_nothing_of_calls_a_block_breach_refuses_on_a_metered_agent() {
+    // A breach latched under `block` refuses the agent's calls
+    // (`402 hekma_budget_block`) before a hold could park them, so neither
+    // the resume after a pause nor the refused resume of a running agent
+    // says they are parked. (`block` needs a Run the proxy meters.)
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let upstream = Upstream::start();
+    let said = Said::default();
+    let (engine, port) = open_saying(&state, &said);
+    let owner = start_agent(
+        &engine,
+        port,
+        "fenced",
+        manifest.path(),
+        &upstream.base(),
+        PAUSABLE,
+    );
+    let facade = engine.blocking();
+    wait_until("the agent's usage lands", || {
+        listed(&engine, &owner).usage.input_tokens >= 10
+    });
+    facade
+        .set_run_limits(
+            vec![owner.clone()],
+            RunLimitChange {
+                set: RunLimits {
+                    token_per_run: Some(10),
+                    breach_action: Some(BreachAction::Block),
+                    ..RunLimits::default()
+                },
+                clear: Vec::new(),
+            },
+            LimitActor::Operator,
+            false,
+        )
+        .unwrap();
+    let route = format!("/_hekma/runs/{owner}/chat");
+    wait_until("the block fences the agent's calls", || {
+        post(port, &route, &[]).status == 402
+    });
+    assert_eq!(post(port, &route, &[]).error_type(), "hekma_budget_block");
+    facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Hold, "operator")
+        .unwrap();
+    assert!(facade.parked_now(&owner).is_none());
+    facade.pause("fenced").unwrap();
+    facade.resume("fenced").unwrap();
+    assert_eq!(facade.parked_after_resume("fenced"), None);
+    let refusal = refused_resume(&facade, "fenced");
+    assert_eq!(facade.parked_when_resume_refused("fenced", &refusal), None);
+    facade.stop("fenced", Some(Duration::from_secs(5))).unwrap();
+}
+
 // Cites int-fm79jv#ac6
 #[test]
 fn a_refused_resume_of_a_running_agent_says_an_operator_hold_still_parks_its_calls() {

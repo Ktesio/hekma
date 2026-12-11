@@ -3724,9 +3724,10 @@ impl Engine {
     /// pause the agent for), an Operator `hold` on that Run (already worded),
     /// and the calls to name as parked. An agent's own Run has no parent, so
     /// a hold above it cannot stand. `None` when neither parks, when the
-    /// Run's calls are refused (a reject, or a breach latched under `block`
-    /// or `stop`, wins over a hold and a `pause`, as the snapshot's
-    /// `still_parked` reads it), or when no call of the agent can reach the
+    /// Run's calls are refused (a reject, or a breach latched under `block`,
+    /// wins over a hold and a `pause`, as the snapshot's `still_parked`
+    /// reads it; a `stop` latch on an agent's own Run stops its process and
+    /// refuses none of its calls), or when no call of the agent can reach the
     /// proxy. The store is read only when the published snapshot parks.
     ///
     /// With `require_running`, also `None` unless the agent is `running`
