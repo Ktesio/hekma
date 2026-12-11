@@ -1429,7 +1429,7 @@ fn reroute_off_says_the_reroute_was_cleared_or_that_there_was_none() {
     let run = hekma(&["reroute", id, "--via", "openai/backup"]);
     assert!(run.success, "{}", both(&run));
     let above = format!(
-        "Run `{id}` sends them to `openai/backup` (`hekma reroute {id} --off` clears that)"
+        "Run `{id}` is set to send them to `openai/backup` (`hekma reroute {id} --off` clears that)"
     );
     for (args, says) in [
         (

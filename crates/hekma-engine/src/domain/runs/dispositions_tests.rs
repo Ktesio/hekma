@@ -1217,7 +1217,7 @@ fn a_reroute_off_says_which_run_above_still_reroutes_the_run() {
         Some(&parent),
         ControlDepth::Announced,
     );
-    let note = "Run `run_PARENT` sends them to `openai/backup` (`hekma reroute run_PARENT --off` \
+    let note = "Run `run_PARENT` is set to send them to `openai/backup` (`hekma reroute run_PARENT --off` \
                 clears that)";
     for run in [&wire, &keyless] {
         let planned = plan(&store, run, &DispositionVerb::Reroute(None))
@@ -1270,4 +1270,32 @@ fn a_reroute_off_says_which_run_above_still_reroutes_the_run() {
         .qualifier
         .unwrap()
         .contains("is set to send its calls"));
+}
+
+// Cites int-jf9y6t#ac1
+#[test]
+fn the_qualifier_read_a_set_repeats_refuses_an_ended_run() {
+    let store = store();
+    let run = revoked_key_run(&store, "run_CLOSED", None);
+    let said = planned_qualifier(&store, &run, &DispositionVerb::Release).unwrap();
+    assert!(said.is_some_and(|said| said.ends_with(NO_HOLD)));
+    // Another client closes it before the set re-words its row: nothing is
+    // said of an ended Run (Runs are never deleted), so the caller keeps its
+    // own act's qualifier.
+    let mut record = store.run_record(&run).unwrap().unwrap();
+    record.status = RunStatus::Ended;
+    record.ended_at = Some("t".into());
+    store.save_run(&record).unwrap();
+    assert!(matches!(
+        planned_qualifier(&store, &run, &DispositionVerb::Release),
+        Err(RunError::RunEnded { .. })
+    ));
+    assert!(matches!(
+        planned_qualifier(
+            &store,
+            &RunId::from_wire("run_NONE"),
+            &DispositionVerb::Release
+        ),
+        Err(RunError::NotFound { .. })
+    ));
 }

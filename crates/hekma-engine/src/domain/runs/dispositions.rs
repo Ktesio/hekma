@@ -361,8 +361,8 @@ fn reroute_above(store: &SqliteStore, record: &RunRecord) -> Result<Option<Strin
         if let Some(route) = route {
             let above = ancestor.run_id.as_str();
             return Ok(Some(format!(
-                "A Run above it is set to send its calls to a route: Run `{above}` sends them to \
-                 `{route}` (`hekma reroute {above} --off` clears that)"
+                "A Run above it is set to send its calls to a route: Run `{above}` is set to send \
+                 them to `{route}` (`hekma reroute {above} --off` clears that)"
             )));
         }
     }
@@ -374,7 +374,8 @@ fn reroute_above(store: &SqliteStore, record: &RunRecord) -> Result<Option<Strin
 /// release has deleted the Run's own hold), without the refusals
 /// [`plan`] answers. A set re-words each row with it once every Run has
 /// acted, so a row whose re-plan would be refused (a Run still held from
-/// above) is still worded from what holds it now.
+/// above) is still worded from what holds it now. An ended Run is refused
+/// `RunEnded`.
 pub(crate) fn planned_qualifier(
     store: &SqliteStore,
     run_id: &RunId,
@@ -385,6 +386,13 @@ pub(crate) fn planned_qualifier(
         .ok_or_else(|| RunError::NotFound {
             run_id: run_id.as_str().to_string(),
         })?;
+    // Runs are never deleted: one another client closed since its act has
+    // nothing left to say, so the caller keeps what its own act answered.
+    if record.is_ended() {
+        return Err(RunError::RunEnded {
+            run_id: run_id.as_str().to_string(),
+        });
+    }
     qualifier(store, &record, verb, true)
 }
 

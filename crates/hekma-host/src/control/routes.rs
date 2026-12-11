@@ -1277,7 +1277,8 @@ async fn disposition_set(
     // did (the own hold or reroute is gone), so it words the same as the
     // act would now. It skips the planner's refusals: a Run still held from
     // above would be refused, and must not keep a qualifier naming a hold the
-    // set lifted. A Run that is gone keeps the qualifier its own act gave.
+    // set lifted. An ended Run (another client closed it since its act)
+    // keeps the qualifier its own act gave.
     if name == "release" || (name == "reroute" && route.is_none()) {
         for result in &mut results {
             if result.error.is_none() {
