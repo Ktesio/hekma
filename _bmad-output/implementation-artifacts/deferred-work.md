@@ -1412,3 +1412,7 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: an observed Run was said to hold no Lease though it holds its telemetry's, and the way out for an agent's own Run said "hold it" for reject and reroute too.
   evidence: `the_way_out_a_refusal_names_fits_the_run` failed on the reject message.
   resolved: the message calls an observed Run's Lease a heartbeat and names the verb typed. 2026-12-11
+- **`hekma budget set` does not say a budget-paused agent stays paused after a raise.**
+  source_spec: docs-port findings item 30 (review of point 1)
+  summary: the answer to a raise or clear says nothing about `hekma agent resume`, so an Operator can expect the parked calls to flow.
+  evidence: `crates/hekma/src/cli/budget.rs` (the set rows' rendering). Found from code only.

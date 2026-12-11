@@ -215,8 +215,9 @@ pub(crate) fn re_arm(
                     .map_err(RunError::Store)?,
             );
         }
-        // A lifted `pause` frees its parked calls: the Runs it parked
-        // restart their idle window (the sweep spared them while it stood).
+        // A lifted `pause` latch no longer parks by itself (an agent it did
+        // pause stays paused, its calls parked until a resume): the Runs it
+        // parked restart their idle window (the sweep spared them).
         let paused = |(_, action): &(LatchKey, BreachAction)| *action == BreachAction::Pause;
         if report.unlatched.iter().any(paused) {
             super::lease::restart_idle(store, &lifted, &now_rfc3339()).map_err(RunError::Store)?;

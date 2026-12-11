@@ -11,7 +11,7 @@ The tag workflow updates the GitHub Release immediately and then opens a pull re
 
 > **Unreleased — two refusal messages of `hold`, `reject` and `reroute` corrected.** An `observed` Run's refusal no longer says it holds no Lease (its Lease is only a heartbeat), and on an agent's own Run the way out names the verb typed.
 
-> **Unreleased — a refused hold under `--json` prints the results document.** A refused `hekma hold|release|reject|reroute <run-id> --json` printed only the error on stderr; it now prints the document with one `refused` row, and keeps the exit code.
+> **Unreleased — a refused hold under `--json` prints the results document.** A `hekma hold|release|reject|reroute <run-id> --json` the Service Host refused printed only the error on stderr; it now prints the document with one `refused` row, and keeps the exit code.
 
 > **Unreleased — a hold-family set answers `held`, `released`, `rejected` and `rerouted`.** A Selector's hold, release, reject or reroute, and the Control API's set routes, used the bare verb as each row's `outcome`; they now answer in the past tense, as one Run does.
 

@@ -132,19 +132,19 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
     }
     let way_out = if record.process_owner {
         // An agent's own Run: its launch issues the Run Key. Until then a
-        // reject's stopgap is a stop; the others', a pause.
+        // pause is a stopgap for a hold or a reroute; a stop ends the Run,
+        // so for a reject it is the replacement, not a stopgap.
         let typed = verb.as_str();
         let again =
             format!("{typed} it once the agent has a Run Key again (a relaunch issues one)");
-        let instead = if matches!(verb, DispositionVerb::Reject) {
-            "stop"
-        } else {
-            "pause"
-        };
         match record.instance.as_deref() {
-            Some(agent) => format!(
-                "{again}, or {instead} the agent meanwhile (`hekma agent {instead} {agent}`)"
+            Some(agent) if matches!(verb, DispositionVerb::Reject) => format!(
+                "{again}, or stop the agent instead (`hekma agent stop {agent}`), which ends \
+                 the Run"
             ),
+            Some(agent) => {
+                format!("{again}, or pause the agent meanwhile (`hekma agent pause {agent}`)")
+            }
             None => again,
         }
     } else {
@@ -162,7 +162,7 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
     // An observed Run does hold a Lease (its telemetry's, or its endpoint
     // announce's): a heartbeat, which no call goes through.
     let lacks = if record.control_depth == ControlDepth::Observed {
-        "it has no wire path and no active Run Key, and the Lease an observed Run holds is only \
+        "it has no wire path and no active Run Key, and any Lease an observed Run holds is only \
          a heartbeat"
     } else {
         "it has no wire path, no Lease and no active Run Key"

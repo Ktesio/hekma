@@ -673,6 +673,10 @@ fn the_refusal_says_which_of_the_cases_it_is_and_the_way_out() {
         said.contains("its Run Key was revoked") && !said.contains("telemetry"),
         "{said}"
     );
+    assert!(
+        said.contains("only a heartbeat") && !said.contains("no Lease"),
+        "{said}"
+    );
 }
 
 // Cites int-ryzd95#ac3
@@ -862,7 +866,7 @@ fn the_way_out_a_refusal_names_fits_the_run() {
         (
             DispositionVerb::Reject,
             "reject it once",
-            "`hekma agent stop scribe`",
+            "stop the agent instead (`hekma agent stop scribe`)",
         ),
         (
             DispositionVerb::Reroute(Some("openai/backup".to_string())),
