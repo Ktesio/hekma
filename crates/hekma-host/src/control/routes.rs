@@ -1224,18 +1224,20 @@ async fn set_disposition(
     }))
 }
 
-/// A hold-family verb on every Run of a set, one at a time in set order: one
-/// result per Run, in set order.
+/// A hold-family verb on every Run of a set: one result per Run, in set order.
+/// The Runs act one at a time, in set order, except the ones that wait (below).
 ///
-/// A `release` of a Run that nothing of its own holds, with a Run above it
-/// that does, is refused (`held by parent`). When that holder is a member of
-/// the set the act frees it, so such a Run waits ([`deferred_members`]): it is
-/// released after every other member, shallowest first, and is planned again
+/// A `release` of a Run that nothing of its own holds, with Runs above it that
+/// do, is refused (`held by parent`). When every Run above it that holds it is
+/// a member whose release the set makes
+/// ([`hekma_engine::Engine::plan_disposition_in_set`]), such a Run waits: it
+/// is released after every other member, in set order, and is planned again
 /// then, so the answer does not depend on which of the two the set lists
-/// first. The act on it finds nothing left to change when the holder's
-/// release already freed it, and the row then says `released`, as the set
-/// did free it. A Run whose holder is no member, or whose holder's release
-/// did not free it, answers the refusal the engine gives then.
+/// first. The act on it finds nothing left to change when the holders'
+/// release already freed it, and the row then says `released`, as the set did
+/// free it. A Run with a holder the set leaves held (a Run outside the set, a
+/// paused agent's Run, a hold released while another still stands) answers the
+/// refusal the engine gives then.
 async fn disposition_set(
     state: &ApiState,
     name: &'static str,
@@ -1249,19 +1251,24 @@ async fn disposition_set(
         "reject" => "rejected",
         _ => "rerouted",
     };
-    let deferred = if name == "release" {
-        let mut refused = Vec::with_capacity(run_ids.len());
-        for run_id in &run_ids {
-            let planned = state
+    let mut deferred = Vec::new();
+    if name == "release" {
+        for (at, run_id) in run_ids.iter().enumerate() {
+            let alone = state
                 .engine
                 .plan_disposition(run_id, verb(route.clone()))
                 .await;
-            refused.push(planned.is_err());
+            if alone.is_err()
+                && state
+                    .engine
+                    .plan_disposition_in_set(run_id, verb(route.clone()), &run_ids)
+                    .await
+                    .is_ok()
+            {
+                deferred.push(at);
+            }
         }
-        deferred_members(state, &run_ids, &refused).await
-    } else {
-        Vec::new()
-    };
+    }
     let mut results: Vec<Option<dto::ActResult>> = run_ids.iter().map(|_| None).collect();
     let in_turn = (0..run_ids.len()).filter(|at| !deferred.contains(at));
     for at in in_turn.chain(deferred.iter().copied()) {
@@ -1273,15 +1280,12 @@ async fn disposition_set(
                 .await
             {
                 Ok(outcome) => {
-                    // A Run that waited for its holder was held when the set
-                    // began: the holder's release freed it if it is not held
-                    // now, which is what this release was to do.
-                    let freed =
-                        deferred.contains(&at)
-                            && !outcome.changed
-                            && state.engine.run(&run_id).await.is_ok_and(|view| {
-                                view.record.status != hekma_engine::RunStatus::Held
-                            });
+                    // A Run that waited for its holders was held when the set
+                    // began: the holders' release freed it if it is open and
+                    // not held now, which is what this release was to do.
+                    let freed = deferred.contains(&at)
+                        && !outcome.changed
+                        && freed_by_the_set(state, &run_id).await;
                     dto::ActResult {
                         run_id,
                         // The past tense, as one Run's answer and every other
@@ -1316,26 +1320,15 @@ async fn disposition_set(
     results
 }
 
-/// The members of a set `resume` or `release` that wait for another member:
-/// each one the plan `refused` that is held, with no hold of its own, by a Run
-/// above it that is a member too ([`hekma_engine::Engine::holding_run`]). The
-/// positions come shallowest first (fewest Runs above), set order breaking
-/// ties, so a Run held by a grandparent follows the parent between them.
-async fn deferred_members(state: &ApiState, run_ids: &[String], refused: &[bool]) -> Vec<usize> {
-    let mut waiting = Vec::new();
-    for (at, run_id) in run_ids.iter().enumerate() {
-        if !refused[at] {
-            continue;
-        }
-        let Ok(Some(holder)) = state.engine.holding_run(run_id).await else {
-            continue;
-        };
-        if run_ids.contains(&holder.run_id) {
-            waiting.push((holder.above, at));
-        }
-    }
-    waiting.sort_unstable();
-    waiting.into_iter().map(|(_, at)| at).collect()
+/// Whether a member that waited for its holders is open and no longer `held`:
+/// they freed it. (A Run another client freed meanwhile reads the same.)
+async fn freed_by_the_set(state: &ApiState, run_id: &str) -> bool {
+    state.engine.run(run_id).await.is_ok_and(|view| {
+        !matches!(
+            view.record.status,
+            hekma_engine::RunStatus::Held | hekma_engine::RunStatus::Ended
+        )
+    })
 }
 
 /// `POST /v0/runs/hold` — hold every Run of a selected set.
@@ -2129,12 +2122,15 @@ async fn member(
 
 /// Act on every Run of a set: one result per Run, in set order.
 ///
-/// A `resume` of a Run held only because a Run above it is held is refused
-/// (`held by parent`). When that holder is a member of the set the act lifts
-/// it, such a Run waits ([`deferred_members`]): it acts after every other
-/// member has, shallowest first, and its plan is made again then
-/// ([`act_one`]), so it is answered from what the holder's act left. A holder
-/// that is no member, or whose own act did not lift it, leaves the refusal.
+/// A `resume` of a Run held only because Runs above it hold it is refused
+/// (`held by parent`). When every Run above it that holds it is a member the
+/// set resumes ([`hekma_engine::Engine::plan_run_verb_in_set`]), such a Run
+/// waits: it acts after every other member has, in set order, and its plan is
+/// made again then ([`act_one`]), so it is answered from what its holders'
+/// acts left. A Run no longer held by then that its verb has no act on (it
+/// has no wire path) answers `resumed`, as the set did free it. A Run with a
+/// holder the set leaves held (a Run outside the set, a hold that stands after
+/// the resume) keeps the refusal.
 async fn act_set(
     state: &ApiState,
     verb: hekma_engine::RunLifecycleVerb,
@@ -2151,12 +2147,20 @@ async fn act_set(
         planned.push(state.engine.plan_run_verb(run_id, verb).await.err());
     }
     let passed: Vec<bool> = planned.iter().map(Option::is_none).collect();
-    let deferred = if verb == hekma_engine::RunLifecycleVerb::Resume {
-        let refused: Vec<bool> = passed.iter().map(|passed| !passed).collect();
-        deferred_members(state, run_ids, &refused).await
-    } else {
-        Vec::new()
-    };
+    let mut deferred = Vec::new();
+    if verb == hekma_engine::RunLifecycleVerb::Resume {
+        for (at, run_id) in run_ids.iter().enumerate() {
+            if !passed[at]
+                && state
+                    .engine
+                    .plan_run_verb_in_set(run_id, verb, run_ids)
+                    .await
+                    .is_ok()
+            {
+                deferred.push(at);
+            }
+        }
+    }
     // A waiting member's plan is made again when it acts.
     for at in &deferred {
         planned[*at] = None;
@@ -2199,13 +2203,46 @@ async fn act_set(
         }
     }
     for at in deferred {
-        answers[at] = Some(member(state, verb, &run_ids[at], None, window, bound).await);
+        let answer = member(state, verb, &run_ids[at], None, window, bound).await;
+        answers[at] = Some(match answer {
+            // A Run with no wire path has no act on its calls, and nothing but
+            // the hold above it was refusing it: once that is gone it is
+            // resumed, which is what the set was to do.
+            Err(error)
+                if error.error_object()["code"] == "verb-unavailable"
+                    && freed_by_the_set(state, &run_ids[at]).await =>
+            {
+                Ok(freed_document(state, &run_ids[at]).await)
+            }
+            answer => answer,
+        });
     }
     let answers = answers
         .into_iter()
         .map(|answer| answer.expect("every member has an answer"))
         .collect();
     settle(state, verb, run_ids, &passed, answers).await
+}
+
+/// The answer for a Run the set freed that no verb of its own acts on: its id
+/// and the agent that hosts it, as a Run's act answers on its calls.
+async fn freed_document(state: &ApiState, run_id: &str) -> dto::RunActDocument {
+    let agent = state
+        .engine
+        .run(run_id)
+        .await
+        .ok()
+        .and_then(|view| view.record.instance);
+    dto::RunActDocument {
+        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+        run_id: run_id.to_string(),
+        instance: None,
+        acts_on: None,
+        agent,
+        completed: None,
+        waited_ms: None,
+        still_parked: None,
+    }
 }
 
 /// A set act's answers as results, in set order. `passed` says which members
@@ -3700,8 +3737,6 @@ mod tests {
         // Alone, the child is refused, naming the Run above that holds it.
         let alone = state.engine.plan_run_verb(&middle, Verb::Resume).await;
         assert!(alone.unwrap_err().to_string().contains(&top));
-        let holder = state.engine.holding_run(&leaf).await.unwrap().unwrap();
-        assert_eq!((holder.run_id.as_str(), holder.above), (top.as_str(), 2));
         // With its holder in the set it plans as acting, for `resume` and
         // `release`, and so does the Run beneath it, the Run between not
         // being a member.
@@ -3746,14 +3781,18 @@ mod tests {
             .plan_run_verb_in_set(&leaf, Verb::Pause, &[top.clone(), leaf.clone()])
             .await;
         assert!(planned.is_ok());
-        // A Run that holds nothing is not held by anything.
-        assert!(state.engine.holding_run(&top).await.unwrap().is_none());
-        assert!(state
+        // A Run held by nothing above it, and one that does not exist, are
+        // planned as they are alone.
+        let planned = state
             .engine
-            .holding_run("run_NONE")
-            .await
-            .unwrap()
-            .is_none());
+            .plan_run_verb_in_set(&top, Verb::Resume, std::slice::from_ref(&top))
+            .await;
+        assert!(planned.is_ok());
+        let planned = state
+            .engine
+            .plan_run_verb_in_set("run_NONE", Verb::Resume, &[])
+            .await;
+        assert!(planned.is_err());
     }
 
     // Cites int-2278v7#ac1
@@ -3872,6 +3911,344 @@ mod tests {
         state
             .engine
             .stop("paused", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+    }
+
+    /// Start the manifest agent `name` and answer its own Run's id and the id
+    /// of a first Run opened inside it (it has no wire path). With `wire`, the
+    /// agent's Run gets the wire path an engine-observed one has, so the Runs
+    /// opened under it afterwards take the verbs on their calls.
+    async fn started_agent(
+        state: &ApiState,
+        base: &std::path::Path,
+        manifest: &std::path::Path,
+        name: &str,
+        wire: bool,
+    ) -> (String, String) {
+        hekma_conformance::test_support::ManifestFixture::new(name, &["--linger-ms", "600000"])
+            .guaranteed_on_all_oses("pause")
+            .guaranteed_on_all_oses("interaction")
+            .write(manifest);
+        state
+            .engine
+            .register_with_adapter(name, &AdapterRef::Manifest(manifest.to_path_buf()))
+            .await
+            .unwrap();
+        state.engine.start(name).await.unwrap();
+        let first = opened(state, RunParent::Instance(name.to_string())).await;
+        let owner = state
+            .engine
+            .run(&first)
+            .await
+            .unwrap()
+            .record
+            .parent_run_id
+            .unwrap()
+            .to_string();
+        if wire {
+            rusqlite::Connection::open(base.join("state.db"))
+                .unwrap()
+                .execute("UPDATE runs SET wire_path = 1 WHERE run_id = ?1", [&owner])
+                .unwrap();
+        }
+        (owner, first)
+    }
+
+    async fn status_of(state: &ApiState, run_id: &str) -> String {
+        let view = state.engine.run(run_id).await.unwrap();
+        view.record.status.as_str().to_string()
+    }
+
+    fn refused_with(run: &str, code: &str) -> (String, String, Option<String>) {
+        (
+            run.to_string(),
+            "refused".to_string(),
+            Some(code.to_string()),
+        )
+    }
+
+    // Cites int-2278v7#ac1
+    // Cites int-2278v7#ac4
+    #[tokio::test]
+    async fn a_set_resume_lifts_a_run_with_no_wire_path_held_by_an_agent_the_set_resumes() {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        if hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+            // The manifest fake agent is the POSIX shape.
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let manifest = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        // The Run opened inside the agent is announced: no wire path.
+        let (owner, child) =
+            started_agent(&state, root.path(), manifest.path(), "nowire", false).await;
+        for (way, listed) in [[0, 1], [1, 0]].into_iter().enumerate() {
+            state.engine.pause("nowire").await.unwrap();
+            assert_eq!(status_of(&state, &child).await, "held", "{way}");
+            let members = [child.clone(), owner.clone()];
+            let set = [listed[0], listed[1]].map(|at| members[at].clone());
+            // The dry run plans it as acting, as the act does.
+            let planned = state
+                .engine
+                .plan_run_verb_in_set(&child, Verb::Resume, &set)
+                .await;
+            assert!(planned.is_ok(), "{way}");
+            let results = act_set(&state, Verb::Resume, &set, None, None, Drive::Concurrent).await;
+            assert_eq!(
+                answers(&results),
+                set.iter().map(|id| done(id, "resumed")).collect::<Vec<_>>(),
+                "{listed:?}"
+            );
+            assert_eq!(status_of(&state, &child).await, "active", "{listed:?}");
+        }
+        // Alone, with its agent left paused, it is refused naming the agent's Run.
+        state.engine.pause("nowire").await.unwrap();
+        let set = [child.clone()];
+        let planned = state
+            .engine
+            .plan_run_verb_in_set(&child, Verb::Resume, &set)
+            .await;
+        assert!(planned.unwrap_err().to_string().contains(&owner));
+        let results = act_set(&state, Verb::Resume, &set, None, None, Drive::Concurrent).await;
+        assert_eq!(
+            answers(&results),
+            vec![refused_with(&child, "verb-unavailable")]
+        );
+        state
+            .engine
+            .stop("nowire", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+    }
+
+    // Cites int-2278v7#ac3
+    // Cites int-2278v7#ac4
+    #[tokio::test]
+    async fn a_set_leaves_a_child_held_when_a_holder_the_set_lifts_leaves_another_standing() {
+        use hekma_engine::{DispositionVerb, RunLifecycleVerb as Verb};
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        let release = |state: ApiState, set: Vec<String>| async move {
+            disposition_set(&state, "release", |_| DispositionVerb::Release, None, set).await
+        };
+        // (a) T holds, M under T holds too, L under M holds nothing of its
+        // own. A set of M and L lifts M's hold, but T's stands.
+        for (verb, base) in [(Some(Verb::Resume), "run_TA"), (None, "run_TB")] {
+            let [top, middle, leaf] = held_chain(&state, root.path(), base).await;
+            hold(&state, &middle).await;
+            let set = [middle.clone(), leaf.clone()];
+            let planned = match verb {
+                Some(verb) => state
+                    .engine
+                    .plan_run_verb_in_set(&leaf, verb, &set)
+                    .await
+                    .map(|_| ()),
+                None => state
+                    .engine
+                    .plan_disposition_in_set(&leaf, DispositionVerb::Release, &set)
+                    .await
+                    .map(|_| ()),
+            };
+            // The dry run and a resume's act refuse it from the plan, naming
+            // the nearest Run that holds the child, M. A release's act asks the
+            // engine at the child's turn, after M's hold is gone: it names T.
+            assert!(planned.unwrap_err().to_string().contains(&middle));
+            let results = match verb {
+                Some(verb) => {
+                    act_set(&state, verb, &set, None, None, Drive::InOrder(vec![0, 1])).await
+                }
+                None => release(state.clone(), set.to_vec()).await,
+            };
+            let past = if verb.is_some() {
+                "resumed"
+            } else {
+                "released"
+            };
+            assert_eq!(
+                answers(&results),
+                vec![done(&middle, past), refused_with(&leaf, "verb-unavailable")]
+            );
+            let error = results[1].error.as_ref().unwrap()["message"].to_string();
+            let named = if verb.is_some() { &middle } else { &top };
+            assert!(error.contains(named), "{error}");
+            assert_eq!(status_of(&state, &leaf).await, "held");
+        }
+        // With T in the set too, all three are lifted.
+        let [top, middle, leaf] = held_chain(&state, root.path(), "run_TC").await;
+        hold(&state, &middle).await;
+        let set = vec![leaf.clone(), middle.clone(), top.clone()];
+        let planned = state
+            .engine
+            .plan_disposition_in_set(&leaf, DispositionVerb::Release, &set)
+            .await;
+        assert!(planned.is_ok());
+        let results = release(state.clone(), set.clone()).await;
+        assert_eq!(
+            answers(&results),
+            set.iter()
+                .map(|id| done(id, "released"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(status_of(&state, &leaf).await, "active");
+    }
+
+    // Cites int-2278v7#ac3
+    // Cites int-2278v7#ac4
+    #[tokio::test]
+    async fn a_set_resume_leaves_a_child_held_by_an_agents_run_whose_hold_it_does_not_lift() {
+        use hekma_engine::{DispositionVerb, RunLifecycleVerb as Verb};
+        if hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+            // The manifest fake agent is the POSIX shape.
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let manifest = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        let (owner, _) = started_agent(&state, root.path(), manifest.path(), "held", true).await;
+        let child = under(&state, &owner).await;
+        // An Operator hold on the running agent's own Run holds the Run
+        // beneath it.
+        hold(&state, &owner).await;
+        assert_eq!(status_of(&state, &child).await, "held");
+        let set = [owner.clone(), child.clone()];
+        // (b) A resume leaves the hold: the running agent is refused, and so
+        // is the child, by the dry run and the act.
+        let planned = state
+            .engine
+            .plan_run_verb_in_set(&child, Verb::Resume, &set)
+            .await;
+        assert!(planned.unwrap_err().to_string().contains(&owner));
+        let results = act_set(&state, Verb::Resume, &set, None, None, Drive::Concurrent).await;
+        assert_eq!(results[0].outcome, "refused");
+        assert_eq!(results[1].outcome, "refused");
+        assert_eq!(status_of(&state, &child).await, "held");
+        // The same with the agent paused: its resume unpauses it, but never
+        // deletes the hold, so the child is refused still.
+        state.engine.pause("held").await.unwrap();
+        let planned = state
+            .engine
+            .plan_run_verb_in_set(&child, Verb::Resume, &set)
+            .await;
+        assert!(planned.unwrap_err().to_string().contains(&owner));
+        let results = act_set(&state, Verb::Resume, &set, None, None, Drive::Concurrent).await;
+        assert_eq!(
+            answers(&results),
+            vec![
+                done(&owner, "resumed"),
+                refused_with(&child, "verb-unavailable")
+            ]
+        );
+        assert_eq!(status_of(&state, &child).await, "held");
+        // A release does lift the hold of an agent's running Run, in either
+        // set order, and frees the child.
+        for listed in [[0, 1], [1, 0]] {
+            if listed == [1, 0] {
+                hold(&state, &owner).await;
+            }
+            let set: Vec<String> = listed
+                .iter()
+                .map(|at| [owner.clone(), child.clone()][*at].clone())
+                .collect();
+            let planned = state
+                .engine
+                .plan_disposition_in_set(&child, DispositionVerb::Release, &set)
+                .await;
+            assert!(planned.is_ok(), "{listed:?}");
+            let results = disposition_set(
+                &state,
+                "release",
+                |_| DispositionVerb::Release,
+                None,
+                set.clone(),
+            )
+            .await;
+            assert_eq!(
+                answers(&results),
+                set.iter()
+                    .map(|id| done(id, "released"))
+                    .collect::<Vec<_>>(),
+                "{listed:?}"
+            );
+            assert_eq!(status_of(&state, &child).await, "active", "{listed:?}");
+        }
+        state
+            .engine
+            .stop("held", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+    }
+
+    // Cites int-2278v7#ac2
+    // Cites int-2278v7#ac3
+    // Cites int-2278v7#ac4
+    #[tokio::test]
+    async fn a_set_release_does_not_free_a_child_held_by_a_paused_agent_but_a_resume_does() {
+        use hekma_engine::{DispositionVerb, RunLifecycleVerb as Verb};
+        if hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+            // The manifest fake agent is the POSIX shape.
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let manifest = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        let (owner, _) = started_agent(&state, root.path(), manifest.path(), "paused2", true).await;
+        // G holds under the paused agent's Run, and the child under G.
+        let middle = under(&state, &owner).await;
+        let child = under(&state, &middle).await;
+        state.engine.pause("paused2").await.unwrap();
+        hold(&state, &middle).await;
+        assert_eq!(status_of(&state, &child).await, "held");
+        // (c) A release of G and the child lifts G's hold, but the agent's
+        // pause stands: the dry run and the act refuse the child.
+        let set = vec![child.clone(), middle.clone()];
+        let planned = state
+            .engine
+            .plan_disposition_in_set(&child, DispositionVerb::Release, &set)
+            .await;
+        assert!(planned.is_err());
+        let results = disposition_set(
+            &state,
+            "release",
+            |_| DispositionVerb::Release,
+            None,
+            set.clone(),
+        )
+        .await;
+        assert_eq!(
+            answers(&results),
+            vec![
+                refused_with(&child, "verb-unavailable"),
+                done(&middle, "released")
+            ]
+        );
+        // The agent's Run in the set does not help: a release never resumes it.
+        let set = vec![child.clone(), middle.clone(), owner.clone()];
+        let planned = state
+            .engine
+            .plan_disposition_in_set(&child, DispositionVerb::Release, &set)
+            .await;
+        assert!(planned.is_err());
+        // A resume of all three does: the agent's pause was the only hold
+        // left, and its resume lifts the Runs beneath it.
+        let planned = state
+            .engine
+            .plan_run_verb_in_set(&child, Verb::Resume, &set)
+            .await;
+        assert!(planned.is_ok());
+        let results = act_set(&state, Verb::Resume, &set, None, None, Drive::Concurrent).await;
+        assert_eq!(
+            answers(&results),
+            set.iter().map(|id| done(id, "resumed")).collect::<Vec<_>>()
+        );
+        assert_eq!(status_of(&state, &child).await, "active");
+        state
+            .engine
+            .stop("paused2", Some(Duration::from_secs(5)))
             .await
             .unwrap();
     }

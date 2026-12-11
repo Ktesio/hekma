@@ -99,8 +99,9 @@ const NOTE: &str = "this acts on the Run's model calls at the metering proxy: th
 /// answer: the engine's own gate, read-only, so the plan and the act agree
 /// on which Runs reach the proxy (a wire path, a Lease or an active Run
 /// Key, or a Run beneath that does), and on a route that does not exist.
-/// `set` is every Run of the set (none for a single Run): a `release` of a
-/// child whose holder the set releases is planned as acting.
+/// `set` is the ids of every Run of a Selector's set (empty for a single Run,
+/// which is planned alone): a `release` of a child whose holders the set
+/// releases is planned as acting.
 fn plan_one(
     engine: &Engine,
     verb: HoldVerb,

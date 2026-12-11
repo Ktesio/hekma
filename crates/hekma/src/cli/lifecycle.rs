@@ -174,8 +174,9 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
 /// One Run's dry run: `would-<verb>` (naming the agent, and `acts_on` where
 /// the verb would act on calls) or the refusal the act would answer. Planned, subject to the act: the instance verb's own
 /// refusals (capability, a race with another command) surface only there.
-/// `set` is every Run of the set (just this one for a single Run): a `resume`
-/// of a child whose holder the set resumes is planned as acting.
+/// `set` is the ids of every Run of a Selector's set (empty for a single Run,
+/// which is planned alone): a `resume` of a child whose holders the set resumes
+/// is planned as acting.
 fn plan_one(
     engine: &Engine,
     verb: RunLifecycleVerb,

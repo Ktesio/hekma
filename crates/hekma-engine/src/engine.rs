@@ -211,14 +211,11 @@ fn refuse_resume_under_held_ancestor(
 }
 
 /// Whether `verb` would act on Run `run_id`, read on the registry
-/// ([`Engine::plan_run_verb`]). `lifted` leaves out the refusal for a Run
-/// above that holds the Run, as [`Engine::plan_run_verb_in_set`] plans a Run
-/// whose holder the same set lifts first.
+/// ([`Engine::plan_run_verb`]).
 fn plan_run_verb_in(
     registry: &Registry,
     run_id: &RunId,
     verb: RunLifecycleVerb,
-    lifted: bool,
 ) -> Result<RunRecord, RunError> {
     let record = registry
         .run_record(run_id)?
@@ -227,12 +224,9 @@ fn plan_run_verb_in(
         })?;
     // Story 23-4: on a wire Run the verb maps to a disposition.
     if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
-        if !lifted {
-            refuse_resume_under_held_ancestor(registry, verb, &record)?;
-        }
+        refuse_resume_under_held_ancestor(registry, verb, &record)?;
         crate::domain::runs::verbs::run_verb_target(verb, &record)?;
-    } else if !lifted
-        && verb == RunLifecycleVerb::Resume
+    } else if verb == RunLifecycleVerb::Resume
         && record.status == crate::domain::RunStatus::Held
         && !registry
             .run_disposition_reasons(run_id)?
@@ -253,34 +247,12 @@ fn plan_run_verb_in(
     Ok(record)
 }
 
-/// A Run that another Run keeps held ([`Engine::holding_run`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HoldingRun {
-    /// The Run above that holds it, as a `held by parent` refusal names it.
-    pub run_id: String,
-    /// How many Runs sit above the held Run (its parent counts one): a set
-    /// acts on the shallower of two held Runs first.
-    pub above: usize,
-}
-
-fn holding_run_in(registry: &Registry, run_id: &RunId) -> Result<Option<HoldingRun>, RunError> {
-    let Some(record) = registry.run_record(run_id)? else {
-        return Ok(None);
-    };
-    Ok(registry
-        .holder_of(&record)?
-        .map(|(holder, above)| HoldingRun {
-            run_id: holder.run_id.as_str().to_string(),
-            above,
-        }))
-}
-
-/// Plan a member of a set ([`Engine::plan_run_verb_in_set`]): `plan(run, false)`
-/// as the member would be planned alone, and when that refuses it only
-/// because a Run above holds it, `plan(run, true)` if that holder is a member
-/// of the set the set lifts ([`lifted_by_set`]). Otherwise the refusal.
-/// `release` says the set releases its Runs' holds (`hekma release`) rather
-/// than resuming them.
+/// Plan a member of a set ([`Engine::plan_run_verb_in_set`]): `plan(run,
+/// false)` as the member would be planned alone. When that is refused, and
+/// every Run above the member that holds it is a member the set lifts
+/// ([`lifted_by_set`]), `plan(run, true)`; otherwise the refusal, which names
+/// the Run that really holds it. `release` says the set releases its Runs'
+/// holds (`hekma release`) rather than resuming them.
 fn plan_in_set<T>(
     registry: &Registry,
     run_id: &RunId,
@@ -292,42 +264,61 @@ fn plan_in_set<T>(
         Ok(planned) => return Ok(planned),
         Err(refusal) => refusal,
     };
-    if lifted_by_set(registry, run_id, members, release, plan) {
+    let held = registry
+        .run_record(run_id)
+        .ok()
+        .flatten()
+        .is_some_and(|record| lifted_by_set(registry, &record, members, release, plan));
+    if held {
         plan(run_id, true)
     } else {
         Err(refusal)
     }
 }
 
-/// Whether the Run that holds `run_id` is a member of the set that acts: it
-/// plans as acting itself, or it is held in turn by a member that does (a
-/// grandparent holds a parent and the child beneath it). A `release` never
-/// lifts the Run of a paused agent, which only the agent's `resume` does.
-/// The walk is bounded by the nesting cap.
+/// Whether the set lifts every Run above `record` that holds it, so that
+/// nothing holds `record` once the members have acted. `record` must be held
+/// only by Runs above it ([`crate::domain::runs::verbs::holders_above`]), and
+/// each of them must be a member whose own act leaves nothing of its own
+/// standing:
+/// - for a `resume`, a paused agent's Run with no hold of its own (the resume
+///   unpauses the agent but never deletes a hold), or a Run that owns no
+///   process and holds with its own hold, which the resume releases;
+/// - for a `release`, a Run with its own hold that is not a paused agent's
+///   Run (a release deletes the hold but never resumes an agent).
+///
+/// A holder that is no member, one the verb leaves held, and a Run whose own
+/// plan is refused are not lifted.
 fn lifted_by_set<T>(
     registry: &Registry,
-    run_id: &RunId,
+    record: &RunRecord,
     members: &[String],
     release: bool,
     plan: &dyn Fn(&RunId, bool) -> Result<T, RunError>,
 ) -> bool {
-    let mut at = run_id.clone();
-    for _ in 0..crate::domain::MAX_RUN_NESTING {
-        let Ok(Some(holder)) = holding_run_in(registry, &at) else {
-            return false;
-        };
-        if !members.contains(&holder.run_id) {
-            return false;
-        }
-        at = RunId::from_wire(&holder.run_id);
-        if release && matches!(registry.run_record(&at), Ok(Some(record)) if record.process_owner) {
-            return false;
-        }
-        if plan(&at, false).is_ok() {
-            return true;
-        }
-    }
-    false
+    let Ok(holders) = registry.holders_above(record) else {
+        return false;
+    };
+    !holders.is_empty()
+        && holders.iter().all(|holder| {
+            let own_hold = registry
+                .run_disposition_reasons(&holder.run_id)
+                .is_ok_and(|reasons| reasons.iter().any(|reason| reason == "hold"));
+            let paused_agent =
+                holder.process_owner && holder.status == crate::domain::RunStatus::Held;
+            let lifts = match (release, paused_agent) {
+                // A release never resumes an agent.
+                (true, true) => false,
+                (true, false) => own_hold,
+                (false, true) => !own_hold,
+                (false, false) => own_hold && !holder.process_owner,
+            };
+            lifts
+                && members
+                    .iter()
+                    .any(|member| member == holder.run_id.as_str())
+                && plan(&holder.run_id, false).is_ok()
+        })
 }
 
 /// Map a [`Supervisor::stop`] failure encountered during [`Engine::remove`]'s
@@ -3417,17 +3408,19 @@ impl Engine {
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
             let registry = inner.registry.critical();
-            plan_run_verb_in(&registry, &run_id, verb, false)
+            plan_run_verb_in(&registry, &run_id, verb)
         })
         .await
     }
 
     /// [`Engine::plan_run_verb`] for a Run of a set whose members `members`
-    /// act together. A `resume` that is refused only because a Run above
-    /// holds the Run (`held by parent`), where that holder is itself a member
-    /// the set acts on, is planned as acting: the set lifts the holder first
-    /// ([`Engine::holding_run`]). A holder that is no member, one whose own
-    /// plan is refused, and every other refusal keep the refusal. Reads only.
+    /// act together. A `resume` that is refused only because Runs above hold
+    /// the Run (`held by parent`) is planned as acting when every one of them
+    /// is a member the set lifts: it is resumed with them, so nothing holds
+    /// the Run once they have acted. If any of them is no member, or the set
+    /// leaves it held (a hold of its own stands), the refusal stands and names
+    /// the nearest Run that holds the Run. Reads only: an act can still meet
+    /// a race.
     pub async fn plan_run_verb_in_set(
         &self,
         run_id: &str,
@@ -3440,27 +3433,21 @@ impl Engine {
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             if verb != RunLifecycleVerb::Resume {
-                return plan_run_verb_in(&registry, &run_id, verb, false);
+                return plan_run_verb_in(&registry, &run_id, verb);
             }
             plan_in_set(&registry, &run_id, &members, false, &|run_id, lifted| {
-                plan_run_verb_in(&registry, run_id, verb, lifted)
+                if lifted {
+                    // The Run is still `held` as the plan reads it, though its
+                    // holders are resumed first: the Run itself is the answer.
+                    registry
+                        .run_record(run_id)?
+                        .ok_or_else(|| RunError::NotFound {
+                            run_id: run_id.as_str().to_string(),
+                        })
+                } else {
+                    plan_run_verb_in(&registry, run_id, verb)
+                }
             })
-        })
-        .await
-    }
-
-    /// The Run that keeps `run_id` held: the ancestor a `held by parent`
-    /// refusal of a `resume` or `release` of it names, with how many Runs sit
-    /// above `run_id`. `None` unless `run_id` is `held`, owns no process and
-    /// has no `hold` of its own, and a Run above it holds it. A set `resume`
-    /// or `release` acts on such a Run after the rest of its members when the
-    /// holder is a member too, shallowest first.
-    pub async fn holding_run(&self, run_id: &str) -> Result<Option<HoldingRun>, RunError> {
-        let inner = Arc::clone(&self.inner);
-        let run_id = RunId::from_wire(run_id);
-        self.run_blocking(move || {
-            let registry = inner.registry.critical();
-            holding_run_in(&registry, &run_id)
         })
         .await
     }
@@ -3489,9 +3476,9 @@ impl Engine {
     }
 
     /// [`Engine::plan_disposition`] for a Run of a set whose members `members`
-    /// act together: a `release` refused only because a Run above holds the
-    /// Run, where that holder is itself a member the set acts on, is planned
-    /// as acting ([`Engine::plan_run_verb_in_set`]). Reads only.
+    /// act together: a `release` refused only because Runs above hold the Run
+    /// is planned as acting when every one of them is a member whose own
+    /// `release` the set makes ([`Engine::plan_run_verb_in_set`]). Reads only.
     pub async fn plan_disposition_in_set(
         &self,
         run_id: &str,

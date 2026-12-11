@@ -369,29 +369,39 @@ pub(crate) fn held_ancestor<S: crate::ports::RunRecords + ?Sized>(
             past_ended = true;
             continue;
         }
-        let paused_owner = ancestor.process_owner && ancestor.status == super::RunStatus::Held;
-        if paused_owner
-            || (!past_ended
-                && store
-                    .run_disposition_reasons(&ancestor.run_id)?
-                    .iter()
-                    .any(|reason| reason == "hold"))
-        {
+        if really_holds(store, &ancestor, past_ended)? {
             return Ok(Some(ancestor));
         }
     }
     Ok(None)
 }
 
-/// The Run that keeps `record` held, and how many Runs sit above `record`:
-/// the ancestor a `held by parent` refusal of its `resume` or `release` names
-/// ([`held_ancestor`]), when `record` is such a Run: `held`, owning no
-/// process, with no `hold` of its own. `None` for any other Run, and for one
-/// nothing above holds.
-pub(crate) fn holder_of<S: crate::ports::RunRecords + ?Sized>(
+/// Whether `ancestor`, an open Run above a Run, really holds it
+/// ([`held_ancestor`]'s test): it is a paused agent's Run, or, when no ended
+/// Run sits between (`past_ended`), it has a `hold` of its own.
+fn really_holds<S: crate::ports::RunRecords + ?Sized>(
+    store: &S,
+    ancestor: &super::RunRecord,
+    past_ended: bool,
+) -> Result<bool, crate::ports::StoreError> {
+    let paused_owner = ancestor.process_owner && ancestor.status == super::RunStatus::Held;
+    Ok(paused_owner
+        || (!past_ended
+            && store
+                .run_disposition_reasons(&ancestor.run_id)?
+                .iter()
+                .any(|reason| reason == "hold")))
+}
+
+/// EVERY Run above `record` that really holds it ([`held_ancestor`] names the
+/// nearest), nearest first, when `record` is held only from above: `held`,
+/// owning no process, with no `hold` of its own. Empty for any other Run, and
+/// for one nothing above holds. A set `resume` or `release` frees such a Run
+/// only when each of them is lifted.
+pub(crate) fn holders_above<S: crate::ports::RunRecords + ?Sized>(
     store: &S,
     record: &super::RunRecord,
-) -> Result<Option<(super::RunRecord, usize)>, crate::ports::StoreError> {
+) -> Result<Vec<super::RunRecord>, crate::ports::StoreError> {
     if record.status != super::RunStatus::Held
         || record.process_owner
         || store
@@ -399,10 +409,18 @@ pub(crate) fn holder_of<S: crate::ports::RunRecords + ?Sized>(
             .iter()
             .any(|reason| reason == "hold")
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let above = store.run_chain(&record.run_id)?.len().saturating_sub(1);
-    Ok(held_ancestor(store, record)?.map(|holder| (holder, above)))
+    let mut holders = Vec::new();
+    let mut past_ended = false;
+    for ancestor in store.run_chain(&record.run_id)?.into_iter().skip(1) {
+        if ancestor.is_ended() {
+            past_ended = true;
+        } else if really_holds(store, &ancestor, past_ended)? {
+            holders.push(ancestor);
+        }
+    }
+    Ok(holders)
 }
 
 /// The refusal of `verb` (`resume` or `release`) on a child Run that is

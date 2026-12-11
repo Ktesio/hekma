@@ -814,15 +814,15 @@ impl Registry {
             .snapshot(|store| crate::domain::runs::verbs::held_ancestor(store, record))?)
     }
 
-    /// The Run that keeps `record` held, with the number of Runs above
-    /// `record` ([`crate::domain::runs::verbs::holder_of`]).
-    pub(crate) fn holder_of(
+    /// Every Run above `record` that really holds it
+    /// ([`crate::domain::runs::verbs::holders_above`]).
+    pub(crate) fn holders_above(
         &self,
         record: &crate::domain::RunRecord,
-    ) -> Result<Option<(crate::domain::RunRecord, usize)>, crate::domain::RunError> {
+    ) -> Result<Vec<crate::domain::RunRecord>, crate::domain::RunError> {
         Ok(self
             .store
-            .snapshot(|store| crate::domain::runs::verbs::holder_of(store, record))?)
+            .snapshot(|store| crate::domain::runs::verbs::holders_above(store, record))?)
     }
 
     /// Plan a disposition verb on the read-only connection: the Run's row
