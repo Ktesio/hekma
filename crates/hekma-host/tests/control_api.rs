@@ -8347,7 +8347,9 @@ fn the_hold_family_routes_act_on_wire_runs_and_refuse_everything_else() {
     assert_eq!(response.status(), StatusCode::OK);
     let results = json_body(&mut response);
     assert_eq!(results["verb"], "reject");
-    assert_eq!(results["results"][0]["outcome"], "reject", "{results}");
+    // A set answers in the past tense, as one Run does.
+    // Cites int-gkew53#ac1
+    assert_eq!(results["results"][0]["outcome"], "rejected", "{results}");
     // A route on a non-reroute set form is 400.
     let mut response = call(
         &client,

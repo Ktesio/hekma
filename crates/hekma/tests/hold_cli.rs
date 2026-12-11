@@ -150,24 +150,48 @@ fn the_hold_family_acts_on_a_wire_runs_calls_by_id_and_through_a_selector() {
         "{}",
         both(&run)
     );
-    for args in [
-        vec!["reject", "--selector", "team=core", "--yes"],
-        vec![
-            "reroute",
-            "--selector",
-            "team=core",
-            "--via",
-            "openai/backup",
-            "--yes",
-        ],
-        vec!["hold", "--selector", "team=core", "--yes"],
-        vec!["hold", "--selector", "team=core", "--yes"],
-        vec!["release", "--selector", "team=core", "--yes", "--json"],
+    // Each set row reads as one Run's answer does, in the past tense.
+    // Cites int-gkew53#ac1
+    // Cites int-gkew53#ac2
+    for (args, says) in [
+        (
+            vec!["reject", "--selector", "team=core", "--yes"],
+            "rejected",
+        ),
+        (
+            vec![
+                "reroute",
+                "--selector",
+                "team=core",
+                "--via",
+                "openai/backup",
+                "--yes",
+            ],
+            "rerouted",
+        ),
+        (vec!["hold", "--selector", "team=core", "--yes"], "held"),
+        (
+            vec!["hold", "--selector", "team=core", "--yes"],
+            "unchanged",
+        ),
     ] {
         let run = hekma(&args);
         assert!(run.success, "{args:?}: {}", both(&run));
-        assert!(both(&run).contains(id), "{args:?}: {}", both(&run));
+        assert!(
+            both(&run).contains(&format!("Run {id} {says}")),
+            "{args:?}: {}",
+            both(&run)
+        );
     }
+    let released = json(&hekma(&[
+        "release",
+        "--selector",
+        "team=core",
+        "--yes",
+        "--json",
+    ]));
+    assert_eq!(released["results"][0]["run_id"], id, "{released}");
+    assert_eq!(released["results"][0]["outcome"], "released", "{released}");
     let run = hekma(&["release", id]);
     assert!(run.success, "{}", both(&run));
     let run = hekma(&["reject", id]);

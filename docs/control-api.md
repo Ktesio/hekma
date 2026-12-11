@@ -717,7 +717,9 @@ POST /v0/runs/{id}/reroute     {"route": "<binding>/<route>"}, or {"route": null
 POST /v0/runs/hold|release|reject|reroute   {"set_token": …, "route"?: …}
 ```
 
-Each answers `{"schema_version":1,"run_id":…,"changed":…,"reasons":[…],
+A set answers the results document, each row's `outcome` `held`, `released`,
+`rejected` or `rerouted` (`unchanged` where nothing changed, `refused` with
+the reason). One Run's route answers `{"schema_version":1,"run_id":…,"changed":…,"reasons":[…],
 "note":…}`: whether the verb changed anything, and the reasons standing
 afterwards (`hold`, `reject`, `reroute <binding>/<route>`). A `release` that
 leaves the Run's calls parked (its agent is paused, a budget `pause` holds
