@@ -326,7 +326,7 @@ Run refusals carry a stable `error.code` beside the `kind`:
 | `run-ended` | 409 | The Run has ended, so it cannot change |
 | `run-compacted` | 409 | A reconciliation with a new reference on a compacted Run; a retry of a stored submission still replays, and `GET` still lists them |
 | `reconciliation-conflict` | 409 | A reconciliation reuses a reference the Run holds with different figures |
-| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (for `hold`, `reject` and `reroute` to a route: one that, with every Run beneath it, reaches it by no wire path, no Lease and no active Run Key; a Run with no process acts on its calls otherwise); a lifecycle verb's message names the depth, or, for a child with no wire path, the parent that holds it, and a refused `hold`, `reject` or `reroute` says why none of its calls can reach the proxy |
+| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (for `hold`, `reject` and `reroute` to a route: one that, with every Run beneath it, reaches it by no wire path, no Lease and no active Run Key, where the Lease an `observed` Run holds does not count, being only a heartbeat; a Run with no process acts on its calls otherwise); a lifecycle verb's message names the depth, or, for a child with no wire path, the parent that holds it, and a refused `hold`, `reject` or `reroute` says why none of its calls can reach the proxy |
 | `scope-unavailable` | 400 | A cumulative ceiling on a child Run (the cumulative scope is the agent's lifetime usage) |
 | `raise-forbidden` | 403 | A Caller loosening a limit (a Caller may only tighten) |
 | `too-many-runs` | 400 | A Selector matches more than 1000 Runs |
@@ -737,8 +737,9 @@ or clears only its own reason. An unknown route, or a route that would take
 a held provider key off its origin, is `400 invalid-request`; `hold`, `reject`
 and `reroute` to a route are `409 verb-unavailable`, naming why, for a Run that,
 with every Run beneath it, reaches the metering proxy by no wire path, no Lease
-and no active Run Key (an `observed` Run known only from its telemetry, a Run
-opened without a Run Key, or one whose Run Key was revoked); `release` and
+and no active Run Key, where the Lease an `observed` Run holds does not count,
+being only a heartbeat (such as an `observed` Run known only from its
+telemetry, a Run opened without a Run Key, or one whose Run Key was revoked); `release` and
 `reroute` with `{"route": null}` only clear what is stored, so an open Run is
 never refused for want of a way to the proxy. A Run that reaches the proxy through its Run Key alone
 (a self-reported agent's Run, or a Run opened inside it) is acted on, and the
