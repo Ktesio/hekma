@@ -4,6 +4,12 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — what `reroute --off` and `release` say is true.**
+>
+> - **Fixed: `hekma reroute <run> --off` said "was already rerouted; nothing changed" on a Run with no reroute, and "rerouted" when it cleared one.** It now says `✓ Run <id> reroute cleared`, or `Run <id> had no reroute; nothing changed`, and a `--dry-run` says `Run <id> would clear its reroute`. A set prints the same lines. The `--json` outcome tokens (`rerouted`, `unchanged`, `would-reroute`) are unchanged.
+> - **Fixed: on a Run whose own Run Key was revoked, `release` and `reroute --off` said calls made later with a new Run Key "are not held" even while a hold still stood.** A hold on the Run (a `reroute --off` leaves it) or on a Run above it (a `release` leaves it) parks every call of the Run, a relaunched agent's included. The answer now says they are held too until that hold is released, and names `hekma release <run>`; with no hold standing it still says they are not held. `--dry-run` words what will stand after the verb.
+> - **Docs: the rustdoc of the wire dispositions** now says the Lease an `observed` Run holds does not count for reaching the proxy, being only a heartbeat.
+
 > **Unreleased — a set `resume` or `release` says what still parks a Run after the whole set has acted (hekma-engine 0.12.0).**
 >
 > - **Fixed: a Selector's `resume` or `release` (and the Control API's `POST /v0/runs/resume` and `POST /v0/runs/release`) could tell a Run its calls stay parked for a reason the same set then lifted.** Over a held Run and its held child, the child could answer "a Run above it is held" although the set resumed the parent and `hekma run show` read the child `active`; a `release` that listed a child before its parent said the same, and a Run inside an agent could be told "its agent is paused" while the set resumed the agent's own Run. Each Run's `still_parked` is now written from what stands once the whole set has acted. A Run acted on through its calls that stays parked still says why, and a refused Run keeps its refusal. An agent's own Run, resumed as the agent, still words only the budget `pause`, as a single Run's answer does. A single Run's answer is unchanged.

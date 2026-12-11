@@ -9,8 +9,9 @@
 //!
 //! A verb needs a Run whose calls reach the proxy (a wire path, a Lease or an
 //! active Run Key, the test the sweep uses): one that reaches it by none of
-//! them (an `observed` Run known only from its telemetry, a self-reported
-//! agent's Run whose Run Key was revoked) is refused naming why, and so is
+//! them (a self-reported agent's Run whose Run Key was revoked, or an
+//! `observed` Run known only from its telemetry, where the Lease it holds
+//! does not count, being only a heartbeat) is refused naming why, and so is
 //! an ended Run.
 
 use super::ops::{self, RunChanges};
@@ -119,7 +120,9 @@ fn needs_reach(verb: &DispositionVerb) -> bool {
 /// The verb × depth gate: a Run the proxy can act on, for the verbs that
 /// start acting (see [`needs_reach`]). An ended Run is refused for every
 /// verb; a Run that, with every Run beneath it, reaches the proxy by no wire
-/// path, no Lease and no active Run Key is refused naming why.
+/// path, no Lease and no active Run Key is refused naming why. The Lease an
+/// `observed` Run holds does not count: it is only a heartbeat, which no
+/// call goes through.
 fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Result<(), RunError> {
     use super::ControlDepth;
     if record.is_ended() {
@@ -184,11 +187,16 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
 /// (or one beneath it), never on calls its agent sends straight to its
 /// provider (the reach of a self-reported agent is only ever conditional).
 /// For a release or a reroute off where nothing reaches the proxy now, that
-/// nothing does. `None` for a Run with a wire path.
+/// nothing does, and whether calls made later with a new Run Key are held:
+/// they are while a hold still stands on this Run or on a Run above it, as
+/// the verb leaves it (`planned`: the verb has not acted yet, so a `release`
+/// is counted as having deleted this Run's own hold). `None` for a Run with
+/// a wire path.
 fn qualifier(
     store: &SqliteStore,
     record: &RunRecord,
     verb: &DispositionVerb,
+    planned: bool,
 ) -> Result<Option<String>, RunError> {
     if record.wire_path {
         return Ok(None);
@@ -208,13 +216,17 @@ fn qualifier(
         // A parked call came through a Run Key since revoked: this Run's own
         // only if it ever held one (token rows are never deleted).
         let parked = if has_run_key(store, record, false)? {
-            "Any call still parked there was made with a Run Key since revoked, and is refused \
-             (`401 hekma_credential_revoked`) once released; calls made later with a new Run Key \
-             are not held"
+            format!(
+                "Any call still parked there was made with a Run Key since revoked, and is \
+                 refused (`401 hekma_credential_revoked`) once released; calls made later with a \
+                 new Run Key {}",
+                new_key_calls(store, record, verb, planned)?
+            )
         } else {
             "This Run never held a Run Key, so no call of its own is parked there; a call a Run \
              beneath it made with a Run Key since revoked is refused (`401 \
              hekma_credential_revoked`) once released"
+                .to_string()
         };
         return Ok(Some(format!(
             "{reaches}: the {} clears what was stored. {parked}",
@@ -227,6 +239,50 @@ fn qualifier(
          provider are not affected",
         verb.as_str()
     )))
+}
+
+/// Whether calls made later with a new Run Key on `record` are held, for the
+/// qualifier: "are not held", or "are held too" with the hold that parks them
+/// and the command that lifts it. A hold on the Run itself stands unless the
+/// verb is the `release` that deletes it; a hold (or a pause) on a Run above
+/// it stands whatever the verb does.
+fn new_key_calls(
+    store: &SqliteStore,
+    record: &RunRecord,
+    verb: &DispositionVerb,
+    planned: bool,
+) -> Result<String, RunError> {
+    let own = store
+        .run_disposition_reasons(&record.run_id)?
+        .iter()
+        .any(|reason| reason == "hold")
+        && !(planned && *verb == DispositionVerb::Release);
+    let above = super::verbs::held_ancestor(store, record)?;
+    let own_release = format!("`hekma release {}`", record.run_id.as_str());
+    // The ancestor: a paused agent's Run is lifted by resuming the agent,
+    // any other holds on its own, and `release` lifts that.
+    let above = above.map(|ancestor| {
+        let id = ancestor.run_id.as_str();
+        if ancestor.process_owner && ancestor.status == RunStatus::Held {
+            let resume = match ancestor.instance.as_deref() {
+                Some(agent) => format!("`hekma agent resume {agent}`"),
+                None => "`hekma agent resume`".to_string(),
+            };
+            format!("the agent that hosts Run `{id}` above it is resumed ({resume})")
+        } else {
+            format!("the hold on Run `{id}` above it is released (`hekma release {id}`)")
+        }
+    });
+    Ok(match (own, above) {
+        (false, None) => "are not held".to_string(),
+        (true, None) => {
+            format!("are held too, until the hold on this Run is released ({own_release})")
+        }
+        (false, Some(above)) => format!("are held too, until {above}"),
+        (true, Some(above)) => format!(
+            "are held too, until the hold on this Run is released ({own_release}) and {above}"
+        ),
+    })
 }
 
 /// Whether `verb` would act on `run_id`, read-only: the refusal the act
@@ -265,7 +321,7 @@ pub(crate) fn plan(
     if let DispositionVerb::Reroute(Some(route)) = verb {
         check_route(store, &record, route)?;
     }
-    let qualifier = qualifier(store, &record, verb)?;
+    let qualifier = qualifier(store, &record, verb, true)?;
     Ok((record, qualifier))
 }
 
@@ -502,7 +558,7 @@ pub(crate) fn apply(
             changed,
             reasons,
             still_parked: None,
-            qualifier: qualifier(store, &record, verb)?,
+            qualifier: qualifier(store, &record, verb, false)?,
         },
         changes,
     ))

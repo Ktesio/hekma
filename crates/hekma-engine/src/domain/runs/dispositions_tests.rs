@@ -995,3 +995,91 @@ fn a_release_where_nothing_reaches_the_proxy_says_what_the_run_holds() {
         "{said}"
     );
 }
+
+/// A Run whose own Run Key was revoked, with no wire path: a `release` or a
+/// `reroute --off` on it reaches the qualifier's revoked-key sentence.
+fn revoked_key_run(store: &SqliteStore, name: &str, parent: Option<&RunId>) -> RunId {
+    let run = no_wire_run(store, name, parent, ControlDepth::Announced);
+    run_key_for(store, &run);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(run.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    run
+}
+
+// Cites int-jf9y6t#ac1
+#[test]
+fn a_revoked_key_run_is_told_its_new_run_key_calls_are_held_while_a_hold_stands() {
+    let store = store();
+    let acted = |run: &RunId, verb: DispositionVerb| {
+        apply(&store, run, &verb, "operator", "t")
+            .unwrap()
+            .0
+            .qualifier
+            .unwrap()
+    };
+    let planned = |run: &RunId, verb: &DispositionVerb| plan(&store, run, verb).unwrap().1.unwrap();
+    let hold = |run: &RunId| {
+        store
+            .put_disposition(run, "hold", None, "operator", "t")
+            .unwrap();
+    };
+    let not_held = "calls made later with a new Run Key are not held";
+
+    // No hold anywhere: they are not held.
+    let free = revoked_key_run(&store, "run_FREE", None);
+    for verb in [DispositionVerb::Release, DispositionVerb::Reroute(None)] {
+        assert!(planned(&free, &verb).contains(not_held));
+        assert!(acted(&free, verb).contains(not_held));
+    }
+
+    // A hold on the Run itself: a `reroute --off` leaves it standing, so the
+    // plan and the act both say the calls are held too and name the release.
+    let own = revoked_key_run(&store, "run_OWN", None);
+    hold(&own);
+    let said = planned(&own, &DispositionVerb::Reroute(None));
+    assert!(
+        said.contains("are held too, until the hold on this Run is released")
+            && said.contains("`hekma release run_OWN`")
+            && !said.contains(not_held),
+        "{said}"
+    );
+    assert_eq!(acted(&own, DispositionVerb::Reroute(None)), said);
+    // A `release` deletes that hold: after it nothing holds the Run, and the
+    // plan says what will stand AFTER, as the act does.
+    let said = planned(&own, &DispositionVerb::Release);
+    assert!(said.contains(not_held), "{said}");
+    assert!(acted(&own, DispositionVerb::Release).contains(not_held));
+
+    // A hold on a Run above: a `release` of this Run leaves it standing.
+    let parent = no_wire_run(&store, "run_PARENT", None, ControlDepth::Announced);
+    hold(&parent);
+    let child = revoked_key_run(&store, "run_CHILD", Some(&parent));
+    for verb in [DispositionVerb::Release, DispositionVerb::Reroute(None)] {
+        let said = planned(&child, &verb);
+        assert!(
+            said.contains("are held too, until the hold on Run `run_PARENT` above it is released")
+                && said.contains("`hekma release run_PARENT`")
+                && !said.contains(not_held),
+            "{said}"
+        );
+        assert_eq!(acted(&child, verb), said);
+    }
+    // Holds on both: both are named.
+    hold(&child);
+    let said = planned(&child, &DispositionVerb::Release);
+    assert!(
+        said.contains("`hekma release run_PARENT`") && !said.contains("this Run is released"),
+        "{said}"
+    );
+    let said = planned(&child, &DispositionVerb::Reroute(None));
+    assert!(
+        said.contains("`hekma release run_CHILD`") && said.contains("`hekma release run_PARENT`"),
+        "{said}"
+    );
+}

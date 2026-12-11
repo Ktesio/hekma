@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — what `reroute --off` and `release` say is true.** `hekma reroute <run> --off` now says `reroute cleared` when it cleared a reroute and `had no reroute; nothing changed` when none was stored (it said "rerouted" and "already rerouted"); the `--json` outcome tokens are unchanged. On a Run whose own Run Key was revoked, `release` and `reroute --off` now say calls made later with a new Run Key are held too, until the hold is released, while a hold still stands on the Run or on a Run above it (they said "not held"); `--dry-run` words what will stand after the verb.
+
 > **Unreleased — a set `resume` or `release` says what still parks a Run after the whole set has acted.** Each Run's `still_parked` is written once every Run of the set has acted, so a Run is no longer told its calls stay parked for a hold or a pause the same set lifted (the single-Run answers are unchanged). Engine surface within the unreleased `hekma-engine` 0.12.0: additive, `Engine::parked_now`.
 
 > **Unreleased — doc corrections: an `observed` Run's Lease, and the Selectors entry.** The commands reference, the Control API page and the runs page no longer list an `observed` Run among Runs with no Lease (it holds one, a heartbeat that a hold does not count), and the Selectors entry no longer says a child Run's calls cannot be held or rejected.
