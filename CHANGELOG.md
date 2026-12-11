@@ -6,7 +6,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 
 > **Unreleased — a refused hold under `--json` prints the results document.**
 >
-> - **Fixed: a refused `hekma hold|release|reject|reroute <run-id> --json` printed only the error on stderr,** so a script reading the document got nothing. It now prints it, with one `refused` row carrying the code and message, as a refused `hekma agent resume --json` does. The exit code is unchanged.
+> - **Fixed: a `hekma hold|release|reject|reroute <run-id> --json` the Service Host refused printed only the error on stderr,** so a script reading the document got nothing. It now prints it, with one `refused` row carrying the code and message, as a refused `hekma agent resume --json` does. The exit code is unchanged.
 
 > **Unreleased — a hold-family set answers `held`, `released`, `rejected` and `rerouted`.**
 >

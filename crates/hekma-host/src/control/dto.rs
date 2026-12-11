@@ -1238,7 +1238,8 @@ pub(crate) struct ActResult {
     /// The Run.
     pub run_id: String,
     /// The verb's past tense (`stopped`, `paused`, `resumed`, `drained`,
-    /// `closed`, `labeled`, a limits direction), `unchanged`, or `refused`.
+    /// `closed`, `labeled`, `held`, `released`, `rejected`, `rerouted`, a
+    /// limits direction), `unchanged`, or `refused`.
     pub outcome: String,
     /// The instance's Fleet row after a lifecycle verb.
     #[serde(skip_serializing_if = "Option::is_none")]
