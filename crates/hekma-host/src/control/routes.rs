@@ -1306,6 +1306,26 @@ async fn disposition_set(
         );
     }
     let mut results: Vec<dto::ActResult> = results.into_iter().flatten().collect();
+    // A Run refused as held by a Run above it is worded again now that every
+    // member has acted: it names the Run that holds it now, never one the set
+    // released. A Run the plan now passes (freed meanwhile) keeps its row.
+    if name == "release" {
+        for result in &mut results {
+            let held = result
+                .error
+                .as_ref()
+                .is_some_and(|error| error["code"] == "verb-unavailable");
+            if held {
+                let fresh = state
+                    .engine
+                    .plan_disposition(&result.run_id, hekma_engine::DispositionVerb::Release)
+                    .await;
+                if let Err(fresh) = fresh {
+                    *result = refused(result.run_id.clone(), fresh.into());
+                }
+            }
+        }
+    }
     // A `release` words `still_parked` from the snapshot its own job
     // published, before the Runs after it in the set were released: read it
     // again now that every member has, so a Run is not told it stays parked
@@ -2278,6 +2298,24 @@ async fn settle(
         // stays parked for a hold or a pause the same set lifted.
         for answer in answers.iter_mut().flatten() {
             answer.still_parked = parked_after_set(state, answer).await;
+        }
+    }
+    if verb == Verb::Resume {
+        // A Run refused as held by a Run above it is worded again now that
+        // every member has acted: it names the Run that holds it now, never
+        // one the set resumed. A Run the plan now passes (freed meanwhile)
+        // keeps its row, which the set did not act on.
+        for (run_id, answer) in run_ids.iter().zip(answers.iter_mut()) {
+            let held = matches!(
+                answer,
+                Err(error) if error.error_object()["code"] == "verb-unavailable"
+            );
+            if held {
+                let fresh = state.engine.plan_run_verb_in_set(run_id, verb, &[]).await;
+                if let Err(fresh) = fresh {
+                    *answer = Err(ApiError::from(fresh));
+                }
+            }
         }
     }
     let mut results = Vec::with_capacity(run_ids.len());
@@ -4052,10 +4090,13 @@ mod tests {
                     .await
                     .map(|_| ()),
             };
-            // The dry run and a resume's act refuse it from the plan, naming
-            // the nearest Run that holds the child, M. A release's act asks the
-            // engine at the child's turn, after M's hold is gone: it names T.
-            assert!(planned.unwrap_err().to_string().contains(&middle));
+            // The dry run and the act name T, the Run that still holds the
+            // child once the set has acted, not M, whose hold the set lifts.
+            let planned = planned.unwrap_err().to_string();
+            assert!(
+                planned.contains(&top) && !planned.contains(&middle),
+                "{planned}"
+            );
             let results = match verb {
                 Some(verb) => {
                     act_set(&state, verb, &set, None, None, Drive::InOrder(vec![0, 1])).await
@@ -4072,10 +4113,24 @@ mod tests {
                 vec![done(&middle, past), refused_with(&leaf, "verb-unavailable")]
             );
             let error = results[1].error.as_ref().unwrap()["message"].to_string();
-            let named = if verb.is_some() { &middle } else { &top };
-            assert!(error.contains(named), "{error}");
+            assert!(error.contains(&top) && !error.contains(&middle), "{error}");
             assert_eq!(status_of(&state, &leaf).await, "held");
         }
+        // A release that lists L before M: L's turn comes while M still holds
+        // it, but its row names T, the Run that holds it after the set.
+        let [top, middle, leaf] = held_chain(&state, root.path(), "run_TE").await;
+        hold(&state, &middle).await;
+        let set = vec![leaf.clone(), middle.clone()];
+        let results = release(state.clone(), set).await;
+        assert_eq!(
+            answers(&results),
+            vec![
+                refused_with(&leaf, "verb-unavailable"),
+                done(&middle, "released")
+            ]
+        );
+        let error = results[0].error.as_ref().unwrap()["message"].to_string();
+        assert!(error.contains(&top) && !error.contains(&middle), "{error}");
         // With T in the set too, all three are lifted.
         let [top, middle, leaf] = held_chain(&state, root.path(), "run_TC").await;
         hold(&state, &middle).await;

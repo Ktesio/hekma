@@ -250,9 +250,11 @@ fn plan_run_verb_in(
 /// Plan a member of a set ([`Engine::plan_run_verb_in_set`]): `plan(run,
 /// false)` as the member would be planned alone. When that is refused, and
 /// every Run above the member that holds it is a member the set lifts
-/// ([`lifted_by_set`]), `plan(run, true)`; otherwise the refusal, which names
-/// the Run that really holds it. `release` says the set releases its Runs'
-/// holds (`hekma release`) rather than resuming them.
+/// ([`lifted_by_set`]), `plan(run, true)`. Otherwise the refusal, worded for
+/// what still holds the member once the set has acted: it names the nearest
+/// Run above that the set leaves holding it, not one the set lifts. `release`
+/// says the set releases its Runs' holds (`hekma release`) rather than
+/// resuming them.
 fn plan_in_set<T>(
     registry: &Registry,
     run_id: &RunId,
@@ -264,23 +266,33 @@ fn plan_in_set<T>(
         Ok(planned) => return Ok(planned),
         Err(refusal) => refusal,
     };
-    let held = registry
-        .run_record(run_id)
-        .ok()
-        .flatten()
-        .is_some_and(|record| lifted_by_set(registry, &record, members, release, plan));
-    if held {
-        plan(run_id, true)
-    } else {
-        Err(refusal)
+    let Some(record) = registry.run_record(run_id).ok().flatten() else {
+        return Err(refusal);
+    };
+    let Ok(holders) = registry.holders_above(&record) else {
+        return Err(refusal);
+    };
+    // The plan refused it, and it is held from above: it is `held by parent`.
+    let standing: Vec<&RunRecord> = holders
+        .iter()
+        .filter(|holder| !lifted_by_set(registry, holder, members, release, plan))
+        .collect();
+    match (standing.first(), holders.first()) {
+        (None, Some(_)) => plan(run_id, true),
+        (Some(nearest), Some(first)) if nearest.run_id != first.run_id => {
+            Err(crate::domain::runs::verbs::held_by_parent(
+                &record,
+                Some(nearest),
+                if release { "release" } else { "resume" },
+            ))
+        }
+        _ => Err(refusal),
     }
 }
 
-/// Whether the set lifts every Run above `record` that holds it, so that
-/// nothing holds `record` once the members have acted. `record` must be held
-/// only by Runs above it ([`crate::domain::runs::verbs::holders_above`]), and
-/// each of them must be a member whose own act leaves nothing of its own
-/// standing:
+/// Whether the set lifts `holder`, a Run above a held Run that holds it, so
+/// that nothing of its own holds the Run once the members have acted: it must
+/// be a member whose own act leaves nothing standing:
 /// - for a `resume`, a paused agent's Run with no hold of its own (the resume
 ///   unpauses the agent but never deletes a hold), or a Run that owns no
 ///   process and holds with its own hold, which the resume releases;
@@ -291,34 +303,27 @@ fn plan_in_set<T>(
 /// plan is refused are not lifted.
 fn lifted_by_set<T>(
     registry: &Registry,
-    record: &RunRecord,
+    holder: &RunRecord,
     members: &[String],
     release: bool,
     plan: &dyn Fn(&RunId, bool) -> Result<T, RunError>,
 ) -> bool {
-    let Ok(holders) = registry.holders_above(record) else {
-        return false;
+    let own_hold = registry
+        .run_disposition_reasons(&holder.run_id)
+        .is_ok_and(|reasons| reasons.iter().any(|reason| reason == "hold"));
+    let paused_agent = holder.process_owner && holder.status == crate::domain::RunStatus::Held;
+    let lifts = match (release, paused_agent) {
+        // A release never resumes an agent.
+        (true, true) => false,
+        (true, false) => own_hold,
+        (false, true) => !own_hold,
+        (false, false) => own_hold && !holder.process_owner,
     };
-    !holders.is_empty()
-        && holders.iter().all(|holder| {
-            let own_hold = registry
-                .run_disposition_reasons(&holder.run_id)
-                .is_ok_and(|reasons| reasons.iter().any(|reason| reason == "hold"));
-            let paused_agent =
-                holder.process_owner && holder.status == crate::domain::RunStatus::Held;
-            let lifts = match (release, paused_agent) {
-                // A release never resumes an agent.
-                (true, true) => false,
-                (true, false) => own_hold,
-                (false, true) => !own_hold,
-                (false, false) => own_hold && !holder.process_owner,
-            };
-            lifts
-                && members
-                    .iter()
-                    .any(|member| member == holder.run_id.as_str())
-                && plan(&holder.run_id, false).is_ok()
-        })
+    lifts
+        && members
+            .iter()
+            .any(|member| member == holder.run_id.as_str())
+        && plan(&holder.run_id, false).is_ok()
 }
 
 /// Map a [`Supervisor::stop`] failure encountered during [`Engine::remove`]'s
