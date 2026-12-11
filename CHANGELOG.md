@@ -4,6 +4,10 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a refused hold under `--json` prints the results document.**
+>
+> - **Fixed: a refused `hekma hold|release|reject|reroute <run-id> --json` printed only the error on stderr,** so a script reading the document got nothing. It now prints it, with one `refused` row carrying the code and message, as a refused `hekma agent resume --json` does. The exit code is unchanged.
+
 > **Unreleased — a hold-family set answers `held`, `released`, `rejected` and `rerouted`.**
 >
 > - **A Selector's `hold`, `release`, `reject` or `reroute`, and the Control API's set routes, used the bare verb as each row's `outcome`** (`Run <id> hold`), unlike one Run's answer and every other set. They now answer in the past tense.

@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — a refused hold under `--json` prints the results document.** A refused `hekma hold|release|reject|reroute <run-id> --json` printed only the error on stderr; it now prints the document with one `refused` row, and keeps the exit code.
+
 > **Unreleased — a hold-family set answers `held`, `released`, `rejected` and `rerouted`.** A Selector's hold, release, reject or reroute, and the Control API's set routes, used the bare verb as each row's `outcome`; they now answer in the past tense, as one Run does.
 
 > **Unreleased — doc corrections: a raised ceiling does not resume a paused agent.** Raising or clearing the ceiling of an agent a budget `pause` paused drops the breach but leaves it paused, its calls parked until `hekma agent resume`. The pages also now say what `release` does on an `observed` Run, what a refused hold names, and that a failed host stop can leave a detached agent running.

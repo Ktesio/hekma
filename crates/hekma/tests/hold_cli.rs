@@ -696,6 +696,27 @@ fn a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli() 
             "{verb}: {}",
             both(&run)
         );
+        assert!(run.stdout.is_empty(), "{verb}: {}", both(&run));
+        // A refusal under --json is a row of the results document, with the
+        // same exit code.
+        // Cites int-58936x#ac1
+        // Cites int-58936x#ac2
+        let refused = hekma(&[verb, &bare, "--json"]);
+        assert_eq!(refused.code, Some(4), "{verb} json: {}", both(&refused));
+        let document: serde_json::Value = serde_json::from_str(&refused.stdout)
+            .unwrap_or_else(|err| panic!("{verb} json: {err}: {}", both(&refused)));
+        assert_eq!(document["verb"], verb, "{document}");
+        assert_eq!(document["dry_run"], false, "{document}");
+        assert_eq!(
+            document["results"][0]["run_id"],
+            bare.as_str(),
+            "{document}"
+        );
+        assert_eq!(document["results"][0]["outcome"], "refused", "{document}");
+        assert_eq!(
+            document["results"][0]["error"]["code"], "verb-unavailable",
+            "{document}"
+        );
         let dry = hekma(&[verb, &bare, "--dry-run"]);
         assert_eq!(dry.code, Some(4), "{verb} dry: {}", both(&dry));
         assert!(

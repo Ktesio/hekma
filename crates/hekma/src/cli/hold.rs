@@ -227,7 +227,26 @@ fn single(
     ) {
         Ok(routed) => routed,
         Err(RoutedError::Call(CallError::Coded { code, message })) => {
-            return Err(map_run_code(&code, message))
+            let diagnostic = map_run_code(&code, message.clone());
+            // Under --json a refusal is a row of the results document, as
+            // every lifecycle verb answers it.
+            if flags.json {
+                let refusal = Refusal {
+                    code,
+                    message,
+                    diagnostic,
+                };
+                let row = ActResult::refused(run_id, &refusal);
+                return fanout::finish(
+                    words,
+                    flags,
+                    1,
+                    vec![row],
+                    Some(refusal.diagnostic),
+                    &render,
+                );
+            }
+            return Err(diagnostic);
         }
         Err(err) => return Err(err.into_diagnostic()),
     };
