@@ -5891,6 +5891,40 @@ mod tests {
                 "{route}: {said}"
             );
         }
+        // Held by an Operator's `hekma hold`, the keyed Run is not "held by
+        // its parent": the parent is active, and `release` frees it.
+        facade
+            .set_disposition(&keyed, crate::domain::DispositionVerb::Hold, "operator")
+            .unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &keyed) {
+            assert!(
+                !said.contains("parent-paused") && !said.contains("resume its parent"),
+                "{route}: {said}"
+            );
+            assert!(
+                said.contains(&format!("{} {keyed}", counterpart(&route))),
+                "{route}: {said}"
+            );
+        }
+        facade
+            .set_disposition(&keyed, crate::domain::DispositionVerb::Release, "operator")
+            .unwrap();
+        // A keyless Run with a keyed Run beneath it is held for that Run's
+        // calls too, so it is told the same.
+        let group = open(false);
+        let mut request = ChildRunRequest::under(RunParent::Run(RunId::from_wire(&group)));
+        request.issue_credentials = true;
+        facade
+            .open_child_run_as(RunActor::Operator, request)
+            .unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &group) {
+            assert!(
+                said.contains(&format!("{} {group}", counterpart(&route)))
+                    && said.contains("Run Key of a Run beneath it")
+                    && !said.contains("nothing to hold"),
+                "{route}: {said}"
+            );
+        }
         // No key, a revoked key and an observed Run reach nothing.
         facade.revoke_run_keys(&keyed, false).unwrap();
         for run in [keyed.as_str(), bare.as_str(), "run_SEEN"] {

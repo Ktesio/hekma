@@ -1030,6 +1030,16 @@ fn a_lifecycle_verb_names_the_hold_family_only_for_a_run_that_reaches_the_proxy(
             assert!(!text.contains("hekma hold"), "{text}");
         }
     }
+    // A Run with no key of its own is held for a keyed Run beneath it.
+    let group = no_wire_run(&store, "run_GROUP", None, ControlDepth::Announced);
+    let beneath = no_wire_run(&store, "run_BENEATH", Some(&group), ControlDepth::Announced);
+    assert!(said(&group, RunLifecycleVerb::Pause).contains("nothing to hold or refuse"));
+    run_key_for(&store, &beneath);
+    let text = said(&group, RunLifecycleVerb::Pause);
+    assert!(
+        text.contains("hekma hold run_GROUP") && text.contains("Run Key of a Run beneath it"),
+        "{text}"
+    );
     // An observed Run that an endpoint announce gave a Run Key can be held,
     // so the refusal names the hold family there too.
     run_key_for(&store, &seen);

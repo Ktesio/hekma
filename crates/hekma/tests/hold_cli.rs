@@ -982,6 +982,56 @@ fn a_lifecycle_verb_on_a_keyed_run_with_no_wire_path_names_the_hold_family() {
             }
         }
     }
+
+    // Held by `hekma hold`, a keyed Run is not "held by its parent": the
+    // parent is active, and `hekma release` frees it. The same for `--dry-run`.
+    let held = hekma(&["hold", &keyed]);
+    assert!(held.success, "{}", both(&held));
+    for args in [
+        vec!["agent", "resume", keyed.as_str()],
+        vec!["agent", "resume", keyed.as_str(), "--dry-run"],
+    ] {
+        let run = hekma(&args);
+        assert_eq!(run.code, Some(4), "{args:?}: {}", both(&run));
+        let said = both(&run);
+        assert!(
+            said.contains(&format!("hekma release {keyed}")),
+            "{args:?}: {said}"
+        );
+        assert!(
+            !said.contains("parent-paused") && !said.contains("resume its parent"),
+            "{args:?}: {said}"
+        );
+    }
+    assert!(hekma(&["release", &keyed]).success);
+
+    // A keyless Run with a keyed Run beneath it is held for that Run's calls,
+    // so it is told to use `hekma hold`.
+    let group = json(&hekma(&[
+        "run",
+        "open",
+        "--parent",
+        "run_01JZ6Q9G3S8V2X7K4M1N5P0R2T",
+        "--json",
+    ]))["run"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beneath = hekma(&["run", "open", "--parent", &group, "--print-key", "--json"]);
+    assert!(beneath.success, "{}", both(&beneath));
+    for verb in ["pause", "stop"] {
+        let run = hekma(&["agent", verb, &group]);
+        assert_eq!(run.code, Some(4), "{verb}: {}", both(&run));
+        let said = both(&run);
+        assert!(
+            said.contains(&format!(
+                "hekma {} {group}",
+                if verb == "pause" { "hold" } else { "reject" }
+            )) && said.contains("Run Key of a Run beneath it")
+                && !said.contains("nothing to hold"),
+            "{verb}: {said}"
+        );
+    }
 }
 
 /// A Selector verb over Runs with no process says it acted on their model

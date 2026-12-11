@@ -463,9 +463,10 @@ fn article_for(word: &str) -> &'static str {
 /// `reaches_proxy` says whether the Run's own model calls can reach the
 /// metering proxy ([`super::dispositions::lifecycle_target`] reads it: a
 /// wire path, a Lease or an active Run Key, an `observed` Run's heartbeat
-/// Lease not counting). It matters only for a Run with no wire path: the
-/// refusal then names the hold-family command that acts on the calls it
-/// makes with its Run Key, or says nothing reaches the proxy.
+/// Lease not counting), or a Run beneath it does. It matters only for a Run
+/// with no wire path: the refusal then names the hold-family command that
+/// acts on the calls made with its Run Key (or a Run Key beneath it), or says
+/// nothing reaches the proxy.
 pub(crate) fn run_verb_target(
     verb: RunLifecycleVerb,
     record: &super::RunRecord,
@@ -496,9 +497,16 @@ pub(crate) fn run_verb_target(
             )
         })
         .unwrap_or_else(|| "the agent that hosts it".to_string());
+    // A held Run that owns no process, whose calls do not reach the proxy
+    // (a Run with a wire path never gets `reaches_proxy`), has nothing of its
+    // own to release: it is held by its parent. One whose calls reach the
+    // proxy can hold itself (`hekma hold`), so its `release` is real; the
+    // engine routes have already refused a resume under an ancestor that
+    // really holds it ([`held_ancestor`]).
     if verb == RunLifecycleVerb::Resume
         && record.status == super::RunStatus::Held
         && !record.process_owner
+        && !reaches_proxy
     {
         return Err(held_by_parent(record, None, "resume"));
     }
@@ -511,9 +519,12 @@ pub(crate) fn run_verb_target(
     // path that reaches here shares its hosting agent's process. A Run with
     // no wire path whose calls still reach the proxy through its Run Key (or
     // a Lease) is not served by the lifecycle verbs, but the hold family
-    // acts on those calls: say so and name the counterpart. Only a Run whose
-    // calls reach the proxy by no way at all (an observed Run reports from
-    // its own telemetry, a revoked key, no key) has nothing to hold or refuse.
+    // acts on those calls: say so and name the counterpart. The hint says Run
+    // Key because a non-observed Run with no wire path and a Lease, and no key,
+    // is not reachable through any shipped surface (a Lease comes with a Run
+    // Key, or a wire path). Only a Run whose calls reach the proxy by no way
+    // at all, nor do those of any Run beneath it (an observed Run reports from
+    // its own telemetry, a revoked key, no key), has nothing to hold or refuse.
     let reason = if record.wire_path {
         format!(
             "on {} {depth} Run, {} acts on its model calls ({}), but this Run shares the \
@@ -530,14 +541,15 @@ pub(crate) fn run_verb_target(
             RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => ("reject", "hekma reject"),
         };
         let kept = match verb {
-            RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => ", which does not end the Run",
+            RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => " (a reject does not end the Run)",
             RunLifecycleVerb::Pause | RunLifecycleVerb::Resume => "",
         };
         format!(
             "on {} {depth} Run, {} acts on a Run's model calls only for a Run with a wire \
-             path, and this Run has none — {act} the calls it makes through the metering proxy \
-             with its Run Key (`{counterpart} {run_id}`{kept}), {own_verb} {host}, or end the \
-             Run with `hekma run close {run_id}`",
+             path, and this Run has none — {act} the calls made through the metering proxy \
+             with its Run Key (or the Run Key of a Run beneath it) using `{counterpart} \
+             {run_id}`{kept}, {own_verb} {host}, or end the Run with `hekma run close \
+             {run_id}`",
             article_for(&depth),
             verb.as_str(),
         )
@@ -811,6 +823,19 @@ mod tests {
                 matches!(verb, RunLifecycleVerb::Stop | RunLifecycleVerb::Drain),
                 "{text}"
             );
+            // Held by `hekma hold`, it is not held by its parent: `release`
+            // frees it. A Run that reaches nothing and is held is the parent's.
+            if verb == RunLifecycleVerb::Resume {
+                let mut held = keyed.clone();
+                held.status = super::super::RunStatus::Held;
+                let text = run_verb_target(verb, &held, true).unwrap_err().to_string();
+                assert!(
+                    text.contains("`hekma release run_X`") && !text.contains("parent-paused"),
+                    "{text}"
+                );
+                let text = run_verb_target(verb, &held, false).unwrap_err().to_string();
+                assert!(text.contains("parent-paused"), "{text}");
+            }
             // Where they reach it by no way at all: nothing to hold or refuse.
             let text = run_verb_target(verb, &keyed, false)
                 .unwrap_err()
