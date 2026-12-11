@@ -1402,6 +1402,11 @@ When a deferred entry is fixed, its bullet gains a trailing marker line — `res
   summary: `set_disposition` in `routes.rs` wrote `hold`/`release`/`reject`/`reroute`, while one Run and every other set answer the past tense.
   evidence: `the_hold_family_routes_act_on_wire_runs_and_refuse_everything_else` failed with `left: "reject" right: "rejected"`.
   resolved: the rows say held, released, rejected, rerouted. 2026-12-11
+- **A refused hold of one Run printed no results document under --json.**
+  source_spec: docs-port findings item 30 (point 3, intent int-58936x)
+  summary: the single-Run act path in `hold.rs` returned the diagnostic without a document, unlike the lifecycle verbs.
+  evidence: `a_run_reached_only_by_its_run_key_is_held_released_and_rejected_by_the_cli` failed with `hold json: EOF while parsing a value`.
+  resolved: the refusal is a `refused` row of the document, same exit code. 2026-12-11
 - **`hekma budget set` does not say a budget-paused agent stays paused after a raise.**
   source_spec: docs-port findings item 30 (review of point 1)
   summary: the answer to a raise or clear says nothing about `hekma agent resume`, so an Operator can expect the parked calls to flow.
