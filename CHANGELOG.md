@@ -4,6 +4,11 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — a set `resume` or `release` says what still parks a Run after the whole set has acted (hekma-engine 0.12.0).**
+>
+> - **Fixed: a Selector's `resume` or `release` (and the Control API's `POST /v0/runs/resume` and `POST /v0/runs/release`) could tell a Run its calls stay parked for a reason the same set then lifted.** Over a held Run and its held child, the child could answer "a Run above it is held" although the set resumed the parent and `hekma run show` read the child `active`; a `release` that listed a child before its parent said the same, and a Run inside an agent could be told "its agent is paused" while the set resumed the agent's own Run. Each Run's `still_parked` is now written after the whole set has acted, from what stands then, so it is what holds when the answer is sent. A Run that stays parked still says why, and a refused Run keeps its refusal. A single Run's answer is unchanged.
+> - **Engine surface within the unreleased `hekma-engine` 0.12.0:** additive, `Engine::parked_now`, which words what parks a Run's calls from the current state.
+
 > **Unreleased — two refusal messages of `hold`, `reject` and `reroute` corrected.**
 >
 > - **An `observed` Run's refusal said it holds no Lease.** It holds one, a heartbeat that no call goes through (its telemetry's, or its announce's); the message now says so.
