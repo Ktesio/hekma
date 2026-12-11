@@ -3526,6 +3526,93 @@ mod tests {
             .unwrap();
     }
 
+    // Cites int-fm79jv#ac1
+    // Cites int-fm79jv#ac2
+    // Cites int-fm79jv#ac3
+    #[tokio::test]
+    async fn a_resumed_agent_is_told_an_operator_hold_on_its_own_run_still_parks_its_keyed_calls() {
+        use hekma_engine::RunLifecycleVerb as Verb;
+        if hekma_engine::OsId::current() == hekma_engine::OsId::Windows {
+            // The manifest fake agent is the POSIX shape.
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let manifest = tempfile::TempDir::new().unwrap();
+        hekma_conformance::test_support::ManifestFixture::new("keeper", &["--linger-ms", "600000"])
+            .guaranteed_on_all_oses("pause")
+            .guaranteed_on_all_oses("interaction")
+            .write(manifest.path());
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        state
+            .engine
+            .register_with_adapter(
+                "keeper",
+                &AdapterRef::Manifest(manifest.path().to_path_buf()),
+            )
+            .await
+            .unwrap();
+        state.engine.start("keeper").await.unwrap();
+        let child = opened(&state, RunParent::Instance("keeper".to_string())).await;
+        let owner = state
+            .engine
+            .run(&child)
+            .await
+            .unwrap()
+            .record
+            .parent_run_id
+            .unwrap()
+            .to_string();
+        let said = format!(
+            "calls it makes through the metering proxy, with its Run Key included, stay parked: \
+             an Operator hold on its Run `{owner}` holds them (until it is released: \
+             `hekma release {owner}`)"
+        );
+        hold(&state, &owner).await;
+
+        // The instance route, the agent's own Run's route, and a set.
+        state.engine.pause("keeper").await.unwrap();
+        let Json(document) = resume(State(state.clone()), Path("keeper".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(document.still_parked.as_deref(), Some(said.as_str()));
+        state.engine.pause("keeper").await.unwrap();
+        let single = act_one(&state, Verb::Resume, &owner, None, None)
+            .await
+            .unwrap();
+        assert_eq!(single.still_parked.as_deref(), Some(said.as_str()));
+        state.engine.pause("keeper").await.unwrap();
+        let set = [owner.clone()];
+        let results = act_set(
+            &state,
+            Verb::Resume,
+            &set,
+            None,
+            None,
+            Drive::InOrder(vec![0]),
+        )
+        .await;
+        assert_eq!(answers(&results), vec![done(&owner, "resumed")]);
+        assert_eq!(parked(&results), vec![Some(said.clone())]);
+
+        // The release deletes the hold, and a later resume says nothing.
+        state
+            .engine
+            .set_disposition(&owner, hekma_engine::DispositionVerb::Release, "operator")
+            .await
+            .unwrap();
+        state.engine.pause("keeper").await.unwrap();
+        let Json(document) = resume(State(state.clone()), Path("keeper".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(document.still_parked, None);
+        state
+            .engine
+            .stop("keeper", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+    }
+
     // Cites int-sm5vxj#ac5
     #[tokio::test]
     async fn a_set_resume_of_a_run_inside_an_agent_and_its_own_run_does_not_say_the_agent_is_paused(

@@ -9,6 +9,8 @@ Release notes are generated when a version tag is published.
 
 The tag workflow updates the GitHub Release immediately and then opens a pull request that refreshes this file and the root `CHANGELOG.md`.
 
+> **Unreleased — a resumed agent's answer says an Operator `hold` on its Run still parks its calls.** `hekma agent resume` (by name, Run id or Selector, and the Control API's resume routes) answered `resumed` with no `still_parked` while an Operator `hold` on the agent's own Run, or on a Run above it, still parked the calls made through the metering proxy with its Run Key. The answer now says so, names the Run and gives `hekma release <run-id>`, beside the budget `pause` sentence when both stand; with no hold standing it is unchanged. A Run's own hold is no longer worded "a Run above it is held". Engine surface within the unreleased `hekma-engine` 0.12.0: none new; `Engine::parked_after_resume` words the hold too.
+
 > **Unreleased — a set `resume` or `release` says what still parks a Run after the whole set has acted.** Each Run's `still_parked` is written once every Run of the set has acted, so a Run is no longer told its calls stay parked for a hold or a pause the same set lifted (the single-Run answers are unchanged). Engine surface within the unreleased `hekma-engine` 0.12.0: additive, `Engine::parked_now`.
 
 > **Unreleased — doc corrections: an `observed` Run's Lease, and the Selectors entry.** The commands reference, the Control API page and the runs page no longer list an `observed` Run among Runs with no Lease (it holds one, a heartbeat that a hold does not count), and the Selectors entry no longer says a child Run's calls cannot be held or rejected.

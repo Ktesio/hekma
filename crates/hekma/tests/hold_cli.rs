@@ -521,6 +521,96 @@ fn resuming_an_agent_its_budget_could_not_pause_says_the_calls_stay_parked() {
     hekma(&["agent", "stop", "capped"]);
 }
 
+/// An Operator hold on a self-reported agent's own Run survives its resume:
+/// every resume path says so, in the note and under `--json`.
+// Cites int-fm79jv#ac1
+// Cites int-fm79jv#ac2
+// Cites int-fm79jv#ac3
+#[test]
+fn resuming_an_agent_whose_own_run_an_operator_hold_parks_says_the_hold_stays() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let manifest = write_capped_manifest(&ctx.project_dir);
+    // Self-reported: its own Run has no wire path, only its Run Key.
+    let path = manifest.join("adapter.toml");
+    let body = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("engine-observed", "self-reported")
+        .replace(
+            "[config.\"metering.base_url\"]\nenv = \"OPENAI_BASE_URL\"\n",
+            "",
+        );
+    std::fs::write(&path, body).unwrap();
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| {
+        let run = run_hekma_agent(args, &ctx.project_dir, state_dir);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "agent",
+        "register",
+        "keeper",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    hekma(&["agent", "config", "set", "keeper", "labels.team", "keeper"]);
+    hekma(&["agent", "start", "keeper"]);
+    let listing = json(&hekma(&["ps", "--all", "--json"]));
+    let owner = listing["items"][0]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_string();
+    let says = |out: &str| {
+        assert!(
+            out.contains(
+                "calls it makes through the metering proxy, with its Run Key included, stay parked"
+            ) && out.contains(&format!("an Operator hold on its Run `{owner}` holds them"))
+                && out.contains(&format!("hekma release {owner}")),
+            "{out}"
+        );
+    };
+    // No hold: nothing is said.
+    hekma(&["agent", "pause", "keeper"]);
+    let plain = both(&hekma(&["agent", "resume", "keeper"]));
+    assert!(!plain.contains("stay parked"), "{plain}");
+    hekma(&["hold", &owner]);
+    hekma(&["agent", "pause", "keeper"]);
+    says(&both(&hekma(&["agent", "resume", "keeper"])));
+    hekma(&["agent", "pause", "keeper"]);
+    says(&both(&hekma(&["agent", "resume", &owner])));
+    hekma(&["agent", "pause", "keeper"]);
+    says(&both(&hekma(&[
+        "agent",
+        "resume",
+        "--selector",
+        "team=keeper",
+        "--yes",
+    ])));
+    hekma(&["agent", "pause", "keeper"]);
+    let document = json(&hekma(&[
+        "agent",
+        "resume",
+        "--selector",
+        "team=keeper",
+        "--yes",
+        "--json",
+    ]));
+    says(
+        document["results"][0]["still_parked"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{document}")),
+    );
+    // The release lifts it; a later resume says nothing.
+    hekma(&["release", &owner]);
+    hekma(&["agent", "pause", "keeper"]);
+    let after = both(&hekma(&["agent", "resume", "keeper"]));
+    assert!(!after.contains("stay parked"), "{after}");
+    hekma(&["agent", "stop", "keeper"]);
+}
+
 /// The first open Run in `hekma ps --all --json`, and the state root's host.
 fn first_run(hekma: &dyn Fn(&[&str]) -> KtRun) -> String {
     let listing = json(&hekma(&["ps", "--all", "--json"]));

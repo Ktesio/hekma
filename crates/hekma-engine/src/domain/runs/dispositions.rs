@@ -55,8 +55,8 @@ pub struct DispositionOutcome {
     /// The verb reasons standing afterwards (`hold`, `reject`, `reroute`).
     pub reasons: Vec<String>,
     /// After a release: why the Run's calls are parked all the same (its
-    /// agent is paused, a budget `pause` holds them, or a Run above it is
-    /// held) and what lifts it. `None` when the release freed them, and for
+    /// agent is paused, a budget `pause` holds them, or a hold stands on the
+    /// Run or on a Run above it) and what lifts it. `None` when the release freed them, and for
     /// every other verb.
     pub still_parked: Option<String>,
     /// For a Run with no wire path of its own: what the verb acts on (the

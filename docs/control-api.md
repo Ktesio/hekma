@@ -732,7 +732,12 @@ not told it stays parked for what that member lifted.
 `POST /v0/runs/resume` add the same field when the resume goes through for an
 agent whose budget `pause` still parks its calls: where it could not pause the
 agent they stay parked until the ceiling changes, and a `pause` still pending
-is lifted by that or by pausing the agent and resuming it. A resume of an agent that is still `running` does not go
+is lifted by that or by pausing the agent and resuming it. They add it too when
+an Operator `hold` stands on the agent's own Run, or on a Run above it, since a
+resume never lifts a hold: the sentence says the hold still parks the calls made
+through the metering proxy with the Run's Run Key, names the Run, and gives
+`hekma release <run-id>`, which lifts it. It sits beside the budget sentence when
+both stand. A resume of an agent that is still `running` does not go
 through: it is a `409 conflict`, and when a budget `pause` still parks its
 calls the `error` object adds `still_parked` (the same kind of sentence) and
 ends its `message` with it ([Errors](#errors)). Each verb sets

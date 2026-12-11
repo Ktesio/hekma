@@ -3640,22 +3640,42 @@ impl Engine {
     /// resume, and what lifts them: a budget `pause` that could not pause
     /// the agent holds them until the ceiling is raised or cleared (an
     /// Operator's resume overrides only a cap that did pause it); one still
-    /// pending is lifted by pausing and resuming it too. Where the agent's
-    /// own Run Key is its only way to the proxy, the words say what would
-    /// be parked. `None` when nothing holds them, or when no call of the
-    /// agent can reach the proxy. The store is read only when the published
-    /// snapshot holds such a latch.
+    /// pending is lifted by pausing and resuming it too; and an Operator
+    /// `hold` on the agent's own Run, or on a Run above it, holds them until
+    /// it is released (a resume never lifts a hold: only `hekma release`
+    /// deletes one). Both are said when both stand. Where the agent's own Run
+    /// Key is its only way to the proxy, the words say what would be parked.
+    /// `None` when nothing holds them, or when no call of the agent can reach
+    /// the proxy. The store is read only when the published snapshot holds
+    /// such a latch or hold.
     pub async fn parked_after_resume(&self, name: &str) -> Option<String> {
-        let (calls, parking, unpaused) = self.budget_parking(name, false).await?;
-        let ceiling = format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
-        let why = if parking & !unpaused == 0 {
-            format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
-        } else if unpaused == 0 {
-            format!("a budget `pause` still holds them {ceiling}, or you pause it and resume it")
-        } else {
-            format!("a budget `pause` still holds them {ceiling}")
-        };
-        Some(format!("{calls} stay parked: {why}"))
+        let snapshot = self.inner.run_snapshot.current();
+        let owner = snapshot.owner_of(name)?;
+        let parking = owner.disposition.breach_pause;
+        let unpaused = owner.disposition.breach_pause_unpaused;
+        let hold = snapshot.hold_over(&owner.record.run_id);
+        if parking == 0 && hold.is_none() {
+            return None;
+        }
+        let calls = self.agent_calls(name, false).await?;
+        let mut why = Vec::new();
+        if parking != 0 {
+            let ceiling =
+                format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
+            why.push(if parking & !unpaused == 0 {
+                format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
+            } else if unpaused == 0 {
+                format!(
+                    "a budget `pause` still holds them {ceiling}, or you pause it and resume it"
+                )
+            } else {
+                format!("a budget `pause` still holds them {ceiling}")
+            });
+        }
+        if let Some(hold) = hold {
+            why.push(hold.words("its Run", &owner.record.run_id));
+        }
+        Some(format!("{calls} stay parked: {}", why.join("; ")))
     }
 
     /// Why `run_id`'s calls are parked now, with what lifts each reason, read
@@ -3728,9 +3748,18 @@ impl Engine {
         if parking == 0 {
             return None;
         }
-        // The latch bits above come from the published snapshot, which is
-        // not under the registry gate: a latch lifted or added between the
-        // two reads only changes a hint about calls whose parking is
+        let calls = self.agent_calls(name, require_running).await?;
+        Some((calls, parking, unpaused))
+    }
+
+    /// The calls to name as parked for `name`, from how they can reach the
+    /// proxy. `None` when no call of the agent can. With `require_running`,
+    /// also `None` unless the agent is `running` under the same read of the
+    /// registry as its reach.
+    async fn agent_calls(&self, name: &str, require_running: bool) -> Option<&'static str> {
+        // The bits the caller read come from the published snapshot, which is
+        // not under the registry gate: a latch or hold lifted or added between
+        // the two reads only changes a hint about calls whose parking is
         // changing at that moment, and the refusal it rides on stays true.
         let inner = Arc::clone(&self.inner);
         let instance = crate::domain::InstanceName::new(name).ok()?;
@@ -3754,7 +3783,7 @@ impl Engine {
                 })
             })
             .await?;
-        Some((reach.calls()?, parking, unpaused))
+        reach.calls()
     }
 
     /// Hold, release, reroute or reject one Run's model calls at the shared

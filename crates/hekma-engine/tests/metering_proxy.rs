@@ -4574,6 +4574,65 @@ fn an_agent_whose_only_way_to_the_proxy_is_its_run_key_is_told_what_would_be_par
     );
 }
 
+// Cites int-fm79jv#ac1
+// Cites int-fm79jv#ac3
+#[test]
+fn a_resumed_agent_is_told_an_operator_hold_on_its_run_still_parks_its_keyed_calls() {
+    // Only a `release` deletes a hold, so the agent's resume leaves the
+    // calls made with its Run Key parked. The answer says so, with the Run
+    // and what lifts the hold, beside any budget `pause` that still parks.
+    let state = TempDir::new().unwrap();
+    let manifest = TempDir::new().unwrap();
+    let said = Said::default();
+    let (engine, _port) = open_saying(&state, &said);
+    let owner = start_self_reported(&engine, "held-agent", manifest.path(), None);
+    let facade = engine.blocking();
+    let conditional = "calls it makes through the metering proxy, with its Run Key included,";
+    // No hold, no budget latch: nothing is said.
+    facade.pause("held-agent").unwrap();
+    facade.resume("held-agent").unwrap();
+    assert_eq!(facade.parked_after_resume("held-agent"), None);
+    // The hold stands through a resume.
+    facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Hold, "operator")
+        .unwrap();
+    facade.pause("held-agent").unwrap();
+    facade.resume("held-agent").unwrap();
+    let why = facade.parked_after_resume("held-agent").expect("said");
+    assert_eq!(
+        why,
+        format!(
+            "{conditional} stay parked: an Operator hold on its Run `{owner}` holds them \
+             (until it is released: `hekma release {owner}`)"
+        )
+    );
+    // With a budget `pause` that could not pause the agent too, both are said.
+    cap(&engine, &owner, 0);
+    wait_until("the failed pause is said", || {
+        said.text()
+            .contains("budget breach pause could not be honored")
+    });
+    facade.pause("held-agent").unwrap();
+    facade.resume("held-agent").unwrap();
+    let both = facade.parked_after_resume("held-agent").expect("said");
+    assert!(
+        both.starts_with(conditional)
+            && both.contains("hekma budget set held-agent")
+            && both.contains(&format!("hekma release {owner}")),
+        "{both}"
+    );
+    // The release deletes the hold; the budget sentence stands alone.
+    facade
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Release, "operator")
+        .unwrap();
+    let alone = facade.parked_after_resume("held-agent").expect("said");
+    assert!(!alone.contains("hekma release"), "{alone}");
+    assert!(alone.contains("hekma budget set held-agent"), "{alone}");
+    facade
+        .stop("held-agent", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
 // Cites int-n2jn9c#ac6
 #[test]
 fn a_self_reported_agents_run_key_children_are_said_to_be_parked_too() {
@@ -5212,12 +5271,12 @@ fn a_self_reported_agents_own_run_is_held_by_itself_and_its_release_in_a_pause_s
     // A hold of the agent's own Run parks the calls made with its own key
     // (the agent is running; only the Run is held), and a release frees them.
     facade
-        .set_disposition(&owner, DispositionVerb::Hold, "operator")
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Hold, "operator")
         .unwrap();
     let parked = call_in_background(port, "/openai/chat".to_string(), Some(key.clone()));
     wait_for_held(&engine, &owner, 1);
     let released = facade
-        .set_disposition(&owner, DispositionVerb::Release, "operator")
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Release, "operator")
         .unwrap();
     assert!(released.changed && released.still_parked.is_none());
     let answer = parked.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -5229,7 +5288,7 @@ fn a_self_reported_agents_own_run_is_held_by_itself_and_its_release_in_a_pause_s
         child_with_key(&engine, hekma_engine::RunParent::Instance("own".into()));
     facade.pause("own").unwrap();
     let released = facade
-        .set_disposition(&owner, DispositionVerb::Release, "operator")
+        .set_disposition(&owner, hekma_engine::DispositionVerb::Release, "operator")
         .unwrap();
     assert!(!released.changed);
     let why = released.still_parked.expect("the pause still parks them");
