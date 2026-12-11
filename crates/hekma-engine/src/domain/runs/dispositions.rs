@@ -131,15 +131,21 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
         return Ok(());
     }
     let way_out = if record.process_owner {
-        // An agent's own Run: its launch issues the Run Key.
+        // An agent's own Run: its launch issues the Run Key. Until then a
+        // reject's stopgap is a stop; the others', a pause.
+        let typed = verb.as_str();
+        let again =
+            format!("{typed} it once the agent has a Run Key again (a relaunch issues one)");
+        let instead = if matches!(verb, DispositionVerb::Reject) {
+            "stop"
+        } else {
+            "pause"
+        };
         match record.instance.as_deref() {
             Some(agent) => format!(
-                "hold it once the agent has a Run Key again (a relaunch issues one), or pause \
-                 the agent meanwhile (`hekma agent pause {agent}`)"
+                "{again}, or {instead} the agent meanwhile (`hekma agent {instead} {agent}`)"
             ),
-            None => {
-                "hold it once the agent has a Run Key again (a relaunch issues one)".to_string()
-            }
+            None => again,
         }
     } else {
         "open the Run with a Run Key (`hekma run open --print-key`), or act on a Run that \
@@ -153,14 +159,21 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
     } else {
         "it was opened without a Run Key"
     };
+    // An observed Run does hold a Lease (its telemetry's, or its endpoint
+    // announce's): a heartbeat, which no call goes through.
+    let lacks = if record.control_depth == ControlDepth::Observed {
+        "it has no wire path and no active Run Key, and the Lease an observed Run holds is only \
+         a heartbeat"
+    } else {
+        "it has no wire path, no Lease and no active Run Key"
+    };
     Err(RunError::VerbUnavailable {
         run_id: record.run_id.as_str().to_string(),
         verb: verb.as_str().to_string(),
         depth: record.control_depth.display_with_wire(record.wire_path),
         reason: format!(
             "none of its model calls can reach the metering proxy, so there is nothing to {} \
-             (it has no wire path, no Lease and no active Run Key: {why}; nor do those of any \
-             Run beneath it) - {way_out}",
+             ({lacks}: {why}; nor do those of any Run beneath it) - {way_out}",
             verb.as_str()
         ),
     })
