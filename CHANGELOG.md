@@ -4,6 +4,11 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — what `release` and `reroute --off` say when nothing reaches the proxy.**
+>
+> - **Fixed: on an `observed` Run, `release` and `reroute --off` said it reaches the metering proxy by "no wire path, Lease or active Run Key now".** It holds a Lease (its telemetry's, or its announce's), which no call goes through; the answer now says that Lease is only a heartbeat.
+> - **Fixed: a Run that never held a Run Key was told a call still parked there "was made with a Run Key since revoked".** An `observed` Run known only from its telemetry, or a Run opened without a key, is now told no call of its own is parked there, and that a call a Run beneath it made with a key since revoked is refused once released. A Run whose own key was revoked is answered as before.
+
 > **Unreleased — two refusal messages of `hold`, `reject` and `reroute` corrected.**
 >
 > - **An `observed` Run's refusal said it holds no Lease.** It holds one, a heartbeat that no call goes through (its telemetry's, or its announce's); the message now says so.

@@ -3334,8 +3334,9 @@ impl Engine {
     /// act would carry, or the refusal
     /// the act would answer ([`RunError::RunEnded`], or
     /// [`RunError::VerbUnavailable`] for a Run whose calls reach the
-    /// metering proxy by no wire path, no Lease and no active Run Key, or a
-    /// child held only by a Run above it). Reads only — the `--dry-run`
+    /// metering proxy by no wire path, no Lease and no active Run Key, an
+    /// `observed` Run's heartbeat Lease not counting, or a child held only by a
+    /// Run above it). Reads only — the `--dry-run`
     /// planner.
     pub async fn plan_disposition(
         &self,
