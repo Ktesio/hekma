@@ -13,7 +13,7 @@ members = [
 # v0.9.0: fully OSS — the Apache-2.0 license change (owner, 2026-09-18).
 # A license relicense to a PERMISSIVE terms set ships as a minor: every
 # recipient's rights only widen; pre-0.9.0 tags keep their shipped terms.
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 # Minimum supported Rust version. Floor is set by the bundled-SQLite build:
 # rusqlite 0.40.1 → libsqlite3-sys 0.38.1 uses cfg_select!, stabilized in
@@ -35,7 +35,7 @@ hekma-engine = { path = "crates/hekma-engine", version = "0.12.0" }
 # engine's public API (`cargo tree -p hekma-host -e normal` = engine + tokio).
 hekma-host = { path = "crates/hekma-host", version = "0.1.0" }
 hekma-adapter-api = { path = "crates/hekma-adapter-api", version = "0.3.0" }
-hekma-adapters-hermes = { path = "crates/hekma-adapters-hermes", version = "0.2.0" }
+hekma-adapters-hermes = { path = "crates/hekma-adapters-hermes", version = "0.3.0" }
 
 # External dependencies (single source of truth for versions)
 clap = { version = "4", features = ["derive"] }
