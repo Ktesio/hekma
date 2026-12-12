@@ -90,9 +90,11 @@ re-confirmation.
 2. **Versions set and concrete.** The release version bump is a real commit:
    the root `[workspace.package]` `version` (inherited by the `hekma` CLI
    crate) bumped to the release version, the crate-level versions of
-   `hekma-adapter-api`, `hekma-adapters-hermes` and `hekma-engine` each
-   confirmed against its public-surface changes since its published
-   version, and `CHANGELOG.md` / `docs/RELEASE_NOTES.md` current for
+   `hekma-adapter-api`, `hekma-adapters-hermes`, `hekma-engine` and
+   `hekma-host` each confirmed against its changes since its published
+   version (any change under a crate's directory since its published
+   version needs a new version: crates.io never replaces one, and the
+   `hekma` CLI publish would otherwise build against the old code), and `CHANGELOG.md` / `docs/RELEASE_NOTES.md` current for
    everything shipping. The tag in step 6 goes ON that release commit.
 3. **Registry identity.** `cargo login` has been run locally with an account
    that will own the `hekma-*` crate names (this is what the manual `cargo
@@ -101,7 +103,7 @@ re-confirmation.
    below returned 404 (available) for every crate name not yet published
    (the three library names have been taken by these crates since
    2026-09-09).
-4. **Dependency chain closed.** Every NORMAL dependency of the three
+4. **Dependency chain closed.** Every NORMAL dependency of the four
    publishable crates, and of the `hekma` CLI crate the tag publishes, is
    either external (already on crates.io) or named in this chain. For the
    libraries that is exactly `hekma-adapter-api` + `hekma-adapters-hermes`
@@ -132,6 +134,7 @@ done
 cargo package --list -p hekma-adapter-api
 cargo package --list -p hekma-adapters-hermes
 cargo package --list -p hekma-engine
+cargo package --list -p hekma-host
 ```
 
 `cargo package --list` builds nothing remote and contacts no registry. Even
@@ -142,13 +145,15 @@ it against the real registry without the go.
 
 Order matters (precondition 4): crates.io refuses a package whose normal
 dependencies are not already published, so the chain is adapter-api →
-adapters-hermes → engine, each reviewed, then a from-crates.io host probe
-BEFORE the tag (which releases the `hekma` CLI crate, the binaries, the
+adapters-hermes → engine → hekma-host, each reviewed, then the
+from-crates.io embedder probe and a verifying `cargo package -p hekma`
+(step 4) BEFORE the tag (which releases the `hekma` CLI crate, the binaries, the
 GitHub Release, and the Homebrew tap update in one automated sweep).
 
 **Step 0 — flip the publish flags (part of the same go).** Done on
-2026-09-09 for the three library crates; a later release flips nothing here
-unless a newly published crate joins the chain. Remove
+2026-09-09 for the three library crates, and in the v0.12.0 release PR
+(2026-12-12) for `hekma-host`; a later release flips nothing here unless a
+newly published crate joins the chain. Remove
 `publish = false` from `crates/hekma-adapter-api/Cargo.toml`,
 `crates/hekma-adapters-hermes/Cargo.toml`, and
 `crates/hekma-engine/Cargo.toml`, and update the three PUBLISH-HELD
@@ -207,9 +212,18 @@ cargo add hekma-engine@<the engine version just published>
 cargo build
 ```
 
-Only when this build pulls `hekma-engine` from crates.io and compiles does
-the chain proceed — the tag below fires release automation, and it must never
-fire ahead of a broken publish. Same go; recorded checkpoint.
+Then prove the `hekma` CLI itself, which the tag publishes, resolves and
+builds against the published crates (no upload; from the repository root):
+
+```bash
+cargo package -p hekma
+```
+
+Only when the probe pulls `hekma-engine` from crates.io and compiles, and
+`cargo package -p hekma` verifies against the published `hekma-engine` and
+`hekma-host`, does the chain proceed — the tag below fires release
+automation, and it must never fire ahead of a broken publish. Same go;
+recorded checkpoint.
 
 **Step 5 — POST-PUBLISH DOCS flip (the docs-currency gate).** On `main`,
 in the same release-commit series: switch [Embedding the

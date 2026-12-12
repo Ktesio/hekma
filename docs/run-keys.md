@@ -278,7 +278,7 @@ A metering proxy bound beyond loopback (`--metering-listen 0.0.0.0:<port>`) requ
 - A process running as your user can read the agent's environment, and could already act as the Operator through `control.json`. `state.db` holds only hashes, so a copy of it reveals no key.
 - An agent that prints its own environment to its output log puts its key there. Revoke it with `hekma run revoke-keys`.
 - Possession is the only binding: whoever holds a Run Key or a refresh credential can use it.
-- Key custody keeps the provider key away from the agent's process and files once it ships. It does not contain a compromised agent. Hekma is not a sandbox, and key custody will get a security review before these docs describe it as supported.
+- Key custody keeps the provider key away from the agent's process and files once it is supported. It does not contain a compromised agent. Hekma is not a sandbox, and key custody will get a security review before these docs describe it as supported.
 
 ## Read next
 

@@ -98,5 +98,5 @@ Each Run has a **Control Depth**, how far Hekma controls it. Where a Policy's Br
 ## Read next
 
 - [Runs](runs.md): Control Depth, Run Status and labels.
-- [Run Keys](run-keys.md): how a Run will get bound labels and an identity.
+- [Run Keys](run-keys.md): how a Run gets bound labels and an identity.
 - [Budgets and cost](https://hekma.ktesio.dev/docs/budgets/): per-agent budgets and Rates.

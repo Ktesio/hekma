@@ -15,6 +15,9 @@ repository.workspace = true
 # workspace release train). Publication actions always require Islam's
 # explicit go — never flip, tag, or publish autonomously
 # (docs/release-process.md).
+# The TLS test fixtures are throwaway localhost keys used only by the
+# repository's tests; they stay out of the published tarball.
+exclude = ["tests/fixtures/"]
 
 [dependencies]
 # The ONLY internal edge (AD-2 amendment 2026-10-19): the host drives the

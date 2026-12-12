@@ -15,7 +15,7 @@ Before 0.12.0, Hekma had one piece of this: a per-agent loopback proxy for [engi
 
 ## What it does
 
-Every Run will have a **Control Depth**, a ladder in which each rung includes the one below: `observed` < `wire` < `announced` < `supervised`. This page covers the first three.
+Every Run has a **Control Depth**, a ladder in which each rung includes the one below: `observed` < `wire` < `announced` < `supervised`. This page covers the first three.
 
 | Control Depth | How a Run gets there | What Hekma can do |
 |---|---|---|
@@ -45,9 +45,9 @@ Wire control acts on calls, not on processes. Each verb takes a **Selector**, a 
 
 Where an agent has a wire path, a hold can stand in for a native pause. `hekma ps` shows the held Run's calls, because a hold freezes calls, not the process.
 
-Nothing here stops a production run on its own. The default Breach Action will become `warn`, a Run's duration never changes how it is treated, and only a [Policy](policies.md) or a verb you run acts on a Run.
+Nothing here stops a production run on its own. The default Breach Action is `warn` (an upgrade keeps `pause` for agents that relied on the old default), a Run's duration never changes how it is treated, and only a [Policy](policies.md) or a verb you run acts on a Run.
 
-The proxy will survive restarts: an in-place upgrade hands its listening socket to the new process, and a hold belongs to its Run, so a retried call is held again.
+In an in-place upgrade (a preview, Unix), the proxy's listening socket passes to the new host, so no connection is refused; a hold belongs to its Run, so a retried call is held again.
 
 The commands:
 

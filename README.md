@@ -22,7 +22,7 @@ These are the rules the control plane is built to; what does not make them true 
 
 - **Signal, don't stop.** A crossed limit is made loud — in listings, events and metrics — so your framework or your on-call can act. Pausing, stopping or fencing a run is something you choose, never a surprise: since 0.12.0 the default breach action is `warn`, and an upgrade keeps `pause` for agents that relied on the old default.
 - **One interface, whatever the agent.** The same verbs, API and telemetry for every agent technology, so changing frameworks does not change your tooling.
-- **Operators set the limits.** An agent or framework will be able to tighten what you configured, never loosen it.
+- **Operators set the limits.** An agent or framework can tighten what you configured, through its Run Key, never loosen it.
 - **OpenTelemetry first.** Hekma feeds the observability stack you already run (opt-in OTLP export); its own surfaces are the CLI, for emergencies, and the Control API, for daily work.
 - **Built for scale.** The goal is one agent on a laptop to millions of Runs, with exception-first views that show you only what needs you.
 
@@ -49,7 +49,7 @@ New in 0.12.0. Each item links to its docs page, which marks any part that is st
 | **Always-on host** | `hekma serve` supervises all the time, and the CLI starts a local one on demand, so agents outlive your terminal. [Run Hekma as a service](https://hekma.ktesio.dev/docs/hosting/) |
 | **Run Keys** | Each Run's own credential: a key per supervised launch in `HEKMA_RUN_KEY`, shown once, stored as a hash, revoked on exit, end or `hekma run revoke-keys`. Key custody (a preview, not yet supported): the Run Key in the agent's API-key slot, so the real provider key never leaves Hekma. [Run Keys](https://hekma.ktesio.dev/docs/run-keys/) |
 | **Attach and wire control** | Framework flows join through one shared proxy, a header or inbound OpenTelemetry; hold a Run's next model call with its state intact, then release, reroute or reject it; sit in front of a gateway such as LiteLLM or Portkey, which can attribute each call by its Run id and labels; and serve clients on other machines over TLS, each call carrying a credential. [Attach](https://hekma.ktesio.dev/docs/attach/) |
-| **Never the reason prod stops** | A preview: agents in their own Shim survive host restarts, in-place upgrades and crashes, and a Shim flags calls that go around the proxy. Planned: `hekma top` shows it all live. [Roadmap](https://hekma.ktesio.dev/docs/status/#roadmap) |
+| **Never the reason prod stops** | A preview (Unix): agents in their own Shim survive host crashes and in-place upgrades, and, with Handoff Mode, host restarts; a Shim flags calls that go around the proxy. Planned: `hekma top` shows it all live. [Roadmap](https://hekma.ktesio.dev/docs/status/#roadmap) |
 
 ## Install
 
