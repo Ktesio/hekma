@@ -86,6 +86,9 @@ fn every_verb_is_planned_by_the_planner_its_act_uses() {
     // Nothing of the owner reaches the proxy: the hold family is refused
     // with the reason the act gives.
     assert_eq!(verbs["hold"].code.as_deref(), Some("verb-unavailable"));
+    // A reroute is refused for the Run's reach, never for a route not
+    // chosen yet.
+    assert_eq!(verbs["reroute"].code.as_deref(), Some("verb-unavailable"));
     assert!(verbs["hold"]
         .reason
         .as_deref()

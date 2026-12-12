@@ -8850,6 +8850,8 @@ fn the_live_view_additions_answer_beside_the_unchanged_documents() {
         .unwrap()
         .clone();
     assert_eq!(item["verbs"]["hold"]["available"], true, "{item}");
+    // A reroute is offered before its route is chosen (the act checks it).
+    assert_eq!(item["verbs"]["reroute"]["available"], true, "{item}");
     let verbs = item["verbs"].as_object().unwrap();
     for verb in hekma_engine::RUN_VERB_KINDS {
         let entry = &verbs[verb.as_str()];

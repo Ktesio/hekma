@@ -24,14 +24,13 @@ use crate::ports::{RunRecords as _, RunStore as _, StateStore as _, StoreError};
 use super::{plan_run_verb_in, Blocking, Engine};
 
 /// The hold-family verb a [`RunVerbKind`] is, when it is one. A reroute is
-/// planned as a reroute ON (the verb that needs a call to act on); the
-/// route itself is checked when the verb acts.
+/// planned apart ([`Registry::plan_reroute_unrouted`]): as a reroute ON, the
+/// verb that needs a call to act on, with its route checked when it acts.
 fn disposition_of(verb: RunVerbKind) -> Option<DispositionVerb> {
     match verb {
         RunVerbKind::Hold => Some(DispositionVerb::Hold),
         RunVerbKind::Release => Some(DispositionVerb::Release),
         RunVerbKind::Reject => Some(DispositionVerb::Reject),
-        RunVerbKind::Reroute => Some(DispositionVerb::Reroute(Some(String::new()))),
         _ => None,
     }
 }
@@ -64,6 +63,9 @@ fn plan_with_registry(
 ) -> Result<(RunRecord, Option<String>), RunError> {
     if let Some(lifecycle) = verb.lifecycle() {
         return plan_run_verb_in(registry, run_id, lifecycle).map(|record| (record, None));
+    }
+    if verb == RunVerbKind::Reroute {
+        return registry.plan_reroute_unrouted(run_id);
     }
     if let Some(disposition) = disposition_of(verb) {
         return registry.plan_disposition(run_id, &disposition);
