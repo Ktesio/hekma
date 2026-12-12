@@ -249,7 +249,7 @@ widen a gate or an allowlist to make a baseline pass.
   `cargo package` of adapter-api + engine at the release prep). The ktesio-* shims do
   not repeat. The coordinator executes the publishes and the tag only after both
   review passes on the release PR and green CI. **Open at the prep, not decided by
-  this go:** the `hekma` CLI crate now depends normally on `hekma-host` (story 17-2,
+  this go:** the `hekma` CLI crate now depends normally on `hekma-host` (added
   after v0.11.0), which carries `publish = false` and is not on crates.io, so the tag
   workflow's `cargo publish -p hekma` cannot succeed until Islam decides how
   `hekma-host` reaches crates.io (or how the CLI ships without it).
