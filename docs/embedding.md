@@ -87,8 +87,11 @@ additive way — three things a host needs to know before pinning it:
 **0.12.0** (ships with Hekma v0.12.0) is a breaking minor for hosts, one
 hop from the published 0.7.0: the in-tree 0.8.0–0.11.0 steps were never
 published. Exhaustive `match`es need new arms (among them `EngineEvent::Run`,
-`BreachAction::Block`, new `TransitionCause` arms), `RunId::mint` returns the
-ULID shape, and `state.db` migrates one way. The
+`BreachAction::Block`, new `TransitionCause` arms); a custom `ProcessBackend`
+must implement the new required `self_fingerprint` and `probe_alive`; struct
+literals need the new public fields (among them `SpawnSpec.inherit_env`,
+`SpawnRecord.owner`); `RunId::mint` returns the ULID shape; and `state.db`
+migrates one way. The
 [changelog](../CHANGELOG.md) lists every change (in its Unreleased banners until the v0.12.0 release notes land).
 
 Two things to know before depending: the engine's minimum supported Rust is

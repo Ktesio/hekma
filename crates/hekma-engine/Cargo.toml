@@ -10,7 +10,7 @@ repository.workspace = true
 # PUBLISHED (0.1.0 2026-09-09; 0.2.0 2026-09-15 — the breaking
 # `EngineError::ResumeUnsupported` extension, PR #181; 0.3.0 2026-09-16 —
 # the epic-12 detached-start surface: DetachRefused, SpawnRecord.detach,
-# ProcessBackend::adopt — all three as ktesio-engine; 0.4.0 2026-09-16
+# ProcessBackend::adopt — all three as ktesio-engine; 0.4.0 2026-09-18
 # under the hekma name; 0.7.0 with v0.11.0; 0.12.0 publishes with v0.12.0;
 # each on Islam's explicit go, each gated by the CI semver job).
 # Publication actions always require that explicit go — never flip, tag,

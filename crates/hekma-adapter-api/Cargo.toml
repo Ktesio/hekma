@@ -7,7 +7,7 @@ description = "Hekma Adapter Contract: the types and traits agent adapters imple
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-# PUBLISHED (0.1.0 2026-09-09 as ktesio-adapter-api; 0.2.0 2026-09-16 under
+# PUBLISHED (0.1.0 2026-09-09 as ktesio-adapter-api; 0.2.0 2026-09-18 under
 # the hekma name; 0.3.0 is the contract-1.1.0 surface). Publication actions
 # always require Islam's explicit go — never flip, tag, or publish
 # autonomously (docs/release-process.md).

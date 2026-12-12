@@ -7,7 +7,7 @@ description = "Native Hermes agent adapter for Hekma"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-# PUBLISHED (0.1.0 2026-09-09 as ktesio-adapters-hermes; 0.2.0 2026-09-16
+# PUBLISHED (0.1.0 2026-09-09 as ktesio-adapters-hermes; 0.2.0 2026-09-18
 # under the hekma name; 0.3.0 moves with hekma-adapter-api 0.3.0, whose
 # `AgentAdapter` trait `HermesAdapter` implements). Publication actions
 # always require Islam's explicit go — never flip, tag, or publish

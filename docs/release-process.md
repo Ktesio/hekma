@@ -67,10 +67,11 @@ dependency `hekma-adapters-hermes`) was prepared up front, and none of the
 publish steps execute until authorized. **Every HOLD
 gate below opens only on Islam's explicit go** (the standing non-negotiable:
 no deployments, no releases, no tags, nothing that costs money). Until that
-go, all four internal crate manifests still carry `publish = false` (pinned
-by `scripts/test_automation.py` — an accidental flip fails CI), hosts pin the
-git dependency per [Embedding the engine](embedding.md), and this page is the
-whole of the publish machinery.
+go (first given 2026-09-09), the internal crate manifests carried
+`publish = false`; today only `hekma-conformance` and `hekma-host` do.
+`scripts/test_automation.py` pins the three library crates as published and
+`hekma-conformance` as held, so an accidental flip fails CI.
+This page is the whole of the publish machinery.
 
 ### The go protocol
 
@@ -96,11 +97,16 @@ re-confirmation.
    that will own the `hekma-*` crate names (this is what the manual `cargo
    publish` steps authenticate with; `CARGO_REGISTRY_TOKEN` is the CI
    secret the tag workflow uses), and the one-time name-availability check
-   below returned 404 (available) for all three.
+   below returned 404 (available) for every crate name not yet published
+   (the three library names have been taken by these crates since
+   2026-09-09).
 4. **Dependency chain closed.** Every NORMAL dependency of the three
-   publishable crates is either external (already on crates.io) or named in
-   this chain. Today that is exactly `hekma-adapter-api` +
-   `hekma-adapters-hermes` (both in the chain). If a new internal crate has
+   publishable crates, and of the `hekma` CLI crate the tag publishes, is
+   either external (already on crates.io) or named in this chain. For the
+   libraries that is exactly `hekma-adapter-api` + `hekma-adapters-hermes`
+   (both in the chain); the CLI also depends on `hekma-engine` and on
+   `hekma-host`, which is `publish = false` (see the v0.12.0 entry in the
+   decision log). If a new internal crate has
    since become a normal dependency, add it to the chain AHEAD of its
    dependents — the recovery is always "publish the missing dependency
    first", never a `--allow` style bypass.
@@ -140,7 +146,9 @@ adapters-hermes → engine, each reviewed, then a from-crates.io host probe
 BEFORE the tag (which releases the `hekma` CLI crate, the binaries, the
 GitHub Release, and the Homebrew tap update in one automated sweep).
 
-**Step 0 — flip the publish flags (part of the same go).** Remove
+**Step 0 — flip the publish flags (part of the same go).** Done on
+2026-09-09 for the three library crates; a later release flips nothing here
+unless a newly published crate joins the chain. Remove
 `publish = false` from `crates/hekma-adapter-api/Cargo.toml`,
 `crates/hekma-adapters-hermes/Cargo.toml`, and
 `crates/hekma-engine/Cargo.toml`, and update the three PUBLISH-HELD
@@ -254,7 +262,11 @@ widen a gate or an allowlist to make a baseline pass.
   this go:** the `hekma` CLI crate now depends normally on `hekma-host` (added
   after v0.11.0), which carries `publish = false` and is not on crates.io, so the tag
   workflow's `cargo publish -p hekma` cannot succeed until Islam decides how
-  `hekma-host` reaches crates.io (or how the CLI ships without it).
+  `hekma-host` reaches crates.io (or how the CLI ships without it). Steps 6
+  and 7 stay blocked until that decision lands in the commit the tag goes on:
+  the crates.io publish runs first in the workflow's publish job, so a
+  failure there leaves the binaries built but no GitHub Release, no Homebrew
+  update and no release-docs PR. Steps 1–5 do not depend on it.
 
 - **Release go (v0.11.0 + engine 0.7.0):** GRANTED 2026-10-17 — Islam's explicit go, given
   in direct response to the orchestrator's protocol question (the tree decision + the go,
