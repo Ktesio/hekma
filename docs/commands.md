@@ -1074,7 +1074,7 @@ These codes are a **v1 compatibility surface**, governed by the same deprecation
 
 ### State colours
 
-On a colour terminal, the state words in `hekma agent list`, `hekma agent show` (the State row and the capability levels), the capability levels `hekma agent register` prints, and `hekma ps` take the colour of what they mean, in the terminal's own 16 colours so its theme picks the shades: `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting`, `stopping` and anything else stay plain. A cell is read by its first word, so `held (3 calls, oldest 12s)` is yellow as a whole. Only the colour is added: the words never change, so piped output prints exactly what it did before, and `--json` is unchanged.
+On a colour terminal, the state words in `hekma agent list`, `hekma agent show` (the State row and the capability levels), the capability levels `hekma agent register` prints, and `hekma ps` take the colour of what they mean, by default in the terminal's own 16 colours so its theme picks the shades (`HEKMA_THEME=brand` draws them in the site's shades instead; see [Palette](output.md#palette)): `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting`, `stopping` and anything else stay plain. A cell is read by its first word, so `held (3 calls, oldest 12s)` is yellow as a whole. Only the colour is added: the words never change, so piped output prints exactly what it did before, and `--json` is unchanged.
 
 ### Colour: `--color <auto|always|never>`
 
@@ -1088,7 +1088,7 @@ These environment variables control `hekma`'s own behavior. They are never injec
 |----------|---------|
 | `HEKMA_STATE_DIR` | Overrides the state directory location. Precedence: explicit CLI path (where supported) → `HEKMA_STATE_DIR` → the platform data dir. A relative path is refused with a diagnostic. The legacy name `KTESIO_STATE_DIR` still works; if both are set they must name the same directory, or the command is refused. |
 | `HEKMA_NO_UPDATE_CHECK` | Set to `1` to disable the GitHub Release update check. The check is also skipped automatically when `CI=true`. The legacy name `KTESIO_NO_UPDATE_CHECK` still works; either one disables the check. |
-| `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM`, `COLUMNS` | Colour and table width. See [Output and colour](output.md#environment-variables). |
+| `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM`, `HEKMA_THEME`, `COLORTERM`, `COLUMNS` | Colour, its shades and table width. See [Output and colour](output.md#environment-variables). |
 
 Some commands read more variables, documented with the command: `HEKMA_LOGS_BACKLOG_LINES` with `hekma agent logs`, and `HEKMA_HANDOFF` and `HEKMA_SHIM` with `hekma serve`.
 

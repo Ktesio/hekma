@@ -23,9 +23,11 @@
 
 use std::ffi::{OsStr, OsString};
 
-use clap::builder::styling::{AnsiColor, Effects, Style, Styles};
+use clap::builder::styling::{Effects, Style, Styles};
 use clap::ValueEnum;
 use console::Term;
+
+use super::palette::{Palette, Role};
 
 /// The `--color` flag's values. (Plain comments on the variants, not doc
 /// comments: clap would print each one as a line of `--help`, and the flag's
@@ -175,21 +177,22 @@ pub(crate) fn scan_color_flag(args: &[impl AsRef<OsStr>]) -> ColorWhen {
     when
 }
 
-/// clap's help and error styles in the CLI's roles, in the terminal's own 16
-/// colours: things you can type are cyan, placeholders and context dim,
-/// errors red and bold like `✗`, a valid suggestion green, a rejected value
-/// yellow, and section headings bold.
-pub(crate) fn clap_styles() -> Styles {
+/// clap's help and error styles in the CLI's roles, drawn from `palette`
+/// (`ui::palette`): things you can type are the handle colour (cyan),
+/// placeholders and context quiet (dim), errors bad (red) and bold like `✗`,
+/// a valid suggestion ok (green), a rejected value warn (yellow), and section
+/// headings bold.
+pub(crate) fn clap_styles(palette: Palette) -> Styles {
     let heading = Style::new().effects(Effects::BOLD);
     Styles::styled()
         .header(heading)
         .usage(heading)
-        .literal(AnsiColor::Cyan.on_default())
-        .placeholder(Style::new().effects(Effects::DIMMED))
-        .context(Style::new().effects(Effects::DIMMED))
-        .error(AnsiColor::Red.on_default().effects(Effects::BOLD))
-        .valid(AnsiColor::Green.on_default())
-        .invalid(AnsiColor::Yellow.on_default())
+        .literal(palette.clap_style(Role::Handle))
+        .placeholder(palette.clap_style(Role::Quiet))
+        .context(palette.clap_style(Role::Quiet))
+        .error(palette.clap_style(Role::Bad).effects(Effects::BOLD))
+        .valid(palette.clap_style(Role::Ok))
+        .invalid(palette.clap_style(Role::Warn))
 }
 
 #[cfg(test)]
@@ -306,7 +309,14 @@ mod tests {
 
     #[test]
     fn clap_styles_use_the_sixteen_colour_roles() {
-        let styles = clap_styles();
+        use clap::builder::styling::{Ansi256Color, AnsiColor};
+        let brand = clap_styles(Palette::Brand256);
+        assert_eq!(
+            brand.get_literal().get_fg_color(),
+            Some(Ansi256Color(81).into())
+        );
+        assert!(brand.get_error().get_effects().contains(Effects::BOLD));
+        let styles = clap_styles(Palette::Ansi);
         assert_eq!(
             styles.get_error().get_fg_color(),
             Some(AnsiColor::Red.into())

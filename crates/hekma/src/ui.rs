@@ -1,8 +1,11 @@
 use std::fmt::Display;
 
-use console::{measure_text_width, pad_str, style, Alignment, Style, Term};
+use console::{measure_text_width, pad_str, Alignment, Term};
 
 pub(crate) mod color;
+pub(crate) mod palette;
+
+use palette::{paint, paint_bold, Role, Stream};
 
 const CHECK: &str = "✓";
 const CROSS: &str = "✗";
@@ -38,7 +41,7 @@ pub fn note(message: impl Display) {
 pub fn note_text(message: impl Display) -> String {
     format!(
         "{} {}",
-        style(format!("{INFO} note:")).dim().for_stderr(),
+        paint(Role::Quiet, format!("{INFO} note:"), Stream::Stderr),
         message
     )
 }
@@ -55,81 +58,65 @@ pub(crate) fn update_notice_text(current_version: &str, latest_version: &str) ->
 }
 
 pub fn info(message: impl Display) {
-    println!("{} {}", style(INFO).cyan(), message);
+    println!("{} {}", paint(Role::Quiet, INFO, Stream::Stdout), message);
 }
 
 pub fn success_text(message: impl Display) -> String {
-    format!("{} {}", style(CHECK).green().bold(), message)
+    format!(
+        "{} {}",
+        paint_bold(Role::Ok, CHECK, Stream::Stdout),
+        message
+    )
 }
 
 /// A `!` warning line. Styled for stderr, where every caller prints it.
 pub fn warning_text(message: impl Display) -> String {
-    format!("{} {}", style(WARN).yellow().bold().for_stderr(), message)
+    format!(
+        "{} {}",
+        paint_bold(Role::Warn, WARN, Stream::Stderr),
+        message
+    )
 }
 
 /// A `✗` error line. Styled for stderr, where every caller prints it.
 pub fn error_text(message: impl Display) -> String {
-    format!("{} {}", style(CROSS).red().bold().for_stderr(), message)
+    format!(
+        "{} {}",
+        paint_bold(Role::Bad, CROSS, Stream::Stderr),
+        message
+    )
 }
 
+/// A name or key you can type (an agent, a capability, a config key, in a
+/// table), bold in the handle colour.
 pub fn skill_name(name: &str) -> String {
-    style(name).cyan().bold().to_string()
+    paint_bold(Role::Handle, name, Stream::Stdout)
 }
 
+/// A column header: structure, so dim, and neither bold nor coloured.
 pub fn table_header(label: &str) -> String {
-    style(label).color256(81).bold().to_string()
-}
-
-/// What a state word says, and so the colour it takes: colour means state and
-/// nothing else, in the terminal's own 16 colours so its theme picks the
-/// shades (D1, dec-fvdj5v).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StatusRole {
-    /// Working as asked: `running`, `active`, `guaranteed`. Green.
-    Ok,
-    /// Needs a look: parked, quiet or degraded (`paused`, `held`, `silent`,
-    /// `stale`, `best-effort`). Yellow.
-    Warn,
-    /// Broken: `failed`. Red.
-    Bad,
-    /// At rest or absent: `registered`, `stopped`, `ended`, `unsupported`. Dim.
-    Quiet,
-    /// Any other word, the passing `starting` and `stopping` included: plain.
-    Plain,
+    paint(Role::Quiet, label, Stream::Stdout)
 }
 
 /// The role of a STATUS, State or capability-level cell, read from its first
 /// whitespace-delimited word, so `held (3 calls, oldest 12s)` is `held`.
-fn status_role(status: &str) -> StatusRole {
+/// Colour means state and nothing else (D1, dec-fvdj5v).
+fn status_role(status: &str) -> Role {
     match status.split_whitespace().next().unwrap_or("") {
         // Lifecycle states, Run statuses and capability levels.
-        "running" | "active" | "guaranteed" => StatusRole::Ok,
-        "paused" | "held" | "silent" | "stale" | "best-effort" => StatusRole::Warn,
-        "failed" => StatusRole::Bad,
-        "registered" | "stopped" | "ended" | "unsupported" => StatusRole::Quiet,
-        _ => StatusRole::Plain,
+        "running" | "active" | "guaranteed" => Role::Ok,
+        "paused" | "held" | "silent" | "stale" | "best-effort" => Role::Warn,
+        "failed" => Role::Bad,
+        "registered" | "stopped" | "ended" | "unsupported" => Role::Quiet,
+        // Any other word, the passing `starting` and `stopping` included.
+        _ => Role::Text,
     }
 }
 
 /// A state word in its role's colour. The text itself never changes, so with
 /// colour off (piped output, for one) the cell is exactly the word.
 pub fn status_label(status: &str) -> String {
-    paint_status(status, Style::new())
-}
-
-/// [`status_label`] on a given base style. `Style::new()` follows stdout's
-/// colour decision; a test passes `force_styling(true)` or `(false)` instead
-/// of toggling colour for the whole process, which `cargo test`'s parallel
-/// threads would see.
-fn paint_status(status: &str, base: Style) -> String {
-    let painted = match status_role(status) {
-        StatusRole::Ok => base.green(),
-        StatusRole::Warn => base.yellow(),
-        StatusRole::Bad => base.red(),
-        StatusRole::Quiet => base.dim(),
-        StatusRole::Plain => return status.to_string(),
-    };
-    painted.apply_to(status).to_string()
+    paint(status_role(status), status, Stream::Stdout)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +160,7 @@ impl TableCell {
     fn styled_text(&self) -> String {
         match self.style {
             CellStyle::Plain => self.text.clone(),
-            CellStyle::Muted => style(&self.text).dim().to_string(),
+            CellStyle::Muted => paint(Role::Quiet, &self.text, Stream::Stdout),
             CellStyle::Skill => skill_name(&self.text),
             CellStyle::Status => status_label(&self.text),
         }
@@ -278,9 +265,9 @@ pub(crate) fn render_table(
 
     lines.push(format!(
         "{} {} {}",
-        style("▸").color256(81).bold(),
-        style(title).bold(),
-        style(row_count(rows.len())).dim()
+        paint(Role::Quiet, "▸", Stream::Stdout),
+        paint_bold(Role::Text, title, Stream::Stdout),
+        paint(Role::Quiet, row_count(rows.len()), Stream::Stdout)
     ));
 
     let headers = columns
@@ -297,7 +284,7 @@ pub(crate) fn render_table(
         })
         .collect::<Vec<_>>();
     lines.push(headers.join(TABLE_GAP));
-    lines.push(style("─".repeat(table_width)).dim().to_string());
+    lines.push(paint(Role::Quiet, "─".repeat(table_width), Stream::Stdout));
 
     for row in rows {
         lines.push(format_row(columns, row, &widths));
@@ -440,6 +427,8 @@ fn row_count(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use console::Style;
+    use palette::{paint_on, Palette};
 
     fn colour() -> Style {
         Style::new().force_styling(true)
@@ -455,11 +444,11 @@ mod tests {
         // Exhaustive on purpose: a new state, status or level fails to compile
         // here until someone decides its colour.
         let lifecycle = |state: LifecycleState| match state {
-            LifecycleState::Running => StatusRole::Ok,
-            LifecycleState::Paused => StatusRole::Warn,
-            LifecycleState::Failed => StatusRole::Bad,
-            LifecycleState::Registered | LifecycleState::Stopped => StatusRole::Quiet,
-            LifecycleState::Starting | LifecycleState::Stopping => StatusRole::Plain,
+            LifecycleState::Running => Role::Ok,
+            LifecycleState::Paused => Role::Warn,
+            LifecycleState::Failed => Role::Bad,
+            LifecycleState::Registered | LifecycleState::Stopped => Role::Quiet,
+            LifecycleState::Starting | LifecycleState::Stopping => Role::Text,
         };
         for state in [
             LifecycleState::Registered,
@@ -473,9 +462,9 @@ mod tests {
             assert_eq!(status_role(state.as_str()), lifecycle(state), "{state:?}");
         }
         let run = |status: RunStatus| match status {
-            RunStatus::Active => StatusRole::Ok,
-            RunStatus::Held | RunStatus::Silent | RunStatus::Stale => StatusRole::Warn,
-            RunStatus::Ended => StatusRole::Quiet,
+            RunStatus::Active => Role::Ok,
+            RunStatus::Held | RunStatus::Silent | RunStatus::Stale => Role::Warn,
+            RunStatus::Ended => Role::Quiet,
         };
         for status in [
             RunStatus::Active,
@@ -487,9 +476,9 @@ mod tests {
             assert_eq!(status_role(status.as_str()), run(status), "{status:?}");
         }
         let level = |level: SupportLevel| match level {
-            SupportLevel::Guaranteed => StatusRole::Ok,
-            SupportLevel::BestEffort => StatusRole::Warn,
-            SupportLevel::Unsupported => StatusRole::Quiet,
+            SupportLevel::Guaranteed => Role::Ok,
+            SupportLevel::BestEffort => Role::Warn,
+            SupportLevel::Unsupported => Role::Quiet,
         };
         for support in [
             SupportLevel::Guaranteed,
@@ -502,55 +491,64 @@ mod tests {
 
     #[test]
     fn a_status_is_read_from_its_first_word() {
-        assert_eq!(status_role("held (3 calls, oldest 12s)"), StatusRole::Warn);
-        assert_eq!(status_role("held (2 calls)"), StatusRole::Warn);
-        assert_eq!(status_role("  active  "), StatusRole::Ok);
+        assert_eq!(status_role("held (3 calls, oldest 12s)"), Role::Warn);
+        assert_eq!(status_role("held (2 calls)"), Role::Warn);
+        assert_eq!(status_role("  active  "), Role::Ok);
         // A word that only starts like a state is not one.
-        assert_eq!(status_role("runningish"), StatusRole::Plain);
-        assert_eq!(status_role("held,"), StatusRole::Plain);
-        assert_eq!(status_role(""), StatusRole::Plain);
+        assert_eq!(status_role("runningish"), Role::Text);
+        assert_eq!(status_role("held,"), Role::Text);
+        assert_eq!(status_role(""), Role::Text);
         // The retired skills manager's words are plain now.
         for word in ["installed", "missing", "not locked", "orphaned"] {
-            assert_eq!(status_role(word), StatusRole::Plain, "{word}");
+            assert_eq!(status_role(word), Role::Text, "{word}");
         }
+    }
+
+    /// A status cell in `palette`, on a forced style.
+    fn paint_status(status: &str, palette: Palette, base: Style) -> String {
+        paint_on(palette, status_role(status), status, base)
     }
 
     #[test]
     fn each_role_paints_in_its_sixteen_colour_and_keeps_the_text() {
-        assert_eq!(
-            paint_status("running", colour()),
-            "\u{1b}[32mrunning\u{1b}[0m"
-        );
-        assert_eq!(
-            paint_status("active", colour()),
-            "\u{1b}[32mactive\u{1b}[0m"
-        );
-        assert_eq!(
-            paint_status("paused", colour()),
-            "\u{1b}[33mpaused\u{1b}[0m"
-        );
-        assert_eq!(
-            paint_status("best-effort", colour()),
-            "\u{1b}[33mbest-effort\u{1b}[0m"
-        );
-        assert_eq!(
-            paint_status("failed", colour()),
-            "\u{1b}[31mfailed\u{1b}[0m"
-        );
-        assert_eq!(paint_status("ended", colour()), "\u{1b}[2mended\u{1b}[0m");
-        assert_eq!(
-            paint_status("unsupported", colour()),
-            "\u{1b}[2munsupported\u{1b}[0m"
-        );
+        let ansi = |status| paint_status(status, Palette::Ansi, colour());
+        assert_eq!(ansi("running"), "\u{1b}[32mrunning\u{1b}[0m");
+        assert_eq!(ansi("active"), "\u{1b}[32mactive\u{1b}[0m");
+        assert_eq!(ansi("paused"), "\u{1b}[33mpaused\u{1b}[0m");
+        assert_eq!(ansi("best-effort"), "\u{1b}[33mbest-effort\u{1b}[0m");
+        assert_eq!(ansi("failed"), "\u{1b}[31mfailed\u{1b}[0m");
+        assert_eq!(ansi("ended"), "\u{1b}[2mended\u{1b}[0m");
+        assert_eq!(ansi("unsupported"), "\u{1b}[2munsupported\u{1b}[0m");
         // The whole cell takes its first word's colour.
         assert_eq!(
-            paint_status("held (3 calls, oldest 12s)", colour()),
+            ansi("held (3 calls, oldest 12s)"),
             "\u{1b}[33mheld (3 calls, oldest 12s)\u{1b}[0m"
         );
         // Plain words get no escape at all, even with colour on.
         for word in ["starting", "stopping", "custom"] {
-            assert_eq!(paint_status(word, colour()), word);
+            assert_eq!(ansi(word), word);
         }
+    }
+
+    #[test]
+    fn under_the_brand_theme_a_status_takes_the_site_shade() {
+        assert_eq!(
+            paint_status("running", Palette::Brand256, colour()),
+            "\u{1b}[38;5;84mrunning\u{1b}[0m"
+        );
+        assert_eq!(
+            paint_status("held (2 calls)", Palette::BrandTruecolor, colour()),
+            "\u{1b}[38;2;255;176;0mheld (2 calls)\u{1b}[0m"
+        );
+        // Dim stays dim, and a plain word stays plain.
+        assert_eq!(
+            paint_status("stopped", Palette::Brand256, colour()),
+            "\u{1b}[2mstopped\u{1b}[0m"
+        );
+        assert_eq!(
+            paint_status("starting", Palette::BrandTruecolor, colour()),
+            "starting"
+        );
     }
 
     #[test]
@@ -563,11 +561,33 @@ mod tests {
             "stopping",
             "custom",
         ] {
-            assert_eq!(paint_status(word, no_colour()), word);
+            for palette in [Palette::Ansi, Palette::Brand256, Palette::BrandTruecolor] {
+                assert_eq!(paint_status(word, palette, no_colour()), word);
+            }
             // `status_label` follows stdout's decision, whatever the test
             // runner's is; its text never changes.
             assert_eq!(console::strip_ansi_codes(&status_label(word)), word);
         }
+    }
+
+    #[test]
+    fn structure_is_dim_and_headers_are_no_longer_cyan_or_bold() {
+        // The header and the table's structure follow the runner's colour
+        // decision; with or without it, none of them carries a colour.
+        for text in [
+            table_header("Name"),
+            TableCell::muted("—").styled_text(),
+            note_text("x"),
+        ] {
+            assert!(
+                !text.contains("38;5;81") && !text.contains("[1m"),
+                "{text:?}"
+            );
+        }
+        let table = render_table("Fleet", &[TableColumn::new("Name", 4, 8)], &[], 40);
+        assert_eq!(console::strip_ansi_codes(&table[0]), "▸ Fleet (0 rows)");
+        assert_eq!(console::strip_ansi_codes(&table[1]), "Name");
+        assert!(!table[0].contains("38;5;81"), "{:?}", table[0]);
     }
 
     #[test]

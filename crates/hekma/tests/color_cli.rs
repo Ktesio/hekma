@@ -2,7 +2,8 @@
 //! decision, end to end through the real `hekma` binary.
 //!
 //! Every run here strips the colour variables the test runner may carry
-//! (`NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM`) and sets back only the
+//! (`NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM`, and the palette's
+//! `HEKMA_THEME` and `COLORTERM`) and sets back only the
 //! ones a case names, so a developer's terminal settings never decide a
 //! result. Both streams are pipes, so with nothing set no colour is expected:
 //! `--color always` or `CLICOLOR_FORCE` is how a case asks for it.
@@ -18,8 +19,16 @@ use helpers::{KtRun, TestContext};
 
 const ESC: char = '\u{1b}';
 
-/// The variables that rule on colour; each run starts with none of them.
-const COLOUR_VARS: [&str; 4] = ["NO_COLOR", "CLICOLOR_FORCE", "CLICOLOR", "TERM"];
+/// The variables that rule on colour and its shades; each run starts with
+/// none of them.
+const COLOUR_VARS: [&str; 6] = [
+    "NO_COLOR",
+    "CLICOLOR_FORCE",
+    "CLICOLOR",
+    "TERM",
+    "HEKMA_THEME",
+    "COLORTERM",
+];
 
 fn hekma(args: &[&str], state_dir: &Path, env: &[(&str, &str)]) -> KtRun {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hekma"));
@@ -230,6 +239,107 @@ fn clap_usage_errors_and_help_obey_the_flag_given_before_parsing() {
     let bare = hekma(&["--color", "always"], &state, &[]);
     assert_eq!(bare.code, Some(0));
     assert!(coloured(&bare.stdout));
+}
+
+#[test]
+fn the_palette_is_sixteen_colours_unless_hekma_theme_asks_for_brand() {
+    let (_ctx, state) = fleet();
+    let list = ["--color", "always", "agent", "list"];
+    // An agent's name is a handle; a header is dim, no longer 256-colour 81.
+    let ansi = hekma(&list, &state, &[]);
+    assert_eq!(ansi.code, Some(0), "{}", ansi.stderr);
+    assert!(
+        ansi.stdout.contains("\u{1b}[36m\u{1b}[1mdemo\u{1b}[0m"),
+        "{:?}",
+        ansi.stdout
+    );
+    assert!(
+        ansi.stdout.contains("\u{1b}[2mName\u{1b}[0m"),
+        "{:?}",
+        ansi.stdout
+    );
+    assert!(!ansi.stdout.contains("38;5;"), "{:?}", ansi.stdout);
+    // Truecolour alone is no opt-in.
+    let truecolor_only = hekma(&list, &state, &[("COLORTERM", "truecolor")]);
+    assert_eq!(truecolor_only.stdout, ansi.stdout);
+
+    let brand = hekma(&list, &state, &[("HEKMA_THEME", "brand")]);
+    assert!(
+        brand
+            .stdout
+            .contains("\u{1b}[38;5;81m\u{1b}[1mdemo\u{1b}[0m"),
+        "{:?}",
+        brand.stdout
+    );
+    let brand_true = hekma(
+        &list,
+        &state,
+        &[("HEKMA_THEME", "brand"), ("COLORTERM", "24bit")],
+    );
+    assert!(
+        brand_true
+            .stdout
+            .contains("\u{1b}[38;2;62;230;255m\u{1b}[1mdemo\u{1b}[0m"),
+        "{:?}",
+        brand_true.stdout
+    );
+    // clap's help draws from the same palette.
+    let help = hekma(
+        &["--color", "always", "agent", "list", "--help"],
+        &state,
+        &[("HEKMA_THEME", "brand")],
+    );
+    assert!(
+        help.stdout.contains("\u{1b}[38;5;81m--json\u{1b}[0m"),
+        "{:?}",
+        help.stdout
+    );
+    // The palette never changes the words, and a theme alone colours nothing.
+    let plain = hekma(&["agent", "list"], &state, &[]);
+    for run in [&ansi, &brand, &brand_true] {
+        assert_eq!(strip_ansi(&run.stdout), plain.stdout);
+    }
+    let brand_piped = hekma(&["agent", "list"], &state, &[("HEKMA_THEME", "brand")]);
+    assert_eq!(brand_piped.stdout, plain.stdout);
+
+    // A theme that is not one is named on stderr; the default is kept.
+    let unknown = hekma(&list, &state, &[("HEKMA_THEME", "neon")]);
+    assert_eq!(unknown.code, Some(0));
+    assert_eq!(unknown.stdout, ansi.stdout);
+    assert!(
+        strip_ansi(&unknown.stderr)
+            .contains("note: HEKMA_THEME=\"neon\" is not a theme (ansi or brand); using ansi"),
+        "{:?}",
+        unknown.stderr
+    );
+    assert!(!ansi.stderr.contains("HEKMA_THEME"), "{:?}", ansi.stderr);
+}
+
+#[test]
+fn json_stdout_and_exit_codes_are_the_same_under_every_theme() {
+    let (_ctx, state) = fleet();
+    for args in [
+        &["agent", "list", "--json"][..],
+        &["ps", "--all", "--json"][..],
+        &["agent", "show", "nobody", "--json"][..],
+    ] {
+        let base = hekma(args, &state, &[]);
+        for env in [
+            &[("HEKMA_THEME", "brand")][..],
+            &[("HEKMA_THEME", "brand"), ("COLORTERM", "truecolor")][..],
+            &[("HEKMA_THEME", "ansi"), ("CLICOLOR_FORCE", "1")][..],
+        ] {
+            let run = hekma(args, &state, env);
+            assert_eq!(
+                run.stdout,
+                base.stdout,
+                "`hekma {}` under {env:?}",
+                args.join(" ")
+            );
+            assert!(!coloured(&run.stdout), "--json carries no colour");
+            assert_eq!(run.code, base.code, "`hekma {}`", args.join(" "));
+        }
+    }
 }
 
 /// Drop every `ESC [ ... m` sequence.
