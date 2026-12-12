@@ -14,7 +14,10 @@ dated evidence class is not a claim this gallery makes.
 
 Nine of the ten entries register through the built-in `--kind acp` adapter
 (any Agent Client Protocol v1 agent over stdio); Aider integrates through a
-manifest `adapter.toml`. The shipped manifest is validated in CI by the
+manifest `adapter.toml`. Four entries are run-verified: Hermes Agent,
+opencode, GitHub Copilot CLI and Claude Code (through a third-party
+adapter). Gemini CLI's launch and handshake ran here, but not a prompt
+turn; the other five are characterized. The shipped manifest is validated in CI by the
 [Conformance Test Kit](adapter-contract.md#what-is-checked-versus-honored-the-tcks-honest-reach)
 against a bundled fake whose exec is shadowed onto `PATH` — CI never launches
 a real agent, and an entry claiming more than its validation proves fails the
@@ -26,11 +29,11 @@ build.
 |-------|-------------|-----------------|----------------|
 | [Hermes Agent](adapters/hermes.md) | `--kind acp` (`hermes-acp`) | stable | `run-verified` |
 | [opencode](adapters/opencode.md) | `--kind acp` (`opencode acp`) | stable | `run-verified` |
-| [Gemini CLI](adapters/gemini-cli.md) | `--kind acp` (`--experimental-acp`) | experimental | `characterized` |
-| [GitHub Copilot CLI](adapters/copilot-cli.md) | `--kind acp` (`--acp --stdio`) | preview | `characterized` |
+| [GitHub Copilot CLI](adapters/copilot-cli.md) | `--kind acp` (`copilot --acp`) | preview | `run-verified` |
+| [Claude Code](adapters/claude-code.md) | `--kind acp` via a third-party adapter (`claude-agent-acp`) | experimental (third-party adapter) | `run-verified` |
+| [Gemini CLI](adapters/gemini-cli.md) | `--kind acp` (`gemini --acp`) | experimental | `characterized` (launch and handshake `run-verified`; no turn yet) |
 | [Cursor CLI](adapters/cursor-cli.md) | `--kind acp` (`agent acp`) | experimental | `characterized` |
 | [goose](adapters/goose.md) | `--kind acp` (`goose acp`) | experimental | `characterized` |
-| [Claude Code](adapters/claude-code.md) | `--kind acp` via a third-party adapter | experimental (third-party adapter) | `characterized` |
 | [Codex](adapters/codex.md) | `--kind acp` via a third-party adapter | experimental (third-party adapter) | `characterized` |
 | [Crush](adapters/crush.md) | `--kind acp` via a third-party adapter (unofficial) | experimental (third-party adapter, unofficial) | `characterized` |
 | [Aider](adapters/aider.md) | manifest (`adapter.toml`) | stable | `characterized` |
@@ -79,7 +82,11 @@ For an `acp` instance with nothing wired, the notice reads:
 The states are computed from your instance's actual run; an agent that
 reports a context window flips the last clause to `context usage reported`,
 and the figure surfaces under `acp_context_usage` — context-grain, never
-billed.
+billed. A known defect: `hekma agent show` and `list` read with their own
+engine, so for an agent the Service Host supervises they still print
+`no context usage reported` after the agent has reported one; the Service
+Host's `GET /v0/instances/<name>` on the [Control API](control-api.md)
+carries the figure.
 
 ## Two rules every entry carries
 

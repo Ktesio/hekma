@@ -1112,7 +1112,7 @@ fn probe_binary_present(bin: &str) -> bool {
 /// message (the traffic-free diagnostic rule, `acp/connection.rs`). On such
 /// a machine the smoke is testing the LOGIN state, not the engine, and
 /// fails red on every local battery. Set `HEKMA_TEST_REAL_AGENT_SMOKES=0`
-/// (or `=false`) to skip both smokes VISIBLY — the skip prints a stderr
+/// (or `=false`) to skip every real-agent smoke VISIBLY — the skip prints a stderr
 /// note (surfaced, not silent; AI-18), written UNCAPTURED to the process's
 /// real stderr (story 16-1: visible under a plain `cargo test`, no
 /// `--nocapture` needed) — while CI runners (no binaries
@@ -1191,10 +1191,11 @@ fn real_hermes_acp_smoke_register_start_send_stop_when_present() {
 /// posture the hermes smoke above pins; story 14-4 runs the matrix on
 /// machines where the agents exist).
 ///
-/// The flag spelling is NOT hardcoded to one era of the CLI: the long-
-/// documented Zed/IDE integration form is `--experimental-acp`, and newer
-/// builds accept the shortened `--acp`. The smoke tries both known spellings
-/// in order and pins whichever the installed CLI accepts — a launch refusal
+/// The flag spelling is NOT hardcoded to one era of the CLI: current builds
+/// document `--acp` (0.73.0's `--help` lists it and marks the older
+/// `--experimental-acp` deprecated), and older builds know only
+/// `--experimental-acp`. The smoke tries the current spelling first, then the
+/// older one, and pins whichever the installed CLI accepts — a launch refusal
 /// under BOTH shapes is a REAL failure (a gemini that accepts neither flag
 /// cannot be the ACP agent this smoke exists to prove).
 #[test]
@@ -1231,7 +1232,7 @@ fn real_gemini_acp_smoke_register_start_send_stop_when_present() {
     // a test failure (the smoke's honest verdict), never a silent skip.
     let mut started = None;
     let mut last_err = None;
-    for flag in ["--experimental-acp", "--acp"] {
+    for flag in ["--acp", "--experimental-acp"] {
         engine
             .blocking()
             .set_config(name, "acp.args", flag)
@@ -1542,6 +1543,110 @@ fn real_opencode_acp_turn_completes_when_opted_in() {
 #[test]
 fn real_hermes_acp_turn_completes_when_opted_in() {
     real_turn_completion("hermes-acp", "", "hermes-acp-turn");
+}
+
+// ---------------------------------------------------------------------------
+// Real-agent verification of GitHub Copilot CLI and Claude Code (through a
+// third-party ACP adapter) under the acp kind — intent int-sw2kgm. The same
+// skip-unless-present posture as the smokes above; CI never sees a binary.
+// ---------------------------------------------------------------------------
+
+/// The shared body of a register → start → stop smoke for a real ACP agent:
+/// SKIPPED VISIBLY when the machine opted out
+/// (`HEKMA_TEST_REAL_AGENT_SMOKES=0`) or the binary is not on PATH, and
+/// otherwise a RED test on any launch, handshake or stop failure (the honest
+/// verdict). `acp_args` empty means the agent needs no arguments.
+///
+/// Unlike the older smokes above, it sends NO prompt: these agents bill the
+/// signed-in account for every prompt (an accepted prompt reaches the model
+/// even when the stop follows at once), and this smoke runs by default
+/// wherever the binary is present. The prompt and the turn are the opt-in
+/// turn smokes' job (`HEKMA_TEST_REAL_AGENT_TURNS=1`). The handshake itself
+/// still talks to the agent's service (sign-in and session setup).
+fn real_launch_smoke(binary: &str, acp_args: &str, name: &str) {
+    if real_smokes_opted_out() {
+        // 16-1: uncaptured, so a plain `cargo test` shows the note.
+        hekma_conformance::note_uncaptured(
+            "note: real-agent smoke skipped: HEKMA_TEST_REAL_AGENT_SMOKES=0 is set \
+             (this machine opted out of driving real agent CLIs)",
+        );
+        return;
+    }
+    if !probe_binary_present(binary) {
+        hekma_conformance::note_uncaptured(&format!(
+            "note: real-agent smoke skipped: no `{binary}` on this machine's PATH"
+        ));
+        return;
+    }
+    let base = TempDir::new().unwrap();
+    let engine = open(&base, None);
+    register_acp(&engine, base.path(), name);
+    engine
+        .blocking()
+        .set_config(name, "acp.command", binary)
+        .expect("set the real agent's launch command");
+    if !acp_args.is_empty() {
+        engine
+            .blocking()
+            .set_config(name, "acp.args", acp_args)
+            .expect("set the real agent's ACP arguments");
+    }
+
+    let started = engine.blocking().start(name).unwrap_or_else(|err| {
+        panic!(
+            "real agent `{binary}` start failed: {err:?}\n\
+             note: a JSON-RPC error code answering the handshake is how a PRESENT but \
+             logged-out agent refuses (log the agent in), and a launch failure names the \
+             executable; set HEKMA_TEST_REAL_AGENT_SMOKES=0 to skip the real-agent smokes \
+             on a machine that only hosts the binary."
+        )
+    });
+    assert_eq!(started.state, LifecycleState::Running);
+
+    // No prompt (see the doc comment): straight to the stop ladder.
+    let stopped = engine.blocking().stop(name, None).expect("stop");
+    assert_eq!(stopped.state, LifecycleState::Stopped);
+}
+
+/// GitHub Copilot CLI's ACP server mode: `copilot --acp` (the flag its
+/// `--help` lists; 1.0.126-2 also takes `--acp --stdio`, stdio being the
+/// default transport). Run-verified here at 1.0.126-2 (and 1.0.84-4, before
+/// the CLI updated itself) on 2026-12-12.
+/// Cites int-sw2kgm#ac1
+/// Cites int-sw2kgm#ac4
+#[test]
+fn real_copilot_acp_smoke_register_start_stop_when_present() {
+    real_launch_smoke("copilot", "--acp", "copilot-acp-smoke");
+}
+
+/// Claude Code through the third-party ACP adapter
+/// `@agentclientprotocol/claude-agent-acp` (its bin is `claude-agent-acp`,
+/// which needs no arguments). Claude Code has no native ACP mode; Hekma ships no adapter.
+/// Run-verified here at adapter 0.117.1 (bundling Claude Code 2.1.341) on
+/// 2026-12-12.
+/// Cites int-sw2kgm#ac2
+/// Cites int-sw2kgm#ac4
+#[test]
+fn real_claude_code_acp_smoke_register_start_stop_when_present() {
+    real_launch_smoke("claude-agent-acp", "", "claude-code-acp-smoke");
+}
+
+/// Turn COMPLETION against the real Copilot CLI ACP server (OPT-IN via
+/// `HEKMA_TEST_REAL_AGENT_TURNS=1`: a real, paid model call on the signed-in
+/// account).
+/// Cites int-sw2kgm#ac4
+#[test]
+fn real_copilot_acp_turn_completes_when_opted_in() {
+    real_turn_completion("copilot", "--acp", "copilot-acp-turn");
+}
+
+/// Turn COMPLETION against Claude Code through the third-party
+/// `claude-agent-acp` adapter (OPT-IN via `HEKMA_TEST_REAL_AGENT_TURNS=1`: a
+/// real, paid model call on the signed-in account).
+/// Cites int-sw2kgm#ac4
+#[test]
+fn real_claude_code_acp_turn_completes_when_opted_in() {
+    real_turn_completion("claude-agent-acp", "", "claude-code-acp-turn");
 }
 
 /// Story 15-1, the DIALECT pin (contract-twin, always runs): the
