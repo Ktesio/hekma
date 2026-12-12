@@ -4522,7 +4522,7 @@ fn show_of_a_rated_instance_surfaces_a_labeled_cost_row() {
 
 #[test]
 fn show_and_config_get_render_whole_headers_and_grow_value_cells_with_the_terminal() {
-    // The unit tests in `crates/hekma/src/ui.rs` pin the layout rules (the header
+    // The unit tests in `crates/hekma/src/ui/table/tests.rs` pin the layout rules (the header
     // floor, capped-before-flexible growth); this test pins the call sites:
     // `show`'s "Support (current OS)" header renders whole (its cap is 20, the
     // header's width), and the `show` + `config get` Value columns are flexible —

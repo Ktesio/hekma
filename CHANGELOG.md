@@ -4,6 +4,17 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — the line-mode look: state marks, budget meters, tables that drop whole columns, one card per `show`, one usage note.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Added: a mark beside every state word** (`● running`, `‖ paused`, `✗ failed`, `○ registered`, `▴` for an Anomaly), each with a one-column ASCII twin (`*`, `=`, `x`, `o`, `!`). The ASCII set is used under `HEKMA_ASCII=1`, `TERM=dumb`, a locale whose codeset is not UTF-8 (`C`, `POSIX` included), or a Chinese, Japanese or Korean locale, whose terminals draw these marks two columns wide; `HEKMA_ASCII=0` forces Unicode. An unset locale means Unicode.
+> - **Added: one 17-column budget meter** in `hekma agent list`, `hekma ps`, `hekma agent show` and `hekma budget show`: ten cells, a tick at the limit, an overflow cell and the percentage, rounded so a full bar always means the limit is reached. It is yellow from 80% and red from 100%, and the words beside it say `2900 left` or `over 400`. A table row draws the tightest limit and `+N` for the others. The engine now answers which limit is tightest: `BudgetView::limit_uses()`, `limit_uses_with()`, `tightest()`, `LimitUse` and `ScopeUsage` are new public API in `hekma-engine`.
+> - **Changed: `hekma agent list` and `hekma ps` drop whole columns to fit the terminal** instead of cutting cells, least important first, and a stderr note names what went; `--wide` shows every column (and, on `agent list`, AGENT HOME). Headers are upper case and dim, numbers right-aligned, and there is no rule line. A title line counts the rows (`▸ Fleet  3 agents · 1 running · 2 registered`, `▸ Runs  3 listed · 1 healthy open Run`); the `ps` count line also stays on stderr. `agent list` lists failed agents first. Below 60 columns each row prints as a card. In a pipe the tables still lay out to 80 columns.
+> - **Changed: `hekma agent show`, `run show`, `budget show`, `policy show`, `binding show`, `proxy show`, `run keys`, `run retention` and `run sweep` print one label/value card**: a `▸` heading with the state, upper-case dim labels, values aligned and wrapped, never cut, and a limits grid with a meter per limit. `hekma policy create`, `change` and `delete` and `hekma binding create` lead with a `✓` line.
+> - **Changed: the 280-character Usage Ledger note is gone from every command.** `hekma agent list` and `hekma agent usage` print one line, `dollars are off: no Rate configured (cost.rate.input / cost.rate.output)`, only when no Rate is set; the full text is in `hekma agent list --help` and the docs. Nothing follows a `--json` document on stderr but the notes that were already there for a reason (the update notice, a dry run's notes).
+> - **Scripts are unaffected:** every `--json` document and exit code is byte-identical across `--color`, `NO_COLOR`, `CLICOLOR_FORCE`, `HEKMA_ASCII`, `TERM`, the locale, `HEKMA_THEME` and `COLUMNS`, and a test now pins that. A script that greps the human tables or cards needs a look: headers and labels are upper case, and `agent show` no longer prints the "Capabilities for" and "Runtime status" headings.
+
 > **Unreleased — palette roles, and the site's shades behind `HEKMA_THEME=brand`.**
 >
 > Announced ahead of the release that ships it:

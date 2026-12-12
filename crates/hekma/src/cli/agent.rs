@@ -829,7 +829,7 @@ fn capabilities_text(look: ui::Look, caps: &EffectiveCapabilities) -> String {
 
 /// Render the effective (current-OS) Capability Declaration as a small table.
 ///
-/// Command output → stdout (AD-12), reusing `ui.rs`. Each row is a capability
+/// Command output → stdout (AD-12), reusing `ui/`. Each row is a capability
 /// and its support level on the current OS.
 fn render_capabilities(name: &str, caps: &EffectiveCapabilities) {
     let title = format!("Capabilities for {name} (OS: {})", caps.os);
