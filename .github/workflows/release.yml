@@ -119,10 +119,17 @@ jobs:
           set -euo pipefail
           asset="hekma-${GITHUB_REF_NAME}-${{ matrix.target }}.${{ matrix.archive }}"
           # Package Unix tars with `tar -C dist/package .`, so members carry
-          # the ./ prefix.
-          tar -tzf "dist/${asset}" | grep -qx "./hekma"
-          tar -tzf "dist/${asset}" | grep -qx "./hkm"
-          tar -tzf "dist/${asset}" | grep -qx "./hekma-host"
+          # the ./ prefix. List once into a variable, then match: piping
+          # `tar -tzf` into `grep -q` under pipefail fails the step when grep
+          # exits on its first match while tar is still writing (SIGPIPE,
+          # "tar: stdout: write error"), which broke the first v0.12.0 run.
+          members="$(tar -tzf "dist/${asset}")"
+          for member in ./hekma ./hkm ./hekma-host; do
+            grep -qxF -- "${member}" <<<"${members}" || {
+              echo "::error::${member} is missing from ${asset}"
+              exit 1
+            }
+          done
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
