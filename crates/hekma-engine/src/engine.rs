@@ -78,6 +78,11 @@ use crate::domain::{
 };
 // Story 23-1: the endpoint bindings the facade writes and reads.
 use crate::domain::runs::verbs::Holder;
+
+// Since 0.13.0: the insight reads (verb availability and dry runs, burn
+// rates, breach times, Run ids by suffix, the calls summary, usage by period,
+// explain).
+mod insight;
 use crate::domain::{
     Binding, BindingCredential, BindingCredentialClass, BindingError, BindingPatch, BindingSpec,
     IssuedBindingCredential, RouteSpec,

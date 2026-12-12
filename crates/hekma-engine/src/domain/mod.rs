@@ -22,6 +22,7 @@ mod error;
 mod event;
 mod fleet;
 mod governance;
+pub mod insight;
 mod instance;
 mod lifecycle;
 /// The liveness-check evaluator (contract `1.1.0`): engine-side evaluation of
@@ -65,7 +66,7 @@ pub use budget::{
     BreachAction, BreachDecision, BreachScope, BudgetEvaluator, ParseBreachActionError, TokenBudget,
 };
 pub(crate) use bus::EventBus;
-pub use bus::{broadcast, EngineEvent, EVENT_BUS_CAPACITY};
+pub use bus::{broadcast, EngineEvent, ENGINE_EVENT_KINDS, EVENT_BUS_CAPACITY};
 pub use config::{
     is_pass_through, is_secret_ref, parse_dollars_to_micros, pass_through_tail, resolve,
     resolve_cost, resolve_token_budget, resolve_upstream_base_url, secret_name, ConfigError,

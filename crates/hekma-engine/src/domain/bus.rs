@@ -160,6 +160,41 @@ pub enum EngineEvent {
     Recovery(super::recovery::RecoveryEvent),
 }
 
+/// Every [`EngineEvent`] `kind` word, in declaration order (since 0.13.0):
+/// the vocabulary `GET /v0/events?kinds=` filters on.
+pub const ENGINE_EVENT_KINDS: [&str; 11] = [
+    "transition",
+    "budget_breach",
+    "usage_update",
+    "run",
+    "policy",
+    "breach_default_upgraded",
+    "credential",
+    "binding",
+    "secret_revealed",
+    "proxy_setting",
+    "recovery",
+];
+
+impl EngineEvent {
+    /// The event's `kind` word, as its JSON carries it (since 0.13.0).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            EngineEvent::Transition(_) => "transition",
+            EngineEvent::BudgetBreach(_) => "budget_breach",
+            EngineEvent::UsageUpdate(_) => "usage_update",
+            EngineEvent::Run(_) => "run",
+            EngineEvent::Policy(_) => "policy",
+            EngineEvent::BreachDefaultUpgraded(_) => "breach_default_upgraded",
+            EngineEvent::Credential(_) => "credential",
+            EngineEvent::Binding(_) => "binding",
+            EngineEvent::SecretRevealed(_) => "secret_revealed",
+            EngineEvent::ProxySetting(_) => "proxy_setting",
+            EngineEvent::Recovery(_) => "recovery",
+        }
+    }
+}
+
 /// The in-supervisor handle to the event bus: a cloneable pair of
 /// [`broadcast::Sender`]s — the plain channel and the SEQUENCED channel —
 /// over one ring each (story 21-5).

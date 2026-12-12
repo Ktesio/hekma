@@ -164,10 +164,10 @@ pub use domain::{
     RegistryError, RemoveDisposition, ResolvedValue, RestartPolicy, ResyncBatch, ResyncCursor,
     RunId, SourceLayer, Supervision, TokenBudget, TransitionCause, TransitionEvent, UsageEvent,
     UsageGapNotice, UsageTotals, UsageUpdateEvent, UsageView, BELOW_FLOOR_SENTENCE,
-    BUDGET_SCHEMA_VERSION, EVENT_BUS_CAPACITY, EVENT_SCHEMA_VERSION, EXPORT_BATCH_DEFAULT_MAX,
-    EXPORT_BATCH_MAX_CAP, FLEET_SCHEMA_VERSION, LOG_SCHEMA_VERSION, MICROS_PER_DOLLAR,
-    OUTBOX_MAX_BYTES, OUTBOX_SCHEMA_VERSION, PASS_THROUGH_PREFIX, PAST_TAIL_SENTENCE, SECRET_MASK,
-    USAGE_SCHEMA_VERSION,
+    BUDGET_SCHEMA_VERSION, ENGINE_EVENT_KINDS, EVENT_BUS_CAPACITY, EVENT_SCHEMA_VERSION,
+    EXPORT_BATCH_DEFAULT_MAX, EXPORT_BATCH_MAX_CAP, FLEET_SCHEMA_VERSION, LOG_SCHEMA_VERSION,
+    MICROS_PER_DOLLAR, OUTBOX_MAX_BYTES, OUTBOX_SCHEMA_VERSION, PASS_THROUGH_PREFIX,
+    PAST_TAIL_SENTENCE, SECRET_MASK, USAGE_SCHEMA_VERSION,
 };
 // Story 21-2: Runs as first-class entities (AD-25) — the Run model, its
 // events and errors, and the verb × Control Depth table.
@@ -215,6 +215,16 @@ pub use domain::calls::{
     CallError, CallFilters, CallListing, CallListingDocument, CallOutcome, CallRecord, CallView,
     CallsQuery, StatusClass, CALLS_DEFAULT_LIMIT, CALLS_LISTING_SCHEMA_VERSION, CALLS_MAX_LIMIT,
     CALLS_SCAN_BUDGET, MAX_MODEL_CHARS, MODEL_REDACTED,
+};
+// Since 0.13.0: the insight reads for live views — verb availability and
+// dry runs, burn rates, breach times, Run ids by suffix, the calls summary,
+// usage by period, and `explain`.
+pub use domain::insight::{
+    planned_status, project, rate_of, CallTokens, CallsGroup, CallsSummary, CallsSummaryBy,
+    CallsSummaryQuery, Cause, ExplainSubject, Explanation, GroupCost, LatchedSince, RateProjection,
+    Remedy, RunRate, RunSuffixMatches, RunVerbKind, RunVerbs, UsagePeriod, VerbAvailability,
+    VerbPlan, VerbTarget, CALLS_SUMMARY_SCAN_BUDGET, RATE_WINDOW_SECS, RUN_SUFFIX_MAX_LEN,
+    RUN_SUFFIX_MAX_MATCHES, RUN_SUFFIX_MIN_LEN, RUN_VERB_KINDS,
 };
 // The RFC 3339 formatters behind the window arithmetic (story 21-5: the
 // bench seeds ended rows at fixed distances from now). The parser and the
