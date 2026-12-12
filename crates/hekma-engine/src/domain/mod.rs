@@ -24,6 +24,7 @@ mod fleet;
 mod governance;
 mod instance;
 mod lifecycle;
+mod limit_use;
 /// The liveness-check evaluator (contract `1.1.0`): engine-side evaluation of
 /// a manifest's declared `[liveness]` check. Private to the crate — the
 /// reaper's poll is the only caller.
@@ -108,6 +109,7 @@ pub use governance::{
 };
 pub use instance::AgentInstance;
 pub use lifecycle::LifecycleState;
+pub use limit_use::{LimitUse, ScopeUsage};
 pub use name::{InstanceName, NameError};
 pub(crate) use outbox::{ack_core, export_core};
 pub use outbox::{
