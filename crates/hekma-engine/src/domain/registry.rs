@@ -841,6 +841,20 @@ impl Registry {
             .snapshot(|store| Ok(crate::domain::runs::dispositions::plan(store, run_id, verb)))?
     }
 
+    /// The qualifier `verb` carries on a Run as it stands now, on the
+    /// read-only connection ([`crate::domain::runs::dispositions::planned_qualifier`]).
+    pub(crate) fn disposition_qualifier(
+        &self,
+        run_id: &crate::domain::RunId,
+        verb: &crate::domain::DispositionVerb,
+    ) -> Result<Option<String>, crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::planned_qualifier(
+                store, run_id, verb,
+            ))
+        })?
+    }
+
     /// The instance's open process-owning Run, read on the read-only
     /// connection (story 21-9): `InstanceNotFound` when no instance has the
     /// name, `NoOpenRun` when it has no open Run.

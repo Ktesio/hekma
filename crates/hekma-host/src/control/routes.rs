@@ -1271,6 +1271,27 @@ async fn disposition_set(
             }
         }
     }
+    // The qualifier of a `release` or a `reroute --off` says which holds
+    // stand after the verb, and a Run later in the set may have lifted one:
+    // word it again from the state now. The plan reads what the act just
+    // did (the own hold or reroute is gone), so it words the same as the
+    // act would now. It skips the planner's refusals: a Run still held from
+    // above would be refused, and must not keep a qualifier naming a hold the
+    // set lifted. An ended Run (another client closed it since its act)
+    // keeps the qualifier its own act gave.
+    if name == "release" || (name == "reroute" && route.is_none()) {
+        for result in &mut results {
+            if result.error.is_none() {
+                if let Ok(qualifier) = state
+                    .engine
+                    .disposition_qualifier(&result.run_id, verb(route.clone()))
+                    .await
+                {
+                    result.qualifier = qualifier;
+                }
+            }
+        }
+    }
     results
 }
 
@@ -3374,6 +3395,142 @@ mod tests {
         assert_eq!(results[0].outcome, "refused");
         assert!(results[0].error.is_some());
         assert_eq!(parked(&results), vec![None]);
+    }
+
+    /// A Run opened under `parent` with a Run Key of its own.
+    async fn keyed_child(state: &ApiState, parent: &str) -> String {
+        let opened = state
+            .engine
+            .open_child_run_as(
+                hekma_engine::RunActor::Operator,
+                ChildRunRequest {
+                    issue_credentials: true,
+                    ..ChildRunRequest::under(RunParent::Run(hekma_engine::RunId::from_wire(parent)))
+                },
+            )
+            .await
+            .unwrap();
+        opened.view.record.run_id.to_string()
+    }
+
+    /// A Run opened under `parent` with a Run Key of its own, then revoked:
+    /// it reaches the proxy by nothing, so a `release` or a `reroute --off`
+    /// of it answers a qualifier.
+    async fn revoked_key_child(state: &ApiState, parent: &str) -> String {
+        let child = keyed_child(state, parent).await;
+        state.engine.revoke_run_keys(&child, false).await.unwrap();
+        child
+    }
+
+    // Cites int-jf9y6t#ac1
+    #[tokio::test]
+    async fn a_set_release_listing_a_child_first_words_its_qualifier_after_the_set_has_acted() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        seed_wire_run(root.path(), "run_P");
+        let child = revoked_key_child(&state, "run_P").await;
+        // The child reaches the proxy by nothing; the parent's wire path
+        // lets the Operator hold it.
+        rusqlite::Connection::open(root.path().join("state.db"))
+            .unwrap()
+            .execute("UPDATE runs SET wire_path = 0 WHERE run_id = ?1", [&child])
+            .unwrap();
+        hold(&state, "run_P").await;
+        // Alone, the release of the child leaves the parent's hold standing.
+        let alone = state
+            .engine
+            .plan_disposition(&child, hekma_engine::DispositionVerb::Release)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(
+            alone.contains("held too, by the hold on Run `run_P` above it"),
+            "{alone}"
+        );
+        // Listed first, the child acts while the parent is still held; the
+        // set then releases the parent, and the row says what stands now.
+        let results = disposition_set(
+            &state,
+            "release",
+            |_| hekma_engine::DispositionVerb::Release,
+            None,
+            vec![child.clone(), "run_P".to_string()],
+        )
+        .await;
+        assert_eq!(
+            answers(&results),
+            vec![done(&child, "unchanged"), done("run_P", "released")]
+        );
+        let said = results[0].qualifier.as_deref().expect("a qualifier");
+        assert!(
+            said.ends_with(
+                "no Operator hold or agent pause stands on it or above it, so none parks calls \
+                 made later with a new Run Key"
+            ),
+            "{said}"
+        );
+        // A `reroute --off` over a set leaves holds as they are: the parent
+        // is held again, and the child's row names its hold.
+        hold(&state, "run_P").await;
+        let results = disposition_set(
+            &state,
+            "reroute",
+            |_| hekma_engine::DispositionVerb::Reroute(None),
+            None,
+            vec![child.clone(), "run_P".to_string()],
+        )
+        .await;
+        let said = results[0].qualifier.as_deref().expect("a qualifier");
+        assert!(
+            said.contains("held too, by the hold on Run `run_P` above it"),
+            "{said}"
+        );
+    }
+
+    // Cites int-jf9y6t#ac1
+    #[tokio::test]
+    async fn a_set_release_words_a_child_from_the_holds_left_when_the_replan_would_refuse_it() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        // G holds P holds C, and C holds itself. G is outside the set.
+        seed_wire_run(root.path(), "run_G");
+        let middle = under(&state, "run_G").await;
+        let child = keyed_child(&state, &middle).await;
+        hold(&state, "run_G").await;
+        hold(&state, &middle).await;
+        hold(&state, &child).await;
+        // C's key is revoked and its wire path gone: only a hold can park it.
+        state.engine.revoke_run_keys(&child, false).await.unwrap();
+        rusqlite::Connection::open(root.path().join("state.db"))
+            .unwrap()
+            .execute("UPDATE runs SET wire_path = 0 WHERE run_id = ?1", [&child])
+            .unwrap();
+        // A release set that lists C first and then P: C's act leaves P and
+        // G held; P's act then releases P, and C, still held by G, is a Run
+        // the release planner refuses ("held by its ancestor"). Its row
+        // still says what holds it now: G alone.
+        let results = disposition_set(
+            &state,
+            "release",
+            |_| hekma_engine::DispositionVerb::Release,
+            None,
+            vec![child.clone(), middle.clone()],
+        )
+        .await;
+        assert_eq!(
+            answers(&results),
+            vec![done(&child, "released"), done(&middle, "released")]
+        );
+        let said = results[0].qualifier.as_deref().expect("a qualifier");
+        assert!(
+            said.ends_with(
+                "held too, by the hold on Run `run_G` above it (lifted by `hekma release run_G`)"
+            ) && !said.contains(&middle),
+            "{said}"
+        );
     }
 
     // Cites int-sm5vxj#ac2
