@@ -68,21 +68,19 @@ pub(crate) struct LimitRow {
     pub(crate) source: Option<String>,
 }
 
-/// The limits block of a card: one row per configured limit with its use,
-/// its meter, what is left and its source, then the Breach Action.
+/// The limits grid of a card: one row per configured limit with its use,
+/// its meter, what is left and its source. The Breach Action follows as a
+/// card field ([`on_breach_text`]).
 ///
 /// ```text
 /// BUDGET (est. $)      USED / LIMIT                         LEFT  SOURCE
 /// tokens per run       0 / 1000      ░░░░░░░░░░│    0%       1000  run
-/// on breach            pause                                      run
 /// ```
-pub(crate) fn limits_block(
+pub(crate) fn limits_table(
     look: ui::Look,
     rows: &[LimitRow],
-    action: &str,
-    action_source: Option<&str>,
-) -> Vec<String> {
-    let with_sources = action_source.is_some() || rows.iter().any(|row| row.source.is_some());
+) -> (Vec<ui::TableColumn>, Vec<Vec<ui::TableCell>>) {
+    let with_sources = rows.iter().any(|row| row.source.is_some());
     let mut columns = vec![
         ui::TableColumn::new("BUDGET (est. $)", 1, 40),
         ui::TableColumn::new("USED / LIMIT", 1, 40),
@@ -92,7 +90,7 @@ pub(crate) fn limits_block(
     if with_sources {
         columns.push(ui::TableColumn::new("SOURCE", 1, 40));
     }
-    let mut cells: Vec<Vec<ui::TableCell>> = rows
+    let cells: Vec<Vec<ui::TableCell>> = rows
         .iter()
         .map(|row| {
             let limit = &row.limit;
@@ -116,16 +114,22 @@ pub(crate) fn limits_block(
             cells
         })
         .collect();
-    let mut breach = vec![
-        ui::TableCell::plain("on breach"),
-        ui::TableCell::plain(action),
-        ui::TableCell::plain(""),
-        ui::TableCell::plain(""),
-    ];
-    if with_sources {
-        breach.push(ui::TableCell::muted(action_source.unwrap_or_default()));
+    (columns, cells)
+}
+
+/// The Breach Action line under the limits (`pause`, or `pause (from
+/// instance)` when its source is known).
+pub(crate) fn on_breach_text(action: &str, source: Option<&str>) -> String {
+    match source {
+        Some(source) => format!("{action} (from {source})"),
+        None => action.to_string(),
     }
-    cells.push(breach);
+}
+
+/// [`limits_table`] drawn whole (every column at full width).
+#[cfg(test)]
+pub(crate) fn limits_block(look: ui::Look, rows: &[LimitRow]) -> Vec<String> {
+    let (columns, cells) = limits_table(look, rows);
     ui::card::grid(look, &columns, &cells)
 }
 
@@ -185,16 +189,17 @@ mod tests {
                 source: Some("policy:dev".into()),
             },
         ];
-        let block = limits_block(plain(), &rows, "pause", Some("run"));
+        let block = limits_block(plain(), &rows);
         assert_eq!(
             block,
             [
                 "BUDGET (est. $)    USED / LIMIT                           LEFT  SOURCE",
                 "tokens per run     0 / 1000       ░░░░░░░░░░│    0%       1000  run",
                 "tokens cumulative  52000 / 50000  ██████████│█ 104%  over 2000  policy:dev",
-                "on breach          pause                                        run",
             ]
         );
+        assert_eq!(on_breach_text("pause", Some("run")), "pause (from run)");
+        assert_eq!(on_breach_text("warn", None), "warn");
         // No source anywhere: no SOURCE column.
         let bare = limits_block(
             plain(),
@@ -202,8 +207,6 @@ mod tests {
                 limit: tokens(5, 10),
                 source: None,
             }],
-            "warn",
-            None,
         );
         assert_eq!(
             bare[0],

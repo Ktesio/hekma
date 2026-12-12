@@ -817,12 +817,7 @@ fn budget_card(look: ui::Look, view: &RunLimitsView) -> ui::card::Card {
             source: Some(source_of(limit.dimension, limit.scope)),
         })
         .collect();
-    let block = super::limits::limits_block(
-        look,
-        &rows,
-        resolution.effective_action.as_str(),
-        Some(&source_text(&sources.breach_action)),
-    );
+    let (columns, cells) = super::limits::limits_table(look, &rows);
     // What the Run used, per scope: the block above shows it against each
     // set limit; this line keeps it visible where no limit is set.
     let tokens = |usage: &hekma_engine::RunUsage| {
@@ -841,7 +836,16 @@ fn budget_card(look: ui::Look, view: &RunLimitsView) -> ui::card::Card {
             .map(tokens)
             .unwrap_or_else(dash)
     );
-    let mut layers = vec![("USED (est. $)".to_string(), used)];
+    let mut layers = vec![
+        (
+            "ON BREACH".to_string(),
+            super::limits::on_breach_text(
+                resolution.effective_action.as_str(),
+                Some(&source_text(&sources.breach_action)),
+            ),
+        ),
+        ("USED (est. $)".to_string(), used),
+    ];
     let unset: Vec<String> = [
         (BreachDimension::Tokens, BreachScope::PerRun),
         (BreachDimension::Tokens, BreachScope::Cumulative),
@@ -900,11 +904,13 @@ fn budget_card(look: ui::Look, view: &RunLimitsView) -> ui::card::Card {
             )
         })
         .collect();
-    ui::card::Card::new(heading)
-        .fields(about)
-        .lines(block)
-        .fields(layers)
-        .lines(notes)
+    let card = ui::card::Card::new(heading).fields(about);
+    let card = if cells.is_empty() {
+        card
+    } else {
+        card.grid(columns, cells)
+    };
+    card.fields(layers).lines(notes)
 }
 
 #[cfg(test)]
@@ -1191,7 +1197,7 @@ mod tests {
         );
         // The Breach Action and its source still show.
         assert!(
-            line_of(&rendered, "on breach").contains("pause"),
+            line_of(&rendered, "ON BREACH").contains("pause (from"),
             "{rendered}"
         );
         // A set Caller layer names itself and where it applies.

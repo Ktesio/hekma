@@ -36,7 +36,9 @@ fn hekma(args: &[&str], state_dir: &Path, env: &[(&str, &str)]) -> KtRun {
         .args(args)
         .env("KTESIO_NO_UPDATE_CHECK", "1")
         .env("KTESIO_STATE_DIR", state_dir)
-        .env("COLUMNS", "120");
+        .env("COLUMNS", "120")
+        // The Unicode marks whatever the runner's locale.
+        .env("HEKMA_ASCII", "0");
     for name in COLOUR_VARS {
         command.env_remove(name);
     }

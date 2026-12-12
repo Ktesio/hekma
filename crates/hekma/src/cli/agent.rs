@@ -753,18 +753,23 @@ fn show_card(
                         source: None,
                     })
                     .collect();
-                let mut card = card.lines(super::limits::limits_block(
-                    look,
-                    &rows,
-                    budget.breach_action.as_str(),
-                    None,
-                ));
+                let (columns, cells) = super::limits::limits_table(look, &rows);
+                let mut card = if cells.is_empty() {
+                    card
+                } else {
+                    card.grid(columns, cells)
+                };
+                let mut after = vec![(
+                    "ON BREACH".into(),
+                    super::limits::on_breach_text(budget.breach_action.as_str(), None),
+                )];
                 if !budget.policies.is_empty() {
-                    card = card.fields(vec![(
+                    after.push((
                         "LIMITS FROM".into(),
                         format!("policy {}", budget.policies.join(", ")),
-                    )]);
+                    ));
                 }
+                card = card.fields(after);
                 card
             }
             None => card.fields(vec![("BUDGET".into(), dash())]),
@@ -1185,7 +1190,12 @@ pub fn list(json: bool, wide: bool) -> Result<(), Box<dyn std::error::Error>> {
     // total dollars THROUGH the single currency module (AD-8), an honest lower-bound
     // note when partial, and a `—` (never $0.00) when no instance is Rate'd. It is
     // command output (a summary of the table above it), so it rides STDOUT (AD-12).
-    println!("{}", fleet_total_footer(&listing.totals));
+    println!(
+        "{}",
+        ui::Look::stdout()
+            .glyphs
+            .fold(&fleet_total_footer(&listing.totals))
+    );
     // Story 14-3 (AI-18): the gapped acp instances' usage-gap notes ride STDERR —
     // the Usage cell can only show the `—` token, so the tier breakdown
     // (observed / sentinel / context state) is surfaced here, one note per gap,
@@ -1390,7 +1400,10 @@ pub fn usage(name: Option<&str>, json: bool) -> Result<(), Box<dyn std::error::E
                 // Reuse the SAME honest footer `list` prints (labeled dollars via
                 // the one currency module, an explicit lower-bound note when the
                 // total is partial, `—` rather than a fabricated $0.00).
-                println!("{}", fleet_total_footer(&totals));
+                println!(
+                    "{}",
+                    ui::Look::stdout().glyphs.fold(&fleet_total_footer(&totals))
+                );
                 if totals.total_dollars.is_none() && !listing.instances.is_empty() {
                     ui::note(NO_RATE_NOTE);
                 }

@@ -370,6 +370,10 @@ impl Table<'_> {
                 )
                 .into_owned();
                 let value = cell_text(look, row, index);
+                if value.is_empty() {
+                    // Nothing to say under this column: no bare label.
+                    continue;
+                }
                 let beside = width.saturating_sub(2 + label_width + TABLE_GAP.len());
                 if measure_text_width(&value) <= beside {
                     lines.push(format!("  {label}{TABLE_GAP}{value}"));

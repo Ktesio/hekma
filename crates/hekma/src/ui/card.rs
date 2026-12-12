@@ -27,8 +27,11 @@ const GAP: &str = "  ";
 enum Block {
     /// `LABEL  value` lines.
     Fields(Vec<(String, String)>),
-    /// Lines drawn already (a grid).
+    /// Lines drawn already.
     Lines(Vec<String>),
+    /// A grid laid out at the card's width: every column whole while it
+    /// fits, each row as its own small card below that (plan correction #7).
+    Grid(Vec<TableColumn>, Vec<Vec<TableCell>>),
 }
 
 /// A card: a heading and its blocks, a blank line between each.
@@ -55,6 +58,12 @@ impl Card {
         self
     }
 
+    /// Add a grid laid out at the card's width (see [`Block::Grid`]).
+    pub(crate) fn grid(mut self, columns: Vec<TableColumn>, rows: Vec<Vec<TableCell>>) -> Self {
+        self.blocks.push(Block::Grid(columns, rows));
+        self
+    }
+
     /// Add a block of lines drawn already; an empty block adds nothing.
     pub(crate) fn lines(mut self, lines: Vec<String>) -> Self {
         if !lines.is_empty() {
@@ -74,7 +83,7 @@ impl Card {
                     .iter()
                     .map(|(label, _)| measure_text_width(label))
                     .max(),
-                Block::Lines(_) => None,
+                Block::Lines(_) | Block::Grid(..) => None,
             })
             .max()
             .unwrap_or(0);
@@ -88,6 +97,7 @@ impl Card {
                     }
                 }
                 Block::Lines(block) => lines.extend(block.iter().cloned()),
+                Block::Grid(columns, rows) => lines.extend(grid_at(look, columns, rows, width)),
             }
         }
         lines
@@ -156,6 +166,35 @@ fn field_lines(
             line.trim_end().to_string()
         })
         .collect()
+}
+
+/// A grid at `width`: whole while every column fits, each row as its own
+/// small card below that. No column is dropped.
+fn grid_at(
+    look: Look,
+    columns: &[TableColumn],
+    rows: &[Vec<TableCell>],
+    width: usize,
+) -> Vec<String> {
+    let columns: Vec<TableColumn> = columns.iter().cloned().map(|c| c.priority(0)).collect();
+    let table = Table {
+        title: "",
+        counts: String::new(),
+        columns: &columns,
+        rows,
+        wide: false,
+    };
+    let rendered = table.render(look, width);
+    let mut lines = rendered.lines;
+    let mut body = lines.split_off(2);
+    if rendered.cards {
+        // Each row is its own small card now: keep the first column's header
+        // above them (it carries the unit, `BUDGET (est. $)`).
+        if let Some(first) = columns.first() {
+            body.insert(0, look.paint(Role::Quiet, first.header));
+        }
+    }
+    body
 }
 
 /// A grid inside a card: a dim header and rows, every cell whole, numbers

@@ -145,6 +145,20 @@ impl Glyphs {
             Mark::Anomaly => self.pick("▴", "!"),
         }
     }
+
+    /// `text` with its separators in this set: under the ASCII twins `·`,
+    /// `—` and `…` become `-`, `-` and `...`, and `≈` becomes `~`; Unicode
+    /// keeps the text as it is. For a summary line beside a table (the
+    /// Fleet total), so the whole table reads in one set.
+    pub(crate) fn fold(self, text: &str) -> String {
+        match self {
+            Self::Unicode => text.to_string(),
+            Self::Ascii => text
+                .replace(['·', '—'], "-")
+                .replace('…', "...")
+                .replace('≈', "~"),
+        }
+    }
 }
 
 /// The shape a state is drawn with, beside its word.
@@ -327,5 +341,12 @@ mod tests {
                 ("·", "-")
             ]
         );
+    }
+
+    #[test]
+    fn fold_turns_the_separators_into_their_twins() {
+        let line = "in 0 / out 0 · ≈ $1.00 — more…";
+        assert_eq!(Glyphs::Unicode.fold(line), line);
+        assert_eq!(Glyphs::Ascii.fold(line), "in 0 / out 0 - ~ $1.00 - more...");
     }
 }

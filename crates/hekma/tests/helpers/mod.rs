@@ -43,7 +43,8 @@ pub struct KtRun {
 }
 
 /// Run `hekma` with `KTESIO_STATE_DIR` pinned to `state_dir` so the engine never
-/// touches the real user data dir. Also sets `KTESIO_NO_UPDATE_CHECK=1`.
+/// touches the real user data dir. Also sets `KTESIO_NO_UPDATE_CHECK=1` and
+/// `HEKMA_ASCII=0` (the Unicode marks on every runner).
 ///
 /// Returns the full [`KtRun`] regardless of exit status.
 #[allow(dead_code)]
@@ -67,7 +68,11 @@ pub fn run_hekma_agent_with_env(
         .args(args)
         .current_dir(working_dir)
         .env("KTESIO_NO_UPDATE_CHECK", "1")
-        .env("KTESIO_STATE_DIR", state_dir);
+        .env("KTESIO_STATE_DIR", state_dir)
+        // The Unicode marks whatever the runner's locale or TERM (a `C`
+        // locale or `TERM=dumb` would pick the ASCII twins); a case that
+        // checks the twins sets `HEKMA_ASCII=1` in `extra_env`.
+        .env("HEKMA_ASCII", "0");
     for (key, value) in extra_env {
         command.env(key, value);
     }
