@@ -77,6 +77,45 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("https://hekma.ktesio.dev/docs/migration/", body)
         self.assertNotIn("https://hekma.ktesio.dev/migration)", body)
 
+    def test_release_body_keeps_every_section_when_it_fits(self) -> None:
+        commits = [
+            release_docs.Commit("abc1234", "feat: add export"),
+            release_docs.Commit("def5678", "docs: explain export"),
+        ]
+        body = release_docs.render_release_body("v1.2.3", "v1.2.2", commits)
+
+        self.assertIn("### Features", body)
+        self.assertIn("### Documentation", body)
+        self.assertNotIn("### More changes", body)
+
+    def test_release_body_stays_under_github_cap_and_keeps_features_and_fixes(self) -> None:
+        # v0.12.0's generated body (148,270 characters) was refused by GitHub
+        # (HTTP 422, maximum 125,000). An oversized list drops whole sections
+        # from the end and says which, never features or fixes.
+        long = "x" * 180
+        commits = (
+            [release_docs.Commit(f"f{i:06d}", f"feat: feature {i} {long}") for i in range(150)]
+            + [release_docs.Commit(f"b{i:06d}", f"fix: fix {i} {long}") for i in range(150)]
+            + [release_docs.Commit(f"d{i:06d}", f"docs: page {i} {long}") for i in range(300)]
+            + [release_docs.Commit(f"c{i:06d}", f"chore: tidy {i} {long}") for i in range(300)]
+        )
+        full = "\n".join(release_docs.render_commit_sections(commits))
+        self.assertGreater(len(full), release_docs.GITHUB_RELEASE_BODY_LIMIT)
+
+        body = release_docs.render_release_body("v1.2.3", "v1.2.2", commits)
+
+        self.assertLessEqual(len(body), release_docs.RELEASE_BODY_BUDGET)
+        self.assertLess(release_docs.RELEASE_BODY_BUDGET, release_docs.GITHUB_RELEASE_BODY_LIMIT)
+        self.assertIn("feature 149 ", body)
+        self.assertIn("fix 149 ", body)
+        self.assertIn("### More changes", body)
+        self.assertIn("Maintenance", body.split("### More changes", 1)[1])
+        self.assertIn("https://github.com/Ktesio/hekma/blob/v1.2.3/CHANGELOG.md", body)
+        self.assertEqual(1, body.count("| Platform | Target | Archive | Checksum |"))
+        # The CHANGELOG section is never capped.
+        section = release_docs.render_release_section("v1.2.3", "v1.2.2", commits)
+        self.assertIn("tidy 299 ", section)
+
     def test_rename_banner_absent_before_v0_8_0(self) -> None:
         body = release_docs.render_release_body("v0.7.2", None, [])
 

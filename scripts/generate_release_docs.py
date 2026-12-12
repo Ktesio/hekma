@@ -30,6 +30,13 @@ SECTION_ORDER = [
     ("other", "Other Changes"),
 ]
 CONVENTIONAL_RE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]+\))?!?: (?P<summary>.+)$")
+# GitHub refuses a release body over 125,000 characters (HTTP 422, "body is
+# too long"); v0.12.0's generated body was 148,270 and failed the draft-release
+# step. The body keeps a margin under the cap and, when the full list does not
+# fit, drops whole sections from the end of SECTION_ORDER (features and fixes
+# stay) and names them, pointing at the CHANGELOG, which always has everything.
+GITHUB_RELEASE_BODY_LIMIT = 125_000
+RELEASE_BODY_BUDGET = 120_000
 
 
 @dataclass
@@ -159,28 +166,59 @@ def render_release_body(tag: str, previous_tag: str | None, commits: list[Commit
     lines += ["## Downloads", ""]
     lines.extend(render_asset_table(tag))
     lines += ["", "## Changes", "", f"Comparison: {compare}", ""]
-    lines.extend(render_commit_sections(commits))
-    return "\n".join(lines).rstrip() + "\n"
+
+    sections = commit_sections(commits)
+    full = "\n".join(lines + [line for _title, block in sections for line in block]).rstrip() + "\n"
+    if len(full) <= RELEASE_BODY_BUDGET:
+        return full
+
+    changelog = f"https://github.com/{REPO}/blob/{tag}/CHANGELOG.md"
+    kept: list[str] = []
+    omitted: list[str] = []
+    for title, block in sections:
+        if omitted:
+            omitted.append(title)
+            continue
+        candidate = "\n".join(lines + kept + block)
+        # Leave room for the closing note below.
+        if len(candidate) + 1_000 <= RELEASE_BODY_BUDGET:
+            kept.extend(block)
+        else:
+            omitted.append(title)
+    note = [
+        "### More changes",
+        "",
+        f"This release has {len(commits)} changes, more than a GitHub release body can hold. "
+        f"Not listed here: {', '.join(omitted)}. Every change is in "
+        f"[CHANGELOG.md]({changelog}) and in the comparison above.",
+        "",
+    ]
+    return "\n".join(lines + kept + note).rstrip() + "\n"
 
 
-def render_commit_sections(commits: list[Commit]) -> list[str]:
-    lines: list[str] = []
+def commit_sections(commits: list[Commit]) -> list[tuple[str, list[str]]]:
+    sections: list[tuple[str, list[str]]] = []
     grouped = group_commits(commits)
     for key, title in SECTION_ORDER:
         items = grouped.get(key, [])
         if not items:
             continue
-        lines += [f"### {title}", ""]
+        block = [f"### {title}", ""]
         for commit in items:
-            lines.append(
+            block.append(
                 f"- {clean_subject(commit.subject)} ([{commit.sha}](https://github.com/{REPO}/commit/{commit.sha}))"
             )
-        lines.append("")
+        block.append("")
+        sections.append((title, block))
 
     if not commits:
-        lines += ["### Changes", "", "- No commits found for this release range.", ""]
+        sections.append(("Changes", ["### Changes", "", "- No commits found for this release range.", ""]))
 
-    return lines
+    return sections
+
+
+def render_commit_sections(commits: list[Commit]) -> list[str]:
+    return [line for _title, block in commit_sections(commits) for line in block]
 
 
 def render_asset_table(tag: str) -> list[str]:
