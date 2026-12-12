@@ -84,7 +84,7 @@ additive way — three things a host needs to know before pinning it:
   `Engine` objects gets the old hold-forever behavior for free; a host that
   opens an engine per operation gets the release semantics above.
 
-**0.12.0** (ships with Hekma v0.12.0) is a breaking minor for hosts, one
+**0.12.0** (published with Hekma v0.12.0) is a breaking minor for hosts, one
 hop from the published 0.7.0: the in-tree 0.8.0–0.11.0 steps were never
 published. Exhaustive `match`es need new arms (among them `EngineEvent::Run`,
 `BreachAction::Block`, new `TransitionCause` arms); a custom `ProcessBackend`
@@ -92,7 +92,7 @@ must implement the new required `self_fingerprint` and `probe_alive`; struct
 literals need the new public fields (among them `SpawnSpec.inherit_env`,
 `SpawnRecord.owner`); `RunId::mint` returns the ULID shape; and `state.db`
 migrates one way. The
-[changelog](../CHANGELOG.md) lists every change (in its Unreleased banners until the v0.12.0 release notes land).
+[changelog](../CHANGELOG.md) lists every change under v0.12.0.
 
 Two things to know before depending: the engine's minimum supported Rust is
 **1.96.1** (the workspace `rust-version`; any toolchain at or above it
@@ -479,17 +479,20 @@ does. Four instruments keep that statement honest:
 
 ## Availability
 
-**Published (2026-09-16):** `hekma-engine` 0.4.0, `hekma-adapter-api`
-0.2.0, and `hekma-adapters-hermes` 0.2.0 are live on
-[crates.io](https://crates.io) — the renamed line continuing the
-pre-rename `ktesio-*` history (ktesio-engine 0.1.0–0.3.0, ktesio-adapter-
-api 0.1.0, ktesio-adapters-hermes 0.1.0; first release v0.7.0,
-2026-09-09). The old names each carry ONE final deprecation-shim version
-(ktesio-engine 0.3.1, ktesio-adapter-api 0.1.1, ktesio-adapters-hermes
-0.1.1) that re-exports their hekma-* successors and will never publish
-again. The crates are
-open source under the Apache License 2.0 (free for commercial use; the
-explicit patent grant is part of the license).
+**Published (2026-12-12, with Hekma v0.12.0):** `hekma-engine` 0.12.0,
+`hekma-adapter-api` 0.3.0, `hekma-adapters-hermes` 0.3.0 and `hekma-host`
+0.1.0 (the Service Host the `hekma` CLI depends on) are live on
+[crates.io](https://crates.io). Earlier published lines: `hekma-engine`
+0.4.0 (2026-09-18) and 0.7.0 (with v0.11.0), `hekma-adapter-api` and
+`hekma-adapters-hermes` 0.2.0 (2026-09-18) — the renamed line continuing
+the pre-rename `ktesio-*` history (ktesio-engine 0.1.0–0.3.0,
+ktesio-adapter-api 0.1.0, ktesio-adapters-hermes 0.1.0; first release
+v0.7.0, 2026-09-09). The old names each carry ONE final deprecation-shim
+version (ktesio-engine 0.3.1, ktesio-adapter-api 0.1.1,
+ktesio-adapters-hermes 0.1.1) that re-exports their hekma-* successors and
+will never publish again. The crates are open source under the Apache
+License 2.0 (free for commercial use; the explicit patent grant is part of
+the license).
 
-The publish runbook's historical HELD state is retained in
+The publish runbook's history is retained in
 [the release process](release-process.md) decision log.
