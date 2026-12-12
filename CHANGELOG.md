@@ -9,6 +9,10 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **`hekma-host` 0.1.0 joins crates.io** beside the libraries. The `hekma` CLI depends on it (for `hekma serve`), so `cargo install hekma` needs it published. Its version is its own line; `GET /v0/host`'s `host_version` and the OTLP `service.version` report it, not the CLI's version.
 > - **`hekma-adapters-hermes` 0.3.0** carries no change of its own: its adapter implements `hekma-adapter-api` 0.3's `AgentAdapter` trait, which the published 0.2.0 does not.
 
+> **Unreleased — Gemini CLI's Login with Google, tried under the `acp` kind (2026-12-12).**
+>
+> - **Docs: Gemini CLI stays `characterized` for turns.** Signed in with Login with Google, Gemini CLI `0.73.0` still answered ACP `session/new` with `-32000`: it takes its auth method only from `security.auth.selectedType` in its settings and does not read `GOOGLE_GENAI_USE_GCA` there. With `oauth-personal` selected in the Agent Home it did not answer `initialize` within Hekma's 10 s handshake bound; outside Hekma the same setting met Google's refusal ("no longer supported for Gemini Code Assist for individuals", no Cloud project set). The gallery page now documents the API-key path (`agent.GEMINI_API_KEY`, delivered as the environment variable `GEMINI_API_KEY`) and what happened with Login with Google.
+
 > **Unreleased — GitHub Copilot CLI and Claude Code (through a third-party adapter) run-verified under the `acp` kind; Gemini CLI's launch and handshake checked.**
 >
 > - **Docs: GitHub Copilot CLI is run-verified** at `1.0.126-2` (2026-12-12; also at `1.0.84-4` earlier that day, before the CLI updated itself in the background) with `acp.command = copilot`, `acp.args = --acp` (the spelling its `--help` lists; the gallery said `--acp --stdio`, which `1.0.126-2` also takes): register, start, a full prompt turn with the reply retained, pause, resume and a clean stop. It writes no `KTESIO_USAGE` lines, and Hekma takes only its context-grain `usage_update`, so the token and cost cells stay `—`.
