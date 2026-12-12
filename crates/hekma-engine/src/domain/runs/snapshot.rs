@@ -126,6 +126,31 @@ pub(crate) enum Effective<'a> {
     Pass,
 }
 
+/// Where an Operator hold that parks a Run's calls stands
+/// ([`RunSnapshot::hold_over`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldAt {
+    /// On the Run itself: a `release` of it lifts the hold.
+    OnIt,
+    /// On a Run above it: that Run's release lifts the hold.
+    Above,
+}
+
+impl HoldAt {
+    /// The reason to say, with what lifts it. `held` is the Run the hold
+    /// sits on and `subject` how the sentence calls it (`this Run`, `its
+    /// Run`).
+    pub(crate) fn words(self, subject: &str, held: &RunId) -> String {
+        match self {
+            HoldAt::OnIt => format!(
+                "an Operator hold on {subject} `{held}` holds them (until it is released: \
+                 `hekma release {held}`)"
+            ),
+            HoldAt::Above => "a Run above it is held (until that Run is released)".to_string(),
+        }
+    }
+}
+
 /// A Run's disposition reasons (story 23-1, AD-25; story 23-4 fills the
 /// verb reasons): breach bits — one per `(dimension, scope)` in
 /// [`crate::domain::FENCE_REASON_ORDER`], by the latch's action — and the
@@ -605,6 +630,21 @@ impl RunSnapshot {
         over
     }
 
+    /// Where an Operator hold that parks `run_id`'s calls stands: on the Run
+    /// itself, or on a Run above it. `None` when no hold does. Only a
+    /// `release` deletes a hold, so a resume of the agent it sits in does not
+    /// lift it.
+    pub(crate) fn hold_over(&self, run_id: &RunId) -> Option<HoldAt> {
+        let chain = self.chain(run_id);
+        match chain.split_first() {
+            Some((own, _)) if own.disposition.verb_hold => Some(HoldAt::OnIt),
+            Some((_, above)) if above.iter().any(|entry| entry.disposition.verb_hold) => {
+                Some(HoldAt::Above)
+            }
+            _ => None,
+        }
+    }
+
     /// Why a call attributed to `run_id` is parked now, with what lifts
     /// each reason, for a release that leaves it parked. `None` when its
     /// calls are not parked (forwarded, or refused).
@@ -642,8 +682,10 @@ impl RunSnapshot {
                     .to_string(),
             );
         }
-        if over.verb_hold {
-            why.push("a Run above it is held (until that Run is released)".to_string());
+        // A Run's own hold is named on the Run (a release deletes it before
+        // its own answer is read, so only a read of a held Run shows it).
+        if let Some(held) = self.hold_over(run_id) {
+            why.push(held.words("this Run", run_id));
         }
         // A Run with no wire path (a self-reported agent's own Run, a Run
         // inside it) is reached only by calls made through the proxy with
@@ -1248,6 +1290,41 @@ mod tests {
         for id in ["owner", "orphan"] {
             assert_eq!(held(&resumed, id), (false, false), "{id} after the resume");
         }
+    }
+
+    // Cites int-fm79jv#ac1
+    #[test]
+    fn a_hold_on_the_run_itself_is_worded_apart_from_one_on_a_run_above_it() {
+        let publisher = SnapshotPublisher::default();
+        let mut top = entry("top", None, false, RunStatus::Held);
+        top.disposition.verb_hold = true;
+        let mut middle = entry("middle", None, false, RunStatus::Held);
+        middle.record.parent_run_id = Some(RunId::from_wire("top"));
+        let mut leaf = entry("leaf", None, false, RunStatus::Held);
+        leaf.record.parent_run_id = Some(RunId::from_wire("middle"));
+        let free = entry("free", None, false, RunStatus::Active);
+        publisher.publish(vec![top, middle, leaf, free]);
+        let now = publisher.current();
+        let at = |id: &str| now.hold_over(&RunId::from_wire(id));
+        assert_eq!(at("top"), Some(HoldAt::OnIt));
+        assert_eq!(at("middle"), Some(HoldAt::Above));
+        assert_eq!(at("leaf"), Some(HoldAt::Above));
+        assert_eq!(at("free"), None);
+        assert_eq!(at("missing"), None);
+        // The Run's own hold is named on the Run, with its release.
+        let own = now.still_parked(&RunId::from_wire("top")).unwrap();
+        assert_eq!(
+            own,
+            "its calls stay parked: an Operator hold on this Run `top` holds them (until it is \
+             released: `hekma release top`)"
+        );
+        // A Run beneath it says only that a Run above it is held.
+        let below = now.still_parked(&RunId::from_wire("leaf")).unwrap();
+        assert_eq!(
+            below,
+            "its calls stay parked: a Run above it is held (until that Run is released)"
+        );
+        assert_eq!(now.still_parked(&RunId::from_wire("free")), None);
     }
 
     #[test]

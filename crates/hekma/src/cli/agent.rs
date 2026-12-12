@@ -1606,8 +1606,8 @@ pub fn resume(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Command result to stdout: the new Lifecycle State.
     println!("{}", entry.state);
     note_if_best_effort(name, "resume");
-    // A budget `pause` that could not pause the agent still holds its calls
-    // (AI-18): the host says so.
+    // A budget `pause` that could not pause the agent, or an Operator hold
+    // on its own Run, still parks its calls (AI-18): the host says so.
     if let Some(why) = routed
         .value
         .as_ref()
@@ -3421,9 +3421,10 @@ pub(crate) fn map_engine_error(err: EngineError) -> Box<dyn std::error::Error> {
     map_engine_error_parked(err, None)
 }
 
-/// [`map_engine_error`] for a refusal the host answered with what a budget
-/// `pause` still parks (`still_parked`, a refused resume of a running
-/// agent): the same exit class, the sentence said beside the refusal.
+/// [`map_engine_error`] for a refusal the host answered with what still
+/// parks the calls, a budget `pause` or an Operator hold (`still_parked`, a
+/// refused resume of a running agent): the same exit class, the sentence
+/// said beside the refusal.
 pub(crate) fn map_engine_error_parked(
     err: EngineError,
     still_parked: Option<&str>,
