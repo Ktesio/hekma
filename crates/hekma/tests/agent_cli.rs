@@ -1930,7 +1930,11 @@ fn unresponsive_liveness_failure_across_commands_and_show_names_the_check() {
     // rides the persisted cause's detail (P8) — so the failed-cause fold
     // carries the not-restarting conclusion too.
     let show = run_hekma_agent(&["agent", "show", "fading"], &ctx.project_dir, state_dir);
-    let shown = format!("{}{}", show.stdout, show.stderr);
+    // The card wraps a long cause onto indented lines: read it as one text.
+    let shown = format!("{}{}", show.stdout, show.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         shown.contains("FAILED CAUSE")
             && shown.contains("liveness check heartbeat-file")
@@ -4563,16 +4567,41 @@ fn show_and_config_get_render_whole_headers_and_grow_value_cells_with_the_termin
     );
     assert!(show.success, "show should exit 0; stderr={}", show.stderr);
     assert!(
-        show.stdout.contains("Support (current OS)"),
-        "the Capabilities header must render whole; stdout=\n{}",
+        show.stdout.contains("CAPABILITIES ("),
+        "the capabilities line renders; stdout=\n{}",
         show.stdout
     );
-    // (`warn` is the resolved default since Policies landed.)
-    assert!(
+    // Each limit is a whole row of the card's limits grid, under its
+    // `est. $` header; nothing is cut. (`warn` is the resolved default since
+    // Policies landed.)
+    let row = |name: &str| {
         show.stdout
-            .contains("cum 150000/150000 tok, cum $5.00/$5.00 (estimated) (warn)"),
-        "the Budget cell must render whole, its inline estimate label intact; \
-         stdout=\n{}",
+            .lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_else(|| panic!("a {name} row; stdout=\n{}", show.stdout))
+            .to_string()
+    };
+    assert!(show.stdout.contains("BUDGET (est. $)"), "{}", show.stdout);
+    let tokens = row("tokens cumulative");
+    assert!(
+        tokens.contains("0 / 150000") && tokens.trim_end().ends_with("150000"),
+        "the token row renders whole; stdout=\n{}",
+        show.stdout
+    );
+    let dollars = row("dollars cumulative");
+    assert!(
+        dollars.contains("$0.00 / $5.00") && dollars.trim_end().ends_with("$5.00"),
+        "the dollar row renders whole; stdout=\n{}",
+        show.stdout
+    );
+    assert!(
+        row("ON BREACH").trim_end().ends_with("warn"),
+        "{}",
+        show.stdout
+    );
+    assert!(
+        !show.stdout.contains('…'),
+        "nothing is cut; stdout=\n{}",
         show.stdout
     );
 
@@ -6259,14 +6288,25 @@ fn budget_config_keys_set_and_surface_in_list_json() {
     // Tokens only — no dollar cap/headroom.
     assert!(budget.get("cost_cap").is_none(), "no dollars: {budget}");
 
-    // The human table shows the token budget cell (not `—`). The cell may truncate
-    // on a narrow terminal, so match a stable prefix; the exact values are asserted
-    // on --json above. `show` uses a wider Value column, so assert the full cell
-    // there for the action + remaining.
+    // The human card draws the token limit's row (not `—`): used / limit, the
+    // meter and what is left, then the Breach Action. The exact values are
+    // asserted on --json above.
     let show = run_hekma_agent(&["agent", "show", "demo"], &ctx.project_dir, state_dir);
+    let row = show
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("tokens cumulative"))
+        .unwrap_or_else(|| panic!("a tokens cumulative row; stdout=\n{}", show.stdout));
     assert!(
-        show.stdout.contains("cum 5000/5000") && show.stdout.contains("stop"),
-        "human show must render the full token budget cell; stdout=\n{}",
+        row.contains("0 / 5000") && row.contains("0%") && row.trim_end().ends_with("5000"),
+        "human show must render the token limit row; stdout=\n{}",
+        show.stdout
+    );
+    assert!(
+        show.stdout
+            .lines()
+            .any(|line| line.starts_with("ON BREACH") && line.trim_end().ends_with("stop")),
+        "human show must name the Breach Action; stdout=\n{}",
         show.stdout
     );
 }

@@ -143,7 +143,7 @@ coder     ● running     ████████░░│   85%  2900 left
 - **Attention first.** `hekma agent list` lists failed agents first, then paused, running, starting or stopping, stopped and registered; by name within each.
 - **Whole columns drop, nothing is cut.** When the columns do not fit, the least important column goes first, then the next. Ids, names, states, numbers and meters are never cut. A note on stderr names the columns that went; `--wide` shows every column, at full width, whatever the terminal (`hekma agent list --wide` adds AGENT HOME).
 - **Headers are upper case and dim; numbers are right-aligned.** There is no rule line under the header.
-- **Below 60 columns, each row becomes a card**: its first cell as a heading, then one `LABEL  value` line per column.
+- **Below 60 columns, each row becomes a card**: its first cell as a heading, then one `LABEL  value` line per column that has a value. A long value wraps at its spaces, the same as in a [card](#cards).
 - **Piped output keeps 80 columns.** Without `COLUMNS`, a table in a pipe lays out to 80, so a script that greps the human view sees the same columns as before.
 
 The other tables (`hekma agent usage`, `hekma agent config get`, `hekma calls` and the like) keep their earlier layout: a title, a header and a rule, cells shortened with `…` when the width is short.

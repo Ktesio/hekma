@@ -346,8 +346,8 @@ impl Table<'_> {
 
     /// Each row as a card: its first cell as the heading, then one
     /// `LABEL  value` line per other shown column. A value too wide to sit
-    /// beside its label goes on the next line; only a clip column's value
-    /// is cut to the width.
+    /// beside its label goes on the lines under it, wrapped at its spaces;
+    /// only a clip column's value is cut to the width.
     fn cards(&self, look: Look, shown: &[usize], width: usize) -> Vec<String> {
         let Some((&heading, fields)) = shown.split_first() else {
             return Vec::new();
@@ -383,12 +383,16 @@ impl Table<'_> {
                 } else {
                     lines.push(format!("  {}", label.trim_end()));
                     let room = width.saturating_sub(4);
-                    let value = if column.clip {
-                        console::truncate_str(&value, room, look.glyphs.ellipsis()).into_owned()
+                    if column.clip {
+                        let value = console::truncate_str(&value, room, look.glyphs.ellipsis())
+                            .into_owned();
+                        lines.push(format!("    {value}"));
                     } else {
-                        value
-                    };
-                    lines.push(format!("    {value}"));
+                        // Wrapped at its spaces, never cut.
+                        for text in super::card::wrap(&value, room.max(1)) {
+                            lines.push(format!("    {text}"));
+                        }
+                    }
                 }
             }
         }
