@@ -14,6 +14,7 @@ const files = [
   'run-keys.md',
   'attach.md',
   'commands.md',
+  'output.md',
   'control-api.md',
   'hosting.md',
   'telemetry.md',

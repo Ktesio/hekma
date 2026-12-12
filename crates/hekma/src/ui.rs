@@ -2,6 +2,8 @@ use std::fmt::Display;
 
 use console::{measure_text_width, pad_str, style, Alignment, Style, Term};
 
+pub(crate) mod color;
+
 const CHECK: &str = "✓";
 const CROSS: &str = "✗";
 const WARN: &str = "!";
@@ -31,8 +33,14 @@ pub fn note(message: impl Display) {
     eprintln!("{}", note_text(message));
 }
 
+/// The `• note:` line [`note`] prints. Styled for stderr, so it follows
+/// stderr's colour decision (`ui::color`), not stdout's.
 pub fn note_text(message: impl Display) -> String {
-    format!("{} {}", style(format!("{INFO} note:")).dim(), message)
+    format!(
+        "{} {}",
+        style(format!("{INFO} note:")).dim().for_stderr(),
+        message
+    )
 }
 
 pub(crate) fn update_notice(current_version: &str, latest_version: &str) {
@@ -54,12 +62,14 @@ pub fn success_text(message: impl Display) -> String {
     format!("{} {}", style(CHECK).green().bold(), message)
 }
 
+/// A `!` warning line. Styled for stderr, where every caller prints it.
 pub fn warning_text(message: impl Display) -> String {
-    format!("{} {}", style(WARN).yellow().bold(), message)
+    format!("{} {}", style(WARN).yellow().bold().for_stderr(), message)
 }
 
+/// A `✗` error line. Styled for stderr, where every caller prints it.
 pub fn error_text(message: impl Display) -> String {
-    format!("{} {}", style(CROSS).red().bold(), message)
+    format!("{} {}", style(CROSS).red().bold().for_stderr(), message)
 }
 
 pub fn skill_name(name: &str) -> String {

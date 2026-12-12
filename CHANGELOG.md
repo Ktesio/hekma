@@ -4,6 +4,16 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — `--color auto|always|never`, and colour decided per stream.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Added: a global `--color auto|always|never` flag.** `always` colours output even in a pipe (`hekma --color always ps | less -R`); `never` turns colour off; both beat every environment variable. It goes before or after the subcommand. In `hekma agent send` and `hekma agent config set`, a text or value that is exactly `--color` or starts with `--color=` is now read as the flag: put `--` before it to pass it as text.
+> - **Changed: with `--color auto`, `NO_COLOR` now beats `CLICOLOR_FORCE`**, and an empty `CLICOLOR_FORCE` no longer forces colour. The order is `--color`, `NO_COLOR` (set to any value), `CLICOLOR_FORCE`, `TERM=dumb` and `CLICOLOR=0`, then whether the stream is a colour terminal. `docs/output.md` is the new page for it.
+> - **Fixed: errors, warnings and notes on stderr follow stderr's colour, not stdout's.** With stdout piped and stderr on a terminal, an error's `✗` is now red.
+> - **Changed: clap's usage errors and `--help` follow the same choice** (`hekma --color never bogus` prints no colour), in the CLI's colours: flags and commands you can type are cyan, placeholders dim, `error:` red and bold, a rejected value yellow and headings bold, no longer underlined. Help now lists `--color` under every command's Options, and the usage line reads `hekma [OPTIONS] [COMMAND]`.
+> - `--json` output and exit codes are unchanged: stdout is byte-identical under `--color always` and `--color never`. The command reference's environment table now names `HEKMA_STATE_DIR` and `HEKMA_NO_UPDATE_CHECK`, with the `KTESIO_*` names as legacy.
+
 > **Unreleased — state words are coloured by what they mean.**
 >
 > Announced ahead of the release that ships it:
