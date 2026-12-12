@@ -18,7 +18,7 @@ Depend on the released version:
 
 ```toml
 [dependencies]
-hekma-engine = "0.7"
+hekma-engine = "0.12"
 ```
 
 Prefer to track `main` between releases? Pin the repository to a
@@ -49,7 +49,7 @@ in-repo forms compile against the same facade — see the [changelog](
 `EngineError::DetachRefused`, `SpawnRecord.detach`, and the
 `ProcessBackend::adopt` signature — exhaustive `match`es over
 `EngineError` need each new arm). The ACP backend (the `acp` builtin kind,
-shipping as 0.6.0) grows the surface additively the same way: `EngineError::AcpTurnInFlight`
+shipped in 0.7.0) grows the surface additively the same way: `EngineError::AcpTurnInFlight`
 is a new exhaustive-match arm (exit-code row 4 — a second prompt while an
 `acp` turn is in flight), `SpawnSpec` gains the `pipe_stdout` field (the ACP
 transport owns the child's stdout; exhaustive struct literals need it), and
@@ -84,6 +84,12 @@ additive way — three things a host needs to know before pinning it:
   `Engine` objects gets the old hold-forever behavior for free; a host that
   opens an engine per operation gets the release semantics above.
 
+**0.12.0** (ships with Hekma v0.12.0) is a breaking minor for hosts, one
+hop from the published 0.7.0: the in-tree 0.8.0–0.11.0 steps were never
+published. Exhaustive `match`es need new arms (among them `EngineEvent::Run`,
+`BreachAction::Block`, new `TransitionCause` arms), `RunId::mint` returns the
+ULID shape, and `state.db` migrates one way. The
+[changelog](../CHANGELOG.md)'s Unreleased banners list every change.
 
 Two things to know before depending: the engine's minimum supported Rust is
 **1.96.1** (the workspace `rust-version`; any toolchain at or above it

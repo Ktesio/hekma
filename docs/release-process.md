@@ -87,9 +87,10 @@ re-confirmation.
    coverage, docs.
 2. **Versions set and concrete.** The release version bump is a real commit:
    the root `[workspace.package]` `version` (inherited by the `hekma` CLI
-   crate) bumped to the release version, the crate-level versions confirmed
-   (`0.1.0` today for `hekma-adapter-api`, `hekma-adapters-hermes`,
-   `hekma-engine`), and `CHANGELOG.md` / `docs/RELEASE_NOTES.md` current for
+   crate) bumped to the release version, the crate-level versions of
+   `hekma-adapter-api`, `hekma-adapters-hermes` and `hekma-engine` each
+   confirmed against its public-surface changes since its published
+   version, and `CHANGELOG.md` / `docs/RELEASE_NOTES.md` current for
    everything shipping. The tag in step 6 goes ON that release commit.
 3. **Registry identity.** `cargo login` has been run locally with an account
    that will own the `hekma-*` crate names (this is what the manual `cargo
@@ -191,7 +192,7 @@ with no git/path override:
 ```bash
 cargo new /tmp/hekma-host-probe
 cd /tmp/hekma-host-probe
-cargo add hekma-engine@0.4.0
+cargo add hekma-engine@<the engine version just published>
 cargo build
 ```
 
@@ -202,7 +203,7 @@ fire ahead of a broken publish. Same go; recorded checkpoint.
 **Step 5 — POST-PUBLISH DOCS flip (the docs-currency gate).** On `main`,
 in the same release-commit series: switch [Embedding the
 engine](embedding.md)'s dependency form from the git pin to the published
-version line (`hekma-engine = "0.3"`) and rewrite its Availability section
+version line (`hekma-engine = "<major.minor>"`) and rewrite its Availability section
 from held to published; update the ONE remaining PUBLISH-HELD comment
 (`hekma-conformance`'s, whose flag stays); move the held-block banners in
 `CHANGELOG.md` / `docs/RELEASE_NOTES.md` into their release sections per
@@ -234,6 +235,24 @@ has proven itself. The decision lives in this section's decision log; never
 widen a gate or an allowlist to make a baseline pass.
 
 ### Decision log
+
+- **Release go (v0.12.0 + engine 0.12.0, adapter-api 0.3.0, adapters-hermes 0.3.0):**
+  GRANTED 2026-12-12 — Islam's explicit goal set for this release session reads
+  "1. Merge all when green (554 to 557) and 2. Verify/evidence Github Copilot, Claude,
+  and Gemini. 3. Update docs 4. Cut release"; the session transcript is the recorded
+  artifact, as for v0.11.0. Scope: the step 1–3 publishes in order —
+  `hekma-adapter-api` 0.3.0, then `hekma-adapters-hermes` 0.3.0, then `hekma-engine`
+  0.12.0 — the step-4 host probe, the step-5 docs flip and the step-6 tag. The
+  adapters-hermes publish does NOT self-skip this time: its `HermesAdapter` implements
+  adapter-api's `AgentAdapter` trait, and the published 0.2.0 implements the 0.2 trait,
+  so an engine 0.12.0 built against it fails to compile (proven by a local
+  `cargo package` of adapter-api + engine at the release prep). The ktesio-* shims do
+  not repeat. The coordinator executes the publishes and the tag only after both
+  review passes on the release PR and green CI. **Open at the prep, not decided by
+  this go:** the `hekma` CLI crate now depends normally on `hekma-host` (story 17-2,
+  after v0.11.0), which carries `publish = false` and is not on crates.io, so the tag
+  workflow's `cargo publish -p hekma` cannot succeed until Islam decides how
+  `hekma-host` reaches crates.io (or how the CLI ships without it).
 
 - **Release go (v0.11.0 + engine 0.7.0):** GRANTED 2026-10-17 — Islam's explicit go, given
   in direct response to the orchestrator's protocol question (the tree decision + the go,

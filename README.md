@@ -128,7 +128,7 @@ The [CLI reference](https://hekma.ktesio.dev/docs/commands/) has every flag, the
 
 ```toml
 [dependencies]
-hekma-engine = "0.7"
+hekma-engine = "0.12"
 ```
 
 The engine runs in your process with a blocking or async API, an event stream, and no global state. Your program then holds the engine for as long as it runs, so supervision, budgets, `send` and ACP prompt turns work continuously. See [Embed the engine](https://hekma.ktesio.dev/docs/embedding/).
