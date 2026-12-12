@@ -190,7 +190,7 @@ jobs:
           # The guard asks for the EXACT version this tree carries: every
           # library already exists on crates.io at an older version, so a
           # crate-level 200 would pass a tag pushed ahead of the publishes.
-          for lib in hekma-adapter-api hekma-adapters-hermes hekma-engine; do
+          for lib in hekma-adapter-api hekma-adapters-hermes hekma-engine hekma-host; do
             lib_version="$(cargo +stable metadata --no-deps --format-version 1 | python3 -c 'import json, sys; name = sys.argv[1]; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == name))' "$lib")"
             lib_status="$(curl --silent --show-error --max-time 30 --retry 3 --user-agent "$user_agent" --output /dev/null --write-out "%{http_code}" "https://crates.io/api/v1/crates/${lib}/${lib_version}")" || lib_status=000
             if [ "$lib_status" != "200" ]; then

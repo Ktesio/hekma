@@ -68,8 +68,9 @@ publish steps execute until authorized. **Every HOLD
 gate below opens only on Islam's explicit go** (the standing non-negotiable:
 no deployments, no releases, no tags, nothing that costs money). Until that
 go (first given 2026-09-09), the internal crate manifests carried
-`publish = false`; today only `hekma-conformance` and `hekma-host` do.
-`scripts/test_automation.py` pins the three library crates as published and
+`publish = false`; today only `hekma-conformance` does (`hekma-host` became
+publishable with the v0.12.0 go). `scripts/test_automation.py` pins the
+three library crates and `hekma-host` as publishable and
 `hekma-conformance` as held, so an accidental flip fails CI.
 This page is the whole of the publish machinery.
 
@@ -104,9 +105,8 @@ re-confirmation.
    publishable crates, and of the `hekma` CLI crate the tag publishes, is
    either external (already on crates.io) or named in this chain. For the
    libraries that is exactly `hekma-adapter-api` + `hekma-adapters-hermes`
-   (both in the chain); the CLI also depends on `hekma-engine` and on
-   `hekma-host`, which is `publish = false` (see the v0.12.0 entry in the
-   decision log). If a new internal crate has
+   (both in the chain); the CLI also depends on `hekma-engine` and, since
+   v0.12.0, on `hekma-host` (in the chain as step 3h). If a new internal crate has
    since become a normal dependency, add it to the chain AHEAD of its
    dependents — the recovery is always "publish the missing dependency
    first", never a `--allow` style bypass.
@@ -120,7 +120,7 @@ One-time name-availability check (expect `404` = available today; a `200`
 means the name is TAKEN — stop and reconcile before anything else):
 
 ```bash
-for crate in hekma-adapter-api hekma-adapters-hermes hekma-engine; do
+for crate in hekma-adapter-api hekma-adapters-hermes hekma-engine hekma-host; do
   printf '%s: ' "$crate"
   curl -s -o /dev/null -w '%{http_code}\n' "https://crates.io/api/v1/crates/$crate"
 done
@@ -158,7 +158,7 @@ published depends on it, and publishing it is a separate, undecided step.)
 Note: this flip intentionally FAILS the `test_automation.py` hold-pin until
 it lands as this step — that is the pin working.
 
-**Steps 1–3 — the publishes (each IRREVERSIBLE).** crates.io versions are
+**Steps 1–3h — the publishes (each IRREVERSIBLE).** crates.io versions are
 immutable: there is no true delete, only yank. Before EACH publish, build and
 review the exact tarball that would be uploaded:
 
@@ -176,6 +176,9 @@ stray files, version and description match.) Release-surface changes (version bu
 2. `cargo +stable publish --locked -p hekma-adapters-hermes` (a normal
    dependency of the engine — step 3 fails without it)
 3. `cargo +stable publish --locked -p hekma-engine`
+3h. `cargo +stable publish --locked -p hekma-host` (from v0.12.0: a normal
+   dependency of the `hekma` CLI, which the step-6 tag publishes; its only
+   internal dependency is `hekma-engine`, so it follows step 3)
 
 A transient registry error: re-running that exact step is safe (crates.io
 rejects duplicates).
@@ -244,29 +247,29 @@ widen a gate or an allowlist to make a baseline pass.
 
 ### Decision log
 
-- **Release go (v0.12.0 + engine 0.12.0, adapter-api 0.3.0, adapters-hermes 0.3.0):**
-  GRANTED 2026-12-12 — Islam's explicit goal set for this release session reads
-  "1. Merge all when green (554 to 557) and 2. Verify/evidence Github Copilot, Claude,
-  and Gemini. 3. Update docs 4. Cut release"; the session transcript is the recorded
-  artifact, as for v0.11.0. Scope: the step 1–3 publishes in order —
-  `hekma-adapter-api` 0.3.0, then `hekma-adapters-hermes` 0.3.0, then `hekma-engine`
-  0.12.0 — the step-4 host probe, the step-5 docs flip, the step-6 tag and the
-  step-7 Homebrew check. Goal items 1–3 come first: #554–#557 are merged, and the
-  Copilot/Claude/Gemini run evidence (item 2) lands with #559 before the tag. The
-  adapters-hermes publish does NOT self-skip this time: its `HermesAdapter` implements
-  adapter-api's `AgentAdapter` trait, and the published 0.2.0 implements the 0.2 trait,
-  so an engine 0.12.0 built against it fails to compile (proven by a local
-  `cargo package` of adapter-api + engine at the release prep). The ktesio-* shims do
-  not repeat. The coordinator executes the publishes and the tag only after both
-  review passes on the release PR and green CI. **Open at the prep, not decided by
-  this go:** the `hekma` CLI crate now depends normally on `hekma-host` (added
-  after v0.11.0), which carries `publish = false` and is not on crates.io, so the tag
-  workflow's `cargo publish -p hekma` cannot succeed until Islam decides how
-  `hekma-host` reaches crates.io (or how the CLI ships without it). Steps 6
-  and 7 stay blocked until that decision lands in the commit the tag goes on:
-  the crates.io publish runs first in the workflow's publish job, so a
-  failure there leaves the binaries built but no GitHub Release, no Homebrew
-  update and no release-docs PR. Steps 1–5 do not depend on it.
+- **Release go (v0.12.0 + engine 0.12.0, adapter-api 0.3.0, adapters-hermes 0.3.0,
+  host 0.1.0):** GRANTED 2026-12-12 — Islam's explicit goal set for this release
+  session reads "1. Merge all when green (554 to 557) and 2. Verify/evidence Github
+  Copilot, Claude, and Gemini. 3. Update docs 4. Cut release"; the release prep then
+  posed two protocol questions, and Islam answered both the same day, in direct
+  response: "Publish hekma-host 0.1.0" and "Yes, publish hermes 0.3.0". The session
+  transcript is the recorded artifact, as for v0.11.0. Scope: the four publishes in
+  order — `hekma-adapter-api` 0.3.0, `hekma-adapters-hermes` 0.3.0, `hekma-engine`
+  0.12.0, `hekma-host` 0.1.0 (steps 1–3h) — the step-4 host probe, the step-5 docs
+  flip, the step-6 tag and the step-7 Homebrew check. Goal items 1–3 came first:
+  #554–#557 and the Copilot/Claude/Gemini run evidence (#559) are merged, and the
+  docs ship in the release PR. Why each new publish: the adapters-hermes publish does
+  NOT self-skip this time — its `HermesAdapter` implements adapter-api's
+  `AgentAdapter` trait, and the published 0.2.0 implements the 0.2 trait, so an engine
+  0.12.0 built against it fails to compile (proven by a local `cargo package` of
+  adapter-api + engine at the release prep). `hekma-host` becomes publishable
+  because the `hekma` CLI depends on it normally (added after v0.11.0): with it
+  unpublished, the tag workflow's `cargo publish -p hekma` fails, and since that
+  publish runs first in the workflow's publish job, the tag would leave the binaries
+  built but no GitHub Release, no Homebrew update and no release-docs PR (decision
+  17-2 had kept it unpublished until the release story decided). The ktesio-* shims
+  do not repeat. The coordinator executes the publishes and the tag only after both
+  review passes on the release PR and green CI.
 
 - **Release go (v0.11.0 + engine 0.7.0):** GRANTED 2026-10-17 — Islam's explicit go, given
   in direct response to the orchestrator's protocol question (the tree decision + the go,

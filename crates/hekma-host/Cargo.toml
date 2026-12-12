@@ -7,10 +7,14 @@ description = "Hekma long-running Service Host; drives the engine as a supervise
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-# UNPUBLISHED by decision (17-2): publication (and any version alignment with
-# the workspace release train) is the container/release story's step (17-5 /
-# docs/release-process.md), never an autonomous flip.
-publish = false
+# PUBLISHED from v0.12.0 (0.1.0): decision 17-2 kept this crate unpublished
+# until the release story decided otherwise; Islam's go of 2026-12-12
+# ("Publish hekma-host 0.1.0") made it publishable, because the `hekma` CLI
+# depends on it normally and crates.io refuses a crate whose normal
+# dependencies are unpublished. Its version stays its own line (not the
+# workspace release train). Publication actions always require Islam's
+# explicit go — never flip, tag, or publish autonomously
+# (docs/release-process.md).
 
 [dependencies]
 # The ONLY internal edge (AD-2 amendment 2026-10-19): the host drives the

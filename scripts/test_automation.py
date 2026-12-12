@@ -155,9 +155,12 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn(
             "git -C homebrew-tap rm --ignore-unmatch Formula/ktesio.rb", workflow
         )
-        # M4 ordering guard: the CLI publish waits for the hekma-* library
-        # chain to be live on crates.io.
-        self.assertIn("for lib in hekma-adapter-api hekma-adapters-hermes hekma-engine; do", workflow)
+        # M4 ordering guard: the CLI publish waits for the hekma-* crate
+        # chain (the libraries plus hekma-host, a normal dependency of the
+        # CLI since v0.12.0) to be live on crates.io at the exact versions
+        # this tree carries.
+        self.assertIn("for lib in hekma-adapter-api hekma-adapters-hermes hekma-engine hekma-host; do", workflow)
+        self.assertIn('"https://crates.io/api/v1/crates/${lib}/${lib_version}"', workflow)
         self.assertIn('--output homebrew-tap/Formula/hekma.rb', workflow)
         self.assertNotIn("packages: write", workflow)
         self.assertNotIn("oras-project/setup-oras", workflow)
@@ -1573,11 +1576,13 @@ class ReleaseDocsTests(unittest.TestCase):
 
     def test_publish_flags_match_the_post_v070_release_state(self) -> None:
         """Publish-day state (go recorded 2026-09-09, release issue #176):
-        the three library crates are PUBLISHED (no publish=false) and
-        hekma-conformance KEEPS its flag (dev/test kit, separate decision).
-        This pin now catches an accidental re-add of publish=false to the
-        published crates, or a flip of conformance's flag."""
-        for crate in ("hekma-adapter-api", "hekma-adapters-hermes", "hekma-engine"):
+        the three library crates are PUBLISHED (no publish=false), and since
+        Islam's v0.12.0 go (2026-12-12) so is hekma-host, a normal
+        dependency of the hekma CLI; hekma-conformance KEEPS its flag
+        (dev/test kit, separate decision). This pin catches an accidental
+        re-add of publish=false to the published crates, or a flip of
+        conformance's flag."""
+        for crate in ("hekma-adapter-api", "hekma-adapters-hermes", "hekma-engine", "hekma-host"):
             manifest = (release_docs.ROOT / "crates" / crate / "Cargo.toml").read_text(
                 encoding="utf-8"
             )
