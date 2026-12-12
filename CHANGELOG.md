@@ -8,7 +8,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 >
 > Announced ahead of the release that ships it:
 >
-> - **Fixed: state words in `hekma agent list`, `hekma agent show` and `hekma ps` are now coloured.** The colouring only knew words from the retired skills manager, so `running`, `paused`, `held` and `failed` all printed plain. On a colour terminal, in its own 16 colours: `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting` and `stopping` stay plain. A cell takes its first word's colour, so `held (3 calls, oldest 12s)` is yellow as a whole. The text is unchanged: piped output prints the same characters as before, and `--json` and exit codes are untouched.
+> - **Fixed: state words in `hekma agent list`, `hekma agent show` and `hekma ps`, and the capability levels `hekma agent register` prints, are now coloured.** The colouring only knew words from the retired skills manager, so `running`, `paused`, `held` and `failed` all printed plain. On a colour terminal, in its own 16 colours: `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting` and `stopping` stay plain. A cell takes its first word's colour, so `held (3 calls, oldest 12s)` is yellow as a whole. The text is unchanged: piped output prints the same characters as before, and `--json` and exit codes are untouched.
 
 > **Shipped in v0.12.0 — `hekma-host` publishes to crates.io (0.1.0), and `hekma-adapters-hermes` moves to 0.3.0.**
 >
