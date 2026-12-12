@@ -1534,7 +1534,8 @@ enum ConfigCommands {
         /// Value to set, stored as given. A `secret:NAME` value stores the
         /// reference; the secret is resolved at start and masked when read. A
         /// value that starts with - or --, such as -x, is taken as the value,
-        /// so a -- separator is optional.
+        /// so a -- separator is optional, except for --color and --color=...,
+        /// which are the global flag: set them after --.
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
@@ -2765,6 +2766,27 @@ mod tests {
             parse("hekma --color never agent send x hi").unwrap().color,
             ColorWhen::Never
         );
+        // `agent config set`'s value takes a leading hyphen the same way, and
+        // `--color` is the flag there too, the value only after `--`.
+        assert_eq!(
+            parse("hekma agent config set x agent.k --color=red")
+                .err()
+                .map(|err| err.exit_code()),
+            Some(2)
+        );
+        let as_value = parse("hekma agent config set x agent.k -- --color=red").unwrap();
+        let Some(Commands::Agent {
+            command:
+                AgentCommands::Config {
+                    command: ConfigCommands::Set { value, .. },
+                },
+        }) = as_value.command
+        else {
+            panic!("expected agent config set");
+        };
+        assert_eq!(value, "--color=red");
+        let dash_value = parse("hekma agent config set x agent.k -x").unwrap();
+        assert_eq!(dash_value.color, ColorWhen::Auto);
         // A bad value, an unknown subcommand and --help come back as clap's
         // errors, with clap's exit codes.
         let bad = parse("hekma --color sometimes ps")

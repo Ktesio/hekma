@@ -6,6 +6,8 @@
 //! ones a case names, so a developer's terminal settings never decide a
 //! result. Both streams are pipes, so with nothing set no colour is expected:
 //! `--color always` or `CLICOLOR_FORCE` is how a case asks for it.
+//! `COLUMNS` is pinned too: a pipe's default width is 80 on Unix but 79 on
+//! Windows, which would clip the state cell differently.
 
 mod helpers;
 
@@ -24,7 +26,8 @@ fn hekma(args: &[&str], state_dir: &Path, env: &[(&str, &str)]) -> KtRun {
     command
         .args(args)
         .env("KTESIO_NO_UPDATE_CHECK", "1")
-        .env("KTESIO_STATE_DIR", state_dir);
+        .env("KTESIO_STATE_DIR", state_dir)
+        .env("COLUMNS", "120");
     for name in COLOUR_VARS {
         command.env_remove(name);
     }
@@ -69,9 +72,9 @@ fn clicolor_force_colours_a_pipe_and_the_flag_overrides_every_variable() {
 
     let forced = hekma(&list, &state, &[("CLICOLOR_FORCE", "1")]);
     assert!(coloured(&forced.stdout), "CLICOLOR_FORCE colours a pipe");
-    // `registered` (clipped to `register…` at 80 columns) is dim, SGR 2.
+    // `registered` is dim, SGR 2.
     assert!(
-        forced.stdout.contains("\u{1b}[2mregister"),
+        forced.stdout.contains("\u{1b}[2mregistered\u{1b}[0m"),
         "{:?}",
         forced.stdout
     );

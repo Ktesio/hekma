@@ -29,7 +29,7 @@ Colour is decided once per stream, when the command starts. The first rule that 
 | 6 | none of the above (`--color auto`, the default) | each stream is coloured when it is a colour terminal |
 
 - **Only rule 6 tells the streams apart.** With stdout piped into a file and stderr on a terminal, an error's `✗` is still red.
-- **`--color` is global.** It goes before or after the subcommand: `hekma --color never ps` and `hekma ps --color never` are the same. In `hekma agent send <name> <text>` too, `--color` and `--color=<when>` are the flag, never the text: to send either as text, put `--` before it.
+- **`--color` is global.** It goes before or after the subcommand: `hekma --color never ps` and `hekma ps --color never` are the same. In `hekma agent send <name> <text>` and `hekma agent config set <name> <key> <value>` too, which otherwise take a text or value that starts with a hyphen as is, `--color` and `--color=<when>` are the flag, never the text or value: to pass either as text, put `--` before it.
 - **clap's own output follows the same choice.** That covers a usage error such as `hekma --color never bogus`, and `--help`. In help, the things you can type are cyan, placeholders are dim and the section headings bold. In an error, the `error:` label is red and a rejected value yellow.
 - **Colour never changes the words.** With colour off, a line holds exactly the characters it holds with colour on, minus the ANSI escape codes.
 - **`--json` never carries colour.** Its stdout is byte-for-byte the same under `--color always` and `--color never`, and its exit code is the same.
