@@ -1072,6 +1072,10 @@ Every command that writes machine-readable output to stdout keeps that output pu
 
 These codes are a **v1 compatibility surface**, governed by the same deprecation policy as the `--json` schemas: a breaking change is announced in the release notes, carries at least a one-minor notice window, and is removed only at a major version. Compatibility tests assert each documented condition returns its documented code, so an unannounced change fails CI.
 
+### State colours
+
+On a colour terminal, the state words in `hekma agent list`, `hekma agent show` (the State row and the capability levels), the capability levels `hekma agent register` prints, and `hekma ps` take the colour of what they mean, in the terminal's own 16 colours so its theme picks the shades: `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting`, `stopping` and anything else stay plain. A cell is read by its first word, so `held (3 calls, oldest 12s)` is yellow as a whole. Only the colour is added: the words never change, so piped output prints exactly what it did before, and `--json` is unchanged.
+
 ### Environment variables
 
 Two environment variables control `hekma`'s own behavior (they are never injected into the agent's environment):

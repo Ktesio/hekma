@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use console::{measure_text_width, pad_str, style, Alignment, Term};
+use console::{measure_text_width, pad_str, style, Alignment, Style, Term};
 
 const CHECK: &str = "✓";
 const CROSS: &str = "✗";
@@ -70,20 +70,56 @@ pub fn table_header(label: &str) -> String {
     style(label).color256(81).bold().to_string()
 }
 
-pub fn status_label(status: &str) -> String {
-    match status {
-        "installed" => format!("{} {}", style(CHECK).green().bold(), style(status).green()),
-        "missing" => format!("{} {}", style(CROSS).red().bold(), style(status).red()),
-        "not locked" | "not installed" => {
-            format!("{} {}", style(WARN).yellow().bold(), style(status).yellow())
-        }
-        "orphaned" => format!(
-            "{} {}",
-            style(INFO).magenta().bold(),
-            style(status).magenta()
-        ),
-        other => other.to_string(),
+/// What a state word says, and so the colour it takes: colour means state and
+/// nothing else, in the terminal's own 16 colours so its theme picks the
+/// shades (D1, dec-fvdj5v).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusRole {
+    /// Working as asked: `running`, `active`, `guaranteed`. Green.
+    Ok,
+    /// Needs a look: parked, quiet or degraded (`paused`, `held`, `silent`,
+    /// `stale`, `best-effort`). Yellow.
+    Warn,
+    /// Broken: `failed`. Red.
+    Bad,
+    /// At rest or absent: `registered`, `stopped`, `ended`, `unsupported`. Dim.
+    Quiet,
+    /// Any other word, the passing `starting` and `stopping` included: plain.
+    Plain,
+}
+
+/// The role of a STATUS, State or capability-level cell, read from its first
+/// whitespace-delimited word, so `held (3 calls, oldest 12s)` is `held`.
+fn status_role(status: &str) -> StatusRole {
+    match status.split_whitespace().next().unwrap_or("") {
+        // Lifecycle states, Run statuses and capability levels.
+        "running" | "active" | "guaranteed" => StatusRole::Ok,
+        "paused" | "held" | "silent" | "stale" | "best-effort" => StatusRole::Warn,
+        "failed" => StatusRole::Bad,
+        "registered" | "stopped" | "ended" | "unsupported" => StatusRole::Quiet,
+        _ => StatusRole::Plain,
     }
+}
+
+/// A state word in its role's colour. The text itself never changes, so with
+/// colour off (piped output, for one) the cell is exactly the word.
+pub fn status_label(status: &str) -> String {
+    paint_status(status, Style::new())
+}
+
+/// [`status_label`] on a given base style. `Style::new()` follows stdout's
+/// colour decision; a test passes `force_styling(true)` or `(false)` instead
+/// of toggling colour for the whole process, which `cargo test`'s parallel
+/// threads would see.
+fn paint_status(status: &str, base: Style) -> String {
+    let painted = match status_role(status) {
+        StatusRole::Ok => base.green(),
+        StatusRole::Warn => base.yellow(),
+        StatusRole::Bad => base.red(),
+        StatusRole::Quiet => base.dim(),
+        StatusRole::Plain => return status.to_string(),
+    };
+    painted.apply_to(status).to_string()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -395,13 +431,133 @@ fn row_count(count: usize) -> String {
 mod tests {
     use super::*;
 
+    fn colour() -> Style {
+        Style::new().force_styling(true)
+    }
+
+    fn no_colour() -> Style {
+        Style::new().force_styling(false)
+    }
+
     #[test]
-    fn test_status_labels_keep_status_text() {
-        assert!(status_label("installed").contains("installed"));
-        assert!(status_label("missing").contains("missing"));
-        assert!(status_label("not locked").contains("not locked"));
-        assert!(status_label("orphaned").contains("orphaned"));
-        assert_eq!(status_label("custom"), "custom");
+    fn every_state_word_the_cli_prints_has_its_role() {
+        use hekma_engine::{LifecycleState, RunStatus, SupportLevel};
+        // Exhaustive on purpose: a new state, status or level fails to compile
+        // here until someone decides its colour.
+        let lifecycle = |state: LifecycleState| match state {
+            LifecycleState::Running => StatusRole::Ok,
+            LifecycleState::Paused => StatusRole::Warn,
+            LifecycleState::Failed => StatusRole::Bad,
+            LifecycleState::Registered | LifecycleState::Stopped => StatusRole::Quiet,
+            LifecycleState::Starting | LifecycleState::Stopping => StatusRole::Plain,
+        };
+        for state in [
+            LifecycleState::Registered,
+            LifecycleState::Starting,
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            LifecycleState::Stopping,
+            LifecycleState::Stopped,
+            LifecycleState::Failed,
+        ] {
+            assert_eq!(status_role(state.as_str()), lifecycle(state), "{state:?}");
+        }
+        let run = |status: RunStatus| match status {
+            RunStatus::Active => StatusRole::Ok,
+            RunStatus::Held | RunStatus::Silent | RunStatus::Stale => StatusRole::Warn,
+            RunStatus::Ended => StatusRole::Quiet,
+        };
+        for status in [
+            RunStatus::Active,
+            RunStatus::Held,
+            RunStatus::Silent,
+            RunStatus::Stale,
+            RunStatus::Ended,
+        ] {
+            assert_eq!(status_role(status.as_str()), run(status), "{status:?}");
+        }
+        let level = |level: SupportLevel| match level {
+            SupportLevel::Guaranteed => StatusRole::Ok,
+            SupportLevel::BestEffort => StatusRole::Warn,
+            SupportLevel::Unsupported => StatusRole::Quiet,
+        };
+        for support in [
+            SupportLevel::Guaranteed,
+            SupportLevel::BestEffort,
+            SupportLevel::Unsupported,
+        ] {
+            assert_eq!(status_role(support.as_str()), level(support), "{support:?}");
+        }
+    }
+
+    #[test]
+    fn a_status_is_read_from_its_first_word() {
+        assert_eq!(status_role("held (3 calls, oldest 12s)"), StatusRole::Warn);
+        assert_eq!(status_role("held (2 calls)"), StatusRole::Warn);
+        assert_eq!(status_role("  active  "), StatusRole::Ok);
+        // A word that only starts like a state is not one.
+        assert_eq!(status_role("runningish"), StatusRole::Plain);
+        assert_eq!(status_role("held,"), StatusRole::Plain);
+        assert_eq!(status_role(""), StatusRole::Plain);
+        // The retired skills manager's words are plain now.
+        for word in ["installed", "missing", "not locked", "orphaned"] {
+            assert_eq!(status_role(word), StatusRole::Plain, "{word}");
+        }
+    }
+
+    #[test]
+    fn each_role_paints_in_its_sixteen_colour_and_keeps_the_text() {
+        assert_eq!(
+            paint_status("running", colour()),
+            "\u{1b}[32mrunning\u{1b}[0m"
+        );
+        assert_eq!(
+            paint_status("active", colour()),
+            "\u{1b}[32mactive\u{1b}[0m"
+        );
+        assert_eq!(
+            paint_status("paused", colour()),
+            "\u{1b}[33mpaused\u{1b}[0m"
+        );
+        assert_eq!(
+            paint_status("best-effort", colour()),
+            "\u{1b}[33mbest-effort\u{1b}[0m"
+        );
+        assert_eq!(
+            paint_status("failed", colour()),
+            "\u{1b}[31mfailed\u{1b}[0m"
+        );
+        assert_eq!(paint_status("ended", colour()), "\u{1b}[2mended\u{1b}[0m");
+        assert_eq!(
+            paint_status("unsupported", colour()),
+            "\u{1b}[2munsupported\u{1b}[0m"
+        );
+        // The whole cell takes its first word's colour.
+        assert_eq!(
+            paint_status("held (3 calls, oldest 12s)", colour()),
+            "\u{1b}[33mheld (3 calls, oldest 12s)\u{1b}[0m"
+        );
+        // Plain words get no escape at all, even with colour on.
+        for word in ["starting", "stopping", "custom"] {
+            assert_eq!(paint_status(word, colour()), word);
+        }
+    }
+
+    #[test]
+    fn with_colour_off_a_status_is_exactly_its_text() {
+        for word in [
+            "running",
+            "held (3 calls, oldest 12s)",
+            "failed",
+            "registered",
+            "stopping",
+            "custom",
+        ] {
+            assert_eq!(paint_status(word, no_colour()), word);
+            // `status_label` follows stdout's decision, whatever the test
+            // runner's is; its text never changes.
+            assert_eq!(console::strip_ansi_codes(&status_label(word)), word);
+        }
     }
 
     #[test]
@@ -436,7 +592,7 @@ mod tests {
             TableCell::muted(
                 "/Users/alice/dev/project/.agents/skills/bmad-check-implementation-readiness",
             ),
-            TableCell::status("installed"),
+            TableCell::status("running"),
         ]];
 
         for line in render_table("Skills", &columns, &rows, 60) {
