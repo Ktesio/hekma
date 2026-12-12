@@ -294,7 +294,12 @@ fn empty_note(all: bool, next_page: &NextPage) -> String {
 /// The counts footer and the exact next-page hint (stderr; stdout stays
 /// parseable).
 fn footer(listing: &RunListing, all: bool, next_page: &NextPage) {
-    ui::note(footer_text(listing, all, next_page));
+    // In the ASCII set its separators fold too, as the title's do.
+    ui::note(
+        ui::Look::stderr()
+            .glyphs
+            .fold(&footer_text(listing, all, next_page)),
+    );
 }
 
 /// The footer's text (one construction site, unit-testable).
