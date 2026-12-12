@@ -1575,6 +1575,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // while clap could still print. Decided once, before any other output.
     let colour = ColorChoice::detect(cli.color);
     colour.apply();
+    // A `HEKMA_THEME` that names no theme is said once, not silently ignored.
+    if let Some(note) = ui::palette::rejected_theme_note() {
+        ui::note(note);
+    }
 
     if should_check_for_updates(&cli.command) {
         if let Some(notice) = update_check::maybe_notice() {
@@ -2155,7 +2159,7 @@ fn lifecycle_args(
 fn cli_command(colour: ColorChoice) -> clap::Command {
     Cli::command()
         .color(colour.for_clap())
-        .styles(ui::color::clap_styles())
+        .styles(ui::color::clap_styles(ui::palette::palette()))
 }
 
 /// Parse `args` (the program name first) as [`Cli::parse`] would, with clap's

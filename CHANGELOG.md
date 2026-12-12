@@ -4,6 +4,14 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — palette roles, and the site's shades behind `HEKMA_THEME=brand`.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Added: `HEKMA_THEME=brand`** draws the CLI's colours in the Hekma site's shades (`#39ff88`, `#ffb000`, `#ff4d5e`, `#3ee6ff`): as truecolour when `COLORTERM` is `truecolor` or `24bit`, otherwise as the nearest 256-colour index (84, 214, 203, 81). The default stays the terminal's own 16 colours, so its theme picks the shades. `ansi` or an empty value is the default; any other value is named in one stderr note. The theme never turns colour on or off: the `--color` rules still decide that.
+> - **Changed: every colour is one of six roles** (ok, warn, bad, handle, quiet, text; listed in `docs/output.md`), and clap's help and errors use the same palette. Table column headers are now dim instead of bold 256-colour cyan, and the `▸` before a table's title and the `•` before an info line are now dim instead of cyan: colour is kept for state and for what you can type.
+> - The words are unchanged: piped output prints the same characters as before, and `--json` and exit codes are untouched under every theme.
+
 > **Unreleased — `--color auto|always|never`, and colour decided per stream.**
 >
 > Announced ahead of the release that ships it:
