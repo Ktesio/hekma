@@ -139,13 +139,20 @@ pub(crate) async fn decorate(
     Ok(())
 }
 
+/// The one field [`wants_dry_run`] reads from a verb's body: a typed shape
+/// (every other field is the verb's own, and ignored here).
+#[derive(Deserialize)]
+struct DryRunFlag {
+    #[serde(default)]
+    dry_run: bool,
+}
+
 /// Whether a verb's body asks for a dry run: `{"dry_run": true}` among its
 /// fields. Read leniently, as these routes have always read their bodies:
 /// a body that is not such an object is the act (as before 0.13.0).
 pub(crate) fn wants_dry_run(body: &Bytes) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| value.get("dry_run").and_then(serde_json::Value::as_bool))
+    serde_json::from_slice::<DryRunFlag>(body)
+        .map(|flag| flag.dry_run)
         .unwrap_or(false)
 }
 
