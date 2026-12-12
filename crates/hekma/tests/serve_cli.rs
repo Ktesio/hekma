@@ -1345,7 +1345,7 @@ fn a_serve_flag_overrides_the_stored_identity_header_setting_and_says_so() {
     assert!(
         shown
             .stdout
-            .contains("identity-headers on (forced by a serve flag; the stored setting is off)"),
+            .contains("IDENTITY HEADERS  on (forced by a serve flag; the stored setting is off)"),
         "{}",
         shown.stdout
     );
