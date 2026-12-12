@@ -71,6 +71,44 @@ pub(crate) struct EventsStreamQuery {
     /// `key=value[,key=value…]`: only events whose subject Run currently
     /// carries every term (bound or caller) are delivered.
     pub selector: Option<String>,
+    /// Since 0.13.0: `kind[,kind…]` — only events of these kinds are
+    /// delivered (the gap and error markers always are).
+    pub kinds: Option<String>,
+}
+
+/// The `?kinds=` filter, parsed: each word one of the engine's event kinds
+/// (`transition`, `budget_breach`, `usage_update`, …). Unknown words are a
+/// `400 invalid-kinds`, never a silently empty stream.
+pub(crate) fn parse_kinds(raw: &str) -> Result<Vec<&'static str>, ApiError> {
+    let mut kinds = Vec::new();
+    for word in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+    {
+        match hekma_engine::ENGINE_EVENT_KINDS
+            .iter()
+            .find(|kind| **kind == word)
+        {
+            Some(kind) => kinds.push(*kind),
+            None => {
+                return Err(ApiError::invalid_query_param(
+                    "invalid-kinds",
+                    format!(
+                        "kinds: `{word}` is not an event kind; use any of {}",
+                        hekma_engine::ENGINE_EVENT_KINDS.join(", ")
+                    ),
+                ))
+            }
+        }
+    }
+    if kinds.is_empty() {
+        return Err(ApiError::invalid_query_param(
+            "invalid-kinds",
+            "kinds: name at least one event kind",
+        ));
+    }
+    Ok(kinds)
 }
 
 /// The replay-failure marker's `kind` token: a later replay batch could
@@ -209,6 +247,7 @@ pub(crate) async fn live_events(
             ApiError::invalid_query_param("invalid-selector", format!("selector: {err}"))
         })?),
     };
+    let kinds = query.kinds.as_deref().map(parse_kinds).transpose()?;
     let last_event_id = match headers
         .get("last-event-id")
         .and_then(|value| value.to_str().ok())
@@ -231,7 +270,10 @@ pub(crate) async fn live_events(
         std::future::ready(()),
     )
     .await?;
-    Ok(Sse::new(event_stream(state, rx, selector, replay)).keep_alive(KeepAlive::default()))
+    Ok(
+        Sse::new(event_stream_with(state, rx, selector, kinds, replay))
+            .keep_alive(KeepAlive::default()),
+    )
 }
 
 /// Whether `event` passes `selector` — the subject Run's CURRENT labels
@@ -266,6 +308,18 @@ struct StreamState {
     live_floor: Option<u64>,
     /// The stream ends at the next poll (after a replay-error frame).
     ended: bool,
+    /// Since 0.13.0: only these event kinds are delivered (`None`: all).
+    kinds: Option<Vec<&'static str>>,
+    /// Since 0.13.0: the open stream counts as in flight for the
+    /// auto-started host's idle clock (capped; see [`super::Activity`]).
+    _hold: super::StreamHold,
+}
+
+/// Whether the stream's kinds filter passes `event` (always, without one).
+fn kind_passes(kinds: &Option<Vec<&'static str>>, event: &hekma_engine::EngineEvent) -> bool {
+    kinds
+        .as_ref()
+        .is_none_or(|kinds| kinds.contains(&event.kind()))
 }
 
 /// Whether `event` passes the stream's Selector (always, without one).
@@ -285,16 +339,29 @@ async fn admit(
     }
 }
 
-/// The stream: replay (when resuming), then live. The unfold state carries
-/// the phase; each poll produces at most one frame (skipped events —
-/// seq-dedup at the seam, non-matching Selectors — simply loop).
+/// [`event_stream_with`] with no kinds filter (the unit tests' seam).
+#[cfg(test)]
 fn event_stream(
     state: ApiState,
     rx: broadcast::Receiver<(u64, hekma_engine::EngineEvent)>,
     selector: Option<hekma_engine::Selector>,
     replay: Option<Replay>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
+    event_stream_with(state, rx, selector, None, replay)
+}
+
+/// The stream: replay (when resuming), then live. The unfold state carries
+/// the phase; each poll produces at most one frame (skipped events —
+/// seq-dedup at the seam, non-matching Selectors or kinds — simply loop).
+fn event_stream_with(
+    state: ApiState,
+    rx: broadcast::Receiver<(u64, hekma_engine::EngineEvent)>,
+    selector: Option<hekma_engine::Selector>,
+    kinds: Option<Vec<&'static str>>,
+    replay: Option<Replay>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
     let shutdown = state.shutdown.clone();
+    let hold = state.activity.hold_stream();
     futures_util::stream::unfold(
         StreamState {
             state,
@@ -304,6 +371,8 @@ fn event_stream(
             replay,
             live_floor: None,
             ended: false,
+            kinds,
+            _hold: hold,
         },
         |mut stream| async move {
             // `wait_for` semantics: the CURRENT shutdown value answers
@@ -315,6 +384,9 @@ fn event_stream(
                 if let Some(replay) = stream.replay.as_mut() {
                     match replay.next(&stream.state).await {
                         Ok(Some(entry)) => {
+                            if !kind_passes(&stream.kinds, &entry.event) {
+                                continue;
+                            }
                             match admit(&stream.state, &stream.selector, entry.seq, entry.event)
                                 .await
                             {
@@ -345,6 +417,9 @@ fn event_stream(
                             // everything the replay read is dropped, never
                             // re-sent.
                             if stream.live_floor.is_some_and(|floor| seq <= floor) {
+                                continue;
+                            }
+                            if !kind_passes(&stream.kinds, &event) {
                                 continue;
                             }
                             match admit(&stream.state, &stream.selector, seq, event).await {
@@ -755,6 +830,46 @@ mod tests {
 
     /// A quiet [`ApiState`] plus its shutdown sender (see
     /// [`test_support::quiet_api_state`]).
+    #[test]
+    fn kinds_parse_against_the_engine_vocabulary() {
+        assert_eq!(
+            parse_kinds("transition, budget_breach").unwrap(),
+            vec!["transition", "budget_breach"]
+        );
+        for bad in ["transitions", "", " , "] {
+            let err = parse_kinds(bad).unwrap_err();
+            assert_eq!(err.error_object()["code"], "invalid-kinds", "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kinds_filter_drops_other_kinds_and_an_open_stream_holds_the_host() {
+        let (tx, rx) = broadcast::channel::<(u64, hekma_engine::EngineEvent)>(8);
+        let (state, _shutdown_tx) = quiet_state();
+        let activity = state.activity.clone();
+        let mut policies_only =
+            event_stream_with(state.clone(), rx, None, Some(vec!["policy"]), None).boxed();
+        let mut transitions =
+            event_stream_with(state, tx.subscribe(), None, Some(vec!["transition"]), None).boxed();
+        assert_eq!(activity.stream_holds().open, 2);
+        assert_eq!(activity.idle_for(), None, "an open stream is in flight");
+        tx.send((7, probe(7))).unwrap();
+        // The transition passes the transition filter...
+        let rendered = next_frame(&mut transitions).await;
+        assert_eq!(frame_id(&rendered), Some(7), "{rendered}");
+        // ...and never reaches the policy-only stream.
+        let nothing = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            StreamExt::next(&mut policies_only),
+        )
+        .await;
+        assert!(nothing.is_err(), "a filtered-out kind is not delivered");
+        drop(policies_only);
+        drop(transitions);
+        assert_eq!(activity.stream_holds().open, 0);
+        drop(tx);
+    }
+
     fn quiet_state() -> (ApiState, watch::Sender<bool>) {
         super::super::test_support::quiet_api_state()
     }

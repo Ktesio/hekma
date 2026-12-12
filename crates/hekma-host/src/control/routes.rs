@@ -54,6 +54,7 @@ pub(crate) async fn version(State(state): State<ApiState>) -> Json<dto::VersionD
             run: hekma_engine::RUN_EVENT_SCHEMA_VERSION,
         },
         log_capture: log_capture.as_str(),
+        features: &super::insight::FEATURES,
     })
 }
 
@@ -706,6 +707,9 @@ pub(crate) struct RunsListQuery {
     pub limit: Option<String>,
     /// The cursor the previous page printed.
     pub cursor: Option<String>,
+    /// `verbs,rate,latched` (since 0.13.0): per-Run keys added to each
+    /// item; absent, the document is byte-identical to `hekma ps --json`.
+    pub include: Option<String>,
 }
 
 /// `GET /v0/runs?selector=&view=&limit=&cursor=` — the Run listing (story
@@ -717,7 +721,8 @@ pub(crate) struct RunsListQuery {
 pub(crate) async fn runs_list(
     State(state): State<ApiState>,
     Query(query): Query<RunsListQuery>,
-) -> ApiResult<Json<hekma_engine::RunListingDocument>> {
+) -> ApiResult<Response> {
+    let includes = super::insight::parse_includes(query.include.as_deref())?;
     let view = match &query.view {
         None => hekma_engine::ListingView::Exceptions,
         Some(raw) => hekma_engine::ListingView::from_wire(raw).ok_or_else(|| {
@@ -757,7 +762,19 @@ pub(crate) async fn runs_list(
             limit,
         })
         .await?;
-    Ok(Json(listing.into_document(view, selector)))
+    let document = listing.into_document(view, selector);
+    if !includes.any() {
+        return Ok(Json(document).into_response());
+    }
+    let mut value = serde_json::to_value(&document)
+        .map_err(|err| ApiError::invalid_body(format!("the listing did not serialize: {err}")))?;
+    if let Some(items) = value
+        .get_mut("items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        super::insight::decorate(&state, items, includes).await?;
+    }
+    Ok(Json(value).into_response())
 }
 
 /// `POST /v0/runs` — open a child Run (story 21-2). `201` + `Location`
@@ -844,12 +861,31 @@ pub(crate) async fn run_open(
 pub(crate) async fn run_show(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<dto::RunDocument>> {
+    Query(query): Query<super::insight::IncludeQuery>,
+) -> ApiResult<Response> {
+    let includes = super::insight::parse_includes(query.include.as_deref())?;
     match state.engine.run(&run_id).await {
-        Ok(view) => Ok(Json(dto::RunDocument {
-            schema_version: dto::CONTROL_API_SCHEMA_VERSION,
-            run: view,
-        })),
+        Ok(view) => {
+            let document = dto::RunDocument {
+                schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+                run: view,
+            };
+            if !includes.any() {
+                return Ok(Json(document).into_response());
+            }
+            // The decorations sit beside `run`, keyed as in the listing.
+            let mut value = serde_json::to_value(&document).map_err(|err| {
+                ApiError::invalid_body(format!("the Run did not serialize: {err}"))
+            })?;
+            let mut holder = [serde_json::json!({ "run_id": run_id })];
+            super::insight::decorate(&state, &mut holder, includes).await?;
+            if let (Some(target), Some(extra)) = (value.as_object_mut(), holder[0].as_object()) {
+                for (key, entry) in extra.iter().filter(|(key, _)| *key != "run_id") {
+                    target.insert(key.clone(), entry.clone());
+                }
+            }
+            Ok(Json(value).into_response())
+        }
         Err(not_found @ hekma_engine::RunError::NotFound { .. }) => {
             match state.engine.compacted_run(&run_id).await {
                 Ok(Some(compacted)) => Err(ApiError::run_compacted(&run_id, &compacted)),
@@ -999,7 +1035,7 @@ pub(crate) async fn calls_list(
 /// zone's `+HH:MM` with its sign lost: put it back. Only a `from` or `to`
 /// value passes through here; a value the shape does not match is left as it
 /// came, for the engine to refuse as `invalid-time`.
-fn restore_plus_zone(raw: String) -> String {
+pub(crate) fn restore_plus_zone(raw: String) -> String {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let zone_shaped = len >= 6
@@ -1042,7 +1078,17 @@ pub(crate) async fn run_close(
     State(state): State<ApiState>,
     Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<dto::RunDocument>> {
+    body: Bytes,
+) -> ApiResult<Response> {
+    if super::insight::wants_dry_run(&body) {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Close,
+        )
+        .await;
+    }
     let view = state
         .engine
         .close_run_by(authority.lease_actor()?, &run_id)
@@ -1051,7 +1097,8 @@ pub(crate) async fn run_close(
     Ok(Json(dto::RunDocument {
         schema_version: dto::CONTROL_API_SCHEMA_VERSION,
         run: view,
-    }))
+    })
+    .into_response())
 }
 
 /// `POST /v0/runs/announce` (story 23-2) — announce a Run beneath the
@@ -1156,40 +1203,86 @@ async fn disposition_one(
 /// model calls at the metering proxy.
 pub(crate) async fn run_hold(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<dto::DispositionDocument>> {
-    Ok(Json(
-        disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Hold).await?,
-    ))
+    body: Bytes,
+) -> ApiResult<Response> {
+    if super::insight::wants_dry_run(&body) {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Hold,
+        )
+        .await;
+    }
+    Ok(
+        Json(disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Hold).await?)
+            .into_response(),
+    )
 }
 
 /// `POST /v0/runs/{id}/release` (story 23-4) — release the hold.
 pub(crate) async fn run_release(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<dto::DispositionDocument>> {
-    Ok(Json(
-        disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Release).await?,
-    ))
+    body: Bytes,
+) -> ApiResult<Response> {
+    if super::insight::wants_dry_run(&body) {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Release,
+        )
+        .await;
+    }
+    Ok(
+        Json(disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Release).await?)
+            .into_response(),
+    )
 }
 
 /// `POST /v0/runs/{id}/reject` (story 23-4) — refuse the Run's calls.
 pub(crate) async fn run_reject(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<dto::DispositionDocument>> {
-    Ok(Json(
-        disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Reject).await?,
-    ))
+    body: Bytes,
+) -> ApiResult<Response> {
+    if super::insight::wants_dry_run(&body) {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Reject,
+        )
+        .await;
+    }
+    Ok(
+        Json(disposition_one(&state, &run_id, hekma_engine::DispositionVerb::Reject).await?)
+            .into_response(),
+    )
 }
 
 /// `POST /v0/runs/{id}/reroute` (story 23-4) — `{"route": "<binding>/<route>"}`
 /// sends the Run's calls to the route; `{"route": null}` sends them back.
 pub(crate) async fn run_reroute(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
     ApiJson(request): ApiJson<dto::RerouteRequest>,
-) -> ApiResult<Json<dto::DispositionDocument>> {
+) -> ApiResult<Response> {
+    if request.dry_run {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Reroute,
+        )
+        .await;
+    }
     Ok(Json(
         disposition_one(
             &state,
@@ -1197,7 +1290,8 @@ pub(crate) async fn run_reroute(
             hekma_engine::DispositionVerb::Reroute(request.route),
         )
         .await?,
-    ))
+    )
+    .into_response())
 }
 
 /// The hold-family set forms (story 23-4): one result per Run.
@@ -1886,9 +1980,19 @@ fn acted(
 /// depth the verb × depth table does not serve are refused (`409`).
 pub(crate) async fn run_stop(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
     body: Bytes,
-) -> ApiResult<Json<dto::RunActDocument>> {
+) -> ApiResult<Response> {
+    if super::insight::wants_dry_run(&body) {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Stop,
+        )
+        .await;
+    }
     let request: dto::StopRequest = optional_body(&body, "{\"window_secs\":30}")?;
     let window = checked_window(request.window_secs)?;
     Ok(Json(
@@ -1900,14 +2004,26 @@ pub(crate) async fn run_stop(
             None,
         )
         .await?,
-    ))
+    )
+    .into_response())
 }
 
 /// `POST /v0/runs/{id}/pause`.
 pub(crate) async fn run_pause(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<dto::RunActDocument>> {
+    body: Bytes,
+) -> ApiResult<Response> {
+    if super::insight::wants_dry_run(&body) {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Pause,
+        )
+        .await;
+    }
     Ok(Json(
         act_one(
             &state,
@@ -1917,14 +2033,26 @@ pub(crate) async fn run_pause(
             None,
         )
         .await?,
-    ))
+    )
+    .into_response())
 }
 
 /// `POST /v0/runs/{id}/resume`.
 pub(crate) async fn run_resume(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<dto::RunActDocument>> {
+    body: Bytes,
+) -> ApiResult<Response> {
+    if super::insight::wants_dry_run(&body) {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Resume,
+        )
+        .await;
+    }
     Ok(Json(
         act_one(
             &state,
@@ -1934,15 +2062,26 @@ pub(crate) async fn run_resume(
             None,
         )
         .await?,
-    ))
+    )
+    .into_response())
 }
 
 /// `POST /v0/runs/{id}/drain` (optional `{"timeout_ms": n}`).
 pub(crate) async fn run_drain(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
     body: Bytes,
-) -> ApiResult<Json<dto::RunActDocument>> {
+) -> ApiResult<Response> {
+    if super::insight::wants_dry_run(&body) {
+        return super::insight::dry_run(
+            &state,
+            &authority,
+            &run_id,
+            hekma_engine::RunVerbKind::Drain,
+        )
+        .await;
+    }
     let request: dto::DrainRequest = optional_body(&body, "{\"timeout_ms\":1500}")?;
     let bound = checked_drain_bound(request.timeout_ms)?;
     Ok(Json(
@@ -1954,7 +2093,8 @@ pub(crate) async fn run_drain(
             bound,
         )
         .await?,
-    ))
+    )
+    .into_response())
 }
 
 /// Build the engine change from the limit fields (no engine needed).
@@ -2847,7 +2987,14 @@ pub(crate) async fn binding_credentials(
 /// keeps agents in their own Shim running when it stops
 /// (`handoff_check`: `verified`, `unsafe` or `unverified`, with the detail).
 pub(crate) async fn host_show(State(state): State<ApiState>) -> Json<serde_json::Value> {
-    Json(host_document(&state.host))
+    let mut doc = host_document(&state.host);
+    if let Some(map) = doc.as_object_mut() {
+        map.insert(
+            "event_streams".into(),
+            super::insight::event_streams(&state),
+        );
+    }
+    Json(doc)
 }
 
 /// The `GET /v0/host` body: the host's own document, stamped with the API's
