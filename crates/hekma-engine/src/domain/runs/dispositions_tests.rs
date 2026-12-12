@@ -995,3 +995,368 @@ fn a_release_where_nothing_reaches_the_proxy_says_what_the_run_holds() {
         "{said}"
     );
 }
+
+/// A Run whose own Run Key was revoked, with no wire path: a `release` or a
+/// `reroute --off` on it reaches the qualifier's revoked-key sentence.
+fn revoked_key_run(store: &SqliteStore, name: &str, parent: Option<&RunId>) -> RunId {
+    let run = no_wire_run(store, name, parent, ControlDepth::Announced);
+    run_key_for(store, &run);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(run.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    run
+}
+
+/// A process-owning Run of `instance` that is `held` (its agent is paused).
+fn paused_agent_run(store: &SqliteStore, name: &str, instance: &str) -> RunId {
+    store.execute_batch_for_test(&format!(
+        "INSERT OR IGNORE INTO agent_instances (name, kind, state, agent_home, created_at, \
+         updated_at) VALUES ('{instance}', 'mock', 'running', '/h', 't', 't')"
+    ));
+    let run_id = RunId::from_wire(name);
+    store
+        .insert_run(&crate::ports::NewRun {
+            record: RunRecord {
+                run_id: run_id.clone(),
+                control_depth: ControlDepth::Supervised,
+                wire_path: false,
+                status: RunStatus::Held,
+                anomalies: Vec::new(),
+                parent_run_id: None,
+                instance: Some(instance.into()),
+                process_owner: true,
+                end_cause: None,
+                created_at: "t".into(),
+                updated_at: "t".into(),
+                ended_at: None,
+            },
+            labels: Vec::new(),
+            limits: crate::domain::runs::RunLimits::default(),
+            identity: None,
+        })
+        .unwrap();
+    run_id
+}
+
+const NO_HOLD: &str = "no Operator hold or agent pause stands on it or above it, so none parks \
+                       calls made later with a new Run Key";
+const HELD_TOO: &str = "calls made later with a new Run Key are held too, by ";
+
+// Cites int-jf9y6t#ac1
+#[test]
+fn a_revoked_key_run_is_told_its_new_run_key_calls_are_held_while_a_hold_stands() {
+    let store = store();
+    let acted = |run: &RunId, verb: DispositionVerb| {
+        apply(&store, run, &verb, "operator", "t")
+            .unwrap()
+            .0
+            .qualifier
+            .unwrap()
+    };
+    let planned = |run: &RunId, verb: &DispositionVerb| plan(&store, run, verb).unwrap().1.unwrap();
+    let hold = |run: &RunId| {
+        store
+            .put_disposition(run, "hold", None, "operator", "t")
+            .unwrap();
+    };
+
+    // No hold anywhere: no hold parks them. It claims nothing of a budget
+    // `pause`, which a release's `still_parked` words.
+    let free = revoked_key_run(&store, "run_FREE", None);
+    for verb in [DispositionVerb::Release, DispositionVerb::Reroute(None)] {
+        assert!(planned(&free, &verb).ends_with(NO_HOLD), "{verb:?}");
+        assert!(acted(&free, verb).ends_with(NO_HOLD));
+    }
+
+    // A hold on the Run itself: a `reroute --off` leaves it standing, so the
+    // plan and the act both say the calls are held too and name the release.
+    let own = revoked_key_run(&store, "run_OWN", None);
+    hold(&own);
+    let said = planned(&own, &DispositionVerb::Reroute(None));
+    assert!(
+        said.ends_with(&format!(
+            "{HELD_TOO}the hold on this Run (lifted by `hekma release run_OWN`)"
+        )),
+        "{said}"
+    );
+    assert_eq!(acted(&own, DispositionVerb::Reroute(None)), said);
+    // A `release` deletes that hold: after it nothing holds the Run, and the
+    // plan says what will stand AFTER, as the act does.
+    assert!(planned(&own, &DispositionVerb::Release).ends_with(NO_HOLD));
+    assert!(acted(&own, DispositionVerb::Release).ends_with(NO_HOLD));
+
+    // A hold on a Run above: a `release` of this Run leaves it standing.
+    let parent = no_wire_run(&store, "run_PARENT", None, ControlDepth::Announced);
+    hold(&parent);
+    let child = revoked_key_run(&store, "run_CHILD", Some(&parent));
+    for verb in [DispositionVerb::Release, DispositionVerb::Reroute(None)] {
+        let said = planned(&child, &verb);
+        assert!(
+            said.ends_with(&format!(
+                "{HELD_TOO}the hold on Run `run_PARENT` above it (lifted by `hekma release \
+                 run_PARENT`)"
+            )),
+            "{said}"
+        );
+        assert_eq!(acted(&child, verb), said);
+    }
+    // Holds on this Run and on every Run above: each is named with its own
+    // way out, and a `release` names only those it leaves.
+    let top = no_wire_run(&store, "run_TOP", None, ControlDepth::Announced);
+    hold(&top);
+    let middle = no_wire_run(&store, "run_MID", Some(&top), ControlDepth::Announced);
+    hold(&middle);
+    let leaf = revoked_key_run(&store, "run_LEAF", Some(&middle));
+    hold(&leaf);
+    let said = planned(&leaf, &DispositionVerb::Reroute(None));
+    assert!(
+        said.ends_with(&format!(
+            "{HELD_TOO}the hold on this Run (lifted by `hekma release run_LEAF`), the hold on \
+             Run `run_MID` above it (lifted by `hekma release run_MID`) and the hold on Run \
+             `run_TOP` above it (lifted by `hekma release run_TOP`)"
+        )),
+        "{said}"
+    );
+    let said = planned(&leaf, &DispositionVerb::Release);
+    assert!(
+        !said.contains("this Run (lifted")
+            && said.contains("`hekma release run_MID`")
+            && said.contains("`hekma release run_TOP`"),
+        "{said}"
+    );
+}
+
+// Cites int-jf9y6t#ac1
+#[test]
+fn a_paused_agent_above_a_revoked_key_run_is_named_with_its_resume() {
+    let store = store();
+    let planned = |run: &RunId| {
+        plan(&store, run, &DispositionVerb::Release)
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    // The agent's own Run is paused and also held by the Operator: the
+    // resume does not lift the hold, so both are named.
+    let agent = paused_agent_run(&store, "run_AGENT", "coder");
+    let child = revoked_key_run(&store, "run_KID", Some(&agent));
+    let said = planned(&child);
+    assert!(
+        said.ends_with(&format!(
+            "{HELD_TOO}the pause of the agent that hosts Run `run_AGENT` above it (lifted by \
+             `hekma agent resume coder`)"
+        )),
+        "{said}"
+    );
+    store
+        .put_disposition(&agent, "hold", None, "operator", "t")
+        .unwrap();
+    let said = planned(&child);
+    assert!(
+        said.ends_with(&format!(
+            "{HELD_TOO}the hold on Run `run_AGENT` above it (lifted by `hekma release \
+             run_AGENT`) and the pause of the agent that hosts Run `run_AGENT` above it \
+             (lifted by `hekma agent resume coder`)"
+        )),
+        "{said}"
+    );
+    // A Run whose chain does not reach the agent's Run but carries its
+    // instance is parked by the pause as well (the proxy reads the owner).
+    let inside = revoked_key_run(&store, "run_INSIDE", None);
+    store.execute_batch_for_test(
+        "UPDATE runs SET instance_id = (SELECT id FROM agent_instances WHERE name = 'coder') \
+         WHERE run_id = 'run_INSIDE'",
+    );
+    let said = planned(&inside);
+    assert!(
+        said.ends_with(&format!(
+            "{HELD_TOO}the pause of the agent that hosts it (lifted by `hekma agent resume \
+             coder`)"
+        )),
+        "{said}"
+    );
+    // The paused agent's own Run, its key revoked, names its own pause.
+    let own = paused_agent_run(&store, "run_SELF", "writer");
+    run_key_for(&store, &own);
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(own.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let said = planned(&own);
+    assert!(
+        said.ends_with(&format!(
+            "{HELD_TOO}the pause of the agent that hosts this Run (lifted by `hekma agent \
+             resume writer`)"
+        )),
+        "{said}"
+    );
+}
+
+// Cites int-jf9y6t#ac2
+#[test]
+fn a_reroute_off_says_which_run_above_still_reroutes_the_run() {
+    let store = store();
+    let parent = no_wire_run(&store, "run_PARENT", None, ControlDepth::Announced);
+    store
+        .put_disposition(&parent, "reroute", Some("openai/backup"), "operator", "t")
+        .unwrap();
+    // A wire child (no qualifier of its own) and a keyless child alike.
+    let wire = child_of(&store, "run_WIRE", &parent, RunStatus::Active);
+    let keyless = no_wire_run(
+        &store,
+        "run_KEYLESS",
+        Some(&parent),
+        ControlDepth::Announced,
+    );
+    let note = "Run `run_PARENT` is set to send them to `openai/backup` (`hekma reroute run_PARENT --off` \
+                clears that)";
+    for run in [&wire, &keyless] {
+        let planned = plan(&store, run, &DispositionVerb::Reroute(None))
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(planned.contains(note), "{planned}");
+        let acted = apply(
+            &store,
+            run,
+            &DispositionVerb::Reroute(None),
+            "operator",
+            "t",
+        )
+        .unwrap()
+        .0;
+        assert!(!acted.changed);
+        assert_eq!(acted.qualifier.as_deref(), Some(planned.as_str()));
+        // Another verb says nothing of it.
+        let released = plan(&store, run, &DispositionVerb::Release).unwrap().1;
+        assert!(released.is_none_or(|said| !said.contains("is set to send its calls")));
+    }
+    // The Run's own reroute is cleared, and the one above is still named.
+    store
+        .put_disposition(&wire, "reroute", Some("openai/same"), "operator", "t")
+        .unwrap();
+    let outcome = apply(
+        &store,
+        &wire,
+        &DispositionVerb::Reroute(None),
+        "operator",
+        "t",
+    )
+    .unwrap()
+    .0;
+    assert!(outcome.changed);
+    assert!(outcome.qualifier.unwrap().contains(note));
+    // The parent itself has none above it.
+    let outcome = apply(
+        &store,
+        &parent,
+        &DispositionVerb::Reroute(None),
+        "operator",
+        "t",
+    )
+    .unwrap()
+    .0;
+    assert!(outcome.changed);
+    assert!(!outcome
+        .qualifier
+        .unwrap()
+        .contains("is set to send its calls"));
+}
+
+// Cites int-jf9y6t#ac1
+#[test]
+fn the_qualifier_read_a_set_repeats_refuses_an_ended_run() {
+    let store = store();
+    let run = revoked_key_run(&store, "run_CLOSED", None);
+    let said = planned_qualifier(&store, &run, &DispositionVerb::Release).unwrap();
+    assert!(said.is_some_and(|said| said.ends_with(NO_HOLD)));
+    // Another client closes it before the set re-words its row: nothing is
+    // said of an ended Run (Runs are never deleted), so the caller keeps its
+    // own act's qualifier.
+    let mut record = store.run_record(&run).unwrap().unwrap();
+    record.status = RunStatus::Ended;
+    record.ended_at = Some("t".into());
+    store.save_run(&record).unwrap();
+    assert!(matches!(
+        planned_qualifier(&store, &run, &DispositionVerb::Release),
+        Err(RunError::RunEnded { .. })
+    ));
+    assert!(matches!(
+        planned_qualifier(
+            &store,
+            &RunId::from_wire("run_NONE"),
+            &DispositionVerb::Release
+        ),
+        Err(RunError::NotFound { .. })
+    ));
+}
+
+// Cites int-q6gcv0#ac1
+// Cites int-q6gcv0#ac2
+#[test]
+fn a_lifecycle_verb_names_the_hold_family_only_for_a_run_that_reaches_the_proxy() {
+    let store = store();
+    let said = |run: &RunId, verb: RunLifecycleVerb| {
+        let record = store.run_record(run).unwrap().unwrap();
+        lifecycle_target(&store, verb, &record)
+            .unwrap_err()
+            .to_string()
+    };
+    let keyed = no_wire_run(&store, "run_KEYED", None, ControlDepth::Announced);
+    run_key_for(&store, &keyed);
+    let bare = no_wire_run(&store, "run_BARE", None, ControlDepth::Announced);
+    let seen = no_wire_run(&store, "run_SEEN", None, ControlDepth::Observed);
+    // An observed Run's Lease is its telemetry's heartbeat, not a way in.
+    store
+        .set_run_lease(&seen, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    for verb in RunLifecycleVerb::ALL {
+        let text = said(&keyed, verb);
+        assert!(
+            text.contains("hekma hold run_KEYED")
+                || text.contains("hekma release run_KEYED")
+                || text.contains("hekma reject run_KEYED"),
+            "{text}"
+        );
+        assert!(!text.contains("none of its model calls"), "{text}");
+        for run in [&bare, &seen] {
+            let text = said(run, verb);
+            assert!(text.contains("nothing to hold or refuse"), "{text}");
+            assert!(!text.contains("hekma hold"), "{text}");
+        }
+    }
+    // A Run with no key of its own is held for a keyed Run beneath it.
+    let group = no_wire_run(&store, "run_GROUP", None, ControlDepth::Announced);
+    let beneath = no_wire_run(&store, "run_BENEATH", Some(&group), ControlDepth::Announced);
+    assert!(said(&group, RunLifecycleVerb::Pause).contains("nothing to hold or refuse"));
+    run_key_for(&store, &beneath);
+    let text = said(&group, RunLifecycleVerb::Pause);
+    assert!(
+        text.contains("hekma hold run_GROUP") && text.contains("Run Key of a Run beneath it"),
+        "{text}"
+    );
+    // An observed Run that an endpoint announce gave a Run Key can be held,
+    // so the refusal names the hold family there too.
+    run_key_for(&store, &seen);
+    assert!(said(&seen, RunLifecycleVerb::Pause).contains("hekma hold run_SEEN"));
+    // A Run whose key was revoked reaches nothing: the first reason again.
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(keyed.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let text = said(&keyed, RunLifecycleVerb::Stop);
+    assert!(text.contains("nothing to hold or refuse"), "{text}");
+}

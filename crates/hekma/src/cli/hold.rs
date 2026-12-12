@@ -61,6 +61,20 @@ impl HoldVerb {
         }
     }
 
+    /// How the verb reads in the fan-out's words. `reroute --off` clears a
+    /// reroute: it reads that way, never as "rerouted".
+    fn words_for(self, off: bool) -> VerbWords {
+        if self == HoldVerb::Reroute && off {
+            return VerbWords {
+                verb: "reroute",
+                past: "cleared",
+                question: "Clear the reroute of",
+                imperative: "clear the reroute of",
+            };
+        }
+        self.words()
+    }
+
     fn words(self) -> VerbWords {
         match self {
             HoldVerb::Hold => VerbWords {
@@ -113,15 +127,33 @@ fn plan_one(
     Ok(ActResult::ok(run_id, format!("would-{}", verb.name())).with("qualifier", json!(qualifier)))
 }
 
-fn render(result: &ActResult) -> Option<String> {
+/// One row's human line. `off` is `reroute --off`: the outcome tokens
+/// (`rerouted`, `unchanged`, `would-reroute`) are the `--json` wire
+/// vocabulary and stay; the line says the Run's own reroute was cleared, or
+/// that it had none (a Run above may still reroute it: the qualifier says).
+fn render(result: &ActResult, off: bool) -> Option<String> {
     if let Some(verb) = result.outcome.strip_prefix("would-") {
-        let mut line = format!("Run {} would {verb}", result.run_id);
+        let mut line = if off {
+            format!(
+                "Run {} would clear its own reroute, if one is stored",
+                result.run_id
+            )
+        } else {
+            format!("Run {} would {verb}", result.run_id)
+        };
         if let Some(what) = result.field("qualifier").and_then(Value::as_str) {
             line.push_str(&format!(" ({what})"));
         }
         return Some(line);
     }
-    let mut line = format!("Run {} {}", result.run_id, result.outcome);
+    let mut line = match (off, result.outcome.as_str()) {
+        (true, "rerouted") => format!("Run {} cleared its own reroute", result.run_id),
+        (true, "unchanged") => format!(
+            "Run {} had no reroute of its own; nothing changed",
+            result.run_id
+        ),
+        _ => format!("Run {} {}", result.run_id, result.outcome),
+    };
     for key in ["still_parked", "qualifier"] {
         if let Some(why) = result.field(key).and_then(Value::as_str) {
             line.push_str(&format!(" ({why})"));
@@ -155,7 +187,8 @@ pub fn run(verb: HoldVerb, args: HoldArgs) -> Result<(), Box<dyn std::error::Err
         yes: args.yes,
         json: args.json,
     };
-    let words = verb.words();
+    let off = verb == HoldVerb::Reroute && args.off;
+    let words = verb.words_for(off);
     let body = body(verb, &args)?;
     match target {
         Target::Selector(selector) => {
@@ -178,14 +211,14 @@ pub fn run(verb: HoldVerb, args: HoldArgs) -> Result<(), Box<dyn std::error::Err
                     path,
                     body,
                     per_run: Duration::from_secs(5),
-                    render: &render,
+                    render: &|result| render(result, off),
                     decorate: &fanout::as_answered,
                     before_act: None,
                 },
             )
         }
         Target::Run(run_id) | Target::Instance(run_id) => {
-            single(verb, &run_id, &words, flags, body)
+            single(verb, &run_id, &words, flags, body, off)
         }
     }
 }
@@ -196,7 +229,9 @@ fn single(
     words: &VerbWords,
     flags: FanoutFlags,
     body: Value,
+    off: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let render = |result: &ActResult| render(result, off);
     let engine = open_read_only_engine()?;
     let record = engine
         .blocking()
@@ -261,7 +296,12 @@ fn single(
                 .collect()
         })
         .unwrap_or_default();
-    let outcome = if changed { words.past } else { "unchanged" };
+    // The `--json` token is the verb's own past tense, also for `--off`.
+    let outcome = if changed {
+        verb.words().past
+    } else {
+        "unchanged"
+    };
     // A release that leaves the calls parked says so, with the way out.
     let still_parked = document["still_parked"].as_str();
     let qualifier = document["qualifier"].as_str();
@@ -272,10 +312,16 @@ fn single(
     if flags.json {
         return fanout::finish(words, flags, 1, vec![row], None, &render);
     }
-    if changed {
+    if changed && off {
+        ui::success(format!("Run {run_id} cleared its own reroute"));
+    } else if changed {
         ui::success(format!("Run {run_id} {}", words.past));
     } else if still_parked.is_some() {
         ui::note(format!("Run {run_id} has no hold to release"));
+    } else if off {
+        ui::note(format!(
+            "Run {run_id} had no reroute of its own; nothing changed"
+        ));
     } else {
         ui::note(format!(
             "Run {run_id} was already {}; nothing changed",

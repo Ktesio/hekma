@@ -802,6 +802,21 @@ impl Registry {
         Ok(self.store.snapshot(|store| store.run_record(run_id))?)
     }
 
+    /// The instance a lifecycle verb acts on for `record`, or the per-Run
+    /// refusal, read on the read-only connection
+    /// ([`crate::domain::runs::dispositions::lifecycle_target`]).
+    pub(crate) fn lifecycle_target(
+        &self,
+        verb: crate::domain::RunLifecycleVerb,
+        record: &crate::domain::RunRecord,
+    ) -> Result<String, crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::lifecycle_target(
+                store, verb, record,
+            ))
+        })?
+    }
+
     /// The nearest ancestor of `record` that is itself `held` (read-only
     /// connection): what a release of a `held` child must name, or `None`
     /// when nothing above holds it.
@@ -824,6 +839,20 @@ impl Registry {
     ) -> Result<(crate::domain::RunRecord, Option<String>), crate::domain::RunError> {
         self.store
             .snapshot(|store| Ok(crate::domain::runs::dispositions::plan(store, run_id, verb)))?
+    }
+
+    /// The qualifier `verb` carries on a Run as it stands now, on the
+    /// read-only connection ([`crate::domain::runs::dispositions::planned_qualifier`]).
+    pub(crate) fn disposition_qualifier(
+        &self,
+        run_id: &crate::domain::RunId,
+        verb: &crate::domain::DispositionVerb,
+    ) -> Result<Option<String>, crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::planned_qualifier(
+                store, run_id, verb,
+            ))
+        })?
     }
 
     /// The instance's open process-owning Run, read on the read-only
