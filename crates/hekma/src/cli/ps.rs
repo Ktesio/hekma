@@ -37,6 +37,8 @@ pub struct PsArgs {
     pub cursor: Option<String>,
     /// Print the listing as one JSON document.
     pub json: bool,
+    /// Show every column, whatever the terminal's width.
+    pub wide: bool,
 }
 
 /// `hekma ps [--selector SEL] [--all] [--limit N] [--cursor C] [--json]`.
@@ -79,7 +81,7 @@ pub fn run(args: PsArgs) -> Result<(), Box<dyn std::error::Error>> {
         limit: args.limit.map(|limit| limit.min(LISTING_MAX_LIMIT as u64)),
         cursor_given: args.cursor.is_some(),
     };
-    render(&listing, args.json, view, selector, &next_page)
+    render(&listing, args.json, args.wide, view, selector, &next_page)
 }
 
 /// What the footer's next-page hint must repeat so the next page is the
@@ -117,6 +119,7 @@ impl NextPage {
 fn render(
     listing: &RunListing,
     json: bool,
+    wide: bool,
     view: ListingView,
     selector: Option<hekma_engine::Selector>,
     next_page: &NextPage,
@@ -135,7 +138,17 @@ fn render(
         footer(listing, all, next_page);
         return Ok(());
     }
-    ui::print_table("Runs", &table_columns(), &table_rows(&listing.items));
+    let look = ui::Look::stdout();
+    let columns = table_columns();
+    let rows = table_rows(look, &listing.items);
+    ui::Table {
+        title: "Runs",
+        counts: title_counts(listing, look.glyphs.dot()),
+        columns: &columns,
+        rows: &rows,
+        wide,
+    }
+    .print();
     for item in &listing.items {
         for note in bypass_notes(item.record.run_id.as_str(), item.bypass.as_ref()) {
             ui::note(note);
@@ -148,26 +161,29 @@ fn render(
     Ok(())
 }
 
-fn table_columns() -> [ui::TableColumn; 7] {
+/// The `ps` columns, by priority (plan PR 2.4b): RUN and STATUS are
+/// essential; ANOMALIES, the BUDGET meter, CONTROL, the HEADROOM amounts,
+/// LABELS and USAGE drop in reverse order on a narrow terminal (`--wide`
+/// shows them all). Every money header keeps its `est. $` qualifier and a
+/// header is never cut, so a dollar figure always sits under its label
+/// (AI-45's rule); only LABELS, free text, may be cut with `…`.
+fn table_columns() -> [ui::TableColumn; 8] {
     [
-        ui::TableColumn::new("RUN", 10, 32),
-        // 38: `supervised · custody off (no-held-key)` renders whole.
-        ui::TableColumn::new("CONTROL", 8, 38),
-        // 32: `held (3 calls, oldest 12s)` renders whole — the parked count
-        // and the oldest wait are the point of the cell, so the column takes
-        // its widest cell before the others grow and gives it up last.
-        ui::TableColumn::new("STATUS", 6, 32).prefer_whole(),
-        // 12: `going-silent` renders whole.
-        ui::TableColumn::new("ANOMALIES", 12, 24),
-        ui::TableColumn::new("LABELS", 6, 24),
-        // The estimate qualifier lives in the header (AI-45's narrow-column
-        // rule): a truncating cell can never strip it off a dollar figure.
-        ui::TableColumn::new("Usage (tok, est. $)", 8, 26),
-        ui::TableColumn::flexible("Headroom (tok, est. $)", 12),
+        ui::TableColumn::new("RUN", 3, 64).priority(0),
+        // `supervised · custody off (no-held-key)` renders whole.
+        ui::TableColumn::new("CONTROL", 7, 48).priority(4),
+        // `held (3 calls, oldest 12s)` renders whole: the parked count and the
+        // oldest wait are the point of the cell.
+        ui::TableColumn::new("STATUS", 6, 48).priority(0),
+        ui::TableColumn::new("ANOMALIES", 9, 48).priority(2),
+        ui::TableColumn::new("BUDGET (tok, est. $)", 17, 48).priority(3),
+        ui::TableColumn::new("HEADROOM (tok, est. $)", 12, 64).priority(5),
+        ui::TableColumn::new("LABELS", 6, 32).priority(6).clip(),
+        ui::TableColumn::new("USAGE (tok, est. $)", 8, 32).priority(7),
     ]
 }
 
-fn table_rows(items: &[hekma_engine::RunSummary]) -> Vec<Vec<ui::TableCell>> {
+fn table_rows(look: ui::Look, items: &[hekma_engine::RunSummary]) -> Vec<Vec<ui::TableCell>> {
     items
         .iter()
         .map(|item| {
@@ -181,13 +197,55 @@ fn table_rows(items: &[hekma_engine::RunSummary]) -> Vec<Vec<ui::TableCell>> {
                     item.custody.as_ref(),
                 )),
                 ui::TableCell::status(status_cell(item)),
-                ui::TableCell::plain(anomalies_cell(item)),
+                anomalies_table_cell(look, item),
+                budget_meter_cell(look, item),
+                ui::TableCell::plain(headroom_cell(item)),
                 ui::TableCell::plain(labels_cell(item)),
                 ui::TableCell::plain(usage_cell(item)),
-                ui::TableCell::plain(headroom_cell(item)),
             ]
         })
         .collect()
+}
+
+/// The title's counts (D11: the stderr footer stays as it was, and the
+/// title carries the counts too): `2 listed · 2 healthy open Runs`.
+fn title_counts(listing: &RunListing, dot: &str) -> String {
+    let counts = &listing.counts;
+    format!(
+        "{} listed {dot} {} healthy open Run{}",
+        counts.listed,
+        counts.healthy_open,
+        if counts.healthy_open == 1 { "" } else { "s" },
+    )
+}
+
+/// The ANOMALIES cell in the table: the `▴` mark and the Anomalies in the
+/// bad colour, or the honest `—`.
+fn anomalies_table_cell(look: ui::Look, item: &hekma_engine::RunSummary) -> ui::TableCell {
+    let text = anomalies_cell(item);
+    if item.record.anomalies.is_empty() {
+        return ui::TableCell::plain(text);
+    }
+    let mark = look.glyphs.mark(ui::marks::Mark::Anomaly);
+    ui::TableCell::plain(look.paint(ui::palette::Role::Bad, format!("{mark} {text}")))
+}
+
+/// The BUDGET cell (plan PR 2.3b): the meter of the tightest resolved
+/// limit, picked by the engine against the Run's real totals (its subtree,
+/// and its instance's lifetime on process-owning rows) so an overrun shows,
+/// then what is left (`620 left`, `over 40`) and `+N` for the other limits.
+/// A resolved action with no ceiling shows the action; nothing resolved is
+/// the honest `—`.
+fn budget_meter_cell(look: ui::Look, item: &hekma_engine::RunSummary) -> ui::TableCell {
+    let Some(budget) = &item.budget else {
+        return ui::TableCell::muted("—");
+    };
+    let usage = hekma_engine::ScopeUsage::of_run(&item.usage, item.cumulative_usage.as_ref());
+    let uses = budget.view.limit_uses_with(&usage);
+    match super::limits::meter_cell(look, &uses) {
+        Some(cell) => ui::TableCell::plain(cell),
+        None => ui::TableCell::plain(format!("({})", budget.view.breach_action.as_str())),
+    }
 }
 
 /// The CONTROL cell (story 22-2): the depth, then the custody of a Run that
@@ -818,6 +876,7 @@ mod tests {
             limit: None,
             cursor: None,
             json: false,
+            wide: false,
         })
         .unwrap_err();
         assert!(err.is::<RunInvalid>(), "{err}");
@@ -838,28 +897,91 @@ mod tests {
     #[test]
     fn the_rendered_table_shows_the_parked_count_and_the_oldest_wait_whole() {
         // The unit above checks the cell; this checks the TABLE keeps it: the
-        // STATUS column used to be six characters wide and printed `held …`.
+        // STATUS column is essential and never cut.
+        let look = crate::ui::testing::plain();
         let mut held = summary("run_01JZ6Q9G3S8V2X7K4M1N5P0R2T", false);
         held.record.status = hekma_engine::RunStatus::Held;
         held.held_calls = 3;
         held.oldest_held_age_secs = Some(12);
         let quiet = summary("run_01JZ6Q9G3S8V2X7K4M1N5P0R2V", false);
-        let rows = table_rows(&[held, quiet]);
-        for width in [132, 120, 100, 80] {
-            let lines = ui::render_table("Runs", &table_columns(), &rows, width);
+        let rows = table_rows(look, &[held, quiet]);
+        let columns = table_columns();
+        let table = |rows: &[Vec<ui::TableCell>], width| {
+            ui::Table {
+                title: "Runs",
+                counts: String::new(),
+                columns: &columns,
+                rows,
+                wide: false,
+            }
+            .render(look, width)
+        };
+        for width in [132, 120, 100, 80, 60] {
+            let rendered = table(&rows, width);
+            assert!(!rendered.cards, "{width}");
+            let lines = rendered.lines;
             assert!(
                 lines
                     .iter()
-                    .any(|line| line.contains("held (3 calls, oldest 12s)")),
+                    .any(|line| line.contains("‖ held (3 calls, oldest 12s)")),
                 "{width}: {lines:#?}"
             );
-            assert!(!lines.iter().any(|line| line.contains("held …")), "{width}");
+            assert!(lines
+                .iter()
+                .any(|line| line.contains("run_01JZ6Q9G3S8V2X7K4M1N5P0R2T")));
+            assert!(!lines.iter().any(|line| line.contains('…')), "{width}");
         }
-        // A listing with no parked calls keeps the narrow column: nothing is
-        // reserved for a cell that is not there.
-        let plain = table_rows(&[summary("run_01JZ6Q9G3S8V2X7K4M1N5P0R2V", false)]);
-        let lines = ui::render_table("Runs", &table_columns(), &plain, 132);
-        assert!(lines[3].contains("active"), "{}", lines[3]);
+        // Narrower than the floor, each Run is a card.
+        assert!(table(&rows, 40).cards);
+        let plain = table_rows(look, &[summary("run_01JZ6Q9G3S8V2X7K4M1N5P0R2V", false)]);
+        let lines = table(&plain, 132).lines;
+        assert!(lines[3].contains("● active"), "{}", lines[3]);
+    }
+
+    #[test]
+    fn the_title_counts_and_the_anomaly_and_budget_cells() {
+        let look = crate::ui::testing::plain();
+        let listing = RunListing {
+            items: Vec::new(),
+            next_cursor: None,
+            counts: ListingCounts {
+                listed: 2,
+                healthy_open: 1,
+            },
+        };
+        assert_eq!(title_counts(&listing, "·"), "2 listed · 1 healthy open Run");
+        let mut item = summary("run_A", true);
+        assert_eq!(anomalies_table_cell(look, &item).styled_text(look), "—");
+        item.record.anomalies = vec![Anomaly::Breach];
+        assert_eq!(
+            anomalies_table_cell(look, &item).styled_text(look),
+            "▴ breach"
+        );
+        assert_eq!(budget_meter_cell(look, &item).styled_text(look), "—");
+        let mut view = empty_view();
+        view.per_run_limit = Some(100);
+        view.per_run_remaining = Some(0);
+        item.usage.input_tokens = 104;
+        let budgeted = budgetted(hekma_engine::RunBudgetView {
+            view,
+            sources: hekma_engine::LimitSources {
+                tokens_per_run: hekma_engine::LimitSource::Run,
+                tokens_cumulative: hekma_engine::LimitSource::Unset,
+                dollars_per_run: hekma_engine::LimitSource::Unset,
+                dollars_cumulative: hekma_engine::LimitSource::Unset,
+                breach_action: hekma_engine::LimitSource::Unset,
+                scent_check: hekma_engine::LimitSource::Unset,
+                rate: hekma_engine::LimitSource::Unset,
+            },
+            effective_action: BreachAction::Warn,
+        });
+        item.budget = budgeted.budget;
+        assert_eq!(
+            budget_meter_cell(look, &item).styled_text(look),
+            "██████████│█ 104%  over 4"
+        );
+        item.budget.as_mut().unwrap().view.per_run_limit = None;
+        assert_eq!(budget_meter_cell(look, &item).styled_text(look), "(warn)");
     }
 
     #[test]

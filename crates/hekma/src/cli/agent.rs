@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hekma_engine::{
-    render_dollars, render_dollars_bare, BudgetView, Capability, ConfigError, ConfigLayer,
+    render_dollars, render_dollars_bare, Capability, ConfigError, ConfigLayer,
     EffectiveCapabilities, EffectiveConfig, Engine, EngineError, EstimateLabel, FleetEntry,
     FleetListing, FleetTotals, GuaranteeLevel, LifecycleState, LogLine, MemoryBackingKind, Micros,
     RegistryError, RemoveDisposition, SupportLevel, UsageView, FLEET_SCHEMA_VERSION,
@@ -638,158 +638,188 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(note) = gone_note {
             ui::note(note);
         }
-        // The metering note rides on stderr (AD-12), keeping stdout pure JSON.
-        ui::note(METERING_NOTE);
+        // Nothing else follows the document (plan PR 2.6): the metering
+        // boundary is `--help` and docs text now.
         return Ok(());
     }
 
     let caps = facade.effective_capabilities(name).map_err(map_error)?;
-    render_capabilities(name, &caps);
     // Runtime status (story 1-6, AC9): state + policy + restart count + failed
-    // cause + the story-3-1 usage totals + Metering Source. A status read-back
-    // failure must not fail `show` (the capabilities already printed); note it and
-    // continue. The usage/metering rows come from the Fleet entry (the same read
-    // `list` uses), so `show` and `list` agree exactly.
+    // cause + the usage totals + Metering Source. A status read-back failure must
+    // not fail `show`: the card still prints what is known (the capabilities)
+    // and a warning says what is not. The usage/metering rows come from the Fleet
+    // entry (the same read `list` uses), so `show` and `list` agree exactly.
+    let look = ui::Look::stdout();
     match facade.instance_status(name) {
         Ok(status) => {
             let entry = facade
                 .fleet()
                 .ok()
                 .and_then(|f| f.into_iter().find(|e| e.name.as_str() == name));
-            render_runtime_status(&status, entry.as_ref());
+            show_card(look, name, &caps, Some(&status), entry.as_ref()).print();
             if let Some(note) = entry.as_ref().and_then(breach_default_note) {
                 ui::note(note);
             }
             if let Some(note) = entry.as_ref().and_then(recorded_state_note) {
                 ui::note(note);
             }
-            // One stderr note (AD-12): usage is real tokens; budget/dollars are later.
-            ui::note(METERING_NOTE);
+            // No metering note: the card's COST row already says when
+            // dollars are off (plan PR 2.6).
         }
-        Err(err) => ui::warning(format!("Could not read runtime status for '{name}': {err}")),
+        Err(err) => {
+            show_card(look, name, &caps, None, None).print();
+            ui::warning(format!("Could not read runtime status for '{name}': {err}"));
+        }
     }
     Ok(())
 }
 
-/// Render the per-instance runtime status (story 1-6, AC9) as a small table.
+/// The `agent show` card (plan PR 2.5a): the instance and its state, its
+/// runtime fields, the limits block `budget show` shares (USED / LIMIT, the
+/// meter, LEFT), its usage and its capabilities.
 ///
-/// Rows: State, Restart Policy, Restart count, the REAL story-3-2 Token Budget
-/// (ceilings, remaining, Breach Action — or `—` when un-budgeted), the REAL
-/// story-3-1 Usage token totals, the active Metering Source, and — for a `failed`
-/// instance — the failed cause below (result to stdout, AD-12). The caller prints
-/// the metering note to stderr. `entry` is the instance's Fleet entry (the same
-/// read `list` uses), or `None` if that read degraded — in which case the
-/// usage/metering/budget rows fall back to zero/unknown/absent so the table still
-/// renders (mirroring the runtime-field degradation).
-fn render_runtime_status(status: &hekma_engine::InstanceStatus, entry: Option<&FleetEntry>) {
-    let title = format!("Runtime status for {}", status.instance.name.as_str());
-    let columns = [
-        ui::TableColumn::new("Field", 14, 20),
-        // Flexible: the Value column grows with the terminal (a table is at most
-        // 132 columns wide) up to its longest cell, so a cell renders whole
-        // wherever the table has room for its row and truncates with `…` only
-        // where it does not.
-        ui::TableColumn::flexible("Value", 14),
-    ];
-    // Usage + Metering Source from the Fleet entry (story 3-1); a degraded read
-    // falls back to zero usage / "unknown" source so `show` never fails on it.
-    // Story 14-3: the Usage cell routes through the gap-aware helper — a gapped
-    // acp instance shows the honest `—` + the full tier notice INLINE (longer
-    // than the widest table, so it ends in `…`; `show --json` carries it whole).
-    let usage_value = entry
-        .map(usage_entry_cell_show)
-        .unwrap_or_else(|| "in 0 / out 0".to_string());
-    let metering_value = entry
-        .map(|e| e.metering_source.clone())
-        .unwrap_or_else(|| "unknown".to_string());
-    // Budget from the Fleet entry (story 3-2 tokens + story 3-3 dollar cap): the
-    // token ceiling(s) + remaining, the dollar Cost Cap + remaining (WHEN a Rate is
-    // configured), and the Breach Action — or the honest `—` absence when nothing is
-    // configured (or the read degraded). The estimate qualifier is labeled INLINE
-    // in the cell. The flexible Value column renders the whole cell only where the
-    // table has room for its row; on a narrower terminal (80 columns is the piped
-    // default) the cell is cut at the width, and the cut can land inside a dollar
-    // label. `show --json` carries every labeled figure whole.
-    let budget_value = budget_cell(entry.and_then(|e| e.budget.as_ref()), DollarLabel::Inline);
-    // Cost from the Fleet entry (story 3-3): the DERIVED cumulative dollar cost,
-    // rendered THROUGH the single currency module + labeled (AD-8), or the honest
-    // inert note when no Rate is configured (AC-B: dollar features inert and SAY SO).
-    let cost_value =
-        cost_row_value(entry.and_then(|e| e.usage.cumulative_dollars.zip(e.usage.estimate_label)));
-    let mut rows = vec![
-        vec![
-            ui::TableCell::plain("State"),
-            ui::TableCell::status(status.instance.state.as_str()),
-        ],
-        vec![
-            ui::TableCell::plain("Restart policy"),
-            ui::TableCell::plain(status.restart_policy.as_str()),
-        ],
-        vec![
-            ui::TableCell::plain("Restart count"),
-            ui::TableCell::plain(status.restart_count.to_string()),
-        ],
-        // Budget is REAL for TOKENS (story 3-2) and DOLLARS (story 3-3, when a Rate
-        // is configured): the ceiling(s) + remaining + Breach Action, or `—`.
-        vec![
-            ui::TableCell::plain("Budget"),
-            ui::TableCell::plain(budget_value),
-        ],
-        // Usage is REAL now (story 3-1): the cumulative token totals (+ dollars when
-        // a Rate is configured, via usage_cell through the currency module).
-        vec![
-            ui::TableCell::plain("Usage (tokens)"),
-            ui::TableCell::plain(usage_value),
-        ],
-        // Cost is REAL for a Rate'd instance (story 3-3): the labeled derived dollar
-        // cost; an honest inert note when no Rate is configured (AC-B).
-        vec![
-            ui::TableCell::plain("Cost (estimated)"),
-            ui::TableCell::plain(cost_value),
-        ],
-        // The active Metering Source (AC-C).
-        vec![
-            ui::TableCell::plain("Metering source"),
-            ui::TableCell::plain(metering_value),
-        ],
-        // Story 15-2 (Fibery 176): the supervision indicator — `detached`
-        // (survives engine exits; every later command re-adopts it and
-        // resumes its durable Run) or `session` (dies with the engine
-        // session), or the honest `—` when no live spawn record exists (a
-        // stopped/never-started instance never implies supervised).
-        vec![
-            ui::TableCell::plain("Supervision"),
-            ui::TableCell::plain(
-                entry
-                    .and_then(|e| e.supervision)
-                    .map(|s| s.as_str().to_string())
-                    .unwrap_or_else(|| FleetEntry::METERING_SEED_CELL.to_string()),
+/// `status` is `None` when the status read failed, and `entry` when the
+/// Fleet read degraded: the card then shows what it has, and the usage and
+/// budget rows fall back to the honest `—`. Every dollar goes through the
+/// currency module: the usage value carries its `(estimated)` label inline,
+/// and the limits block's figures sit under its `est. $` header.
+fn show_card(
+    look: ui::Look,
+    name: &str,
+    caps: &EffectiveCapabilities,
+    status: Option<&hekma_engine::InstanceStatus>,
+    entry: Option<&FleetEntry>,
+) -> ui::card::Card {
+    let dash = || FleetEntry::METERING_SEED_CELL.to_string();
+    let state = status.map(|status| status.instance.state.as_str());
+    let mut card = ui::card::Card::new(ui::card::heading(look, name, state));
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if let Some(entry) = entry {
+        fields.push(("KIND".into(), entry.kind.clone()));
+    }
+    // Story 15-2 (Fibery 176): the supervision indicator — `detached` (survives
+    // engine exits) or `session` (dies with the engine session), or the honest
+    // `—` when no live spawn record exists.
+    if status.is_some() {
+        fields.push((
+            "SUPERVISION".into(),
+            entry
+                .and_then(|e| e.supervision)
+                .map(|s| s.as_str().to_string())
+                .unwrap_or_else(dash),
+        ));
+    }
+    if let Some(status) = status {
+        fields.push((
+            "RESTARTS".into(),
+            format!(
+                "{} {} restart policy {}",
+                status.restart_count,
+                look.glyphs.dot(),
+                status.restart_policy.as_str()
             ),
-        ],
-    ];
-    // Story 14-3 (T1): the ACP context-usage row — rendered for an `acp`
-    // instance only (the Fleet read carries the kind), holding the
-    // agent-reported CONTEXT figure in its own block, never inside the
-    // billing Usage/Cost rows above. A degraded Fleet read renders nothing
-    // (the row is entry-derived, like the budget/usage rows it extends).
-    let rows = match entry {
-        Some(acp_entry) if acp_entry.kind == "acp" => {
-            rows.push(vec![
-                ui::TableCell::plain("ACP context usage"),
-                ui::TableCell::plain(acp_context_cell(acp_entry)),
-            ]);
-            rows
-        }
-        _ => rows,
-    };
-    ui::print_table(&title, &columns, &rows);
-    // For a failed instance, surface the last-known cause (the crash / crash-loop
-    // detail) so the operator sees WHY it failed and the active policy (AC9).
-    if status.instance.state == hekma_engine::LifecycleState::Failed {
-        if let Some(cause) = &status.failed_cause {
-            ui::info(format!("Failed cause: {cause}"));
+        ));
+    }
+    if status.is_some() {
+        // The active Metering Source (AC-C).
+        fields.push((
+            "METERING".into(),
+            entry
+                .map(|e| e.metering_source.clone())
+                .unwrap_or_else(|| "unknown".to_string()),
+        ));
+    }
+    if let Some(entry) = entry {
+        fields.push(("AGENT HOME".into(), entry.agent_home.clone()));
+    }
+    // For a failed instance, the last-known cause (the crash / crash-loop
+    // detail), so the operator sees WHY it failed (AC9).
+    if let Some(status) = status {
+        if status.instance.state == LifecycleState::Failed {
+            if let Some(cause) = &status.failed_cause {
+                fields.push(("FAILED CAUSE".into(), cause.clone()));
+            }
         }
     }
+    card = card.fields(fields);
+    if status.is_some() {
+        card = match entry.and_then(|e| e.budget.as_ref().map(|budget| (e, budget))) {
+            Some((entry, budget)) => {
+                let rows: Vec<super::limits::LimitRow> = budget
+                    .limit_uses_with(&hekma_engine::ScopeUsage::from(&entry.usage))
+                    .into_iter()
+                    .map(|limit| super::limits::LimitRow {
+                        limit,
+                        source: None,
+                    })
+                    .collect();
+                let mut card = card.lines(super::limits::limits_block(
+                    look,
+                    &rows,
+                    budget.breach_action.as_str(),
+                    None,
+                ));
+                if !budget.policies.is_empty() {
+                    card = card.fields(vec![(
+                        "LIMITS FROM".into(),
+                        format!("policy {}", budget.policies.join(", ")),
+                    )]);
+                }
+                card
+            }
+            None => card.fields(vec![("BUDGET".into(), dash())]),
+        };
+    }
+    let mut tail: Vec<(String, String)> = Vec::new();
+    if status.is_some() {
+        // Usage is REAL (story 3-1): the cumulative totals, the current Run's
+        // when it has any, and the labelled derived cost when a Rate prices
+        // them. Story 14-3: a gapped acp instance shows the honest `—` and
+        // its full tier notice, wrapped, never cut.
+        tail.push((
+            "USAGE".into(),
+            entry.map(usage_entry_cell_show).unwrap_or_else(dash),
+        ));
+        // Cost (story 3-3): the labelled derived cumulative cost through the
+        // currency module, or the honest inert note when no Rate is configured
+        // (AC-B: dollar features are inert and SAY SO).
+        tail.push((
+            "COST".into(),
+            cost_row_value(
+                entry.and_then(|e| e.usage.cumulative_dollars.zip(e.usage.estimate_label)),
+            ),
+        ));
+    }
+    // Story 14-3 (T1): the ACP context-usage row — for an `acp` instance only,
+    // the agent-reported CONTEXT figure in its own row, never inside the
+    // billing usage above.
+    if let Some(acp_entry) = entry.filter(|e| e.kind == "acp") {
+        tail.push(("ACP CONTEXT".into(), acp_context_cell(acp_entry)));
+    }
+    tail.push((
+        format!("CAPABILITIES ({})", caps.os),
+        capabilities_text(look, caps),
+    ));
+    card.fields(tail)
+}
+
+/// The capabilities on one line, each level in its colour
+/// (`pause: guaranteed · interaction: unsupported`), or `none declared`.
+fn capabilities_text(look: ui::Look, caps: &EffectiveCapabilities) -> String {
+    if caps.is_empty() {
+        return "none declared".to_string();
+    }
+    caps.entries
+        .iter()
+        .map(|(capability, level)| {
+            format!(
+                "{}: {}",
+                capability.as_str(),
+                ui::status::status_label_on(look, level.as_str())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(&format!(" {} ", look.glyphs.dot()))
 }
 
 /// Render the effective (current-OS) Capability Declaration as a small table.
@@ -851,17 +881,26 @@ pub fn remove(
     Ok(())
 }
 
-/// The one-line stderr NOTE (AD-12: notices → stderr) about the honest metering
-/// boundary now that stories 3-1/3-2/3-3 ship: `usage`/`budget` show REAL token
-/// counts, and — WHEN a Rate is configured — the DERIVED dollar cost + Cost Cap +
-/// remaining, every dollar figure LABELED an estimate (AD-8/FR-23). With no Rate,
-/// dollar features are honestly INERT (no dollar figure — AC-B). Shared by `list`
-/// and `show` so both surfaces state it identically.
-const METERING_NOTE: &str =
-    "usage + budget are real TOKEN counts from the Usage Ledger (budget '—' means \
-     no budget configured); dollar figures appear only when a Rate is configured \
-     (cost.rate.input/output, optional cost.rate.cached) and are labeled estimates \
-     — with no Rate, dollar features are inert.";
+/// The metering boundary in full (stories 3-1/3-2/3-3): `usage`/`budget` are
+/// REAL token counts, and — WHEN a Rate is configured — the DERIVED dollar
+/// cost, Cost Cap and remaining, every dollar figure LABELED an estimate
+/// (AD-8/FR-23); with no Rate, dollar features are honestly INERT (AC-B).
+/// It used to ride stderr after every `list`, `show` and `usage`; it now
+/// lives in `agent list --help` and the docs, and the commands print
+/// [`NO_RATE_NOTE`] only when it applies (plan PR 2.6).
+pub(crate) const METERING_HELP: &str =
+    "Usage and budget are real TOKEN counts from the Usage Ledger (a budget of '—' means no \
+     budget is configured). Dollar figures appear only when a Rate is configured \
+     (cost.rate.input and cost.rate.output, optionally cost.rate.cached), and every one is \
+     an estimate: a column header says `est. $`, a cell says `(estimated)`. With no Rate, \
+     dollar features are inert.";
+
+/// The one conditional stderr note (AD-12) that replaced the long metering
+/// note: printed by a human `list` or `usage` only when no figure it shows
+/// is priced, so dollars are off (`show`'s COST row says so itself). With a Rate, the `est. $`
+/// headers already say what the dollars are. Never printed after `--json`.
+const NO_RATE_NOTE: &str =
+    "dollars are off: no Rate configured (cost.rate.input / cost.rate.output)";
 
 /// The guidance printed when the Fleet is EMPTY — shared by `list` and the
 /// Fleet-wide `usage` (fix pass, L3) so both surfaces say the same thing rather
@@ -881,7 +920,7 @@ const EMPTY_FLEET_HINT: &str =
 /// unlabeled dollar. Replaces the stale "Budget (tokens)" header, which mislabeled a
 /// column that now also renders a dollar cap. (The `show` human view + `--json` are
 /// fully labeled already; this is the `list`-surface fix.)
-const BUDGET_LIST_HEADER: &str = "Budget (tok, est. $)";
+const BUDGET_LIST_HEADER: &str = "BUDGET (tok, est. $)";
 
 /// The `hekma agent list` Usage column HEADER (story 11-4, AI-45 — the Usage-side
 /// twin of [`BUDGET_LIST_HEADER`]).
@@ -893,7 +932,7 @@ const BUDGET_LIST_HEADER: &str = "Budget (tok, est. $)";
 /// mandated estimate qualifier off a real dollar figure and leave a bare,
 /// unlabeled dollar. The cell renders the dollar BARE ([`DollarLabel::InHeader`]);
 /// the wide `show` cell keeps its inline label ([`usage_cell_show`]).
-const USAGE_LIST_HEADER: &str = "Usage (tok, est. $)";
+const USAGE_LIST_HEADER: &str = "USAGE (tok, est. $)";
 
 /// Render a [`UsageView`]'s CUMULATIVE totals as a compact human cell (story 3-1
 /// tokens + story 3-3 dollars), e.g. `in 120 / out 340` or, with a Rate,
@@ -1005,77 +1044,6 @@ enum DollarLabel {
     InHeader,
 }
 
-/// Render a [`BudgetView`] as a compact human `budget` cell (story 3-2 tokens +
-/// story 3-3 dollars, AC9/AC10): the configured token ceiling(s) + remaining, the
-/// dollar Cost Cap + remaining (WHEN a Rate is configured, rendered THROUGH the
-/// single currency module — AD-8), and the Breach Action. E.g.
-/// `cum 380/500 tok (pause)` or `cum 380/500 tok, cum $0.20/$0.50 (estimated) (pause)`.
-/// An instance with NEITHER a budget nor an enforceable cap (`None`) renders the
-/// honest absence token `—`. A cap with no Rate is inert (no dollar figure — AC-B).
-///
-/// `dollar_label` chooses WHERE the estimate qualifier lives: [`DollarLabel::Inline`]
-/// for the wide `show` Value column (labeled in-cell), [`DollarLabel::InHeader`] for
-/// the narrow, truncatable `list` Budget column (the qualifier is in the header —
-/// [`BUDGET_LIST_HEADER`] — so truncation can never strip it, FR-23). Shared by both
-/// surfaces so tokens + action render identically; only the dollar label placement
-/// differs.
-fn budget_cell(budget: Option<&BudgetView>, dollar_label: DollarLabel) -> String {
-    let Some(b) = budget else {
-        return FleetEntry::METERING_SEED_CELL.to_string();
-    };
-    let mut parts: Vec<String> = Vec::new();
-    if let (Some(limit), Some(remaining)) = (b.per_run_limit, b.per_run_remaining) {
-        parts.push(format!("run {remaining}/{limit} tok"));
-    }
-    if let (Some(limit), Some(remaining)) = (b.cumulative_limit, b.cumulative_remaining) {
-        parts.push(format!("cum {remaining}/{limit} tok"));
-    }
-    // DOLLAR cap/remaining THROUGH the single currency module (AD-8) — present only
-    // when a Rate is configured (the label carries the dimension's honesty).
-    let label = b.estimate_label.unwrap_or_default();
-    if let (Some(cap), Some(remaining)) = (b.per_run_cost_cap, b.per_run_dollars_remaining) {
-        parts.push(format!(
-            "run {}",
-            dollar_cap_cell(remaining, cap, label, dollar_label)
-        ));
-    }
-    if let (Some(cap), Some(remaining)) = (b.cumulative_cost_cap, b.cumulative_dollars_remaining) {
-        parts.push(format!(
-            "cum {}",
-            dollar_cap_cell(remaining, cap, label, dollar_label)
-        ));
-    }
-    // A budget with an action but somehow no scope (defensive) still shows the
-    // action honestly rather than an empty cell.
-    if parts.is_empty() {
-        return format!("({})", b.breach_action.as_str());
-    }
-    format!("{} ({})", parts.join(", "), b.breach_action.as_str())
-}
-
-/// Render a dollar `remaining/cap` pair THROUGH the single currency module (AD-8)
-/// — e.g. `$0.20/$0.50 (estimated)`. The SOLE currency formatting in `hekma` routes
-/// through the currency module: the `remaining` value ALWAYS uses the module's
-/// bare-value form ([`render_dollars_bare`]); the `cap` uses [`render_dollars`]
-/// (inline label) or [`render_dollars_bare`] (label in the header) per
-/// `dollar_label`. Either way the `$X.XX` digits ORIGINATE in that one module —
-/// there is NO string-surgery on a labeled string (primary L1). On the
-/// [`DollarLabel::InHeader`] surface the qualifier is carried by the column header
-/// ([`BUDGET_LIST_HEADER`]) instead of the cell, so a truncated cell can never drop
-/// the label.
-fn dollar_cap_cell(
-    remaining: Micros,
-    cap: Micros,
-    label: EstimateLabel,
-    dollar_label: DollarLabel,
-) -> String {
-    let cap_str = match dollar_label {
-        DollarLabel::Inline => render_dollars(cap, label),
-        DollarLabel::InHeader => render_dollars_bare(cap),
-    };
-    format!("{}/{}", render_dollars_bare(remaining), cap_str)
-}
-
 /// The `show` "Cost (estimated)" row value (story 3-3, AC-B): the DERIVED
 /// cumulative dollar cost rendered THROUGH the single currency module + labeled
 /// (AD-8) when a Rate is configured, or the honest INERT note when no Rate exists
@@ -1160,7 +1128,7 @@ fn fleet_total_footer(totals: &FleetTotals) -> String {
 /// (≤2s, AC6) is structural: each invocation opens the engine and reads live
 /// persisted state via [`hekma_engine::Engine::fleet`] — there is no cache, so
 /// any committed transition is reflected on the next listing (a single DB read).
-pub fn list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn list(json: bool, wide: bool) -> Result<(), Box<dyn std::error::Error>> {
     let engine = open_read_only_engine()?;
     let facade = engine.blocking();
     let entries = facade.fleet().map_err(map_error)?;
@@ -1187,8 +1155,7 @@ pub fn list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         if empty {
             ui::note(EMPTY_FLEET_HINT);
         }
-        // The metering note still rides on stderr (AD-12), keeping stdout pure JSON.
-        ui::note(METERING_NOTE);
+        // Nothing else follows the document (plan PR 2.6).
         return Ok(());
     }
 
@@ -1196,108 +1163,159 @@ pub fn list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         ui::info(EMPTY_FLEET_HINT);
         return Ok(());
     }
-    let entries = &listing.instances;
-
-    // METERING-SOURCE SPLIT (AI-43, story 11-4 — stated plainly, WHERE the value
-    // appears): the active Metering Source is surfaced on `hekma agent show` (the
-    // detail row), `hekma agent list --json` (the `metering_source` field), and
-    // `hekma agent usage` (named + JSON forms). It is NOT a human-`list` column: the
-    // compact table is the ratified 80-col design, and a Metering column there
-    // overflows the default width and truncates cells. AC-C's "visible in Fleet
-    // listing detail" is the DETAIL surface — `show` — which is exactly where the
-    // value lives; human `list` surfaces the real Usage token totals instead.
-    //
-    // Both money-bearing headers carry their "est. $" qualifier in the HEADER, not
-    // the cell: the Budget column via [`BUDGET_LIST_HEADER`], the Usage column via
-    // [`USAGE_LIST_HEADER`] (AI-45 — the same FR-23 treatment). The narrow cells
-    // truncate with `…`, so putting the qualifier in the header means truncation
-    // can NEVER strip the estimate label off a real dollar figure (FR-23/AD-8 —
-    // every rendered dollar stays labeled). The cells therefore render the dollar
-    // value BARE (DollarLabel::InHeader).
-    let columns = [
-        ui::TableColumn::new("Name", 12, 32),
-        ui::TableColumn::new("Kind", 8, 24),
-        ui::TableColumn::new("State", 10, 12),
-        // Story 15-2 (Fibery 176): the supervision indicator — `detached`
-        // (survives engine exits) vs `session` (dies with the engine
-        // session), or the honest `—` absence when no live spawn record
-        // exists (a stopped/never-started instance never implies
-        // supervised). Compact marker per the AI-43 width discipline:
-        // min_width = the header's own length, so the header survives any
-        // shrink that still renders it.
-        ui::TableColumn::new("Supervision", 11, 11),
-        ui::TableColumn::new("Restarts", 8, 10),
-        ui::TableColumn::new(BUDGET_LIST_HEADER, 15, 34),
-        // min_width = the header's own length: the qualifier survives any
-        // shrink that still renders the header at all (review loop 1).
-        ui::TableColumn::new(USAGE_LIST_HEADER, 19, 26),
-        ui::TableColumn::new("Agent Home", 20, 64),
-    ];
-    let rows: Vec<Vec<ui::TableCell>> = entries
-        .iter()
-        .map(|entry| {
-            // Budget is REAL for TOKENS (story 3-2) and DOLLARS (story 3-3): ceiling(s)
-            // + remaining + action, or `—` when un-budgeted. The estimate qualifier for
-            // any dollar figure lives in the column HEADER (DollarLabel::InHeader), so a
-            // truncated cell never drops the label. A budgeted cell is `plain`, an
-            // absent one stays `muted` (the honest `—`).
-            let budget = entry.budget.as_ref();
-            let budget_text = budget_cell(budget, DollarLabel::InHeader);
-            let budget_cell = if budget.is_some() {
-                ui::TableCell::plain(budget_text)
-            } else {
-                ui::TableCell::muted(budget_text)
-            };
-            // Story 15-2: the supervision marker — a live record renders its
-            // compact `detached`/`session` label; NO record is the honest
-            // muted `—` (never an implied supervised).
-            let supervision_cell = match entry.supervision {
-                Some(supervision) => ui::TableCell::plain(supervision.as_str().to_string()),
-                None => ui::TableCell::muted(FleetEntry::METERING_SEED_CELL.to_string()),
-            };
-            vec![
-                ui::TableCell::skill(entry.name.as_str()),
-                ui::TableCell::plain(entry.kind.clone()),
-                ui::TableCell::status(entry.state.as_str()),
-                supervision_cell,
-                ui::TableCell::plain(entry.restart_count.to_string()),
-                budget_cell,
-                // Usage is REAL now (story 3-1): the cumulative token totals —
-                // plus, with a Rate, the derived dollar rendered BARE (AI-45): the
-                // estimate qualifier lives in the Usage column HEADER
-                // ([`USAGE_LIST_HEADER`]), whose min_width keeps it for every
-                // width that can still render the header at all. Story 14-3: a
-                // gapped acp instance renders the honest `—` (muted, like the
-                // absent budget); the full tier notice rides the stderr note
-                // below, since this narrow cell truncates.
-                if entry.usage_gap.is_some() {
-                    ui::TableCell::muted(usage_entry_cell(entry, DollarLabel::InHeader))
-                } else {
-                    ui::TableCell::plain(usage_entry_cell(entry, DollarLabel::InHeader))
-                },
-                ui::TableCell::muted(entry.agent_home.clone()),
-            ]
-        })
-        .collect();
-    ui::print_table("Fleet", &columns, &rows);
+    let mut entries: Vec<&FleetEntry> = listing.instances.iter().collect();
+    // Attention first (plan PR 2.4a): failed, paused, running, in transition,
+    // stopped, registered, then by name.
+    entries.sort_by(|a, b| {
+        (attention_rank(a.state), a.name.as_str()).cmp(&(attention_rank(b.state), b.name.as_str()))
+    });
+    let look = ui::Look::stdout();
+    let rows: Vec<Vec<ui::TableCell>> =
+        entries.iter().map(|entry| fleet_row(look, entry)).collect();
+    let columns = fleet_columns();
+    ui::Table {
+        title: "Fleet",
+        counts: fleet_counts(&listing.instances, look.glyphs.dot()),
+        columns: &columns,
+        rows: &rows,
+        wide,
+    }
+    .print();
     // Story 3-5 (AC-A/AC-B): the Fleet-WIDE total footer — total tokens + the labeled
     // total dollars THROUGH the single currency module (AD-8), an honest lower-bound
     // note when partial, and a `—` (never $0.00) when no instance is Rate'd. It is
     // command output (a summary of the table above it), so it rides STDOUT (AD-12).
     println!("{}", fleet_total_footer(&listing.totals));
     // Story 14-3 (AI-18): the gapped acp instances' usage-gap notes ride STDERR —
-    // the narrow Usage cell can only show the `—` token, so the tier breakdown
+    // the Usage cell can only show the `—` token, so the tier breakdown
     // (observed / sentinel / context state) is surfaced here, one note per gap,
     // through the established note channel (AD-12).
     for entry in entries.iter().filter(|e| e.usage_gap.is_some()) {
         ui::note(usage_gap_note(entry));
     }
-    for note in entries.iter().filter_map(recorded_state_note) {
+    for note in entries
+        .iter()
+        .filter_map(|entry| recorded_state_note(entry))
+    {
         ui::note(note);
     }
-    // One stderr note (AD-12): usage is real tokens; dollars appear with a Rate.
-    ui::note(METERING_NOTE);
+    if listing.totals.total_dollars.is_none() {
+        ui::note(NO_RATE_NOTE);
+    }
     Ok(())
+}
+
+/// Where a Lifecycle State sorts in the Fleet table: the ones that need
+/// you first (plan PR 2.4a).
+fn attention_rank(state: LifecycleState) -> u8 {
+    match state {
+        LifecycleState::Failed => 0,
+        LifecycleState::Paused => 1,
+        LifecycleState::Running => 2,
+        LifecycleState::Starting | LifecycleState::Stopping => 3,
+        LifecycleState::Stopped => 4,
+        LifecycleState::Registered => 5,
+    }
+}
+
+/// The Fleet title's counts: `3 agents · 1 running · 2 registered`, each
+/// state present in attention order.
+fn fleet_counts(entries: &[FleetEntry], dot: &str) -> String {
+    let total = entries.len();
+    let mut parts = vec![format!(
+        "{total} agent{}",
+        if total == 1 { "" } else { "s" }
+    )];
+    let mut states: Vec<LifecycleState> = entries.iter().map(|entry| entry.state).collect();
+    states.sort_by_key(|state| attention_rank(*state));
+    states.dedup();
+    for state in states {
+        let count = entries.iter().filter(|entry| entry.state == state).count();
+        parts.push(format!("{count} {}", state.as_str()));
+    }
+    parts.join(&format!(" {dot} "))
+}
+
+/// The Fleet table's columns, most important first by priority (plan PR
+/// 2.4a): NAME and STATE are essential, then BUDGET, USAGE, RESTARTS,
+/// KIND and SUPERVISION drop in reverse order on a narrow terminal, and
+/// AGENT HOME shows only under `--wide` (and on `agent show`).
+///
+/// Both money-bearing headers carry their "est. $" qualifier in the HEADER, not
+/// the cell: the Budget column via [`BUDGET_LIST_HEADER`], the Usage column via
+/// [`USAGE_LIST_HEADER`] (AI-45 — the same FR-23 treatment). A header is never
+/// cut and a column is shown whole or not at all, so the qualifier is always
+/// above any dollar figure the table shows. The cells therefore render the
+/// dollar value BARE (DollarLabel::InHeader).
+///
+/// METERING-SOURCE SPLIT (AI-43, story 11-4): the active Metering Source is
+/// surfaced on `hekma agent show`, `hekma agent list --json` (the
+/// `metering_source` field), and `hekma agent usage`; it is not a `list` column.
+fn fleet_columns() -> [ui::TableColumn; 8] {
+    [
+        ui::TableColumn::new("NAME", 4, 32).priority(0),
+        ui::TableColumn::new("KIND", 4, 24).priority(5).clip(),
+        ui::TableColumn::new("STATE", 5, 16).priority(0),
+        // Story 15-2 (Fibery 176): the supervision indicator — `detached`
+        // (survives engine exits) vs `session` (dies with the engine
+        // session), or the honest `—` absence when no live spawn record
+        // exists (a stopped/never-started instance never implies
+        // supervised).
+        ui::TableColumn::new("SUPERVISION", 11, 11).priority(6),
+        ui::TableColumn::new("RESTARTS", 8, 8).priority(4).right(),
+        ui::TableColumn::new(BUDGET_LIST_HEADER, 17, 48).priority(2),
+        ui::TableColumn::new(USAGE_LIST_HEADER, 19, 48).priority(3),
+        ui::TableColumn::new("AGENT HOME", 10, 64)
+            .wide_only()
+            .clip(),
+    ]
+}
+
+/// One Fleet row.
+fn fleet_row(look: ui::Look, entry: &FleetEntry) -> Vec<ui::TableCell> {
+    // Story 15-2: the supervision marker — a live record renders its compact
+    // `detached`/`session` label; NO record is the honest muted `—` (never an
+    // implied supervised).
+    let supervision_cell = match entry.supervision {
+        Some(supervision) => ui::TableCell::plain(supervision.as_str().to_string()),
+        None => ui::TableCell::muted(FleetEntry::METERING_SEED_CELL.to_string()),
+    };
+    vec![
+        ui::TableCell::skill(entry.name.as_str()),
+        ui::TableCell::plain(entry.kind.clone()),
+        ui::TableCell::status(entry.state.as_str()),
+        supervision_cell,
+        ui::TableCell::plain(entry.restart_count.to_string()),
+        fleet_budget_cell(look, entry),
+        // Usage is REAL (story 3-1): the cumulative token totals — plus, with a
+        // Rate, the derived dollar rendered BARE (AI-45): the estimate qualifier
+        // lives in the Usage column HEADER ([`USAGE_LIST_HEADER`]). Story 14-3: a
+        // gapped acp instance renders the honest `—` (muted, like the absent
+        // budget); the full tier notice rides the stderr note.
+        if entry.usage_gap.is_some() {
+            ui::TableCell::muted(usage_entry_cell(entry, DollarLabel::InHeader))
+        } else {
+            ui::TableCell::plain(usage_entry_cell(entry, DollarLabel::InHeader))
+        },
+        ui::TableCell::muted(entry.agent_home.clone()),
+    ]
+}
+
+/// The Fleet row's BUDGET cell (plan PR 2.3b): the meter of the tightest
+/// limit, picked by the engine against the instance's real totals (so an
+/// overrun shows), what is left of it, and `+N` for the other limits; a
+/// budget with an action but no ceiling shows the action; no budget is the
+/// honest muted `—`. Dollars go through the currency module, bare under the
+/// `est. $` header.
+fn fleet_budget_cell(look: ui::Look, entry: &FleetEntry) -> ui::TableCell {
+    let Some(budget) = entry.budget.as_ref() else {
+        return ui::TableCell::muted(FleetEntry::METERING_SEED_CELL.to_string());
+    };
+    let uses = budget.limit_uses_with(&hekma_engine::ScopeUsage::from(&entry.usage));
+    match super::limits::meter_cell(look, &uses) {
+        Some(cell) => ui::TableCell::plain(cell),
+        None => ui::TableCell::plain(format!("({})", budget.breach_action.as_str())),
+    }
 }
 
 /// `hekma agent usage [<name>] [--json]` — a focused, scriptable read of the Usage
@@ -1347,6 +1365,9 @@ pub fn usage(name: Option<&str>, json: bool) -> Result<(), Box<dyn std::error::E
                 println!("{document}");
             } else {
                 render_usage_instance(&entry);
+                if entry.usage.cumulative_dollars.is_none() {
+                    ui::note(NO_RATE_NOTE);
+                }
             }
         }
         // Fleet-wide: the engine-computed aggregate over the SAME rows `list`
@@ -1370,12 +1391,12 @@ pub fn usage(name: Option<&str>, json: bool) -> Result<(), Box<dyn std::error::E
                 // the one currency module, an explicit lower-bound note when the
                 // total is partial, `—` rather than a fabricated $0.00).
                 println!("{}", fleet_total_footer(&totals));
+                if totals.total_dollars.is_none() && !listing.instances.is_empty() {
+                    ui::note(NO_RATE_NOTE);
+                }
             }
         }
     }
-    // The metering note rides on stderr (AD-12) in BOTH modes, so stdout stays a
-    // pure, parseable document under `--json`.
-    ui::note(METERING_NOTE);
     Ok(())
 }
 
@@ -5026,8 +5047,8 @@ mod tests {
             engine.blocking().register("demo", "mock").unwrap();
         }
         // Human + JSON list, human + JSON show — every success path.
-        list(false).unwrap();
-        list(true).unwrap();
+        list(false, false).unwrap();
+        list(true, false).unwrap();
         show("demo", false).unwrap();
         show("demo", true).unwrap();
         // Empty-Fleet JSON + human paths (a different state dir, no instances).
@@ -5035,8 +5056,8 @@ mod tests {
         unsafe {
             std::env::set_var("KTESIO_STATE_DIR", empty.path());
         }
-        list(true).unwrap();
-        list(false).unwrap();
+        list(true, false).unwrap();
+        list(false, false).unwrap();
         unsafe {
             std::env::remove_var("KTESIO_STATE_DIR");
         }
@@ -5369,88 +5390,6 @@ mod tests {
 
     // ---- `budget_cell`: the FR-23 / AD-8 budget rendering contract ----
 
-    /// A [`BudgetView`] with every scope explicitly chosen, so each test states
-    /// exactly which dimensions it is asserting about (no hidden defaults).
-    #[allow(clippy::too_many_arguments)]
-    fn budget_view(
-        per_run: Option<(u64, u64)>,
-        cumulative: Option<(u64, u64)>,
-        per_run_dollars: Option<(Micros, Micros)>,
-        cumulative_dollars: Option<(Micros, Micros)>,
-        estimate_label: Option<EstimateLabel>,
-        breach_action: hekma_engine::BreachAction,
-    ) -> BudgetView {
-        BudgetView {
-            policies: Vec::new(),
-            per_run_limit: per_run.map(|(limit, _)| limit),
-            per_run_remaining: per_run.map(|(_, remaining)| remaining),
-            cumulative_limit: cumulative.map(|(limit, _)| limit),
-            cumulative_remaining: cumulative.map(|(_, remaining)| remaining),
-            per_run_cost_cap: per_run_dollars.map(|(cap, _)| cap),
-            per_run_dollars_remaining: per_run_dollars.map(|(_, remaining)| remaining),
-            cumulative_cost_cap: cumulative_dollars.map(|(cap, _)| cap),
-            cumulative_dollars_remaining: cumulative_dollars.map(|(_, remaining)| remaining),
-            estimate_label,
-            breach_action,
-        }
-    }
-
-    #[test]
-    fn budget_cell_renders_the_per_run_scope_before_the_cumulative_scope() {
-        // AC9: both token scopes render as `remaining/ceiling tok`, per-run FIRST
-        // (the narrower guardrail leads), comma-joined, with the Breach Action in
-        // trailing parens. ORDER is part of the surface: `list` truncates from the
-        // right, so a reordering would silently drop the per-run scope — the one a
-        // user is most likely watching mid-run — instead of the cumulative one.
-        let budget = budget_view(
-            Some((100, 80)),
-            Some((500, 380)),
-            None,
-            None,
-            None,
-            hekma_engine::BreachAction::Pause,
-        );
-
-        assert_eq!(
-            budget_cell(Some(&budget), DollarLabel::Inline),
-            "run 80/100 tok, cum 380/500 tok (pause)"
-        );
-    }
-
-    #[test]
-    fn budget_cell_keeps_the_estimate_label_out_of_the_truncatable_list_cell() {
-        // FR-23 / AD-8: no unlabeled dollar figure reaches a human, and the label
-        // must survive truncation. `show` has a wide Value column, so the
-        // qualifier rides INLINE in the cell; `list`'s Budget column is narrow and
-        // truncatable, so the SAME cell must render the cap BARE and the qualifier
-        // lives in the column header instead. Asserting both surfaces together is
-        // what makes this a contract test: dropping the label from `Inline` OR
-        // leaking it into `InHeader` (where truncation could strip it) both fail.
-        let budget = budget_view(
-            None,
-            None,
-            Some((Micros(500_000), Micros(200_000))),
-            Some((Micros(2_000_000), Micros(1_250_000))),
-            Some(EstimateLabel::Estimated),
-            hekma_engine::BreachAction::Stop,
-        );
-
-        assert_eq!(
-            budget_cell(Some(&budget), DollarLabel::Inline),
-            "run $0.20/$0.50 (estimated), cum $1.25/$2.00 (estimated) (stop)"
-        );
-        assert_eq!(
-            budget_cell(Some(&budget), DollarLabel::InHeader),
-            "run $0.20/$0.50, cum $1.25/$2.00 (stop)"
-        );
-        // …and the qualifier the InHeader cell omits really is carried by the
-        // header that surface uses, so it is displaced, never lost.
-        assert!(
-            BUDGET_LIST_HEADER.contains("est. $"),
-            "{BUDGET_LIST_HEADER}"
-        );
-    }
-
     #[test]
     fn usage_cell_keeps_the_estimate_label_out_of_the_truncatable_list_cell() {
         // AI-45 (story 11-4): the Usage column gets the SAME FR-23/AD-8 treatment
@@ -5481,51 +5420,6 @@ mod tests {
         // …and the qualifier the InHeader cell omits really is carried by the
         // header that surface uses, so it is displaced, never lost.
         assert!(USAGE_LIST_HEADER.contains("est. $"), "{USAGE_LIST_HEADER}");
-    }
-
-    #[test]
-    fn budget_cell_omits_the_dollar_dimension_when_no_rate_is_configured() {
-        // AC-B: a Cost Cap with no Rate is INERT — the engine leaves the dollar
-        // fields absent, and the cell must then show tokens only. It must NEVER
-        // fabricate a `$0.00` cap out of the missing Rate.
-        let budget = budget_view(
-            None,
-            Some((500, 380)),
-            None,
-            None,
-            None,
-            hekma_engine::BreachAction::Pause,
-        );
-
-        let cell = budget_cell(Some(&budget), DollarLabel::Inline);
-        assert_eq!(cell, "cum 380/500 tok (pause)");
-        assert!(!cell.contains('$'), "no Rate must mean no dollar figure");
-    }
-
-    #[test]
-    fn budget_cell_with_no_configured_scope_still_names_the_breach_action() {
-        // Defensive arm: a BudgetView that reached the renderer with an action but
-        // no scope must still say what would happen on breach, rather than render
-        // an empty cell that reads as "no guardrail". An absent budget is a
-        // DIFFERENT thing and keeps the honest `—` seed — assert both so the two
-        // cannot be conflated.
-        let actionless = budget_view(
-            None,
-            None,
-            None,
-            None,
-            None,
-            hekma_engine::BreachAction::Warn,
-        );
-
-        assert_eq!(
-            budget_cell(Some(&actionless), DollarLabel::Inline),
-            "(warn)"
-        );
-        assert_eq!(
-            budget_cell(None, DollarLabel::Inline),
-            FleetEntry::METERING_SEED_CELL
-        );
     }
 
     // ---- Log streaming: broken-pipe discipline + the follow exit note ----

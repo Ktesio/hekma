@@ -1,0 +1,259 @@
+//! The label/value card every `show` view prints: a heading with the
+//! subject and its state, then blocks of `LABEL  value` lines, labels
+//! upper case and dim, values aligned. A block can also be a grid (the
+//! limits block `agent show` and `budget show` share).
+//!
+//! ```text
+//! ▸ echo1  ● running
+//!
+//! KIND         echo-loop
+//! SUPERVISION  session
+//! ```
+//!
+//! A value too long for the width wraps at its spaces onto lines indented
+//! to the value column; it is never cut.
+
+use console::measure_text_width;
+
+use super::look::Look;
+use super::palette::Role;
+use super::status::status_label_on;
+use super::table::{table_display_width, Table, TableCell, TableColumn, MAX_TABLE_WIDTH};
+
+const GAP: &str = "  ";
+
+/// One block of a card.
+#[derive(Clone, Debug)]
+enum Block {
+    /// `LABEL  value` lines.
+    Fields(Vec<(String, String)>),
+    /// Lines drawn already (a grid).
+    Lines(Vec<String>),
+}
+
+/// A card: a heading and its blocks, a blank line between each.
+#[derive(Clone, Debug)]
+pub(crate) struct Card {
+    heading: String,
+    blocks: Vec<Block>,
+}
+
+impl Card {
+    /// A card under `heading` (see [`heading`]).
+    pub(crate) fn new(heading: String) -> Self {
+        Self {
+            heading,
+            blocks: Vec::new(),
+        }
+    }
+
+    /// Add a block of `LABEL  value` lines; an empty block adds nothing.
+    pub(crate) fn fields(mut self, fields: Vec<(String, String)>) -> Self {
+        if !fields.is_empty() {
+            self.blocks.push(Block::Fields(fields));
+        }
+        self
+    }
+
+    /// Add a block of lines drawn already; an empty block adds nothing.
+    pub(crate) fn lines(mut self, lines: Vec<String>) -> Self {
+        if !lines.is_empty() {
+            self.blocks.push(Block::Lines(lines));
+        }
+        self
+    }
+
+    /// The card at `width` in `look`. Every field block shares one label
+    /// width, so the values line up down the whole card.
+    pub(crate) fn render(&self, look: Look, width: usize) -> Vec<String> {
+        let label_width = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Fields(fields) => fields
+                    .iter()
+                    .map(|(label, _)| measure_text_width(label))
+                    .max(),
+                Block::Lines(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut lines = vec![self.heading.clone()];
+        for block in &self.blocks {
+            lines.push(String::new());
+            match block {
+                Block::Fields(fields) => {
+                    for (label, value) in fields {
+                        lines.extend(field_lines(look, label, value, label_width, width));
+                    }
+                }
+                Block::Lines(block) => lines.extend(block.iter().cloned()),
+            }
+        }
+        lines
+    }
+
+    /// Print the card to stdout at the terminal's width.
+    pub(crate) fn print(&self) {
+        for line in self.render(Look::stdout(), table_display_width(MAX_TABLE_WIDTH)) {
+            println!("{line}");
+        }
+    }
+}
+
+/// A card's heading: the marker, the subject in bold, and its state with
+/// its mark (`▸ echo1  ● running`), or the subject alone.
+pub(crate) fn heading(look: Look, subject: &str, status: Option<&str>) -> String {
+    let head = format!(
+        "{} {}",
+        look.paint(Role::Quiet, look.glyphs.title()),
+        look.paint_bold(Role::Text, subject)
+    );
+    match status {
+        Some(status) => format!("{head}  {}", status_label_on(look, status)),
+        None => head,
+    }
+}
+
+/// One field's lines: the dim label padded to `label_width`, then the value,
+/// wrapped at its spaces when it does not fit beside the label.
+fn field_lines(
+    look: Look,
+    label: &str,
+    value: &str,
+    label_width: usize,
+    width: usize,
+) -> Vec<String> {
+    let pad = label_width.saturating_sub(measure_text_width(label));
+    let label = format!("{}{}", look.paint(Role::Quiet, label), " ".repeat(pad));
+    let indent = " ".repeat(label_width + GAP.len());
+    let room = width.saturating_sub(label_width + GAP.len()).max(20);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in value.split(' ') {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if measure_text_width(&candidate) > room && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            current = word.to_string();
+        } else {
+            current = candidate;
+        }
+    }
+    lines.push(current);
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(number, text)| {
+            let line = if number == 0 {
+                format!("{label}{GAP}{text}")
+            } else {
+                format!("{indent}{text}")
+            };
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
+/// A grid inside a card: a dim header and rows, every cell whole, numbers
+/// right-aligned where the column says so.
+pub(crate) fn grid(look: Look, columns: &[TableColumn], rows: &[Vec<TableCell>]) -> Vec<String> {
+    let table = Table {
+        title: "",
+        counts: String::new(),
+        columns,
+        rows,
+        wide: true,
+    };
+    // A wide table never drops a column; skip its title and blank line.
+    table.render(look, MAX_TABLE_WIDTH).lines.split_off(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::marks::Glyphs;
+    use super::super::testing::{self, plain};
+    use super::*;
+
+    fn card() -> Card {
+        Card::new(heading(plain(), "echo1", Some("running")))
+            .fields(vec![
+                ("KIND".into(), "echo-loop".into()),
+                ("SUPERVISION".into(), "session".into()),
+            ])
+            .fields(Vec::new())
+            .lines(grid(
+                plain(),
+                &[
+                    TableColumn::new("BUDGET (est. $)", 1, 40),
+                    TableColumn::new("LEFT", 1, 10).right(),
+                ],
+                &[vec![
+                    TableCell::plain("tokens per run"),
+                    TableCell::plain("1000"),
+                ]],
+            ))
+            .fields(vec![(
+                "USAGE (est. $)".into(),
+                "cumulative in 153990 / out 14410; this run: in 153990 / out 14410 / cached 512"
+                    .into(),
+            )])
+    }
+
+    #[test]
+    fn a_card_aligns_every_value_and_wraps_without_cutting() {
+        let lines = card().render(plain(), 60);
+        assert_eq!(
+            lines,
+            [
+                "▸ echo1  ● running",
+                "",
+                "KIND            echo-loop",
+                "SUPERVISION     session",
+                "",
+                "BUDGET (est. $)  LEFT",
+                "tokens per run   1000",
+                "",
+                "USAGE (est. $)  cumulative in 153990 / out 14410; this run:",
+                "                in 153990 / out 14410 / cached 512",
+            ]
+        );
+        for line in &lines {
+            assert!(measure_text_width(line) <= 60, "{line}");
+        }
+        // Wide enough: one line.
+        assert!(card().render(plain(), 132).len() == 9);
+    }
+
+    #[test]
+    fn the_heading_carries_the_mark_and_has_an_ascii_twin() {
+        let ascii = testing::look(false, Glyphs::Ascii);
+        assert_eq!(heading(ascii, "run_X", Some("held")), "> run_X  = held");
+        assert_eq!(heading(plain(), "budget", None), "▸ budget");
+        let colour = testing::look(true, Glyphs::Unicode);
+        assert!(heading(colour, "a", None).contains("\u{1b}[1ma"));
+    }
+
+    #[test]
+    fn a_word_longer_than_the_room_stays_whole() {
+        let id = "run_01M9NGAVMFV37N0ZVR710NP5MWXXXXXXXXXXXXXXXX";
+        let lines = field_lines(plain(), "RUN", id, 3, 40);
+        assert_eq!(lines, [format!("RUN  {id}")]);
+    }
+
+    #[test]
+    fn card_snapshots() {
+        testing::snapshot_settings().bind(|| {
+            insta::assert_snapshot!("card_60", card().render(plain(), 60).join("\n"));
+            insta::assert_snapshot!(
+                "card_80_colour",
+                card()
+                    .render(testing::look(true, Glyphs::Unicode), 80)
+                    .join("\n")
+            );
+        });
+    }
+}
