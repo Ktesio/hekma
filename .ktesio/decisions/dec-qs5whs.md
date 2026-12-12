@@ -15,3 +15,5 @@ Ruled by Islam on 2026-12-12 through his goal "Apply the entire plan, go with yo
 `--json` on `agent start`, `register`, `remove` and `send` ships first. The bare state word that `agent start` prints after its `✓ Started` line is removed one release later, so in 0.13.0 it stays and goes in 0.14.0 with a release-note line. Applies to PR 6.4.
 
 Why: those verbs have no `--json` today, so scripts can only read the human text; they need the document before the text changes.
+
+Supersedes: the engineer's first recommendation (remove the bare word in 0.13.0, in the same release that adds `--json`), which the plan's first part reversed.

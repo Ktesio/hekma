@@ -100,7 +100,7 @@ The 80×24 board, the 60-column card layout, the Run detail screen, every state 
 **Line mode**
 - Split `crates/hekma/src/ui.rs` into a `ui/` module: `color`, `palette`, `marks`, `status`, `meter`, `table`, `card`, `diag`, `hint`, `ticker`.
 - Keep `console`. It already does truecolour and per-stream colour, so the palette needs no new crate.
-- No table crate: neither candidate does priority-drop, and the current engine has 14 width tests.
+- No table crate: neither candidate does priority-drop, and the current table layout in `ui.rs` has its own width tests (eight of the file's 14 tests).
 - Render functions take a `ColorChoice` argument. Nothing toggles colour globally in tests, because `cargo test` runs threads in parallel.
 
 **`hekma top`**
