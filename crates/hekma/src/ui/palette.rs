@@ -1,9 +1,9 @@
 //! What each colour means, and which shades draw it.
 //!
-//! Colour means state and nothing else (D1, `dec-fvdj5v`). Every coloured
-//! piece of human output names a [`Role`] and goes through [`paint`] (or
-//! [`paint_bold`] for the one subject a line has), so a role's shade is
-//! decided here and nowhere else:
+//! Colour means a state, or something you can type, and nothing else (D1,
+//! `dec-fvdj5v`). Every coloured piece of human output names a [`Role`] and
+//! goes through [`paint`] (or [`paint_bold`] for the one subject a line has),
+//! so a role's shade is decided here and nowhere else:
 //!
 //! | Role | Means | `ansi` (default) | `brand` |
 //! |---|---|---|---|

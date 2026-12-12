@@ -51,7 +51,7 @@ hekma ps --json --color always > runs.json
 
 ## Palette
 
-Colour means state and nothing else. Every coloured piece of output has one of six roles:
+Colour means a state, or something you can type, and nothing else. Every coloured piece of output has one of six roles:
 
 | Role | Means | Where | Default (`ansi`) | `HEKMA_THEME=brand` |
 |------|-------|-------|------------------|---------------------|
