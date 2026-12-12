@@ -300,7 +300,7 @@ Send text input to a running Agent Instance's native input channel (v1: the spaw
 hekma agent send my-agent "hello there"
 ```
 
-A trailing newline is appended to `<text>` if it does not already end with one. Unlike `pause`/`resume`, `send` is not a lifecycle transition: the instance's state is unchanged, and only a confirmation prints to stdout.
+A trailing newline is appended to `<text>` if it does not already end with one. A text that starts with a hyphen, such as `"-5 degrees"`, is sent as is. The one exception is the [global `--color` flag](#colour---color-autoalwaysnever): a text that is exactly `--color` or starts with `--color=` is read as the flag, so put `--` before it (`hekma agent send my-agent -- --color=red`). Unlike `pause`/`resume`, `send` is not a lifecycle transition: the instance's state is unchanged, and only a confirmation prints to stdout.
 
 The same three-way honesty as `pause`, with one difference: a **guaranteed** and a **best-effort** interaction level both deliver the input identically (there is no OS-conditional difference in writing to a pipe — best-effort is purely an adapter-author signal), while an **unsupported** interaction level fails fast, quoting the Capability Declaration.
 
@@ -407,7 +407,7 @@ Both backing kinds travel with the Agent Home — the attachment lives in the st
 
 1. **Stop first.** Attach/detach aside, copy from a quiescent state: bring the instance to a terminal state (`registered`, `stopped`, or `failed`).
 2. **Copy the whole state dir**, preserving the relative layout (`state.db`, `secrets.toml` if present, and everything under `agents/`). Do not reorganize or rename anything inside it.
-3. **Open at the same relative location on the target machine** (or set `KTESIO_STATE_DIR` to the copied root).
+3. **Open at the same relative location on the target machine** (or set `HEKMA_STATE_DIR` to the copied root).
 
 The `filesystem` memory tree arrives byte-identical and the instance runs with memory intact; the delegation recorded for a `native` backing travels too. One caveat: a state database written by a NEWER Hekma version refuses to open on an older one with a clear schema-version error — upgrade before copying forward.
 
@@ -1076,18 +1076,25 @@ These codes are a **v1 compatibility surface**, governed by the same deprecation
 
 On a colour terminal, the state words in `hekma agent list`, `hekma agent show` (the State row and the capability levels), the capability levels `hekma agent register` prints, and `hekma ps` take the colour of what they mean, in the terminal's own 16 colours so its theme picks the shades: `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting`, `stopping` and anything else stay plain. A cell is read by its first word, so `held (3 calls, oldest 12s)` is yellow as a whole. Only the colour is added: the words never change, so piped output prints exactly what it did before, and `--json` is unchanged.
 
+### Colour: `--color <auto|always|never>`
+
+Every command takes the global `--color` flag. `auto`, the default, colours a stream when it is a colour terminal, unless the environment says otherwise: `NO_COLOR` turns colour off, `CLICOLOR_FORCE` turns it on even in a pipe, and `TERM=dumb` or `CLICOLOR=0` turn it off. `always` and `never` override all of them. Colour is decided separately for stdout and stderr, so an error's `✗` is red on a terminal even when stdout is piped. clap's own usage errors and `--help` follow the same choice. `--json` output never carries colour. [Output and colour](output.md) has the full order of the rules and the variables.
+
 ### Environment variables
 
-Two environment variables control `hekma`'s own behavior (they are never injected into the agent's environment):
+These environment variables control `hekma`'s own behavior. They are never injected into the agent's environment.
 
 | Variable | Meaning |
 |----------|---------|
-| `KTESIO_STATE_DIR` | Overrides the state directory location. Precedence: explicit CLI path (where supported) → `KTESIO_STATE_DIR` → the platform data dir. A relative path is refused with a diagnostic. |
-| `KTESIO_NO_UPDATE_CHECK` | Set to `1` to disable the GitHub Release update check. The check is also skipped automatically when `CI=true`. |
+| `HEKMA_STATE_DIR` | Overrides the state directory location. Precedence: explicit CLI path (where supported) → `HEKMA_STATE_DIR` → the platform data dir. A relative path is refused with a diagnostic. The legacy name `KTESIO_STATE_DIR` still works; if both are set they must name the same directory, or the command is refused. |
+| `HEKMA_NO_UPDATE_CHECK` | Set to `1` to disable the GitHub Release update check. The check is also skipped automatically when `CI=true`. The legacy name `KTESIO_NO_UPDATE_CHECK` still works; either one disables the check. |
+| `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM`, `COLUMNS` | Colour and table width. See [Output and colour](output.md#environment-variables). |
+
+Some commands read more variables, documented with the command: `HEKMA_LOGS_BACKLOG_LINES` with `hekma agent logs`, and `HEKMA_HANDOFF` and `HEKMA_SHIM` with `hekma serve`.
 
 ### Update checks
 
-When a `hekma` subcommand runs, Hekma checks whether a newer GitHub Release is available, using an hourly cache. If an update is available, it prints a short stderr notice asking you to run `hekma self-update`. Machine-readable JSON on stdout is unaffected. `hekma serve` is exempt — a long-running host is not a point-in-time command, and its stderr stream carries host diagnostics, not update notices. Disable checks with `KTESIO_NO_UPDATE_CHECK=1` (also skipped when `CI=true`).
+When a `hekma` subcommand runs, Hekma checks whether a newer GitHub Release is available, using an hourly cache. If an update is available, it prints a short stderr notice asking you to run `hekma self-update`. Machine-readable JSON on stdout is unaffected. `hekma serve` is exempt — a long-running host is not a point-in-time command, and its stderr stream carries host diagnostics, not update notices. Disable checks with `HEKMA_NO_UPDATE_CHECK=1` (or the legacy `KTESIO_NO_UPDATE_CHECK=1`; also skipped when `CI=true`).
 
 ### `hekma self-update [--no-restart]`
 

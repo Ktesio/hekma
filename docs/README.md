@@ -20,6 +20,7 @@ Hekma is a [Ktesio](https://ktesio.com) project, developed in the open at [ktesi
 - [Getting started](get-started.md)
 - [Installation](installation.md)
 - [Command reference](commands.md)
+- [Output and colour](output.md)
 - [Troubleshooting](troubleshooting.md)
 
 ## The control plane

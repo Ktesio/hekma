@@ -5,7 +5,8 @@ mod install_channel;
 mod ui;
 mod update_check;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use ui::color::{ColorChoice, ColorWhen};
 
 // The license is a custom one (LICENSE, `license-file` in the manifests), so
 // Cargo exposes no `CARGO_PKG_LICENSE` value for it (that env is empty under
@@ -310,6 +311,11 @@ Examples:
     after_help = HELP_FOOTER
 )]
 struct Cli {
+    /// When to colour output: auto follows NO_COLOR, CLICOLOR_FORCE and
+    /// TERM=dumb, then whether each stream is a terminal; always and never
+    /// override them
+    #[arg(long, value_enum, value_name = "WHEN", global = true, default_value_t = ColorWhen::Auto)]
+    color: ColorWhen,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -1427,7 +1433,8 @@ enum AgentCommands {
         /// Name of the Agent Instance to send input to
         name: String,
         /// The text to send (a trailing newline is added if missing). A value
-        /// that starts with - or --, such as "-5 degrees", is sent as is.
+        /// that starts with - or --, such as "-5 degrees", is sent as is, but
+        /// --color and --color=... are the global flag: send them after --.
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
@@ -1557,7 +1564,16 @@ enum ConfigCommands {
 /// the same program, so there is exactly one CLI implementation.
 #[cfg(not(tarpaulin_include))]
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // clap prints its usage errors and `--help` while parsing, before the
+    // parsed `--color` exists: decide from a pre-scan of argv first.
+    let early = ColorChoice::detect(ui::color::scan_color_flag(&args));
+    early.apply();
+    let cli = parse_cli(&args, early).unwrap_or_else(|err| err.exit());
+    // The parsed flag is the authority; the pre-scan only stood in for it
+    // while clap could still print. Decided once, before any other output.
+    let colour = ColorChoice::detect(cli.color);
+    colour.apply();
 
     if should_check_for_updates(&cli.command) {
         if let Some(notice) = update_check::maybe_notice() {
@@ -2109,7 +2125,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
         }
         None => {
-            Cli::command().print_help()?;
+            cli_command(colour).print_help()?;
             println!();
             Ok(())
         }
@@ -2134,6 +2150,22 @@ fn lifecycle_args(
     }
 }
 
+/// The CLI's clap command, its colour and styles following `colour`.
+fn cli_command(colour: ColorChoice) -> clap::Command {
+    Cli::command()
+        .color(colour.for_clap())
+        .styles(ui::color::clap_styles())
+}
+
+/// Parse `args` (the program name first) as [`Cli::parse`] would, with clap's
+/// own output coloured by `colour`. A usage error, `--help` or `--version`
+/// comes back as the `clap::Error` that prints it.
+fn parse_cli(args: &[std::ffi::OsString], colour: ColorChoice) -> Result<Cli, clap::Error> {
+    let mut command = cli_command(colour);
+    let mut matches = command.try_get_matches_from_mut(args)?;
+    Cli::from_arg_matches_mut(&mut matches).map_err(|err| err.format(&mut command))
+}
+
 fn should_check_for_updates(command: &Option<Commands>) -> bool {
     matches!(command, Some(command) if !matches!(command, Commands::SelfUpdate { .. } | Commands::Serve { .. } | Commands::Shim { .. }))
 }
@@ -2141,7 +2173,7 @@ fn should_check_for_updates(command: &Option<Commands>) -> bool {
 /// Classify a returned diagnostic into the documented, stable numeric exit
 /// code (story 4-3, FR-26 / PRD §7), print it, and terminate the process.
 /// clap's own usage/parse errors already exit `2` and `--help`/`--version`
-/// exit `0` from inside `Cli::parse()`, so they never reach here; this maps
+/// exit `0` from [`run`]'s parse (`clap::Error::exit`), so they never reach here; this maps
 /// only the runtime diagnostics, with any unmapped error falling to `1`
 /// (preserving the pre-4-3 behavior). See `exit_code::classify`.
 #[cfg(not(tarpaulin_include))]
@@ -2683,6 +2715,75 @@ mod tests {
         assert!(
             normalize(binding).contains(&normalize(title)),
             "LICENSE's terms must contain the printed license title {title:?}"
+        );
+    }
+
+    #[test]
+    fn the_color_flag_is_global_and_parsed_where_clap_reads_flags() {
+        let off = ColorChoice {
+            stdout: false,
+            stderr: false,
+        };
+        let parse = |line: &str| {
+            let args: Vec<std::ffi::OsString> = line.split(' ').map(Into::into).collect();
+            parse_cli(&args, off)
+        };
+        assert_eq!(parse("hekma agent list").unwrap().color, ColorWhen::Auto);
+        assert_eq!(
+            parse("hekma --color never agent list").unwrap().color,
+            ColorWhen::Never
+        );
+        assert_eq!(
+            parse("hekma ps --all --color=always").unwrap().color,
+            ColorWhen::Always
+        );
+        // `agent send`'s text takes a leading hyphen, but `--color` is still
+        // the global flag there (as a value-less one, a usage error); after
+        // `--` it is the text.
+        let as_flag = parse("hekma agent send x --color never hi").unwrap();
+        assert_eq!(as_flag.color, ColorWhen::Never);
+        assert_eq!(
+            parse("hekma agent send x --color")
+                .err()
+                .map(|err| err.exit_code()),
+            Some(2)
+        );
+        let as_text = parse("hekma agent send x -- --color").unwrap();
+        assert_eq!(as_text.color, ColorWhen::Auto);
+        let Some(Commands::Agent {
+            command: AgentCommands::Send { text, .. },
+        }) = as_text.command
+        else {
+            panic!("expected agent send");
+        };
+        assert_eq!(text, "--color");
+        assert_eq!(
+            parse("hekma agent send x hi --color never").unwrap().color,
+            ColorWhen::Never
+        );
+        assert_eq!(
+            parse("hekma --color never agent send x hi").unwrap().color,
+            ColorWhen::Never
+        );
+        // A bad value, an unknown subcommand and --help come back as clap's
+        // errors, with clap's exit codes.
+        let bad = parse("hekma --color sometimes ps")
+            .err()
+            .expect("a usage error");
+        assert_eq!(bad.exit_code(), 2);
+        assert!(bad.use_stderr());
+        let bogus = parse("hekma --color never bogus")
+            .err()
+            .expect("a usage error");
+        assert_eq!(bogus.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        let help = parse("hekma --help").err().expect("help is clap's exit");
+        assert_eq!(help.exit_code(), 0);
+        assert!(!help.use_stderr());
+        // Uncoloured, the help clap renders is the derive's own help.
+        assert_eq!(
+            help.to_string(),
+            Cli::command().render_help().to_string(),
+            "the colour settings change no words"
         );
     }
 

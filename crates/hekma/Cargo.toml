@@ -26,9 +26,11 @@ path = "src/bin/hkm.rs"
 [dependencies]
 hekma-engine = { workspace = true }
 # Story 17-2 (AD-2 amendment): the long-running Service Host — the `serve`
-# subcommand's engine. The ONLY new normal edge (`cargo tree -p hekma -e
-# normal` gains exactly `hekma-host` + its engine/tokio subtree, no axum);
-# the CLI source stays synchronous (the embed-clean audit pins that).
+# subcommand's engine. Its normal edge brings in `hekma-host`'s whole
+# subtree: tokio, axum 0.8 for the Control API (story 17-3), hyper and
+# rustls for the metering proxy (see crates/hekma-host/Cargo.toml). Only
+# that crate uses them: the CLI source stays synchronous (the embed-clean
+# audit pins that).
 hekma-host = { workspace = true }
 clap = { workspace = true }
 console = { workspace = true }
