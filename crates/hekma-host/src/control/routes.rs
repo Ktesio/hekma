@@ -1808,7 +1808,7 @@ fn checked_drain_bound(timeout_ms: Option<u64>) -> ApiResult<Option<Duration>> {
 
 /// An optional JSON body: absent (zero bytes) is the default, a present one
 /// must parse.
-fn optional_body<T: serde::de::DeserializeOwned + Default>(
+pub(crate) fn optional_body<T: serde::de::DeserializeOwned + Default>(
     body: &Bytes,
     shape: &str,
 ) -> ApiResult<T> {
