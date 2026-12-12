@@ -49,9 +49,12 @@ fn hekma(args: &[&str], state_dir: &Path, env: &[(&str, &str)]) -> KtRun {
     }
 }
 
-/// Every look a person can ask for: a global flag (placed before the
-/// command) and the environment it runs in.
-fn looks() -> Vec<(Vec<&'static str>, Vec<(&'static str, &'static str)>)> {
+/// One look: global flags (placed before the command) and the environment
+/// it runs in.
+type Look = (Vec<&'static str>, Vec<(&'static str, &'static str)>);
+
+/// Every look a person can ask for.
+fn looks() -> Vec<Look> {
     vec![
         (vec!["--color", "always"], vec![]),
         (vec!["--color", "never"], vec![]),
