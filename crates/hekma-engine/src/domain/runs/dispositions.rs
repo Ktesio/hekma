@@ -9,8 +9,9 @@
 //!
 //! A verb needs a Run whose calls reach the proxy (a wire path, a Lease or an
 //! active Run Key, the test the sweep uses): one that reaches it by none of
-//! them (an `observed` Run known only from its telemetry, a self-reported
-//! agent's Run whose Run Key was revoked) is refused naming why, and so is
+//! them (a self-reported agent's Run whose Run Key was revoked, or an
+//! `observed` Run known only from its telemetry, where the Lease it holds
+//! does not count, being only a heartbeat) is refused naming why, and so is
 //! an ended Run.
 
 use super::ops::{self, RunChanges};
@@ -62,8 +63,10 @@ pub struct DispositionOutcome {
     /// For a Run with no wire path of its own: what the verb acts on (the
     /// calls made through the metering proxy with its Run Key, not calls
     /// sent straight to a provider), or, for a release or a reroute off
-    /// where nothing reaches the proxy now, that nothing does. `None` for a
-    /// Run with a wire path.
+    /// where nothing reaches the proxy now, that nothing does. For a
+    /// reroute off on any Run, also that a Run above is still set to send
+    /// its calls to a route. `None` for a Run with a wire path when no Run
+    /// above reroutes it.
     pub qualifier: Option<String>,
 }
 
@@ -80,6 +83,28 @@ fn reaches_proxy(store: &SqliteStore, record: &RunRecord) -> Result<bool, RunErr
         return Ok(store.reaches_proxy(&record.run_id)?);
     }
     Ok(record.wire_path || has_run_key(store, record, true)?)
+}
+
+/// The instance a lifecycle `verb` acts on for `record`, or the per-Run
+/// refusal ([`super::verbs::run_verb_target`]), told whether the Run's own
+/// calls, or those of a Run beneath it, reach the metering proxy
+/// ([`reaches_proxy_below`], what a hold acts on) so a Run with no wire path
+/// is refused with the true reason. Read only where it matters: not for a Run
+/// with a wire path, an ended Run, or one that owns the process the verb acts
+/// on.
+pub(crate) fn lifecycle_target(
+    store: &SqliteStore,
+    verb: RunLifecycleVerb,
+    record: &RunRecord,
+) -> Result<String, RunError> {
+    let owns_process = record.process_owner
+        && super::verbs::verb_cell(verb.table_row(), record.control_depth, record.wire_path)
+            .available;
+    let reaches = !record.wire_path
+        && !record.is_ended()
+        && !owns_process
+        && reaches_proxy_below(store, record)?;
+    super::verbs::run_verb_target(verb, record, reaches)
 }
 
 /// Whether the Run holds a Run Key: an active one, or (`active` false) any.
@@ -119,7 +144,9 @@ fn needs_reach(verb: &DispositionVerb) -> bool {
 /// The verb × depth gate: a Run the proxy can act on, for the verbs that
 /// start acting (see [`needs_reach`]). An ended Run is refused for every
 /// verb; a Run that, with every Run beneath it, reaches the proxy by no wire
-/// path, no Lease and no active Run Key is refused naming why.
+/// path, no Lease and no active Run Key is refused naming why. The Lease an
+/// `observed` Run holds does not count: it is only a heartbeat, which no
+/// call goes through.
 fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Result<(), RunError> {
     use super::ControlDepth;
     if record.is_ended() {
@@ -184,11 +211,38 @@ fn gate(store: &SqliteStore, record: &RunRecord, verb: &DispositionVerb) -> Resu
 /// (or one beneath it), never on calls its agent sends straight to its
 /// provider (the reach of a self-reported agent is only ever conditional).
 /// For a release or a reroute off where nothing reaches the proxy now, that
-/// nothing does. `None` for a Run with a wire path.
+/// nothing does, and whether calls made later with a new Run Key are held:
+/// they are while a hold still stands on this Run or on a Run above it, as
+/// the verb leaves it (`planned`: the verb has not acted yet, so a `release`
+/// is counted as having deleted this Run's own hold). A `reroute` off on any
+/// Run also says a Run above is still set to send its calls to a route (the
+/// proxy uses the nearest). `None` for a Run with a wire path otherwise.
 fn qualifier(
     store: &SqliteStore,
     record: &RunRecord,
     verb: &DispositionVerb,
+    planned: bool,
+) -> Result<Option<String>, RunError> {
+    let reach = reach_qualifier(store, record, verb, planned)?;
+    // A reroute off clears only this Run's own reroute: one above it still
+    // steers its calls, whatever the Run's reach.
+    let above = if *verb == DispositionVerb::Reroute(None) {
+        reroute_above(store, record)?
+    } else {
+        None
+    };
+    Ok(match (reach, above) {
+        (Some(reach), Some(above)) => Some(format!("{reach}. {above}")),
+        (reach, above) => reach.or(above),
+    })
+}
+
+/// The part of [`qualifier`] about what the Run reaches the proxy by.
+fn reach_qualifier(
+    store: &SqliteStore,
+    record: &RunRecord,
+    verb: &DispositionVerb,
+    planned: bool,
 ) -> Result<Option<String>, RunError> {
     if record.wire_path {
         return Ok(None);
@@ -208,13 +262,16 @@ fn qualifier(
         // A parked call came through a Run Key since revoked: this Run's own
         // only if it ever held one (token rows are never deleted).
         let parked = if has_run_key(store, record, false)? {
-            "Any call still parked there was made with a Run Key since revoked, and is refused \
-             (`401 hekma_credential_revoked`) once released; calls made later with a new Run Key \
-             are not held"
+            format!(
+                "Any call still parked there was made with a Run Key since revoked, and is \
+                 refused (`401 hekma_credential_revoked`) once released; {}",
+                new_key_calls(store, record, verb, planned)?
+            )
         } else {
             "This Run never held a Run Key, so no call of its own is parked there; a call a Run \
              beneath it made with a Run Key since revoked is refused (`401 \
              hekma_credential_revoked`) once released"
+                .to_string()
         };
         return Ok(Some(format!(
             "{reaches}: the {} clears what was stored. {parked}",
@@ -227,6 +284,138 @@ fn qualifier(
          provider are not affected",
         verb.as_str()
     )))
+}
+
+/// What parks calls made later with a new Run Key on `record`, for the
+/// qualifier: every hold or pause that stands after the verb, each with the
+/// command that lifts it, or that none does. A hold on the Run itself stands
+/// unless the verb is the `release` that deletes it; a hold on a Run above
+/// it, and a paused agent's Run in the chain or hosting the Run, stand
+/// whatever the verb does. A budget `pause` is not named here: a release's
+/// `still_parked` says that.
+fn new_key_calls(
+    store: &SqliteStore,
+    record: &RunRecord,
+    verb: &DispositionVerb,
+    planned: bool,
+) -> Result<String, RunError> {
+    let id = record.run_id.as_str();
+    let resume = |run: &RunRecord| match run.instance.as_deref() {
+        Some(agent) => format!("`hekma agent resume {agent}`"),
+        None => "a resume of the agent".to_string(),
+    };
+    let mut parks: Vec<String> = Vec::new();
+    let own_hold = store
+        .run_disposition_reasons(&record.run_id)?
+        .iter()
+        .any(|reason| reason == "hold")
+        && !(planned && *verb == DispositionVerb::Release);
+    if own_hold {
+        parks.push(format!(
+            "the hold on this Run (lifted by `hekma release {id}`)"
+        ));
+    }
+    let mut paused: Vec<RunRecord> = Vec::new();
+    if record.process_owner && record.status == RunStatus::Held {
+        parks.push(format!(
+            "the pause of the agent that hosts this Run (lifted by {})",
+            resume(record)
+        ));
+        paused.push(record.clone());
+    }
+    for holder in super::verbs::holders_above(store, record)? {
+        let above = holder.run.run_id.as_str();
+        if holder.held {
+            parks.push(format!(
+                "the hold on Run `{above}` above it (lifted by `hekma release {above}`)"
+            ));
+        }
+        if holder.paused {
+            parks.push(format!(
+                "the pause of the agent that hosts Run `{above}` above it (lifted by {})",
+                resume(&holder.run)
+            ));
+            paused.push(holder.run);
+        }
+    }
+    // The proxy reads the agent's own Run whatever the chain between: a Run
+    // inside a paused agent is parked too.
+    if let Some(owner) = record
+        .instance
+        .as_deref()
+        .and_then(|instance| crate::domain::InstanceName::new(instance).ok())
+        .map(|instance| store.open_process_run(&instance))
+        .transpose()?
+        .flatten()
+    {
+        if owner.status == RunStatus::Held && !paused.iter().any(|run| run.run_id == owner.run_id) {
+            parks.push(format!(
+                "the pause of the agent that hosts it (lifted by {})",
+                resume(&owner)
+            ));
+        }
+    }
+    Ok(match parks.split_last() {
+        None => "no Operator hold or agent pause stands on it or above it, so none parks calls made later \
+                 with a new Run Key"
+            .to_string(),
+        Some((only, [])) => {
+            format!("calls made later with a new Run Key are held too, by {only}")
+        }
+        Some((last, rest)) => format!(
+            "calls made later with a new Run Key are held too, by {} and {last}",
+            rest.join(", ")
+        ),
+    })
+}
+
+/// The nearest Run above `record` that reroutes it, read as the proxy does
+/// (the nearest reroute up the open chain wins), and the way to clear it.
+fn reroute_above(store: &SqliteStore, record: &RunRecord) -> Result<Option<String>, RunError> {
+    for ancestor in store.run_chain(&record.run_id)?.into_iter().skip(1) {
+        if ancestor.is_ended() {
+            break;
+        }
+        let route = store
+            .run_disposition_reasons(&ancestor.run_id)?
+            .into_iter()
+            .find_map(|reason| reason.strip_prefix("reroute ").map(str::to_string));
+        if let Some(route) = route {
+            let above = ancestor.run_id.as_str();
+            return Ok(Some(format!(
+                "A Run above it is set to send its calls to a route: Run `{above}` is set to send \
+                 them to `{route}` (`hekma reroute {above} --off` clears that)"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The qualifier `verb` would carry on `run_id` as the state stands now,
+/// read-only and with planned semantics (the verb's own act already done: a
+/// release has deleted the Run's own hold), without the refusals
+/// [`plan`] answers. A set re-words each row with it once every Run has
+/// acted, so a row whose re-plan would be refused (a Run still held from
+/// above) is still worded from what holds it now. An ended Run is refused
+/// `RunEnded`.
+pub(crate) fn planned_qualifier(
+    store: &SqliteStore,
+    run_id: &RunId,
+    verb: &DispositionVerb,
+) -> Result<Option<String>, RunError> {
+    let record = store
+        .run_record(run_id)?
+        .ok_or_else(|| RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })?;
+    // Runs are never deleted: one another client closed since its act has
+    // nothing left to say, so the caller keeps what its own act answered.
+    if record.is_ended() {
+        return Err(RunError::RunEnded {
+            run_id: run_id.as_str().to_string(),
+        });
+    }
+    qualifier(store, &record, verb, true)
 }
 
 /// Whether `verb` would act on `run_id`, read-only: the refusal the act
@@ -286,7 +475,7 @@ fn plan_with(
     if let DispositionVerb::Reroute(Some(route)) = verb {
         check_route(store, &record, route)?;
     }
-    let qualifier = qualifier(store, &record, verb)?;
+    let qualifier = qualifier(store, &record, verb, true)?;
     Ok((record, qualifier))
 }
 
@@ -365,7 +554,7 @@ pub(crate) fn end_for_verb(
             run_id: run_id.as_str().to_string(),
         })?;
     if super::verbs::disposition_for(verb, &record).is_none() {
-        let instance = super::verbs::run_verb_target(verb, &record)?;
+        let instance = lifecycle_target(store, verb, &record)?;
         return Err(RunError::OwnsProcess {
             run_id: run_id.as_str().to_string(),
             instance,
@@ -523,7 +712,7 @@ pub(crate) fn apply(
             changed,
             reasons,
             still_parked: None,
-            qualifier: qualifier(store, &record, verb)?,
+            qualifier: qualifier(store, &record, verb, false)?,
         },
         changes,
     ))

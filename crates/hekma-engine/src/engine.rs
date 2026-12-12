@@ -77,6 +77,7 @@ use crate::domain::{
     RunListing, RunRecord, RunSummary, RunVerbError, RunView, Selector,
 };
 // Story 23-1: the endpoint bindings the facade writes and reads.
+use crate::domain::runs::verbs::Holder;
 use crate::domain::{
     Binding, BindingCredential, BindingCredentialClass, BindingError, BindingPatch, BindingSpec,
     IssuedBindingCredential, RouteSpec,
@@ -225,7 +226,7 @@ fn plan_run_verb_in(
     // Story 23-4: on a wire Run the verb maps to a disposition.
     if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
         refuse_resume_under_held_ancestor(registry, verb, &record)?;
-        crate::domain::runs::verbs::run_verb_target(verb, &record)?;
+        registry.lifecycle_target(verb, &record)?;
     } else if verb == RunLifecycleVerb::Resume
         && record.status == crate::domain::RunStatus::Held
         && !registry
@@ -269,13 +270,13 @@ fn plan_in_set<T>(
     let Some(record) = registry.run_record(run_id).ok().flatten() else {
         return Err(refusal);
     };
-    let Ok(holders) = registry.holders_above(&record) else {
+    let Ok(holders) = registry.holders_of_held_child(&record) else {
         return Err(refusal);
     };
     // The plan refused it, and it is held from above: it is `held by parent`.
-    let standing: Vec<&RunRecord> = holders
+    let standing: Vec<&Holder> = holders
         .iter()
-        .filter(|holder| !lifted_by_set(registry, holder, members, release, plan))
+        .filter(|holder| !lifted_by_set(holder, members, release, plan))
         .collect();
     match (standing.first(), holders.first()) {
         (None, Some(_)) => plan(run_id, true),
@@ -284,10 +285,9 @@ fn plan_in_set<T>(
             // is held (not paused) once the set has acted: the refusal is
             // worded as the act words it then, with `hekma release` as the
             // remedy, not a resume the set already makes.
-            let mut holder = (*nearest).clone();
+            let mut holder = nearest.run.clone();
             if !release
-                && holder.process_owner
-                && holder.status == crate::domain::RunStatus::Held
+                && nearest.paused
                 && members
                     .iter()
                     .any(|member| member == holder.run_id.as_str())
@@ -317,28 +317,23 @@ fn plan_in_set<T>(
 /// A holder that is no member, one the verb leaves held, and a Run whose own
 /// plan is refused are not lifted.
 fn lifted_by_set<T>(
-    registry: &Registry,
-    holder: &RunRecord,
+    holder: &Holder,
     members: &[String],
     release: bool,
     plan: &dyn Fn(&RunId, bool) -> Result<T, RunError>,
 ) -> bool {
-    let own_hold = registry
-        .run_disposition_reasons(&holder.run_id)
-        .is_ok_and(|reasons| reasons.iter().any(|reason| reason == "hold"));
-    let paused_agent = holder.process_owner && holder.status == crate::domain::RunStatus::Held;
-    let lifts = match (release, paused_agent) {
+    let lifts = match (release, holder.paused) {
         // A release never resumes an agent.
         (true, true) => false,
-        (true, false) => own_hold,
-        (false, true) => !own_hold,
-        (false, false) => own_hold && !holder.process_owner,
+        (true, false) => holder.held,
+        (false, true) => !holder.held,
+        (false, false) => holder.held && !holder.run.process_owner,
     };
     lifts
         && members
             .iter()
-            .any(|member| member == holder.run_id.as_str())
-        && plan(&holder.run_id, false).is_ok()
+            .any(|member| member == holder.run.run_id.as_str())
+        && plan(&holder.run.run_id, false).is_ok()
 }
 
 /// Map a [`Supervisor::stop`] failure encountered during [`Engine::remove`]'s
@@ -3524,6 +3519,25 @@ impl Engine {
         .await
     }
 
+    /// The `qualifier` a disposition `verb` (`release`, or a reroute off)
+    /// carries on Run `run_id` as the state stands now: what still parks its
+    /// calls or reroutes them, worded as after the verb, without the
+    /// refusals [`Engine::plan_disposition`] answers. A set act reads it
+    /// again once every Run has acted. Reads only.
+    pub async fn disposition_qualifier(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+    ) -> Result<Option<String>, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.disposition_qualifier(&run_id, &verb)
+        })
+        .await
+    }
+
     /// The instance a Run-grain verb acts on, checked and acted under the
     /// SAME locks (so a Run that ends — and a fresh start that replaces it
     /// — between the check and the act cannot redirect the verb onto
@@ -3547,7 +3561,7 @@ impl Engine {
                     run_id: run_id.as_str().to_string(),
                 })?;
             refuse_resume_under_held_ancestor(&registry, verb, &record)?;
-            let instance = crate::domain::runs::verbs::run_verb_target(verb, &record)?;
+            let instance = registry.lifecycle_target(verb, &record)?;
             act(&registry, &mut supervisor, &instance).map_err(RunVerbError::Engine)
         })
         .await
@@ -3812,27 +3826,39 @@ impl Engine {
     /// resume, and what lifts them: a budget `pause` that could not pause
     /// the agent holds them until the ceiling is raised or cleared (an
     /// Operator's resume overrides only a cap that did pause it); one still
-    /// pending is lifted by pausing and resuming it too. Where the agent's
-    /// own Run Key is its only way to the proxy, the words say what would
-    /// be parked. `None` when nothing holds them, or when no call of the
-    /// agent can reach the proxy. The store is read only when the published
-    /// snapshot holds such a latch.
+    /// pending is lifted by pausing and resuming it too; and an Operator
+    /// `hold` on the agent's own Run holds them until it is released (a
+    /// resume never lifts a hold: only `hekma release` deletes one). Both
+    /// are said when both stand. Where the agent's own Run Key is its only
+    /// way to the proxy, the words say what would be parked. `None` when
+    /// nothing holds them, when a reject or a refusing breach refuses them
+    /// instead (they are not parked then), or when no call of the agent can
+    /// reach the proxy. The store is read only when the published snapshot
+    /// holds such a latch or hold.
     pub async fn parked_after_resume(&self, name: &str) -> Option<String> {
-        let (calls, parking, unpaused) = self.budget_parking(name, false).await?;
-        let ceiling = format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
-        let why = if parking & !unpaused == 0 {
-            format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
-        } else if unpaused == 0 {
-            format!("a budget `pause` still holds them {ceiling}, or you pause it and resume it")
-        } else {
-            format!("a budget `pause` still holds them {ceiling}")
-        };
-        Some(format!("{calls} stay parked: {why}"))
+        let parking = self.agent_parking(name, false).await?;
+        let mut why = Vec::new();
+        if parking.budget != 0 {
+            let ceiling =
+                format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
+            why.push(if parking.budget & !parking.unpaused == 0 {
+                format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
+            } else if parking.unpaused == 0 {
+                format!(
+                    "a budget `pause` still holds them {ceiling}, or you pause it and resume it"
+                )
+            } else {
+                format!("a budget `pause` still holds them {ceiling}")
+            });
+        }
+        why.extend(parking.hold);
+        Some(format!("{} stay parked: {}", parking.calls, why.join("; ")))
     }
 
     /// Why `run_id`'s calls are parked now, with what lifts each reason, read
     /// from the published snapshot as it stands: a paused agent, a budget
-    /// `pause`, a held Run above it. `None` when its calls are not parked.
+    /// `pause`, an Operator hold on the Run or on a Run above it. `None`
+    /// when its calls are not parked.
     /// A set `resume` or `release` reads it again once the whole set has
     /// acted, so each Run's sentence is written from what stands then.
     pub async fn parked_now(&self, run_id: &str) -> Option<String> {
@@ -3844,13 +3870,15 @@ impl Engine {
 
     /// What to add to a refused resume (`refusal`, from [`Engine::resume`]
     /// or a Run's resume): when the agent is `running`, so there was
-    /// nothing to resume, and a budget `pause` still parks its calls (the
-    /// same test as [`Engine::parked_after_resume`]: a latch an Operator's
-    /// resume has not lifted, on an agent whose calls can reach the proxy),
-    /// say so and what lifts it: the ceiling, and for a latch still pending
-    /// (not one the pause could not pause the agent for) pausing the agent
-    /// then resuming it; a resume of the running agent never does. `None`
-    /// for any other refusal, when the agent no longer runs, and when
+    /// nothing to resume, and something still parks its calls (the same
+    /// test as [`Engine::parked_after_resume`], on an agent whose calls can
+    /// reach the proxy), say so and what lifts it. A budget `pause` a resume
+    /// has not lifted: the ceiling, and for a latch still pending (not one
+    /// the pause could not pause the agent for) pausing the agent then
+    /// resuming it; a resume of the running agent never does. An Operator
+    /// `hold` on the agent's own Run: `hekma release`, said beside the
+    /// budget `pause` when both stand, and alone when only the hold does.
+    /// `None` for any other refusal, when the agent no longer runs, and when
     /// nothing parks the calls: the refusal then stands as it was.
     pub async fn parked_when_resume_refused(
         &self,
@@ -3868,41 +3896,62 @@ impl Engine {
         }
         // The refusal was read at the transition gate; the agent may have
         // been paused since, so the hint is read only while it still runs.
-        let (calls, parking, unpaused) = self.budget_parking(name, true).await?;
-        let why = resume_refusal_why(name, parking, unpaused);
-        Some(format!("{calls} stay parked: {why}"))
+        let parking = self.agent_parking(name, true).await?;
+        let mut why = Vec::new();
+        if parking.budget != 0 {
+            why.push(resume_refusal_why(name, parking.budget, parking.unpaused));
+        }
+        why.extend(parking.hold);
+        Some(format!("{} stay parked: {}", parking.calls, why.join("; ")))
     }
 
-    /// The calls to name as parked by a budget `pause` on `name`'s own Run,
-    /// with the latch bits that park them and those among them the pause
-    /// could not pause the agent for. `None` when no latch parks, or when no
-    /// call of the agent can reach the proxy. The store is read only when
-    /// the published snapshot holds such a latch.
+    /// What parks `name`'s calls at the metering proxy now: the budget
+    /// `pause` bits on its own Run (and those among them the pause could not
+    /// pause the agent for), an Operator `hold` on that Run (already worded),
+    /// and the calls to name as parked. An agent's own Run has no parent, so
+    /// a hold above it cannot stand. `None` when neither parks, when the
+    /// Run's calls are refused (a reject, or a breach latched under `block`,
+    /// wins over a hold and a `pause`, as the snapshot's `still_parked`
+    /// reads it; a `stop` latch on an agent's own Run stops its process and
+    /// refuses none of its calls), or when no call of the agent can reach the
+    /// proxy. The store is read only when the published snapshot parks.
     ///
     /// With `require_running`, also `None` unless the agent is `running`
     /// under the same read of the registry as its reach.
-    async fn budget_parking(
-        &self,
-        name: &str,
-        require_running: bool,
-    ) -> Option<(&'static str, u8, u8)> {
-        let (parking, unpaused) =
-            self.inner
-                .run_snapshot
-                .current()
-                .owner_of(name)
-                .map(|owner| {
-                    (
-                        owner.disposition.breach_pause,
-                        owner.disposition.breach_pause_unpaused,
-                    )
-                })?;
-        if parking == 0 {
+    async fn agent_parking(&self, name: &str, require_running: bool) -> Option<AgentParking> {
+        use crate::domain::runs::snapshot::{Effective, HoldAt};
+        let snapshot = self.inner.run_snapshot.current();
+        let owner = snapshot.owner_of(name)?;
+        let run_id = owner.record.run_id.clone();
+        if snapshot.disposition_over(&run_id).effective() != Effective::Hold {
             return None;
         }
-        // The latch bits above come from the published snapshot, which is
-        // not under the registry gate: a latch lifted or added between the
-        // two reads only changes a hint about calls whose parking is
+        let budget = owner.disposition.breach_pause;
+        let unpaused = owner.disposition.breach_pause_unpaused;
+        let hold = owner
+            .disposition
+            .verb_hold
+            .then(|| HoldAt::OnIt.words("its Run", &run_id));
+        if budget == 0 && hold.is_none() {
+            return None;
+        }
+        let calls = self.agent_calls(name, require_running).await?;
+        Some(AgentParking {
+            calls,
+            budget,
+            unpaused,
+            hold,
+        })
+    }
+
+    /// The calls to name as parked for `name`, from how they can reach the
+    /// proxy. `None` when no call of the agent can. With `require_running`,
+    /// also `None` unless the agent is `running` under the same read of the
+    /// registry as its reach.
+    async fn agent_calls(&self, name: &str, require_running: bool) -> Option<&'static str> {
+        // The bits the caller read come from the published snapshot, which is
+        // not under the registry gate: a latch or hold lifted or added between
+        // the two reads only changes a hint about calls whose parking is
         // changing at that moment, and the refusal it rides on stays true.
         let inner = Arc::clone(&self.inner);
         let instance = crate::domain::InstanceName::new(name).ok()?;
@@ -3926,7 +3975,7 @@ impl Engine {
                 })
             })
             .await?;
-        Some((reach.calls()?, parking, unpaused))
+        reach.calls()
     }
 
     /// Hold, release, reroute or reject one Run's model calls at the shared
@@ -5364,6 +5413,17 @@ impl Blocking<'_> {
             .block_on(self.engine.plan_disposition(run_id, verb))
     }
 
+    /// Blocking twin of [`Engine::disposition_qualifier`].
+    pub fn disposition_qualifier(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+    ) -> Result<Option<String>, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.disposition_qualifier(run_id, verb))
+    }
+
     /// Blocking twin of [`Engine::stop_run`].
     pub fn stop_run(
         &self,
@@ -5875,6 +5935,19 @@ impl EventSubscription {
     }
 }
 
+/// What parks an agent's calls ([`Engine::agent_parking`]).
+struct AgentParking {
+    /// The calls to name as parked.
+    calls: &'static str,
+    /// The budget `pause` bits that park them.
+    budget: u8,
+    /// Those of `budget` the pause could not pause the agent for.
+    unpaused: u8,
+    /// An Operator hold on the agent's own Run, worded; `None` when there is
+    /// none.
+    hold: Option<String>,
+}
+
 /// What lifts a budget `pause` that parks a running agent's calls, worded
 /// for the refusal of a resume of it. `parking` holds the latch bits that
 /// park, `unpaused` those among them the pause could not pause the agent
@@ -6000,6 +6073,170 @@ mod tests {
             engine.blocking().event_subject_labels(&policy).unwrap(),
             None
         );
+    }
+
+    /// The refusal each lifecycle verb answers on `run`, by every route the
+    /// engine has: the plan (`--dry-run`) and the act.
+    fn lifecycle_refusals(facade: &Blocking<'_>, run: &str) -> Vec<(String, String)> {
+        let mut said = Vec::new();
+        for verb in RunLifecycleVerb::ALL {
+            let planned = facade.plan_run_verb(run, verb).unwrap_err().to_string();
+            said.push((format!("plan {}", verb.as_str()), planned));
+        }
+        said.push((
+            "act stop".to_string(),
+            facade.stop_run(run, None).unwrap_err().to_string(),
+        ));
+        said.push((
+            "act pause".to_string(),
+            facade.pause_run(run).unwrap_err().to_string(),
+        ));
+        said.push((
+            "act resume".to_string(),
+            facade.resume_run(run).unwrap_err().to_string(),
+        ));
+        said.push((
+            "act drain".to_string(),
+            facade.drain_run(run, None).unwrap_err().to_string(),
+        ));
+        said
+    }
+
+    // Cites int-q6gcv0#ac1
+    // Cites int-q6gcv0#ac2
+    #[test]
+    fn a_lifecycle_verb_on_a_keyed_run_with_no_wire_path_names_the_hold_family() {
+        use crate::domain::{ChildRunRequest, RunActor, RunParent};
+        let tmp = tempfile::TempDir::new().unwrap();
+        drop(Engine::open(Some(tmp.path().to_path_buf())).unwrap());
+        rusqlite::Connection::open(tmp.path().join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 process_owner, created_at, updated_at) \
+                 VALUES ('run_ROOT', 'announced', 0, 'active', '', 0, 't', 't'), \
+                 ('run_SEEN', 'observed', 0, 'active', '', 0, 't', 't');",
+            )
+            .unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let open = |issue: bool| {
+            let mut request = ChildRunRequest::under(RunParent::Run(RunId::from_wire("run_ROOT")));
+            request.issue_credentials = issue;
+            facade
+                .open_child_run_as(RunActor::Operator, request)
+                .unwrap()
+                .view
+                .record
+                .run_id
+                .to_string()
+        };
+        let keyed = open(true);
+        let bare = open(false);
+        let counterpart = |name: &str| match name.rsplit(' ').next().unwrap() {
+            "pause" => "hekma hold",
+            "resume" => "hekma release",
+            _ => "hekma reject",
+        };
+        // A Run with no wire path whose calls reach the proxy with its Run
+        // Key: refused, and the refusal names what acts on those calls.
+        for (route, said) in lifecycle_refusals(&facade, &keyed) {
+            assert!(
+                said.contains(&format!("{} {keyed}", counterpart(&route))),
+                "{route}: {said}"
+            );
+            assert!(
+                !said.contains("none of its model calls") && !said.contains("nothing to hold"),
+                "{route}: {said}"
+            );
+            assert!(said.contains("Run Key"), "{route}: {said}");
+            assert!(
+                said.contains("a wire path"),
+                "{route}: the reason is the verb's reach: {said}"
+            );
+            // The way out that ends the Run stays.
+            assert!(
+                said.contains(&format!("hekma run close {keyed}")),
+                "{route}: {said}"
+            );
+        }
+        // Held by an Operator's `hekma hold`, the keyed Run is not "held by
+        // its parent": the parent is active, and `release` frees it.
+        facade
+            .set_disposition(&keyed, crate::domain::DispositionVerb::Hold, "operator")
+            .unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &keyed) {
+            assert!(
+                !said.contains("parent-paused") && !said.contains("resume its parent"),
+                "{route}: {said}"
+            );
+            assert!(
+                said.contains(&format!("{} {keyed}", counterpart(&route))),
+                "{route}: {said}"
+            );
+        }
+        // Its key revoked while it is held, nothing reaches the proxy, but the
+        // hold stands and `release` frees it: still not "held by its parent".
+        facade.revoke_run_keys(&keyed, false).unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &keyed) {
+            if route.ends_with("resume") {
+                assert!(
+                    said.contains(&format!("hekma release {keyed}"))
+                        && !said.contains("parent-paused")
+                        && !said.contains("resume its parent"),
+                    "{route}: {said}"
+                );
+            }
+        }
+        facade
+            .set_disposition(&keyed, crate::domain::DispositionVerb::Release, "operator")
+            .unwrap();
+        // A keyless Run with a keyed Run beneath it is held for that Run's
+        // calls too, so it is told the same.
+        let group = open(false);
+        let mut request = ChildRunRequest::under(RunParent::Run(RunId::from_wire(&group)));
+        request.issue_credentials = true;
+        let beneath = facade
+            .open_child_run_as(RunActor::Operator, request)
+            .unwrap()
+            .view
+            .record
+            .run_id
+            .to_string();
+        for (route, said) in lifecycle_refusals(&facade, &group) {
+            assert!(
+                said.contains(&format!("{} {group}", counterpart(&route)))
+                    && said.contains("Run Key of a Run beneath it")
+                    && !said.contains("nothing to hold"),
+                "{route}: {said}"
+            );
+        }
+        // Held, then the Run Key beneath it revoked: nothing reaches the proxy
+        // now, and the hold is the Run's own, so `release` still frees it.
+        facade
+            .set_disposition(&group, crate::domain::DispositionVerb::Hold, "operator")
+            .unwrap();
+        facade.revoke_run_keys(&beneath, false).unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &group) {
+            if route.ends_with("resume") {
+                assert!(
+                    said.contains(&format!("hekma release {group}"))
+                        && !said.contains("parent-paused"),
+                    "{route}: {said}"
+                );
+            }
+        }
+        // No key, a revoked key and an observed Run reach nothing.
+        facade.revoke_run_keys(&keyed, false).unwrap();
+        for run in [keyed.as_str(), bare.as_str(), "run_SEEN"] {
+            for (route, said) in lifecycle_refusals(&facade, run) {
+                assert!(
+                    said.contains("nothing to hold or refuse"),
+                    "{run} {route}: {said}"
+                );
+                assert!(!said.contains("hekma hold"), "{run} {route}: {said}");
+            }
+        }
     }
 
     #[test]

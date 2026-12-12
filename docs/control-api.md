@@ -169,7 +169,7 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/runs/{id}/keys` | A Run's credentials by token id, class, state and launch generation, never a value (Operator only, below) | 200 |
 | `GET` | `/v0/runs/{id}/labels` | One Run's labels, bound and caller, each with its `source` and (bound) `origin` | 200 |
 | `PATCH` | `/v0/runs/{id}/labels` | Bind and unbind labels as the Operator (below): `{"set": {…}, "remove": […], "dry_run": bool}` | 200 + the labels after |
-| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with no process whose calls pass through the metering proxy, `pause` holds them, `resume` releases them, and `stop` and `drain` reject them and end the Run (cause `stopped` or `drained`) and every Run beneath it; any other Run is a 409 naming its depth, or the ancestor that holds it | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`; `agent`, the agent's name, replaces `instance` if it cannot be read back after the verb), or, for a Run with no process, `{"schema_version", "run_id", "acts_on": "calls"}` with `agent` when it is inside one |
+| `POST` | `/v0/runs/{id}/stop` · `/pause` · `/resume` · `/drain` | A lifecycle verb on one Run (below): the agent's own verb on the Run that owns its process (`stop` takes `{"window_secs"}`, `drain` `{"timeout_ms"}`, as on the instance routes); on a Run with a wire path and no process, `pause` holds its calls, `resume` releases them, and `stop` and `drain` reject them and end the Run (cause `stopped` or `drained`) and every Run beneath it; any other Run is a 409 naming its depth or the ancestor that holds it; for a Run with no wire path whose calls, or those of a Run beneath it, reach the proxy through a Run Key, the 409's message names `hekma hold`, `hekma release` or `hekma reject` (the CLI counterparts of `POST /v0/runs/{id}/hold`, `/release` and `/reject`), which act on those calls, instead, and `hekma run close` | 200 + `{"schema_version", "run_id", "instance"}` (drain adds `completed`, `waited_ms`; `agent`, the agent's name, replaces `instance` if it cannot be read back after the verb), or, for a Run with a wire path and no process, `{"schema_version", "run_id", "acts_on": "calls"}` with `agent` when it is inside one |
 | `GET` | `/v0/runs/{id}/limits` | One Run's budget read: the limits set on it, the resolved limits with their sources, usage, headroom and latches | 200 |
 | `PATCH` | `/v0/runs/{id}/limits` | Set or clear limits on one Run (below): `{"tokens_per_run"?, "tokens_cumulative"?, "dollars_per_run"?, "dollars_cumulative"?, "breach_action"?, "scent_check"?, "clear": […], "dry_run": bool}` (`scent_check` is the Run's own Caller's, to tighten its [Scent-Check Mode](run-keys.md#scent-check-modes); a lower value is `403 raise-forbidden`, and the Operator gets `400 invalid-request` naming the Policy surface; `scent_check` alone in the body is a complete change, and a mode cannot be cleared) | 200 + the outcome |
 | `POST` | `/v0/runs/select` | Resolve a Selector into a set to act on: `{"selector": "team=core"}` (below) | 200 + `{"schema_version", "token", "runs", "matched", "expires_at"}` |
@@ -326,7 +326,7 @@ Run refusals carry a stable `error.code` beside the `kind`:
 | `run-ended` | 409 | The Run has ended, so it cannot change |
 | `run-compacted` | 409 | A reconciliation with a new reference on a compacted Run; a retry of a stored submission still replays, and `GET` still lists them |
 | `reconciliation-conflict` | 409 | A reconciliation reuses a reference the Run holds with different figures |
-| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (for `hold`, `reject` and `reroute` to a route: one that, with every Run beneath it, reaches it by no wire path, no Lease and no active Run Key, where the Lease an `observed` Run holds does not count, being only a heartbeat; a Run with no process acts on its calls otherwise); a lifecycle verb's message names the depth, or, for a child with no wire path, the parent that holds it, and a refused `hold`, `reject` or `reroute` says why none of its calls can reach the proxy |
+| `verb-unavailable` | 409 | A lifecycle verb the Run's depth does not serve: an `observed` Run, or a Run whose calls skip the metering proxy (for `hold`, `reject` and `reroute` to a route: one that, with every Run beneath it, reaches it by no wire path, no Lease and no active Run Key, where the Lease an `observed` Run holds does not count, being only a heartbeat; a Run with no process acts on its calls otherwise); a lifecycle verb's message names the depth, or, for a `held` child, the Run above it that holds it, or, for a Run with no wire path whose calls, or those of a Run beneath it, reach the proxy through a Run Key, `hekma hold`, `release` or `reject` (the CLI counterparts of the hold, release and reject routes), which act on those calls, and a refused `hold`, `reject` or `reroute` says why none of its calls can reach the proxy; a `resume` of a `held` Run that nothing above holds is told to `hekma release` it, and one a Run above really holds names that Run |
 | `scope-unavailable` | 400 | A cumulative ceiling on a child Run (the cumulative scope is the agent's lifetime usage) |
 | `raise-forbidden` | 403 | A Caller loosening a limit (a Caller may only tighten) |
 | `too-many-runs` | 400 | A Selector matches more than 1000 Runs |
@@ -731,7 +731,7 @@ the reason). One Run's route answers `{"schema_version":1,"run_id":…,"changed"
 afterwards (`hold`, `reject`, `reroute <binding>/<route>`). A `release` that
 leaves the Run's calls parked (its agent is paused, a budget `pause` holds
 them, or a Run above it is held) adds `still_parked`, a sentence saying why
-and what lifts it; so does a `resume` of a Run's calls, and each set
+and what lifts it; so does a `resume` of a Run's calls or of an agent (see below), and each set
 result. A set result's `still_parked` is written once the whole set has
 acted, so a Run that another member of the same set released or resumed is
 not told it stays parked for what that member lifted.
@@ -739,9 +739,17 @@ not told it stays parked for what that member lifted.
 `POST /v0/runs/resume` add the same field when the resume goes through for an
 agent whose budget `pause` still parks its calls: where it could not pause the
 agent they stay parked until the ceiling changes, and a `pause` still pending
-is lifted by that or by pausing the agent and resuming it. A resume of an agent that is still `running` does not go
-through: it is a `409 conflict`, and when a budget `pause` still parks its
-calls the `error` object adds `still_parked` (the same kind of sentence) and
+is lifted by that or by pausing the agent and resuming it. They add it too when
+an Operator `hold` stands on the agent's own Run, since a resume never lifts a
+hold: the sentence says the hold still parks the agent's calls through the
+metering proxy, names the Run, and gives `hekma release <run-id>`, which lifts
+it. Where only the agent's own Run Key reaches the proxy it says the calls the
+agent makes with that key stay parked; where the agent reaches it by a metered
+route, that its calls do. It sits beside the budget sentence when both stand,
+and is absent when a reject or a breach latched under `block` refuses
+the calls instead. A resume of an agent that is still `running` does not go
+through: it is a `409 conflict`, and when a budget `pause` or an Operator
+`hold` still parks its calls the `error` object adds `still_parked` (the same kind of sentence) and
 ends its `message` with it ([Errors](#errors)). Each verb sets
 or clears only its own reason. An unknown route, or a route that would take
 a held provider key off its origin, is `400 invalid-request`; `hold`, `reject`
@@ -755,7 +763,7 @@ never refused for want of a way to the proxy. A Run that reaches the proxy throu
 (a self-reported agent's Run, or a Run opened inside it) is acted on, and the
 answer then carries `qualifier`, a sentence saying that only the calls made
 through the proxy with its Run Key are affected (or, for a release or a
-reroute off where nothing reaches the proxy now, that nothing does); an ended Run is `409 run-ended`. The set forms answer one result per Run,
+reroute off where nothing reaches the proxy now, that nothing does; for a Run whose own Run Key was revoked, each hold or pause that still parks calls made later with a new Run Key, with what lifts it, or that no Operator hold or agent pause does). A `reroute` off on any Run, a wire-path Run included, also carries `qualifier` when a Run above is still set to send its calls to a route: it names that Run and the command that clears it (a hold or reject above can still win over that route). A set `release` or `reroute` off words each Run's `qualifier` once every Run of the set has acted. An ended Run is `409 run-ended`. The set forms answer one result per Run,
 like every set act. See [the metering proxy](metering-proxy.md#hold-release-reroute-and-reject)
 for what each reason does to a call.
 
@@ -926,7 +934,9 @@ A resume of an agent that is `running` is refused as `409 conflict` (an
 `pause` on the agent's own Run still parks its calls, the `error` object
 also carries `still_parked`, a sentence saying so and that raising or
 clearing the ceiling lifts it (`hekma budget set`), and ends its `message`
-with the same sentence. The sentence has three wordings: where the budget
+with the same sentence. An Operator `hold` on the agent's own Run is said the
+same way, with `hekma release <run-id>`, beside the budget sentence when both
+stand and alone when only the hold does. The sentence has three wordings: where the budget
 could not pause the agent it names the ceiling and says `hekma agent resume`
 cannot lift it; where every `pause` is still pending it names the ceiling, or
 pausing the agent and then resuming it; with a mix it names the ceiling only. It is on `POST /v0/instances/{name}/resume`,

@@ -802,6 +802,21 @@ impl Registry {
         Ok(self.store.snapshot(|store| store.run_record(run_id))?)
     }
 
+    /// The instance a lifecycle verb acts on for `record`, or the per-Run
+    /// refusal, read on the read-only connection
+    /// ([`crate::domain::runs::dispositions::lifecycle_target`]).
+    pub(crate) fn lifecycle_target(
+        &self,
+        verb: crate::domain::RunLifecycleVerb,
+        record: &crate::domain::RunRecord,
+    ) -> Result<String, crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::lifecycle_target(
+                store, verb, record,
+            ))
+        })?
+    }
+
     /// The nearest ancestor of `record` that is itself `held` (read-only
     /// connection): what a release of a `held` child must name, or `None`
     /// when nothing above holds it.
@@ -814,15 +829,29 @@ impl Registry {
             .snapshot(|store| crate::domain::runs::verbs::held_ancestor(store, record))?)
     }
 
-    /// Every Run above `record` that really holds it
-    /// ([`crate::domain::runs::verbs::holders_above`]).
-    pub(crate) fn holders_above(
+    /// Every Run above `record` that holds it
+    /// ([`crate::domain::runs::verbs::holders_above`]), when `record` is held
+    /// only from above: `held`, owning no process, with no `hold` of its own.
+    /// Empty for any other Run, and for one nothing above holds. A set
+    /// `resume` or `release` frees such a Run only when each of them is
+    /// lifted.
+    pub(crate) fn holders_of_held_child(
         &self,
         record: &crate::domain::RunRecord,
-    ) -> Result<Vec<crate::domain::RunRecord>, crate::domain::RunError> {
-        Ok(self
-            .store
-            .snapshot(|store| crate::domain::runs::verbs::holders_above(store, record))?)
+    ) -> Result<Vec<crate::domain::runs::verbs::Holder>, crate::domain::RunError> {
+        use crate::ports::RunRecords;
+        Ok(self.store.snapshot(|store| {
+            if record.status != crate::domain::RunStatus::Held
+                || record.process_owner
+                || store
+                    .run_disposition_reasons(&record.run_id)?
+                    .iter()
+                    .any(|reason| reason == "hold")
+            {
+                return Ok(Vec::new());
+            }
+            crate::domain::runs::verbs::holders_above(store, record)
+        })?)
     }
 
     /// Plan a disposition verb on the read-only connection: the Run's row
@@ -847,6 +876,20 @@ impl Registry {
     ) -> Result<(crate::domain::RunRecord, Option<String>), crate::domain::RunError> {
         self.store.snapshot(|store| {
             Ok(crate::domain::runs::dispositions::plan_lifted(
+                store, run_id, verb,
+            ))
+        })?
+    }
+
+    /// The qualifier `verb` carries on a Run as it stands now, on the
+    /// read-only connection ([`crate::domain::runs::dispositions::planned_qualifier`]).
+    pub(crate) fn disposition_qualifier(
+        &self,
+        run_id: &crate::domain::RunId,
+        verb: &crate::domain::DispositionVerb,
+    ) -> Result<Option<String>, crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::planned_qualifier(
                 store, run_id, verb,
             ))
         })?
