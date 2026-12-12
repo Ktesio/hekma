@@ -192,8 +192,13 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("static(ally|-pie) linked", workflow)
         # The archive-content gate: all three binaries listed from the
         # shipped tarball (the `./` prefix matches what Package Unix tars).
-        for binary in ("./hekma", "./hkm", "./hekma-host"):
-            self.assertIn(f'tar -tzf "dist/${{asset}}" | grep -qx "{binary}"', workflow)
+        # The listing is captured once, never piped into `grep -q`: under
+        # pipefail, grep's early exit made tar fail with SIGPIPE on the
+        # first v0.12.0 run.
+        self.assertIn('members="$(tar -tzf "dist/${asset}")"', workflow)
+        self.assertIn("for member in ./hekma ./hkm ./hekma-host; do", workflow)
+        self.assertIn('grep -qxF -- "${member}" <<<"${members}"', workflow)
+        self.assertNotIn('tar -tzf "dist/${asset}" | grep', workflow)
         # The GATING: every musl-only concern is conditioned on the matrix
         # flag, and the hekma-host stage specifically runs NOWHERE else — a
         # workflow that stages hekma-host on every leg (or gates nothing)
