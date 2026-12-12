@@ -77,6 +77,7 @@ use crate::domain::{
     RunListing, RunRecord, RunSummary, RunVerbError, RunView, Selector,
 };
 // Story 23-1: the endpoint bindings the facade writes and reads.
+use crate::domain::runs::verbs::Holder;
 use crate::domain::{
     Binding, BindingCredential, BindingCredentialClass, BindingError, BindingPatch, BindingSpec,
     IssuedBindingCredential, RouteSpec,
@@ -208,6 +209,131 @@ fn refuse_resume_under_held_ancestor(
         }
     }
     Ok(())
+}
+
+/// Whether `verb` would act on Run `run_id`, read on the registry
+/// ([`Engine::plan_run_verb`]).
+fn plan_run_verb_in(
+    registry: &Registry,
+    run_id: &RunId,
+    verb: RunLifecycleVerb,
+) -> Result<RunRecord, RunError> {
+    let record = registry
+        .run_record(run_id)?
+        .ok_or_else(|| RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })?;
+    // Story 23-4: on a wire Run the verb maps to a disposition.
+    if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
+        refuse_resume_under_held_ancestor(registry, verb, &record)?;
+        registry.lifecycle_target(verb, &record)?;
+    } else if verb == RunLifecycleVerb::Resume
+        && record.status == crate::domain::RunStatus::Held
+        && !registry
+            .run_disposition_reasons(run_id)?
+            .iter()
+            .any(|reason| reason == "hold")
+    {
+        // Held with no hold of its own: refused only while an ancestor
+        // really is held (nothing here to release). A child held by a hold
+        // that is gone releases for real.
+        if let Some(ancestor) = registry.held_ancestor(&record)? {
+            return Err(crate::domain::runs::verbs::held_by_parent(
+                &record,
+                Some(&ancestor),
+                "resume",
+            ));
+        }
+    }
+    Ok(record)
+}
+
+/// Plan a member of a set ([`Engine::plan_run_verb_in_set`]): `plan(run,
+/// false)` as the member would be planned alone. When that is refused, and
+/// every Run above the member that holds it is a member the set lifts
+/// ([`lifted_by_set`]), `plan(run, true)`. Otherwise the refusal, worded for
+/// what still holds the member once the set has acted: it names the nearest
+/// Run above that the set leaves holding it, not one the set lifts. `release`
+/// says the set releases its Runs' holds (`hekma release`) rather than
+/// resuming them.
+fn plan_in_set<T>(
+    registry: &Registry,
+    run_id: &RunId,
+    members: &[String],
+    release: bool,
+    plan: &dyn Fn(&RunId, bool) -> Result<T, RunError>,
+) -> Result<T, RunError> {
+    let refusal = match plan(run_id, false) {
+        Ok(planned) => return Ok(planned),
+        Err(refusal) => refusal,
+    };
+    let Some(record) = registry.run_record(run_id).ok().flatten() else {
+        return Err(refusal);
+    };
+    let Ok(holders) = registry.holders_of_held_child(&record) else {
+        return Err(refusal);
+    };
+    // The plan refused it, and it is held from above: it is `held by parent`.
+    let standing: Vec<&Holder> = holders
+        .iter()
+        .filter(|holder| !lifted_by_set(holder, members, release, plan))
+        .collect();
+    match (standing.first(), holders.first()) {
+        (None, Some(_)) => plan(run_id, true),
+        (Some(nearest), Some(_)) => {
+            // A paused agent's Run that the set resumes, whose own hold stays,
+            // is held (not paused) once the set has acted: the refusal is
+            // worded as the act words it then, with `hekma release` as the
+            // remedy, not a resume the set already makes.
+            let mut holder = nearest.run.clone();
+            if !release
+                && nearest.paused
+                && members
+                    .iter()
+                    .any(|member| member == holder.run_id.as_str())
+                && plan(&holder.run_id, false).is_ok()
+            {
+                holder.status = crate::domain::RunStatus::Active;
+            }
+            Err(crate::domain::runs::verbs::held_by_parent(
+                &record,
+                Some(&holder),
+                if release { "release" } else { "resume" },
+            ))
+        }
+        _ => Err(refusal),
+    }
+}
+
+/// Whether the set lifts `holder`, a Run above a held Run that holds it, so
+/// that nothing of its own holds the Run once the members have acted: it must
+/// be a member whose own act leaves nothing standing:
+/// - for a `resume`, a paused agent's Run with no hold of its own (the resume
+///   unpauses the agent but never deletes a hold), or a Run that owns no
+///   process and holds with its own hold, which the resume releases;
+/// - for a `release`, a Run with its own hold that is not a paused agent's
+///   Run (a release deletes the hold but never resumes an agent).
+///
+/// A holder that is no member, one the verb leaves held, and a Run whose own
+/// plan is refused are not lifted.
+fn lifted_by_set<T>(
+    holder: &Holder,
+    members: &[String],
+    release: bool,
+    plan: &dyn Fn(&RunId, bool) -> Result<T, RunError>,
+) -> bool {
+    let lifts = match (release, holder.paused) {
+        // A release never resumes an agent.
+        (true, true) => false,
+        (true, false) => holder.held,
+        (false, true) => !holder.held,
+        (false, false) => holder.held && !holder.run.process_owner,
+    };
+    lifts
+        && members
+            .iter()
+            .any(|member| member == holder.run.run_id.as_str())
+        && plan(&holder.run.run_id, false).is_ok()
 }
 
 /// Map a [`Supervisor::stop`] failure encountered during [`Engine::remove`]'s
@@ -3297,34 +3423,46 @@ impl Engine {
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
             let registry = inner.registry.critical();
-            let record = registry
-                .run_record(&run_id)?
-                .ok_or_else(|| RunError::NotFound {
-                    run_id: run_id.as_str().to_string(),
-                })?;
-            // Story 23-4: on a wire Run the verb maps to a disposition.
-            if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
-                refuse_resume_under_held_ancestor(&registry, verb, &record)?;
-                registry.lifecycle_target(verb, &record)?;
-            } else if verb == RunLifecycleVerb::Resume
-                && record.status == crate::domain::RunStatus::Held
-                && !registry
-                    .run_disposition_reasons(&run_id)?
-                    .iter()
-                    .any(|reason| reason == "hold")
-            {
-                // Held with no hold of its own: refused only while an
-                // ancestor really is held (nothing here to release). A
-                // child held by a hold that is gone releases for real.
-                if let Some(ancestor) = registry.held_ancestor(&record)? {
-                    return Err(crate::domain::runs::verbs::held_by_parent(
-                        &record,
-                        Some(&ancestor),
-                        "resume",
-                    ));
-                }
+            plan_run_verb_in(&registry, &run_id, verb)
+        })
+        .await
+    }
+
+    /// [`Engine::plan_run_verb`] for a Run of a set whose members `members`
+    /// act together. A `resume` that is refused only because Runs above hold
+    /// the Run (`held by parent`) is planned as acting when every one of them
+    /// is a member the set lifts: it is resumed with them, so nothing holds
+    /// the Run once they have acted. If any of them is no member, or the set
+    /// leaves it held (a hold of its own stands), the refusal stands and names
+    /// the nearest Run that holds the Run. Reads only: an act can still meet
+    /// a race.
+    pub async fn plan_run_verb_in_set(
+        &self,
+        run_id: &str,
+        verb: RunLifecycleVerb,
+        members: &[String],
+    ) -> Result<RunRecord, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        let members = members.to_vec();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            if verb != RunLifecycleVerb::Resume {
+                return plan_run_verb_in(&registry, &run_id, verb);
             }
-            Ok(record)
+            plan_in_set(&registry, &run_id, &members, false, &|run_id, lifted| {
+                if lifted {
+                    // The Run is still `held` as the plan reads it, though its
+                    // holders are resumed first: the Run itself is the answer.
+                    registry
+                        .run_record(run_id)?
+                        .ok_or_else(|| RunError::NotFound {
+                            run_id: run_id.as_str().to_string(),
+                        })
+                } else {
+                    plan_run_verb_in(&registry, run_id, verb)
+                }
+            })
         })
         .await
     }
@@ -3348,6 +3486,54 @@ impl Engine {
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             registry.plan_disposition(&run_id, &verb)
+        })
+        .await
+    }
+
+    /// [`Engine::plan_disposition`] for a Run of a set whose members `members`
+    /// act together: a `release` refused only because Runs above hold the Run
+    /// is planned as acting when every one of them is a member whose own
+    /// `release` the set makes ([`Engine::plan_run_verb_in_set`]). Reads only.
+    pub async fn plan_disposition_in_set(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+        members: &[String],
+    ) -> Result<(RunRecord, Option<String>), RunError> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        let members = members.to_vec();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            if verb != crate::domain::DispositionVerb::Release {
+                return registry.plan_disposition(&run_id, &verb);
+            }
+            plan_in_set(&registry, &run_id, &members, true, &|run_id, lifted| {
+                if lifted {
+                    registry.plan_disposition_lifted(run_id, &verb)
+                } else {
+                    registry.plan_disposition(run_id, &verb)
+                }
+            })
+        })
+        .await
+    }
+
+    /// The `qualifier` a disposition `verb` (`release`, or a reroute off)
+    /// carries on Run `run_id` as the state stands now: what still parks its
+    /// calls or reroutes them, worded as after the verb, without the
+    /// refusals [`Engine::plan_disposition`] answers. A set act reads it
+    /// again once every Run has acted. Reads only.
+    pub async fn disposition_qualifier(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+    ) -> Result<Option<String>, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.disposition_qualifier(&run_id, &verb)
         })
         .await
     }
@@ -3640,27 +3826,39 @@ impl Engine {
     /// resume, and what lifts them: a budget `pause` that could not pause
     /// the agent holds them until the ceiling is raised or cleared (an
     /// Operator's resume overrides only a cap that did pause it); one still
-    /// pending is lifted by pausing and resuming it too. Where the agent's
-    /// own Run Key is its only way to the proxy, the words say what would
-    /// be parked. `None` when nothing holds them, or when no call of the
-    /// agent can reach the proxy. The store is read only when the published
-    /// snapshot holds such a latch.
+    /// pending is lifted by pausing and resuming it too; and an Operator
+    /// `hold` on the agent's own Run holds them until it is released (a
+    /// resume never lifts a hold: only `hekma release` deletes one). Both
+    /// are said when both stand. Where the agent's own Run Key is its only
+    /// way to the proxy, the words say what would be parked. `None` when
+    /// nothing holds them, when a reject or a refusing breach refuses them
+    /// instead (they are not parked then), or when no call of the agent can
+    /// reach the proxy. The store is read only when the published snapshot
+    /// holds such a latch or hold.
     pub async fn parked_after_resume(&self, name: &str) -> Option<String> {
-        let (calls, parking, unpaused) = self.budget_parking(name, false).await?;
-        let ceiling = format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
-        let why = if parking & !unpaused == 0 {
-            format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
-        } else if unpaused == 0 {
-            format!("a budget `pause` still holds them {ceiling}, or you pause it and resume it")
-        } else {
-            format!("a budget `pause` still holds them {ceiling}")
-        };
-        Some(format!("{calls} stay parked: {why}"))
+        let parking = self.agent_parking(name, false).await?;
+        let mut why = Vec::new();
+        if parking.budget != 0 {
+            let ceiling =
+                format!("until the ceiling is raised or cleared (`hekma budget set {name}`)");
+            why.push(if parking.budget & !parking.unpaused == 0 {
+                format!("the budget `pause` could not pause the agent, and holds them {ceiling}")
+            } else if parking.unpaused == 0 {
+                format!(
+                    "a budget `pause` still holds them {ceiling}, or you pause it and resume it"
+                )
+            } else {
+                format!("a budget `pause` still holds them {ceiling}")
+            });
+        }
+        why.extend(parking.hold);
+        Some(format!("{} stay parked: {}", parking.calls, why.join("; ")))
     }
 
     /// Why `run_id`'s calls are parked now, with what lifts each reason, read
     /// from the published snapshot as it stands: a paused agent, a budget
-    /// `pause`, a held Run above it. `None` when its calls are not parked.
+    /// `pause`, an Operator hold on the Run or on a Run above it. `None`
+    /// when its calls are not parked.
     /// A set `resume` or `release` reads it again once the whole set has
     /// acted, so each Run's sentence is written from what stands then.
     pub async fn parked_now(&self, run_id: &str) -> Option<String> {
@@ -3672,13 +3870,15 @@ impl Engine {
 
     /// What to add to a refused resume (`refusal`, from [`Engine::resume`]
     /// or a Run's resume): when the agent is `running`, so there was
-    /// nothing to resume, and a budget `pause` still parks its calls (the
-    /// same test as [`Engine::parked_after_resume`]: a latch an Operator's
-    /// resume has not lifted, on an agent whose calls can reach the proxy),
-    /// say so and what lifts it: the ceiling, and for a latch still pending
-    /// (not one the pause could not pause the agent for) pausing the agent
-    /// then resuming it; a resume of the running agent never does. `None`
-    /// for any other refusal, when the agent no longer runs, and when
+    /// nothing to resume, and something still parks its calls (the same
+    /// test as [`Engine::parked_after_resume`], on an agent whose calls can
+    /// reach the proxy), say so and what lifts it. A budget `pause` a resume
+    /// has not lifted: the ceiling, and for a latch still pending (not one
+    /// the pause could not pause the agent for) pausing the agent then
+    /// resuming it; a resume of the running agent never does. An Operator
+    /// `hold` on the agent's own Run: `hekma release`, said beside the
+    /// budget `pause` when both stand, and alone when only the hold does.
+    /// `None` for any other refusal, when the agent no longer runs, and when
     /// nothing parks the calls: the refusal then stands as it was.
     pub async fn parked_when_resume_refused(
         &self,
@@ -3696,41 +3896,62 @@ impl Engine {
         }
         // The refusal was read at the transition gate; the agent may have
         // been paused since, so the hint is read only while it still runs.
-        let (calls, parking, unpaused) = self.budget_parking(name, true).await?;
-        let why = resume_refusal_why(name, parking, unpaused);
-        Some(format!("{calls} stay parked: {why}"))
+        let parking = self.agent_parking(name, true).await?;
+        let mut why = Vec::new();
+        if parking.budget != 0 {
+            why.push(resume_refusal_why(name, parking.budget, parking.unpaused));
+        }
+        why.extend(parking.hold);
+        Some(format!("{} stay parked: {}", parking.calls, why.join("; ")))
     }
 
-    /// The calls to name as parked by a budget `pause` on `name`'s own Run,
-    /// with the latch bits that park them and those among them the pause
-    /// could not pause the agent for. `None` when no latch parks, or when no
-    /// call of the agent can reach the proxy. The store is read only when
-    /// the published snapshot holds such a latch.
+    /// What parks `name`'s calls at the metering proxy now: the budget
+    /// `pause` bits on its own Run (and those among them the pause could not
+    /// pause the agent for), an Operator `hold` on that Run (already worded),
+    /// and the calls to name as parked. An agent's own Run has no parent, so
+    /// a hold above it cannot stand. `None` when neither parks, when the
+    /// Run's calls are refused (a reject, or a breach latched under `block`,
+    /// wins over a hold and a `pause`, as the snapshot's `still_parked`
+    /// reads it; a `stop` latch on an agent's own Run stops its process and
+    /// refuses none of its calls), or when no call of the agent can reach the
+    /// proxy. The store is read only when the published snapshot parks.
     ///
     /// With `require_running`, also `None` unless the agent is `running`
     /// under the same read of the registry as its reach.
-    async fn budget_parking(
-        &self,
-        name: &str,
-        require_running: bool,
-    ) -> Option<(&'static str, u8, u8)> {
-        let (parking, unpaused) =
-            self.inner
-                .run_snapshot
-                .current()
-                .owner_of(name)
-                .map(|owner| {
-                    (
-                        owner.disposition.breach_pause,
-                        owner.disposition.breach_pause_unpaused,
-                    )
-                })?;
-        if parking == 0 {
+    async fn agent_parking(&self, name: &str, require_running: bool) -> Option<AgentParking> {
+        use crate::domain::runs::snapshot::{Effective, HoldAt};
+        let snapshot = self.inner.run_snapshot.current();
+        let owner = snapshot.owner_of(name)?;
+        let run_id = owner.record.run_id.clone();
+        if snapshot.disposition_over(&run_id).effective() != Effective::Hold {
             return None;
         }
-        // The latch bits above come from the published snapshot, which is
-        // not under the registry gate: a latch lifted or added between the
-        // two reads only changes a hint about calls whose parking is
+        let budget = owner.disposition.breach_pause;
+        let unpaused = owner.disposition.breach_pause_unpaused;
+        let hold = owner
+            .disposition
+            .verb_hold
+            .then(|| HoldAt::OnIt.words("its Run", &run_id));
+        if budget == 0 && hold.is_none() {
+            return None;
+        }
+        let calls = self.agent_calls(name, require_running).await?;
+        Some(AgentParking {
+            calls,
+            budget,
+            unpaused,
+            hold,
+        })
+    }
+
+    /// The calls to name as parked for `name`, from how they can reach the
+    /// proxy. `None` when no call of the agent can. With `require_running`,
+    /// also `None` unless the agent is `running` under the same read of the
+    /// registry as its reach.
+    async fn agent_calls(&self, name: &str, require_running: bool) -> Option<&'static str> {
+        // The bits the caller read come from the published snapshot, which is
+        // not under the registry gate: a latch or hold lifted or added between
+        // the two reads only changes a hint about calls whose parking is
         // changing at that moment, and the refusal it rides on stays true.
         let inner = Arc::clone(&self.inner);
         let instance = crate::domain::InstanceName::new(name).ok()?;
@@ -3754,7 +3975,7 @@ impl Engine {
                 })
             })
             .await?;
-        Some((reach.calls()?, parking, unpaused))
+        reach.calls()
     }
 
     /// Hold, release, reroute or reject one Run's model calls at the shared
@@ -5157,6 +5378,30 @@ impl Blocking<'_> {
             .block_on(self.engine.plan_run_verb(run_id, verb))
     }
 
+    /// Blocking twin of [`Engine::plan_run_verb_in_set`].
+    pub fn plan_run_verb_in_set(
+        &self,
+        run_id: &str,
+        verb: RunLifecycleVerb,
+        members: &[String],
+    ) -> Result<RunRecord, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.plan_run_verb_in_set(run_id, verb, members))
+    }
+
+    /// Blocking twin of [`Engine::plan_disposition_in_set`].
+    pub fn plan_disposition_in_set(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+        members: &[String],
+    ) -> Result<(RunRecord, Option<String>), RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.plan_disposition_in_set(run_id, verb, members))
+    }
+
     /// Blocking twin of [`Engine::plan_disposition`].
     pub fn plan_disposition(
         &self,
@@ -5166,6 +5411,17 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.plan_disposition(run_id, verb))
+    }
+
+    /// Blocking twin of [`Engine::disposition_qualifier`].
+    pub fn disposition_qualifier(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+    ) -> Result<Option<String>, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.disposition_qualifier(run_id, verb))
     }
 
     /// Blocking twin of [`Engine::stop_run`].
@@ -5677,6 +5933,19 @@ impl EventSubscription {
     pub fn try_recv(&mut self) -> Result<EngineEvent, broadcast::error::TryRecvError> {
         self.rx.try_recv()
     }
+}
+
+/// What parks an agent's calls ([`Engine::agent_parking`]).
+struct AgentParking {
+    /// The calls to name as parked.
+    calls: &'static str,
+    /// The budget `pause` bits that park them.
+    budget: u8,
+    /// Those of `budget` the pause could not pause the agent for.
+    unpaused: u8,
+    /// An Operator hold on the agent's own Run, worded; `None` when there is
+    /// none.
+    hold: Option<String>,
 }
 
 /// What lifts a budget `pause` that parks a running agent's calls, worded

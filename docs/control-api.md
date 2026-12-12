@@ -698,7 +698,14 @@ same, a member ended from above included. Any other depth is a `409 verb-unavail
 naming it. A child of either kind that is `held` only because an ancestor is
 held or paused (`parent-paused`) has no hold of its own: `resume` (and
 `release`) on it is a `409 verb-unavailable` naming that ancestor and the verb
-asked, never a success. Releasing a child's own hold while a Run above it is
+asked, never a success. A set (`POST /v0/runs/resume` or `/release`) that
+also lifts every Run above the child that holds it lifts the child too: the
+child acts after the other members, is planned again at its turn and answers
+like them (`resumed`, `released`; a Run with no wire path has nothing of its
+own to resume, so it answers `resumed` once nothing holds it). A child with a
+holder that is not a member, or whose holder's act did not free it (a
+`release` does not resume a paused agent, a `resume` does not delete the hold
+on an agent's Run), keeps the refusal. Releasing a child's own hold while a Run above it is
 still held or paused clears that hold and leaves the child `held`. A wire
 child still `held` after nothing above holds it any more is released for
 real (a release of the Run above now frees it too).
@@ -724,7 +731,7 @@ the reason). One Run's route answers `{"schema_version":1,"run_id":…,"changed"
 afterwards (`hold`, `reject`, `reroute <binding>/<route>`). A `release` that
 leaves the Run's calls parked (its agent is paused, a budget `pause` holds
 them, or a Run above it is held) adds `still_parked`, a sentence saying why
-and what lifts it; so does a `resume` of a Run's calls, and each set
+and what lifts it; so does a `resume` of a Run's calls or of an agent (see below), and each set
 result. A set result's `still_parked` is written once the whole set has
 acted, so a Run that another member of the same set released or resumed is
 not told it stays parked for what that member lifted.
@@ -732,9 +739,17 @@ not told it stays parked for what that member lifted.
 `POST /v0/runs/resume` add the same field when the resume goes through for an
 agent whose budget `pause` still parks its calls: where it could not pause the
 agent they stay parked until the ceiling changes, and a `pause` still pending
-is lifted by that or by pausing the agent and resuming it. A resume of an agent that is still `running` does not go
-through: it is a `409 conflict`, and when a budget `pause` still parks its
-calls the `error` object adds `still_parked` (the same kind of sentence) and
+is lifted by that or by pausing the agent and resuming it. They add it too when
+an Operator `hold` stands on the agent's own Run, since a resume never lifts a
+hold: the sentence says the hold still parks the agent's calls through the
+metering proxy, names the Run, and gives `hekma release <run-id>`, which lifts
+it. Where only the agent's own Run Key reaches the proxy it says the calls the
+agent makes with that key stay parked; where the agent reaches it by a metered
+route, that its calls do. It sits beside the budget sentence when both stand,
+and is absent when a reject or a breach latched under `block` refuses
+the calls instead. A resume of an agent that is still `running` does not go
+through: it is a `409 conflict`, and when a budget `pause` or an Operator
+`hold` still parks its calls the `error` object adds `still_parked` (the same kind of sentence) and
 ends its `message` with it ([Errors](#errors)). Each verb sets
 or clears only its own reason. An unknown route, or a route that would take
 a held provider key off its origin, is `400 invalid-request`; `hold`, `reject`
@@ -748,7 +763,7 @@ never refused for want of a way to the proxy. A Run that reaches the proxy throu
 (a self-reported agent's Run, or a Run opened inside it) is acted on, and the
 answer then carries `qualifier`, a sentence saying that only the calls made
 through the proxy with its Run Key are affected (or, for a release or a
-reroute off where nothing reaches the proxy now, that nothing does); an ended Run is `409 run-ended`. The set forms answer one result per Run,
+reroute off where nothing reaches the proxy now, that nothing does; for a Run whose own Run Key was revoked, each hold or pause that still parks calls made later with a new Run Key, with what lifts it, or that no Operator hold or agent pause does). A `reroute` off on any Run, a wire-path Run included, also carries `qualifier` when a Run above is still set to send its calls to a route: it names that Run and the command that clears it (a hold or reject above can still win over that route). A set `release` or `reroute` off words each Run's `qualifier` once every Run of the set has acted. An ended Run is `409 run-ended`. The set forms answer one result per Run,
 like every set act. See [the metering proxy](metering-proxy.md#hold-release-reroute-and-reject)
 for what each reason does to a call.
 
@@ -919,7 +934,9 @@ A resume of an agent that is `running` is refused as `409 conflict` (an
 `pause` on the agent's own Run still parks its calls, the `error` object
 also carries `still_parked`, a sentence saying so and that raising or
 clearing the ceiling lifts it (`hekma budget set`), and ends its `message`
-with the same sentence. The sentence has three wordings: where the budget
+with the same sentence. An Operator `hold` on the agent's own Run is said the
+same way, with `hekma release <run-id>`, beside the budget sentence when both
+stand and alone when only the hold does. The sentence has three wordings: where the budget
 could not pause the agent it names the ceiling and says `hekma agent resume`
 cannot lift it; where every `pause` is still pending it names the ceiling, or
 pausing the agent and then resuming it; with a mix it names the ceiling only. It is on `POST /v0/instances/{name}/resume`,

@@ -133,7 +133,9 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
             single(verb, &engine, &run_id, &words, flags, body)
         }
         Target::Selector(selector) => {
-            let plan = move |engine: &Engine, run: &RunRecord| plan_one(engine, verb, run);
+            let plan = move |engine: &Engine, run: &RunRecord, set: &[String]| {
+                plan_one(engine, verb, run, set)
+            };
             let path = match verb {
                 RunLifecycleVerb::Stop => "/v0/runs/stop",
                 RunLifecycleVerb::Pause => "/v0/runs/pause",
@@ -172,14 +174,18 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
 /// One Run's dry run: `would-<verb>` (naming the agent, and `acts_on` where
 /// the verb would act on calls) or the refusal the act would answer. Planned, subject to the act: the instance verb's own
 /// refusals (capability, a race with another command) surface only there.
+/// `set` is the ids of every Run of a Selector's set (empty for a single Run,
+/// which is planned alone): a `resume` of a child whose holders the set resumes
+/// is planned as acting.
 fn plan_one(
     engine: &Engine,
     verb: RunLifecycleVerb,
     run: &RunRecord,
+    set: &[String],
 ) -> Result<ActResult, Refusal> {
     let record = engine
         .blocking()
-        .plan_run_verb(run.run_id.as_str(), verb)
+        .plan_run_verb_in_set(run.run_id.as_str(), verb, set)
         .map_err(Refusal::from_run_error)?;
     let acts_on = hekma_engine::disposition_for(verb, &record).map(|_| "calls");
     Ok(
@@ -205,7 +211,7 @@ fn single(
         .map_err(|err| run_error_class(&err, err.to_string()))?
         .record;
     if flags.dry_run {
-        return match plan_one(engine, verb, &record) {
+        return match plan_one(engine, verb, &record, &[]) {
             Ok(row) => fanout::finish(words, flags, 1, vec![row], None, &render),
             Err(refusal) => {
                 let row = ActResult::refused(run_id, &refusal);
@@ -467,7 +473,7 @@ pub fn close(args: LifecycleArgs) -> Result<(), Box<dyn std::error::Error>> {
         question: "Close",
         imperative: "close",
     };
-    let plan = |engine: &Engine, run: &RunRecord| plan_close(engine, run);
+    let plan = |engine: &Engine, run: &RunRecord, _set: &[String]| plan_close(engine, run);
     match target {
         Target::Selector(selector) => fanout::run_selector(
             &selector,
@@ -646,6 +652,21 @@ mod tests {
             render(&calls("would-pause").with("agent", json!("demo"))).unwrap(),
             "Run run_A would pause (agent demo; its model calls)"
         );
+    }
+
+    // Cites int-2278v7#ac1
+    #[test]
+    fn a_resumed_run_with_no_wire_path_freed_with_its_agent_shows_the_agents_state() {
+        // The set resumed the agent that held it: its row reads the agent back
+        // and claims nothing failed to read.
+        let row = ActResult::ok("run_A", "resumed")
+            .with("instance", json!({"name": "pq", "state": "running"}));
+        let line = render(&row).unwrap();
+        assert!(
+            line.ends_with("Run run_A resumed (agent pq: running)"),
+            "{line}"
+        );
+        assert!(!line.contains("could not be read"), "{line}");
     }
 
     // Cites int-0fwpsp#ac4

@@ -521,6 +521,96 @@ fn resuming_an_agent_its_budget_could_not_pause_says_the_calls_stay_parked() {
     hekma(&["agent", "stop", "capped"]);
 }
 
+/// An Operator hold on a self-reported agent's own Run survives its resume:
+/// every resume path says so, in the note and under `--json`.
+// Cites int-fm79jv#ac1
+// Cites int-fm79jv#ac2
+// Cites int-fm79jv#ac3
+#[test]
+fn resuming_an_agent_whose_own_run_an_operator_hold_parks_says_the_hold_stays() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let manifest = write_capped_manifest(&ctx.project_dir);
+    // Self-reported: its own Run has no wire path, only its Run Key.
+    let path = manifest.join("adapter.toml");
+    let body = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("engine-observed", "self-reported")
+        .replace(
+            "[config.\"metering.base_url\"]\nenv = \"OPENAI_BASE_URL\"\n",
+            "",
+        );
+    std::fs::write(&path, body).unwrap();
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| {
+        let run = run_hekma_agent(args, &ctx.project_dir, state_dir);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    hekma(&[
+        "agent",
+        "register",
+        "keeper",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    hekma(&["agent", "config", "set", "keeper", "labels.team", "keeper"]);
+    hekma(&["agent", "start", "keeper"]);
+    let listing = json(&hekma(&["ps", "--all", "--json"]));
+    let owner = listing["items"][0]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_string();
+    let says = |out: &str| {
+        assert!(
+            out.contains(
+                "calls it makes through the metering proxy, with its Run Key included, stay parked"
+            ) && out.contains(&format!("an Operator hold on its Run `{owner}` holds them"))
+                && out.contains(&format!("hekma release {owner}")),
+            "{out}"
+        );
+    };
+    // No hold: nothing is said.
+    hekma(&["agent", "pause", "keeper"]);
+    let plain = both(&hekma(&["agent", "resume", "keeper"]));
+    assert!(!plain.contains("stay parked"), "{plain}");
+    hekma(&["hold", &owner]);
+    hekma(&["agent", "pause", "keeper"]);
+    says(&both(&hekma(&["agent", "resume", "keeper"])));
+    hekma(&["agent", "pause", "keeper"]);
+    says(&both(&hekma(&["agent", "resume", &owner])));
+    hekma(&["agent", "pause", "keeper"]);
+    says(&both(&hekma(&[
+        "agent",
+        "resume",
+        "--selector",
+        "team=keeper",
+        "--yes",
+    ])));
+    hekma(&["agent", "pause", "keeper"]);
+    let document = json(&hekma(&[
+        "agent",
+        "resume",
+        "--selector",
+        "team=keeper",
+        "--yes",
+        "--json",
+    ]));
+    says(
+        document["results"][0]["still_parked"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{document}")),
+    );
+    // The release lifts it; a later resume says nothing.
+    hekma(&["release", &owner]);
+    hekma(&["agent", "pause", "keeper"]);
+    let after = both(&hekma(&["agent", "resume", "keeper"]));
+    assert!(!after.contains("stay parked"), "{after}");
+    hekma(&["agent", "stop", "keeper"]);
+}
+
 /// The first open Run in `hekma ps --all --json`, and the state root's host.
 fn first_run(hekma: &dyn Fn(&[&str]) -> KtRun) -> String {
     let listing = json(&hekma(&["ps", "--all", "--json"]));
@@ -1156,6 +1246,143 @@ fn a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls(
     rows(&set("drain", &[]), "drained", kept);
 }
 
+/// A set `resume` or `release` over a held Run and a child held only by it
+/// lifts the child too (exit 0, `resumed` / `released`, the child `active`
+/// after), the dry run plans it so, and a child whose holder is not in the set
+/// is still refused (exit 4).
+// Cites int-2278v7#ac1
+// Cites int-2278v7#ac2
+// Cites int-2278v7#ac3
+// Cites int-2278v7#ac4
+#[test]
+fn a_set_resume_or_release_lifts_a_child_whose_holder_the_same_set_lifts() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+    let ok = |args: &[&str]| {
+        let run = hekma(args);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        run
+    };
+    ok(&[
+        "binding",
+        "create",
+        "openai",
+        "--prefix",
+        "/openai",
+        "--upstream",
+        "http://127.0.0.1:9/v1",
+        "--label",
+        "team=core",
+    ]);
+    let shown = json(&ok(&["binding", "show", "openai", "--json"]));
+    let base = shown["client_base_url"]
+        .as_str()
+        .expect("a recorded port")
+        .to_string();
+    call_through(&base);
+    let parent = first_run(&|args| hekma(args));
+    let opened = json(&ok(&[
+        "run",
+        "open",
+        "--parent",
+        &parent,
+        "--label",
+        "team=core",
+        "--label",
+        "grp=kid",
+        "--json",
+    ]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    let status = |run_id: &str| {
+        let shown = json(&ok(&["run", "show", run_id, "--json"]));
+        shown["run"]["status"].as_str().unwrap().to_string()
+    };
+    // Holding the parent holds the child beneath it, which has no hold of its
+    // own.
+    let hold_parent = || {
+        ok(&["hold", &parent]);
+        assert_eq!(status(&child), "held");
+    };
+    let outcomes = |run: &KtRun| -> Vec<(String, String)> {
+        json(run)["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["run_id"].as_str().unwrap().to_string(),
+                    row["outcome"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    for (verb, past) in [("resume", "resumed"), ("release", "released")] {
+        let set = |extra: &[&str]| {
+            let mut args = if verb == "resume" {
+                vec!["agent", "resume"]
+            } else {
+                vec!["release"]
+            };
+            args.extend_from_slice(&["--selector", "team=core"]);
+            args.extend_from_slice(extra);
+            hekma(&args)
+        };
+        hold_parent();
+        // The dry run plans both Runs as acting, as the act does.
+        let dry = set(&["--dry-run", "--json"]);
+        assert!(dry.success, "{verb}: {}", both(&dry));
+        for (run_id, outcome) in outcomes(&dry) {
+            assert_eq!(outcome, format!("would-{verb}"), "{run_id}: {}", both(&dry));
+        }
+        assert_eq!(status(&child), "held", "a dry run changes nothing");
+        // The act lifts both, and the child reads `active` after.
+        let run = set(&["--yes", "--json"]);
+        assert!(run.success && run.code == Some(0), "{verb}: {}", both(&run));
+        let mut rows = outcomes(&run);
+        rows.sort();
+        let mut want = vec![
+            (parent.clone(), past.to_string()),
+            (child.clone(), past.to_string()),
+        ];
+        want.sort();
+        assert_eq!(rows, want, "{verb}: {}", both(&run));
+        assert_eq!(status(&child), "active", "{verb}");
+        // Only the child in the set: its holder is outside it, so it is
+        // refused as ever (exit 4), the dry run says so, and it stays held.
+        hold_parent();
+        let kid = |extra: &[&str]| {
+            let mut args = if verb == "resume" {
+                vec!["agent", "resume"]
+            } else {
+                vec!["release"]
+            };
+            args.extend_from_slice(&["--selector", "grp=kid"]);
+            args.extend_from_slice(extra);
+            hekma(&args)
+        };
+        let dry = kid(&["--dry-run"]);
+        assert!(
+            both(&dry).contains("would refuse (verb-unavailable)"),
+            "{verb}: {}",
+            both(&dry)
+        );
+        let run = kid(&["--yes"]);
+        assert_eq!(run.code, Some(4), "{verb}: {}", both(&run));
+        assert!(
+            run.stderr.contains(&format!("parent Run `{parent}`")),
+            "{verb}: {}",
+            both(&run)
+        );
+        assert_eq!(status(&child), "held", "{verb}");
+        ok(&["release", &parent]);
+        assert_eq!(status(&child), "active", "{verb}");
+    }
+}
+
 /// The first Run `hekma ps --all` lists that has not ended.
 fn first_open_run(hekma: &dyn Fn(&[&str]) -> KtRun) -> String {
     let listing = json(&hekma(&["ps", "--all", "--json"]));
@@ -1526,4 +1753,134 @@ fn a_refused_resume_of_a_running_agent_its_budget_could_not_pause_says_what_park
     assert!(body["error"].get("still_parked").is_none(), "{body}");
     assert_eq!(body["error"]["message"], gate, "{body}");
     hekma(&["agent", "stop", "capped"]);
+}
+
+// Cites int-jf9y6t#ac2
+#[test]
+fn reroute_off_says_the_reroute_was_cleared_or_that_there_was_none() {
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    drop(hekma_engine::Engine::open(Some(state_dir.to_path_buf())).unwrap());
+    let _host = HostGuard(state_dir);
+    let hekma = |args: &[&str]| run_hekma_agent(args, &ctx.project_dir, state_dir);
+    for args in [
+        vec![
+            "binding",
+            "create",
+            "openai",
+            "--prefix",
+            "/openai",
+            "--upstream",
+            "http://127.0.0.1:9/v1",
+            "--label",
+            "team=core",
+        ],
+        vec![
+            "binding",
+            "route",
+            "add",
+            "openai",
+            "backup",
+            "--upstream",
+            "http://127.0.0.1:9/v2",
+        ],
+    ] {
+        let run = hekma(&args);
+        assert!(run.success, "{}", both(&run));
+    }
+    let shown = json(&hekma(&["binding", "show", "openai", "--json"]));
+    call_through(shown["client_base_url"].as_str().expect("a recorded port"));
+    let first = first_run(&hekma);
+    let id = first.as_str();
+    // Never "rerouted", nor "already rerouted", for `--off`.
+    let says = |args: &[&str], wants: &str| {
+        let run = hekma(args);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        let out = both(&run);
+        assert!(out.contains(wants), "{args:?}: {out}");
+        assert!(!out.contains("rerouted"), "{args:?}: {out}");
+    };
+
+    // One Run: no reroute stored, then one stored and cleared, then none.
+    says(
+        &["reroute", id, "--off"],
+        &format!("Run {id} had no reroute of its own; nothing changed"),
+    );
+    let run = hekma(&["reroute", id, "--via", "openai/backup"]);
+    assert!(run.success, "{}", both(&run));
+    says(
+        &["reroute", id, "--off", "--dry-run"],
+        &format!("Run {id} would clear its own reroute, if one is stored"),
+    );
+    says(
+        &["reroute", id, "--off"],
+        &format!("Run {id} cleared its own reroute"),
+    );
+    says(
+        &["reroute", id, "--off"],
+        &format!("Run {id} had no reroute of its own; nothing changed"),
+    );
+
+    // A set reads the same, and `--json` keeps its wire tokens.
+    let run = hekma(&["reroute", id, "--via", "openai/backup"]);
+    assert!(run.success, "{}", both(&run));
+    let set = ["reroute", "--selector", "team=core", "--off", "--yes"];
+    says(&set, &format!("Run {id} cleared its own reroute"));
+    says(
+        &set,
+        &format!("Run {id} had no reroute of its own; nothing changed"),
+    );
+    says(
+        &["reroute", "--selector", "team=core", "--off", "--dry-run"],
+        &format!("Run {id} would clear its own reroute, if one is stored"),
+    );
+    let run = hekma(&["reroute", id, "--via", "openai/backup"]);
+    assert!(run.success, "{}", both(&run));
+    // A Run above that reroutes it: `--off` clears only the Run's own
+    // reroute, and says which Run above still steers its calls.
+    let run = hekma(&["reroute", id, "--off"]);
+    assert!(run.success, "{}", both(&run));
+    let opened = json(&hekma(&["run", "open", "--parent", id, "--json"]));
+    let child = opened["run"]["run_id"].as_str().unwrap().to_string();
+    let child = child.as_str();
+    let run = hekma(&["reroute", id, "--via", "openai/backup"]);
+    assert!(run.success, "{}", both(&run));
+    let above = format!(
+        "Run `{id}` is set to send them to `openai/backup` (`hekma reroute {id} --off` clears that)"
+    );
+    for (args, says) in [
+        (
+            vec!["reroute", child, "--off"],
+            format!("Run {child} had no reroute of its own; nothing changed"),
+        ),
+        (
+            vec!["reroute", child, "--off", "--dry-run"],
+            format!("Run {child} would clear its own reroute, if one is stored"),
+        ),
+    ] {
+        let run = hekma(&args);
+        assert!(run.success, "{args:?}: {}", both(&run));
+        let out = both(&run);
+        assert!(!out.contains("rerouted"), "{args:?}: {out}");
+        assert!(
+            out.contains(&says) && out.contains(&above),
+            "{args:?}: {out}"
+        );
+    }
+    let run = hekma(&["reroute", id, "--off"]);
+    assert!(run.success, "{}", both(&run));
+    let run = hekma(&["reroute", child, "--off"]);
+    assert!(!both(&run).contains("is set to send"), "{}", both(&run));
+    let run = hekma(&["reroute", id, "--via", "openai/backup"]);
+    assert!(run.success, "{}", both(&run));
+    let document = json(&hekma(&["reroute", id, "--off", "--json"]));
+    assert_eq!(document["results"][0]["outcome"], "rerouted", "{document}");
+    let document = json(&hekma(&["reroute", id, "--off", "--json"]));
+    assert_eq!(document["results"][0]["outcome"], "unchanged", "{document}");
+    let document = json(&hekma(&["reroute", id, "--off", "--dry-run", "--json"]));
+    assert_eq!(
+        document["results"][0]["outcome"], "would-reroute",
+        "{document}"
+    );
 }
