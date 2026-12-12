@@ -22,6 +22,13 @@ use super::table::{table_display_width, Table, TableCell, TableColumn, MAX_TABLE
 
 const GAP: &str = "  ";
 
+/// The narrowest room a value wraps in beside its label; below it the value
+/// goes under the label instead.
+const MIN_BESIDE: usize = 20;
+
+/// The indent of a value printed under its label.
+const BELOW: &str = "  ";
+
 /// One block of a card.
 #[derive(Clone, Debug)]
 enum Block {
@@ -135,9 +142,38 @@ fn field_lines(
     width: usize,
 ) -> Vec<String> {
     let pad = label_width.saturating_sub(measure_text_width(label));
-    let label = format!("{}{}", look.paint(Role::Quiet, label), " ".repeat(pad));
+    let painted = look.paint(Role::Quiet, label);
+    let beside = width.saturating_sub(label_width + GAP.len());
+    if beside < MIN_BESIDE && measure_text_width(value) > beside {
+        // Too narrow to wrap beside the label: the label alone, then the
+        // value on its own lines, indented, still never cut.
+        let mut lines = vec![painted];
+        lines.extend(
+            wrap(value, width.saturating_sub(BELOW.len()).max(1))
+                .into_iter()
+                .map(|text| format!("{BELOW}{text}").trim_end().to_string()),
+        );
+        return lines;
+    }
+    let label = format!("{painted}{}", " ".repeat(pad));
     let indent = " ".repeat(label_width + GAP.len());
-    let room = width.saturating_sub(label_width + GAP.len()).max(20);
+    wrap(value, beside.max(1))
+        .into_iter()
+        .enumerate()
+        .map(|(number, text)| {
+            let line = if number == 0 {
+                format!("{label}{GAP}{text}")
+            } else {
+                format!("{indent}{text}")
+            };
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
+/// `value` wrapped at its spaces into lines of at most `room` columns; a
+/// word longer than the room stays whole on its own line.
+pub(crate) fn wrap(value: &str, room: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in value.split(' ') {
@@ -155,17 +191,6 @@ fn field_lines(
     }
     lines.push(current);
     lines
-        .into_iter()
-        .enumerate()
-        .map(|(number, text)| {
-            let line = if number == 0 {
-                format!("{label}{GAP}{text}")
-            } else {
-                format!("{indent}{text}")
-            };
-            line.trim_end().to_string()
-        })
-        .collect()
 }
 
 /// A grid at `width`: whole while every column fits, each row as its own
@@ -274,6 +299,31 @@ mod tests {
         assert_eq!(heading(plain(), "budget", None), "▸ budget");
         let colour = testing::look(true, Glyphs::Unicode);
         assert!(heading(colour, "a", None).contains("\u{1b}[1ma"));
+    }
+
+    #[test]
+    fn a_narrow_card_puts_a_long_value_under_its_label() {
+        let lines = field_lines(
+            plain(),
+            "CAPABILITIES (macos)",
+            "pause: best-effort · interaction: guaranteed",
+            20,
+            40,
+        );
+        assert_eq!(
+            lines,
+            [
+                "CAPABILITIES (macos)",
+                "  pause: best-effort · interaction:",
+                "  guaranteed",
+            ]
+        );
+        assert!(lines.iter().all(|line| measure_text_width(line) <= 40));
+        // A short value still sits beside it.
+        assert_eq!(
+            field_lines(plain(), "KIND", "mock", 20, 40),
+            ["KIND                  mock"]
+        );
     }
 
     #[test]

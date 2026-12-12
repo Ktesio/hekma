@@ -2,7 +2,8 @@
 source: crates/hekma/src/ui/table/tests.rs
 expression: "testing::render(&table, 40, false, Glyphs::Unicode)"
 ---
-▸ Fleet  2 agents · 1 running · 1 registered
+▸ Fleet
+  2 agents · 1 running · 1 registered
 
 echo1
   KIND                  echo-loop

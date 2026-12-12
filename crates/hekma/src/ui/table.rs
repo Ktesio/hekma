@@ -212,7 +212,10 @@ pub(crate) struct Rendered {
 impl Table<'_> {
     /// Lay the table out at `width` in `look`.
     pub(crate) fn render(&self, look: Look, width: usize) -> Rendered {
-        let mut lines = vec![title_line(look, self.title, &self.counts), String::new()];
+        // `--wide` ignores the width, the title's included.
+        let title_width = if self.wide { usize::MAX } else { width };
+        let mut lines = title_lines(look, self.title, &self.counts, title_width);
+        lines.push(String::new());
         let shown: Vec<usize> = (0..self.columns.len())
             .filter(|&index| self.wide || !self.columns[index].wide_only)
             .collect();
@@ -417,6 +420,22 @@ pub(crate) fn hidden_note(hidden: &[String], look: Look) -> Option<String> {
 }
 
 /// A table's title line: the marker, the bold title, and the counts dim.
+/// The title line, or, when the counts do not fit beside the title at
+/// `width`, the title with the counts wrapped on the lines under it.
+fn title_lines(look: Look, title: &str, counts: &str, width: usize) -> Vec<String> {
+    let line = title_line(look, title, counts);
+    if counts.is_empty() || measure_text_width(&line) <= width {
+        return vec![line];
+    }
+    let mut lines = vec![title_line(look, title, "")];
+    lines.extend(
+        super::card::wrap(counts, width.saturating_sub(2).max(1))
+            .into_iter()
+            .map(|text| format!("  {}", look.paint(Role::Quiet, text))),
+    );
+    lines
+}
+
 pub(crate) fn title_line(look: Look, title: &str, counts: &str) -> String {
     let head = format!(
         "{} {}",

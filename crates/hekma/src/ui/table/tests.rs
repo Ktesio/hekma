@@ -394,13 +394,35 @@ fn ids_headers_numbers_and_meters_are_never_cut_above_the_floor() {
                 "{width}: {header}"
             );
         }
-        // The title is prose and may run past a narrow width; the table
-        // under it never does.
-        for line in &rendered.lines[1..] {
+        // Nothing runs past the width, the title included (its counts wrap
+        // under it when they do not fit beside it).
+        for line in &rendered.lines {
             assert!(measure_text_width(line) <= width, "{width}: {line}");
             assert!(!line.contains('…'), "{width}: {line}");
         }
     }
+}
+
+#[test]
+fn counts_too_wide_for_the_title_line_wrap_under_it() {
+    let (columns, rows) = (fleet_columns(), fleet_rows());
+    let table = Table {
+        title: "Fleet",
+        counts: "5 agents · 1 failed · 3 running · 1 registered".to_string(),
+        columns: &columns,
+        rows: &rows,
+        wide: false,
+    };
+    let lines = table.render(plain(), 40).lines;
+    assert_eq!(lines[0], "▸ Fleet");
+    assert_eq!(lines[1], "  5 agents · 1 failed · 3 running · 1");
+    assert_eq!(lines[2], "  registered");
+    assert!(lines.iter().all(|line| measure_text_width(line) <= 40));
+    let wide = table.render(plain(), 80).lines;
+    assert_eq!(
+        wide[0],
+        "▸ Fleet  5 agents · 1 failed · 3 running · 1 registered"
+    );
 }
 
 #[test]
