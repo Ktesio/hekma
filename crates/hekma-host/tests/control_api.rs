@@ -419,6 +419,10 @@ fn every_route_401s_without_a_bearer_and_a_wrong_bearer_and_reaches_its_handler_
         // The calls listing (story 19-4): no calls recorded is a valid EMPTY
         // listing too (the by-id read keeps its 404).
         || (method == "GET" && url.ends_with("/v0/calls"))
+        // Since 0.13.0: no calls is a valid EMPTY summary, and a suffix no
+        // Run has is a valid EMPTY match list.
+        || (method == "GET" && url.ends_with("/v0/calls/summary"))
+        || (method == "GET" && url.contains("/v0/runs/resolve?"))
         // Story 21-8: the proxy's settings read answers 200.
         || (method == "GET" && url.ends_with("/v0/proxy"))
         // Story 24-4: the retention read answers 200.
@@ -8755,7 +8759,8 @@ fn the_host_route_names_the_mode_and_the_service_manager_check() {
     assert!(
         host["recovery"].is_null(),
         "a fresh start reconciles nothing: {host}"
-    ); // Since 0.13.0: no event stream is open, so none holds the host.
+    );
+    // Since 0.13.0: no event stream is open, so none holds the host.
     assert_eq!(host["event_streams"]["open"], 0, "{host}");
     assert_eq!(host["event_streams"]["hold_cap_secs"], 28_800);
     assert!(host["event_streams"]["hold_remaining_secs"].is_null());

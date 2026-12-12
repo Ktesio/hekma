@@ -315,7 +315,7 @@ unknown word is `400 invalid-include`.
   `[{"dimension", "scope", "action", "since"}]` (`since` is RFC 3339 UTC).
   The listing's own `latched` entries are unchanged.
 
-A Run that ends or is compacted between the listing and the decoration gets
+A Run that is compacted away between the listing and the decoration gets
 `null` for `verbs` and `latched_since`.
 
 ### Dry runs on the per-Run verbs
@@ -388,7 +388,7 @@ sums the [per-call records](#per-call-records) by group (`by` defaults to
     { "key": "gpt-5", "calls": 12, "problems": 1,
       "tokens": { "input": 9000, "output": 2100, "cached": 0 },
       "unknown_token_calls": 1,
-      "cost": { "micros": 34800, "estimate_label": "estimate" },
+      "cost": { "micros": 34800, "estimate_label": "estimated" },
       "unpriced_calls": 0 }
   ],
   "totals": { "calls": 12, "problems": 1, "…": "…" },

@@ -53,7 +53,7 @@ pub enum RunVerbKind {
 }
 
 /// Every [`RunVerbKind`], in the order the Control API lists them.
-pub const RUN_VERB_KINDS: [RunVerbKind; 9] = [
+pub const RUN_VERB_KINDS: &[RunVerbKind] = &[
     RunVerbKind::Pause,
     RunVerbKind::Hold,
     RunVerbKind::Stop,
@@ -83,7 +83,10 @@ impl RunVerbKind {
 
     /// Parse a wire name; `None` for anything else.
     pub fn from_wire(raw: &str) -> Option<Self> {
-        RUN_VERB_KINDS.into_iter().find(|verb| verb.as_str() == raw)
+        RUN_VERB_KINDS
+            .iter()
+            .copied()
+            .find(|verb| verb.as_str() == raw)
     }
 
     /// The Run-grain lifecycle verb this is, when it is one.

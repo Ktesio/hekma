@@ -148,10 +148,11 @@ fn every_verb_is_planned_by_the_planner_its_act_uses() {
 fn the_burn_rate_counts_the_window_and_the_runs_beneath() {
     let (tmp, engine, owner, child) = seeded();
     let conn = state_db(&tmp);
+    // Outside the window: not counted. Rows commit in time order, so the
+    // old row comes first (the walk from the newest row stops at it).
+    ledger_row(&conn, child.as_str(), 0, 9_999, 0, &ago(900), None, None);
     ledger_row(&conn, child.as_str(), 1, 100, 20, &ago(10), None, None);
     ledger_row(&conn, child.as_str(), 2, 150, 30, &ago(5), None, None);
-    // Outside the window: not counted.
-    ledger_row(&conn, child.as_str(), 0, 9_999, 0, &ago(900), None, None);
     ledger_row(&conn, owner.as_str(), 3, 60, 0, &ago(2), None, None);
     let ids = vec![
         owner.as_str().to_string(),
@@ -318,7 +319,9 @@ fn the_calls_summary_prices_each_call_from_its_ledger_row() {
     let (tmp, engine, owner, _child) = seeded();
     let calls = tmp.path().join("calls");
     std::fs::create_dir_all(&calls).unwrap();
-    let floor = crate::domain::ulid_floor(1_796_000_000_000);
+    // The id floor of the calls' start, 2026-12-01T10:00:00Z, as the proxy
+    // mints it: a window's id bounds then hold the calls.
+    let floor = crate::domain::ulid_floor(1_796_119_200_000);
     let call_a = format!("call_{}A", &floor[..25]);
     let call_b = format!("call_{}B", &floor[..25]);
     let conn = rusqlite::Connection::open_in_memory().unwrap();

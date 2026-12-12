@@ -162,7 +162,7 @@ pub enum EngineEvent {
 
 /// Every [`EngineEvent`] `kind` word, in declaration order (since 0.13.0):
 /// the vocabulary `GET /v0/events?kinds=` filters on.
-pub const ENGINE_EVENT_KINDS: [&str; 11] = [
+pub const ENGINE_EVENT_KINDS: &[&str] = &[
     "transition",
     "budget_breach",
     "usage_update",
@@ -496,6 +496,9 @@ mod tests {
                 Some(tag),
                 "the kind tag is stable: {value}"
             );
+            // `kind()` names the same word, and the filter vocabulary has it.
+            assert_eq!(event.kind(), tag);
+            assert!(ENGINE_EVENT_KINDS.contains(&tag), "{tag}");
             let back: EngineEvent = serde_json::from_value(value).expect("the wrapper round-trips");
             assert_eq!(back, event, "payloads survive the round trip verbatim");
         }

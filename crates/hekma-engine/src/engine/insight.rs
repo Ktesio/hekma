@@ -88,7 +88,7 @@ fn verbs_with_registry(registry: &Registry, run_id: &RunId) -> Result<RunVerbs, 
             run_id: run_id.as_str().to_string(),
         })?;
     let mut verbs = RunVerbs::new();
-    for verb in RUN_VERB_KINDS {
+    for &verb in RUN_VERB_KINDS {
         let availability = match plan_with_registry(registry, run_id, verb) {
             Ok(_) => VerbAvailability::available(),
             Err(RunError::Store(err)) => return Err(RunError::Store(err)),

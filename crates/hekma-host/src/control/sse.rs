@@ -828,8 +828,6 @@ mod tests {
         drop(tx);
     }
 
-    /// A quiet [`ApiState`] plus its shutdown sender (see
-    /// [`test_support::quiet_api_state`]).
     #[test]
     fn kinds_parse_against_the_engine_vocabulary() {
         assert_eq!(
@@ -870,6 +868,8 @@ mod tests {
         drop(tx);
     }
 
+    /// A quiet [`ApiState`] plus its shutdown sender (see
+    /// [`test_support::quiet_api_state`]).
     fn quiet_state() -> (ApiState, watch::Sender<bool>) {
         super::super::test_support::quiet_api_state()
     }

@@ -21,7 +21,7 @@ fn budget(per_run: Option<u64>, cumulative: Option<u64>) -> BudgetView {
 
 #[test]
 fn verb_names_round_trip_and_map_to_lifecycle_verbs() {
-    for verb in RUN_VERB_KINDS {
+    for &verb in RUN_VERB_KINDS {
         assert_eq!(RunVerbKind::from_wire(verb.as_str()), Some(verb));
     }
     assert_eq!(RunVerbKind::from_wire("explode"), None);
