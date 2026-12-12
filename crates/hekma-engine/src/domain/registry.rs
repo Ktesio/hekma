@@ -802,6 +802,21 @@ impl Registry {
         Ok(self.store.snapshot(|store| store.run_record(run_id))?)
     }
 
+    /// The instance a lifecycle verb acts on for `record`, or the per-Run
+    /// refusal, read on the read-only connection
+    /// ([`crate::domain::runs::dispositions::lifecycle_target`]).
+    pub(crate) fn lifecycle_target(
+        &self,
+        verb: crate::domain::RunLifecycleVerb,
+        record: &crate::domain::RunRecord,
+    ) -> Result<String, crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::lifecycle_target(
+                store, verb, record,
+            ))
+        })?
+    }
+
     /// The nearest ancestor of `record` that is itself `held` (read-only
     /// connection): what a release of a `held` child must name, or `None`
     /// when nothing above holds it.

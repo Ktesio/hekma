@@ -85,6 +85,28 @@ fn reaches_proxy(store: &SqliteStore, record: &RunRecord) -> Result<bool, RunErr
     Ok(record.wire_path || has_run_key(store, record, true)?)
 }
 
+/// The instance a lifecycle `verb` acts on for `record`, or the per-Run
+/// refusal ([`super::verbs::run_verb_target`]), told whether the Run's own
+/// calls, or those of a Run beneath it, reach the metering proxy
+/// ([`reaches_proxy_below`], what a hold acts on) so a Run with no wire path
+/// is refused with the true reason. Read only where it matters: not for a Run
+/// with a wire path, an ended Run, or one that owns the process the verb acts
+/// on.
+pub(crate) fn lifecycle_target(
+    store: &SqliteStore,
+    verb: RunLifecycleVerb,
+    record: &RunRecord,
+) -> Result<String, RunError> {
+    let owns_process = record.process_owner
+        && super::verbs::verb_cell(verb.table_row(), record.control_depth, record.wire_path)
+            .available;
+    let reaches = !record.wire_path
+        && !record.is_ended()
+        && !owns_process
+        && reaches_proxy_below(store, record)?;
+    super::verbs::run_verb_target(verb, record, reaches)
+}
+
 /// Whether the Run holds a Run Key: an active one, or (`active` false) any.
 fn has_run_key(store: &SqliteStore, record: &RunRecord, active: bool) -> Result<bool, RunError> {
     use crate::domain::credential::TokenClass;
@@ -511,7 +533,7 @@ pub(crate) fn end_for_verb(
             run_id: run_id.as_str().to_string(),
         })?;
     if super::verbs::disposition_for(verb, &record).is_none() {
-        let instance = super::verbs::run_verb_target(verb, &record)?;
+        let instance = lifecycle_target(store, verb, &record)?;
         return Err(RunError::OwnsProcess {
             run_id: run_id.as_str().to_string(),
             instance,
