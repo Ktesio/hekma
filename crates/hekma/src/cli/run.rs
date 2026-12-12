@@ -412,7 +412,7 @@ fn automatic_reference(args: &ReconcileArgs, cost_micros: Option<i64>) -> String
 }
 
 /// The RECONCILED line of `hekma run show` (story 19-5).
-pub(crate) fn render_reconciled(view: &hekma_engine::ReconciledView) -> String {
+fn reconciled_value(view: &hekma_engine::ReconciledView) -> String {
     let figures = &view.current.figures;
     let signed = |value: i64| {
         if value > 0 {
@@ -443,7 +443,7 @@ pub(crate) fn render_reconciled(view: &hekma_engine::ReconciledView) -> String {
         ));
     }
     format!(
-        "  RECONCILED   {} tokens ({} in / {} out){cost} — {}, {}; drift {drift}{}\n",
+        "{} tokens ({} in / {} out){cost} — {}, {}; drift {drift}{}",
         figures.input_tokens + figures.output_tokens,
         figures.input_tokens,
         figures.output_tokens,
@@ -943,21 +943,34 @@ fn render(view: &RunView, json: bool, verb: &str) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// The human rendering: a headline, then one field per line.
+/// The human rendering (plan PR 2.5a): one label/value card. `run show`
+/// heads it with the Run and its state mark (`▸ Run run_X  ● running`); a
+/// verb heads it with its `✓` line (`✓ Run run_X opened`) and keeps the
+/// STATUS field.
 fn render_text(view: &RunView, verb: &str) -> String {
-    let record = &view.record;
-    let mut out = String::new();
-    let headline = if verb.is_empty() {
-        format!("Run {}", record.run_id)
-    } else {
-        format!("Run {} {verb}", record.run_id)
-    };
-    out.push_str(&ui::success_text(headline));
+    let look = ui::Look::stdout();
+    let mut out = run_card(look, view, verb)
+        .render(look, ui::display_width())
+        .join("\n");
     out.push('\n');
-    let dash = "—".to_string();
-    let mut row = |label: &str, value: String| {
-        out.push_str(&format!("  {label:<12} {value}\n"));
+    out
+}
+
+/// The card [`render_text`] prints.
+fn run_card(look: ui::Look, view: &RunView, verb: &str) -> ui::card::Card {
+    let record = &view.record;
+    let heading = if verb.is_empty() {
+        ui::card::heading(
+            look,
+            &format!("Run {}", record.run_id),
+            Some(record.status.as_str()),
+        )
+    } else {
+        ui::success_text_on(look, format!("Run {} {verb}", record.run_id))
     };
+    let dash = || "—".to_string();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut row = |label: &str, value: String| fields.push((label.to_string(), value));
     row(
         "CONTROL",
         record.control_depth.display_with_wire(record.wire_path),
@@ -969,7 +982,12 @@ fn render_text(view: &RunView, verb: &str) -> String {
     if let Some(bypass) = &view.bypass {
         row("BYPASS", crate::cli::ps::bypass_cell(bypass));
     }
-    row("STATUS", record.status.as_str().to_string());
+    if !verb.is_empty() {
+        row(
+            "STATUS",
+            ui::status::status_text(look, record.status.as_str()),
+        );
+    }
     // Story 23-2: the Lease (announced or heartbeated Runs) and the last
     // sign of life, when the Run has them.
     if let Some(lease) = &view.lease_expires_at {
@@ -986,14 +1004,18 @@ fn render_text(view: &RunView, verb: &str) -> String {
     row(
         "ANOMALIES",
         if record.anomalies.is_empty() {
-            dash.clone()
+            dash()
         } else {
-            record
+            let names = record
                 .anomalies
                 .iter()
                 .map(|a| a.as_str())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", ");
+            look.paint(
+                ui::palette::Role::Bad,
+                format!("{} {names}", look.glyphs.mark(ui::marks::Mark::Anomaly)),
+            )
         },
     );
     row(
@@ -1002,12 +1024,9 @@ fn render_text(view: &RunView, verb: &str) -> String {
             .parent_run_id
             .as_ref()
             .map(ToString::to_string)
-            .unwrap_or_else(|| dash.clone()),
+            .unwrap_or_else(dash),
     );
-    row(
-        "INSTANCE",
-        record.instance.clone().unwrap_or_else(|| dash.clone()),
-    );
+    row("INSTANCE", record.instance.clone().unwrap_or_else(dash));
     row("LABELS", crate::cli::label::render_labels(&view.labels));
     row("LIMITS", render_limits(&view.limits));
     row("USAGE", usage_cell(view));
@@ -1017,9 +1036,20 @@ fn render_text(view: &RunView, verb: &str) -> String {
     }
     // Story 19-5: the confirmed figure beside the estimated one.
     if let Some(reconciled) = &view.reconciled {
-        out.push_str(&render_reconciled(reconciled));
+        row("RECONCILED", reconciled_value(reconciled));
     }
-    out
+    let dim_dash = |value: String| {
+        if value == "—" {
+            look.paint(ui::palette::Role::Quiet, look.glyphs.dash())
+        } else {
+            value
+        }
+    };
+    let fields = fields
+        .into_iter()
+        .map(|(label, value)| (label, dim_dash(value)))
+        .collect();
+    ui::card::Card::new(heading).fields(fields)
 }
 
 /// The USAGE row: the subtree tokens, then the derived dollars. A Run that
@@ -1062,6 +1092,24 @@ fn render_limits(limits: &RunLimits) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The card `run show` prints, in plain Unicode at 132 columns, with
+    /// each label's padding folded to two spaces so a pin reads
+    /// `LABEL  value` whatever the card's label width.
+    fn render_text(view: &RunView, verb: &str) -> String {
+        let look = ui::testing::plain();
+        run_card(look, view, verb)
+            .render(look, 132)
+            .iter()
+            .map(|line| match line.split_once("  ") {
+                Some((label, value)) if !label.is_empty() => {
+                    format!("{label}  {}", value.trim_start())
+                }
+                _ => line.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     fn compacted(cost_micros: Option<i64>, pricing_known: bool) -> hekma_engine::CompactedRun {
         hekma_engine::CompactedRun {
@@ -1244,10 +1292,10 @@ mod tests {
         view.silent_ends_at = Some("2026-12-01T11:00:00Z".to_string());
         let text = render_text(&view, "");
         assert!(
-            text.contains("ENDS         2026-12-01T11:00:00Z unless it shows activity first"),
+            text.contains("ENDS  2026-12-01T11:00:00Z unless it shows activity first"),
             "{text}"
         );
-        assert!(text.contains("ANOMALIES    going-silent"), "{text}");
+        assert!(text.contains("ANOMALIES  ▴ going-silent"), "{text}");
     }
 
     #[test]
@@ -1288,11 +1336,11 @@ mod tests {
         };
         let text = render_text(&view, "opened");
         assert!(
-            text.contains("ANOMALIES    breach, depth-fallback"),
+            text.contains("ANOMALIES  ▴ breach, depth-fallback"),
             "{text}"
         );
         assert!(
-            text.contains("LIMITS       500 tokens per run, $1.50 per run (warn)"),
+            text.contains("LIMITS  500 tokens per run, $1.50 per run (warn)"),
             "{text}"
         );
         // A dollar cap alone still names the action, its figure rendered by
@@ -1309,7 +1357,7 @@ mod tests {
         );
         // No anomaly is the dash.
         let calm = render_text(&sample_view(), "");
-        assert!(calm.contains("ANOMALIES    —"), "{calm}");
+        assert!(calm.contains("ANOMALIES  —"), "{calm}");
     }
 
     #[test]
@@ -1359,12 +1407,14 @@ mod tests {
             serde_json::from_value(doc).unwrap()
         };
         let text = render_text(&view(true), "");
+        assert!(text.contains("LEASE  until 2026-11-13T00:01:00Z"), "{text}");
+        assert!(text.contains("LAST SEEN  2026-11-13T00:00:00Z"), "{text}");
+        assert!(text.starts_with("▸ Run run_"), "{text}");
+        assert!(text.lines().next().unwrap().ends_with("silent"), "{text}");
         assert!(
-            text.contains("LEASE        until 2026-11-13T00:01:00Z"),
-            "{text}"
+            !text.contains("STATUS"),
+            "show carries the state in its heading: {text}"
         );
-        assert!(text.contains("LAST SEEN    2026-11-13T00:00:00Z"), "{text}");
-        assert!(text.contains("STATUS       silent"), "{text}");
         let text = render_text(&view(false), "");
         assert!(
             !text.contains("LEASE") && !text.contains("LAST SEEN"),
@@ -1378,17 +1428,14 @@ mod tests {
         // `$0.00 (estimated)` that reads as a measured zero.
         let mut view = sample_view();
         let text = render_text(&view, "");
-        assert!(
-            text.contains("USAGE        0 tokens (0 in / 0 out), —"),
-            "{text}"
-        );
+        assert!(text.contains("USAGE  0 tokens (0 in / 0 out), —"), "{text}");
         assert!(!text.contains("$0.00"), "{text}");
         // Tokens with no price still show their count and the dash.
         view.usage.input_tokens = 120;
         view.usage.output_tokens = 30;
         let text = render_text(&view, "");
         assert!(
-            text.contains("USAGE        150 tokens (120 in / 30 out), —"),
+            text.contains("USAGE  150 tokens (120 in / 30 out), —"),
             "{text}"
         );
         // A priced Run keeps its labelled figure.
@@ -1426,7 +1473,7 @@ mod tests {
         });
         let text = render_text(&view, "");
         assert!(
-            text.contains("USAGE        0 tokens (0 in / 0 out), $0.00 (estimated)"),
+            text.contains("USAGE  0 tokens (0 in / 0 out), $0.00 (estimated)"),
             "{text}"
         );
     }
@@ -1436,7 +1483,7 @@ mod tests {
         let view = sample_view();
         assert!(view.labels.is_empty());
         let text = render_text(&view, "");
-        assert!(text.contains("LABELS       —"), "{text}");
+        assert!(text.contains("LABELS  —"), "{text}");
     }
 
     #[test]
@@ -1460,10 +1507,10 @@ mod tests {
         let view: RunView = serde_json::from_value(doc).unwrap();
         let text = render_text(&view, "");
         assert!(
-            text.contains("BYPASS       active · reached api.x.com"),
+            text.contains("BYPASS  active · reached api.x.com"),
             "{text}"
         );
-        assert!(text.contains("ANOMALIES    bypass"), "{text}");
+        assert!(text.contains("ANOMALIES  ▴ bypass"), "{text}");
     }
 
     fn reconcile_args(source: &str, note: Option<&str>) -> ReconcileArgs {

@@ -88,11 +88,18 @@ pub fn info(message: impl Display) {
     );
 }
 
+/// The width stdout output lays out to: the terminal's (capped at 132), or
+/// 80 when stdout is not a terminal and `COLUMNS` is unset.
+pub(crate) fn display_width() -> usize {
+    table::table_display_width(table::MAX_TABLE_WIDTH)
+}
+
 pub fn success_text(message: impl Display) -> String {
     success_text_on(Look::stdout(), message)
 }
 
-fn success_text_on(look: Look, message: impl Display) -> String {
+/// [`success_text`] in a given look (a card heading, a test).
+pub(crate) fn success_text_on(look: Look, message: impl Display) -> String {
     format!(
         "{} {}",
         look.paint_bold(Role::Ok, look.glyphs.check()),
