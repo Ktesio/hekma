@@ -16,8 +16,8 @@ The adapter binary below is the third-party wrapper, not Codex itself and
 not anything Hekma distributes:
 
 ```bash
-hekma agent config set my-codex acp.command "codex-acp"
 hekma agent register my-codex --kind acp
+hekma agent config set my-codex acp.command "codex-acp"
 hekma agent start my-codex
 ```
 

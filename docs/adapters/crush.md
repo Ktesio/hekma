@@ -17,8 +17,8 @@ The adapter binary below is the unofficial third-party wrapper, not Crush
 itself and not anything Hekma distributes:
 
 ```bash
-hekma agent config set my-crush acp.command "crush-acp"
 hekma agent register my-crush --kind acp
+hekma agent config set my-crush acp.command "crush-acp"
 hekma agent start my-crush
 ```
 

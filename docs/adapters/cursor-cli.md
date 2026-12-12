@@ -13,9 +13,9 @@ from upstream documentation and has not been run-verified here.
 ## Register
 
 ```bash
+hekma agent register my-cursor --kind acp
 hekma agent config set my-cursor acp.command "agent"
 hekma agent config set my-cursor acp.args "acp"
-hekma agent register my-cursor --kind acp
 hekma agent start my-cursor
 ```
 
