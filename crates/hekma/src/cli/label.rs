@@ -80,7 +80,7 @@ pub fn run(args: LabelArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Target::Selector(selector) = &target {
         let plan_change = change.clone();
-        let plan = move |engine: &Engine, run: &hekma_engine::RunRecord| {
+        let plan = move |engine: &Engine, run: &hekma_engine::RunRecord, _set: &[String]| {
             engine
                 .blocking()
                 .label_run(run.run_id.as_str(), plan_change.clone(), true)

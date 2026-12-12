@@ -829,6 +829,31 @@ impl Registry {
             .snapshot(|store| crate::domain::runs::verbs::held_ancestor(store, record))?)
     }
 
+    /// Every Run above `record` that holds it
+    /// ([`crate::domain::runs::verbs::holders_above`]), when `record` is held
+    /// only from above: `held`, owning no process, with no `hold` of its own.
+    /// Empty for any other Run, and for one nothing above holds. A set
+    /// `resume` or `release` frees such a Run only when each of them is
+    /// lifted.
+    pub(crate) fn holders_of_held_child(
+        &self,
+        record: &crate::domain::RunRecord,
+    ) -> Result<Vec<crate::domain::runs::verbs::Holder>, crate::domain::RunError> {
+        use crate::ports::RunRecords;
+        Ok(self.store.snapshot(|store| {
+            if record.status != crate::domain::RunStatus::Held
+                || record.process_owner
+                || store
+                    .run_disposition_reasons(&record.run_id)?
+                    .iter()
+                    .any(|reason| reason == "hold")
+            {
+                return Ok(Vec::new());
+            }
+            crate::domain::runs::verbs::holders_above(store, record)
+        })?)
+    }
+
     /// Plan a disposition verb on the read-only connection: the Run's row
     /// when `verb` would act on it, else the refusal its act would answer
     /// ([`crate::domain::runs::dispositions::plan`]).
@@ -839,6 +864,21 @@ impl Registry {
     ) -> Result<(crate::domain::RunRecord, Option<String>), crate::domain::RunError> {
         self.store
             .snapshot(|store| Ok(crate::domain::runs::dispositions::plan(store, run_id, verb)))?
+    }
+
+    /// [`Registry::plan_disposition`] for a Run the Run holding it is about to
+    /// lift: the refusal of a held ancestor is left out
+    /// ([`crate::domain::runs::dispositions::plan_lifted`]).
+    pub(crate) fn plan_disposition_lifted(
+        &self,
+        run_id: &crate::domain::RunId,
+        verb: &crate::domain::DispositionVerb,
+    ) -> Result<(crate::domain::RunRecord, Option<String>), crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::plan_lifted(
+                store, run_id, verb,
+            ))
+        })?
     }
 
     /// The qualifier `verb` carries on a Run as it stands now, on the

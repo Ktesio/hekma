@@ -291,6 +291,11 @@ pub(crate) struct SetAct<'a> {
     pub before_act: Option<&'a SetCheck<'a>>,
 }
 
+/// One Run's dry run on the read-only engine, given the ids of every Run of
+/// the set ([`run_selector`]'s `plan`).
+pub(crate) type DryRunPlan<'a> =
+    dyn Fn(&Engine, &RunRecord, &[String]) -> Result<ActResult, Refusal> + 'a;
+
 /// A verb's own check over the selected set ([`SetAct::before_act`]).
 pub(crate) type SetCheck<'a> =
     dyn Fn(&[RunRecord]) -> Result<bool, Box<dyn std::error::Error>> + 'a;
@@ -396,12 +401,14 @@ pub(crate) fn set_wait(matched: usize, per_run: Duration) -> Duration {
 }
 
 /// The Selector flow (the module docs' six steps) for one verb. `plan`
-/// answers one Run's dry run on the read-only engine.
+/// answers one Run's dry run on the read-only engine, given the ids of every
+/// Run of the set (a `resume` or `release` plans a child its set lifts the
+/// holder of as acting, as the act does).
 pub(crate) fn run_selector(
     selector: &Selector,
     words: &VerbWords,
     flags: FanoutFlags,
-    plan: &dyn Fn(&Engine, &RunRecord) -> Result<ActResult, Refusal>,
+    plan: &DryRunPlan<'_>,
     act: SetAct<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let engine = open_read_only_engine()?;
@@ -420,8 +427,12 @@ pub(crate) fn run_selector(
         let mut results = Vec::with_capacity(local.len());
         let mut first: Option<Refusal> = None;
         let mut failures = 0usize;
+        let members: Vec<String> = local
+            .iter()
+            .map(|run| run.run_id.as_str().to_string())
+            .collect();
         for run in &local {
-            match plan(&engine, run) {
+            match plan(&engine, run, &members) {
                 Ok(result) => results.push(result),
                 Err(refusal) => {
                     failures += 1;

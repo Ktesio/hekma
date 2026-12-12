@@ -698,7 +698,14 @@ same, a member ended from above included. Any other depth is a `409 verb-unavail
 naming it. A child of either kind that is `held` only because an ancestor is
 held or paused (`parent-paused`) has no hold of its own: `resume` (and
 `release`) on it is a `409 verb-unavailable` naming that ancestor and the verb
-asked, never a success. Releasing a child's own hold while a Run above it is
+asked, never a success. A set (`POST /v0/runs/resume` or `/release`) that
+also lifts every Run above the child that holds it lifts the child too: the
+child acts after the other members, is planned again at its turn and answers
+like them (`resumed`, `released`; a Run with no wire path has nothing of its
+own to resume, so it answers `resumed` once nothing holds it). A child with a
+holder that is not a member, or whose holder's act did not free it (a
+`release` does not resume a paused agent, a `resume` does not delete the hold
+on an agent's Run), keeps the refusal. Releasing a child's own hold while a Run above it is
 still held or paused clears that hold and leaves the child `held`. A wire
 child still `held` after nothing above holds it any more is released for
 real (a release of the Run above now frees it too).

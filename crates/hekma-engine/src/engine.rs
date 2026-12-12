@@ -77,6 +77,7 @@ use crate::domain::{
     RunListing, RunRecord, RunSummary, RunVerbError, RunView, Selector,
 };
 // Story 23-1: the endpoint bindings the facade writes and reads.
+use crate::domain::runs::verbs::Holder;
 use crate::domain::{
     Binding, BindingCredential, BindingCredentialClass, BindingError, BindingPatch, BindingSpec,
     IssuedBindingCredential, RouteSpec,
@@ -208,6 +209,131 @@ fn refuse_resume_under_held_ancestor(
         }
     }
     Ok(())
+}
+
+/// Whether `verb` would act on Run `run_id`, read on the registry
+/// ([`Engine::plan_run_verb`]).
+fn plan_run_verb_in(
+    registry: &Registry,
+    run_id: &RunId,
+    verb: RunLifecycleVerb,
+) -> Result<RunRecord, RunError> {
+    let record = registry
+        .run_record(run_id)?
+        .ok_or_else(|| RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })?;
+    // Story 23-4: on a wire Run the verb maps to a disposition.
+    if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
+        refuse_resume_under_held_ancestor(registry, verb, &record)?;
+        registry.lifecycle_target(verb, &record)?;
+    } else if verb == RunLifecycleVerb::Resume
+        && record.status == crate::domain::RunStatus::Held
+        && !registry
+            .run_disposition_reasons(run_id)?
+            .iter()
+            .any(|reason| reason == "hold")
+    {
+        // Held with no hold of its own: refused only while an ancestor
+        // really is held (nothing here to release). A child held by a hold
+        // that is gone releases for real.
+        if let Some(ancestor) = registry.held_ancestor(&record)? {
+            return Err(crate::domain::runs::verbs::held_by_parent(
+                &record,
+                Some(&ancestor),
+                "resume",
+            ));
+        }
+    }
+    Ok(record)
+}
+
+/// Plan a member of a set ([`Engine::plan_run_verb_in_set`]): `plan(run,
+/// false)` as the member would be planned alone. When that is refused, and
+/// every Run above the member that holds it is a member the set lifts
+/// ([`lifted_by_set`]), `plan(run, true)`. Otherwise the refusal, worded for
+/// what still holds the member once the set has acted: it names the nearest
+/// Run above that the set leaves holding it, not one the set lifts. `release`
+/// says the set releases its Runs' holds (`hekma release`) rather than
+/// resuming them.
+fn plan_in_set<T>(
+    registry: &Registry,
+    run_id: &RunId,
+    members: &[String],
+    release: bool,
+    plan: &dyn Fn(&RunId, bool) -> Result<T, RunError>,
+) -> Result<T, RunError> {
+    let refusal = match plan(run_id, false) {
+        Ok(planned) => return Ok(planned),
+        Err(refusal) => refusal,
+    };
+    let Some(record) = registry.run_record(run_id).ok().flatten() else {
+        return Err(refusal);
+    };
+    let Ok(holders) = registry.holders_of_held_child(&record) else {
+        return Err(refusal);
+    };
+    // The plan refused it, and it is held from above: it is `held by parent`.
+    let standing: Vec<&Holder> = holders
+        .iter()
+        .filter(|holder| !lifted_by_set(holder, members, release, plan))
+        .collect();
+    match (standing.first(), holders.first()) {
+        (None, Some(_)) => plan(run_id, true),
+        (Some(nearest), Some(_)) => {
+            // A paused agent's Run that the set resumes, whose own hold stays,
+            // is held (not paused) once the set has acted: the refusal is
+            // worded as the act words it then, with `hekma release` as the
+            // remedy, not a resume the set already makes.
+            let mut holder = nearest.run.clone();
+            if !release
+                && nearest.paused
+                && members
+                    .iter()
+                    .any(|member| member == holder.run_id.as_str())
+                && plan(&holder.run_id, false).is_ok()
+            {
+                holder.status = crate::domain::RunStatus::Active;
+            }
+            Err(crate::domain::runs::verbs::held_by_parent(
+                &record,
+                Some(&holder),
+                if release { "release" } else { "resume" },
+            ))
+        }
+        _ => Err(refusal),
+    }
+}
+
+/// Whether the set lifts `holder`, a Run above a held Run that holds it, so
+/// that nothing of its own holds the Run once the members have acted: it must
+/// be a member whose own act leaves nothing standing:
+/// - for a `resume`, a paused agent's Run with no hold of its own (the resume
+///   unpauses the agent but never deletes a hold), or a Run that owns no
+///   process and holds with its own hold, which the resume releases;
+/// - for a `release`, a Run with its own hold that is not a paused agent's
+///   Run (a release deletes the hold but never resumes an agent).
+///
+/// A holder that is no member, one the verb leaves held, and a Run whose own
+/// plan is refused are not lifted.
+fn lifted_by_set<T>(
+    holder: &Holder,
+    members: &[String],
+    release: bool,
+    plan: &dyn Fn(&RunId, bool) -> Result<T, RunError>,
+) -> bool {
+    let lifts = match (release, holder.paused) {
+        // A release never resumes an agent.
+        (true, true) => false,
+        (true, false) => holder.held,
+        (false, true) => !holder.held,
+        (false, false) => holder.held && !holder.run.process_owner,
+    };
+    lifts
+        && members
+            .iter()
+            .any(|member| member == holder.run.run_id.as_str())
+        && plan(&holder.run.run_id, false).is_ok()
 }
 
 /// Map a [`Supervisor::stop`] failure encountered during [`Engine::remove`]'s
@@ -3297,34 +3423,46 @@ impl Engine {
         let run_id = RunId::from_wire(run_id);
         self.run_blocking(move || {
             let registry = inner.registry.critical();
-            let record = registry
-                .run_record(&run_id)?
-                .ok_or_else(|| RunError::NotFound {
-                    run_id: run_id.as_str().to_string(),
-                })?;
-            // Story 23-4: on a wire Run the verb maps to a disposition.
-            if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
-                refuse_resume_under_held_ancestor(&registry, verb, &record)?;
-                registry.lifecycle_target(verb, &record)?;
-            } else if verb == RunLifecycleVerb::Resume
-                && record.status == crate::domain::RunStatus::Held
-                && !registry
-                    .run_disposition_reasons(&run_id)?
-                    .iter()
-                    .any(|reason| reason == "hold")
-            {
-                // Held with no hold of its own: refused only while an
-                // ancestor really is held (nothing here to release). A
-                // child held by a hold that is gone releases for real.
-                if let Some(ancestor) = registry.held_ancestor(&record)? {
-                    return Err(crate::domain::runs::verbs::held_by_parent(
-                        &record,
-                        Some(&ancestor),
-                        "resume",
-                    ));
-                }
+            plan_run_verb_in(&registry, &run_id, verb)
+        })
+        .await
+    }
+
+    /// [`Engine::plan_run_verb`] for a Run of a set whose members `members`
+    /// act together. A `resume` that is refused only because Runs above hold
+    /// the Run (`held by parent`) is planned as acting when every one of them
+    /// is a member the set lifts: it is resumed with them, so nothing holds
+    /// the Run once they have acted. If any of them is no member, or the set
+    /// leaves it held (a hold of its own stands), the refusal stands and names
+    /// the nearest Run that holds the Run. Reads only: an act can still meet
+    /// a race.
+    pub async fn plan_run_verb_in_set(
+        &self,
+        run_id: &str,
+        verb: RunLifecycleVerb,
+        members: &[String],
+    ) -> Result<RunRecord, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        let members = members.to_vec();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            if verb != RunLifecycleVerb::Resume {
+                return plan_run_verb_in(&registry, &run_id, verb);
             }
-            Ok(record)
+            plan_in_set(&registry, &run_id, &members, false, &|run_id, lifted| {
+                if lifted {
+                    // The Run is still `held` as the plan reads it, though its
+                    // holders are resumed first: the Run itself is the answer.
+                    registry
+                        .run_record(run_id)?
+                        .ok_or_else(|| RunError::NotFound {
+                            run_id: run_id.as_str().to_string(),
+                        })
+                } else {
+                    plan_run_verb_in(&registry, run_id, verb)
+                }
+            })
         })
         .await
     }
@@ -3348,6 +3486,35 @@ impl Engine {
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             registry.plan_disposition(&run_id, &verb)
+        })
+        .await
+    }
+
+    /// [`Engine::plan_disposition`] for a Run of a set whose members `members`
+    /// act together: a `release` refused only because Runs above hold the Run
+    /// is planned as acting when every one of them is a member whose own
+    /// `release` the set makes ([`Engine::plan_run_verb_in_set`]). Reads only.
+    pub async fn plan_disposition_in_set(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+        members: &[String],
+    ) -> Result<(RunRecord, Option<String>), RunError> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        let members = members.to_vec();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            if verb != crate::domain::DispositionVerb::Release {
+                return registry.plan_disposition(&run_id, &verb);
+            }
+            plan_in_set(&registry, &run_id, &members, true, &|run_id, lifted| {
+                if lifted {
+                    registry.plan_disposition_lifted(run_id, &verb)
+                } else {
+                    registry.plan_disposition(run_id, &verb)
+                }
+            })
         })
         .await
     }
@@ -5209,6 +5376,30 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.plan_run_verb(run_id, verb))
+    }
+
+    /// Blocking twin of [`Engine::plan_run_verb_in_set`].
+    pub fn plan_run_verb_in_set(
+        &self,
+        run_id: &str,
+        verb: RunLifecycleVerb,
+        members: &[String],
+    ) -> Result<RunRecord, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.plan_run_verb_in_set(run_id, verb, members))
+    }
+
+    /// Blocking twin of [`Engine::plan_disposition_in_set`].
+    pub fn plan_disposition_in_set(
+        &self,
+        run_id: &str,
+        verb: crate::domain::DispositionVerb,
+        members: &[String],
+    ) -> Result<(RunRecord, Option<String>), RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.plan_disposition_in_set(run_id, verb, members))
     }
 
     /// Blocking twin of [`Engine::plan_disposition`].

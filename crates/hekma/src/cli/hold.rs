@@ -113,16 +113,20 @@ const NOTE: &str = "this acts on the Run's model calls at the metering proxy: th
 /// answer: the engine's own gate, read-only, so the plan and the act agree
 /// on which Runs reach the proxy (a wire path, a Lease or an active Run
 /// Key, or a Run beneath that does), and on a route that does not exist.
+/// `set` is the ids of every Run of a Selector's set (empty for a single Run,
+/// which is planned alone): a `release` of a child whose holders the set
+/// releases is planned as acting.
 fn plan_one(
     engine: &Engine,
     verb: HoldVerb,
     via: Option<&str>,
     run: &RunRecord,
+    set: &[String],
 ) -> Result<ActResult, Refusal> {
     let run_id = run.run_id.as_str();
     let (_, qualifier) = engine
         .blocking()
-        .plan_disposition(run_id, verb.planned(via))
+        .plan_disposition_in_set(run_id, verb.planned(via), set)
         .map_err(Refusal::from_run_error)?;
     Ok(ActResult::ok(run_id, format!("would-{}", verb.name())).with("qualifier", json!(qualifier)))
 }
@@ -193,8 +197,9 @@ pub fn run(verb: HoldVerb, args: HoldArgs) -> Result<(), Box<dyn std::error::Err
     match target {
         Target::Selector(selector) => {
             let via = args.via.clone();
-            let plan =
-                move |engine: &Engine, run: &RunRecord| plan_one(engine, verb, via.as_deref(), run);
+            let plan = move |engine: &Engine, run: &RunRecord, set: &[String]| {
+                plan_one(engine, verb, via.as_deref(), run, set)
+            };
             let path = match verb {
                 HoldVerb::Hold => "/v0/runs/hold",
                 HoldVerb::Release => "/v0/runs/release",
@@ -239,7 +244,7 @@ fn single(
         .map_err(|err| run_error_class(&err, err.to_string()))?
         .record;
     if flags.dry_run {
-        return match plan_one(&engine, verb, body["route"].as_str(), &record) {
+        return match plan_one(&engine, verb, body["route"].as_str(), &record, &[]) {
             Ok(row) => fanout::finish(words, flags, 1, vec![row], None, &render),
             Err(refusal) => {
                 let row = ActResult::refused(run_id, &refusal);

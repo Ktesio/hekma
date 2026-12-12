@@ -429,6 +429,26 @@ pub(crate) fn plan(
     run_id: &RunId,
     verb: &DispositionVerb,
 ) -> Result<(RunRecord, Option<String>), RunError> {
+    plan_with(store, run_id, verb, false)
+}
+
+/// [`plan`] for a Run whose holder the same set lifts first: a `release` is
+/// not refused for the Run above it that holds it, since that Run is
+/// released before this one acts. Every other refusal stands.
+pub(crate) fn plan_lifted(
+    store: &SqliteStore,
+    run_id: &RunId,
+    verb: &DispositionVerb,
+) -> Result<(RunRecord, Option<String>), RunError> {
+    plan_with(store, run_id, verb, true)
+}
+
+fn plan_with(
+    store: &SqliteStore,
+    run_id: &RunId,
+    verb: &DispositionVerb,
+    lifted: bool,
+) -> Result<(RunRecord, Option<String>), RunError> {
     let record = store
         .run_record(run_id)?
         .ok_or_else(|| RunError::NotFound {
@@ -436,6 +456,7 @@ pub(crate) fn plan(
         })?;
     gate(store, &record, verb)?;
     if *verb == DispositionVerb::Release
+        && !lifted
         && !record.process_owner
         && record.status == RunStatus::Held
         && !store
