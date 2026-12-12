@@ -13,9 +13,9 @@ not been run-verified here.
 ## Register
 
 ```bash
+hekma agent register my-goose --kind acp
 hekma agent config set my-goose acp.command "goose"
 hekma agent config set my-goose acp.args "acp"
-hekma agent register my-goose --kind acp
 hekma agent start my-goose
 ```
 

@@ -13,8 +13,8 @@ whose billing-grade metering tier yields out of the box.
 ## Register
 
 ```bash
-hekma agent config set my-hermes acp.command "hermes-acp"
 hekma agent register my-hermes --kind acp
+hekma agent config set my-hermes acp.command "hermes-acp"
 hekma agent start my-hermes
 ```
 

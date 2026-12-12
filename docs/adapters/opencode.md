@@ -14,9 +14,9 @@ at the handshake with a JSON-RPC error code the engine surfaces.
 ## Register
 
 ```bash
+hekma agent register my-opencode --kind acp
 hekma agent config set my-opencode acp.command "opencode"
 hekma agent config set my-opencode acp.args "acp"
-hekma agent register my-opencode --kind acp
 hekma agent start my-opencode
 ```
 
