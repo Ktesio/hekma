@@ -25,7 +25,7 @@ budget words, state names, estimate labels; a Run id only inside exemplars).
 
 ## Inbound telemetry: `/v1/metrics`
 
-> **On main, not yet released.** The receiver ships with the next release.
+> **New in 0.12.0.** The receiver shipped in 0.12.0.
 
 The export above sends Hekma's metrics out. The **receiver** takes a client's metrics in: a framework flow or plain client that only exports OpenTelemetry becomes an [`observed` Run](runs.md#observed), metered from its own token counts. It is the third way to [announce](announce.md) a Run, and the only one that never issues a Run Key.
 
@@ -126,7 +126,7 @@ The same flags exist on the `hekma-host` container binary. Every flag but
 
 ## The exposition: `otlp-metrics v2`
 
-> **On main, not yet released.** Hekma 0.11.0 has no OTLP export at all. The exporter ships in the next release with v2 as its default exposition, and v1 beside it, deprecated.
+> **New in 0.12.0.** The exporter shipped in 0.12.0 with v2 as its default exposition, and v1 beside it, deprecated. Hekma 0.11.0 had no OTLP export.
 
 The metric surface is **versioned**; the version rides the payload's
 instrumentation scope (`otlp-metrics v2`). v2 groups series by what you
@@ -333,7 +333,7 @@ The exporter never delays supervision or enforcement:
 
 ## https collectors
 
-> **On main, not yet released.** The next release takes `http://` and `https://` collectors; Hekma 0.11.0 has no exporter.
+> **New in 0.12.0.** The exporter takes `http://` and `https://` collectors.
 
 `--otlp-endpoint` takes `https://` as well as `http://`. The exporter trusts
 the built-in public root certificates (never the system store) and, with

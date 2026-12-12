@@ -5,7 +5,7 @@ description: "Standing limits that apply to every Run a Selector matches, and wa
 
 # Policies and the warn default
 
-> **On main, unreleased.** Policies and the `warn` default are on main and ship in the next release. Scent-Check Modes are on main too. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **New in 0.12.0.** Policies, the `warn` default and Scent-Check Modes shipped in 0.12.0. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/policies/](https://hekma.ktesio.dev/docs/policies/), where it is kept current.
 

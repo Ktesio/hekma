@@ -5,7 +5,7 @@ description: "Each Run's own credential: issued per launch, shown once, stored a
 
 # Run Keys and key custody
 
-> **On main, not yet released.** Run Keys ship with the next release. Key custody is on main as a preview, not yet supported. Scent-Check Modes are on main too. The authenticated proxy beyond loopback is on main too. Bypass detection is on main as a preview, for agents in their own Shim; see [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **New in 0.12.0.** Run Keys, Scent-Check Modes and the authenticated proxy beyond loopback shipped in 0.12.0. Key custody ships as a preview, not yet supported, and bypass detection as a preview, for agents in their own Shim; see [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/run-keys/](https://hekma.ktesio.dev/docs/run-keys/), where it is kept current.
 
@@ -13,7 +13,7 @@ A **Run Key** is a [Run](runs.md)'s own credential. Whoever holds it can act on 
 
 With [key custody](#key-custody-preview--not-yet-supported) (a preview), a Run Key replaces your provider key: Hekma puts the Run Key in the agent's API-key slot and keeps the real key inside Hekma. Without it, the agent holds the provider key you configured.
 
-## What works on main
+## What works
 
 | Area | What you get now |
 |---|---|
@@ -111,7 +111,7 @@ A child open's `external_id` makes a retry safe: the same id returns the same Ru
 
 ## Key custody (preview — not yet supported)
 
-> **Preview.** Key custody is on Hekma's main branch, but it is not yet supported: it becomes supported when the pending security rulings are recorded and its test criteria pass in CI. Until then, treat it as a preview whose behaviour may change.
+> **Preview.** Key custody ships in 0.12.0, but it is not yet supported: it becomes supported when the pending security rulings are recorded and its test criteria pass in CI. Until then, treat it as a preview whose behaviour may change.
 
 With key custody, Hekma holds your provider key and the agent never sees it. The agent gets a Run Key in its API-key slot and the metering proxy's address as its base URL. When a call arrives, the proxy checks the Run Key, swaps in your real key, and sends the call to the provider.
 
@@ -267,11 +267,11 @@ When an agent runs in its own [Shim](hosting.md#agents-in-their-own-shim-a-previ
 
 ### Held calls
 
-On main. A call held at the proxy is re-checked against the current state when it is released, so a key revoked while a call waits, or a Run that ended, is refused then and never forwarded. See [Hold, release, reroute and reject](metering-proxy.md#hold-release-reroute-and-reject).
+A call held at the proxy is re-checked against the current state when it is released, so a key revoked while a call waits, or a Run that ended, is refused then and never forwarded. See [Hold, release, reroute and reject](metering-proxy.md#hold-release-reroute-and-reject).
 
 ### An authenticated proxy beyond loopback
 
-On main. A metering proxy bound beyond loopback (`--metering-listen 0.0.0.0:<port>`) requires TLS (`--proxy-tls-cert`, `--proxy-tls-key`) and does not start without it. Every call from another machine carries a credential: a Run Key of a Run Hekma did not start, or the endpoint binding's **proxy-access credential** (`hk_pxy_`) in an API-key slot (`authorization: Bearer`, `x-api-key`, `x-goog-api-key` or `api-key`). That credential is shown once and stored as a hash, works only on its binding's prefix, is swapped for the binding's custodied key and never forwarded, and is not a Run's identity for Scent-Check. A supervised agent's Run Key is refused from another machine. Key custody through a proxy beyond loopback is a preview like the rest of custody: it is called supported only once its security criteria pass in CI. See [the metering proxy](metering-proxy.md#beyond-loopback), including [port squatting](metering-proxy.md#port-squatting).
+A metering proxy bound beyond loopback (`--metering-listen 0.0.0.0:<port>`) requires TLS (`--proxy-tls-cert`, `--proxy-tls-key`) and does not start without it. Every call from another machine carries a credential: a Run Key of a Run Hekma did not start, or the endpoint binding's **proxy-access credential** (`hk_pxy_`) in an API-key slot (`authorization: Bearer`, `x-api-key`, `x-goog-api-key` or `api-key`). That credential is shown once and stored as a hash, works only on its binding's prefix, is swapped for the binding's custodied key and never forwarded, and is not a Run's identity for Scent-Check. A supervised agent's Run Key is refused from another machine. Key custody through a proxy beyond loopback is a preview like the rest of custody: it is called supported only once its security criteria pass in CI. See [the metering proxy](metering-proxy.md#beyond-loopback), including [port squatting](metering-proxy.md#port-squatting).
 
 ## What it does not promise
 

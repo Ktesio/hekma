@@ -7,7 +7,7 @@ description: The control plane for agent workloads — run, see and steer any AI
 
 ![Hekma banner: the control plane for agent workloads](assets/hekma-banner.png)
 
-Welcome to the Hekma docs. Hekma is **the control plane for agent workloads**: one way to run, see and steer any agent — a coding agent, a personal agent, a CrewAI or LangGraph flow, or a raw model call — from a laptop to a fleet, built so that it is never the reason prod stops. Today, in 0.11.0, it supervises, meters and budgets the agents you run; Runs, Policies, Run Keys and wire control are being built in the open, and their pages below are tagged *in development*.
+Welcome to the Hekma docs. Hekma is **the control plane for agent workloads**: one way to run, see and steer any agent — a coding agent, a personal agent, a CrewAI or LangGraph flow, or a raw model call — from a laptop to a fleet, built so that it is never the reason prod stops. Today, in 0.12.0, it supervises, meters and budgets the agents you run, as Runs with Policies, Run Keys and wire control at its metering proxy; the parts still in preview or planned are marked on their pages.
 
 The public docs live at [hekma.ktesio.dev/docs](https://hekma.ktesio.dev/docs/); the [roadmap](https://hekma.ktesio.dev/docs/status/#roadmap) shows what lands next.
 
@@ -22,14 +22,14 @@ Hekma is a [Ktesio](https://ktesio.com) project, developed in the open at [ktesi
 - [Command reference](commands.md)
 - [Troubleshooting](troubleshooting.md)
 
-## The control plane (being built)
+## The control plane
 
-Nothing in this section is in 0.11.0 yet; names, commands and defaults may change before it ships.
+New in 0.12.0. Each page marks what is a preview (key custody, the Shim) or planned (`hekma top`, the framework helpers).
 
-- [Runs, Control Depth, ps and top](runs.md) — *in development*
-- [Policies and the warn default](policies.md) — *in development*
-- [Run Keys and key custody](run-keys.md) — *in development*
-- [Attach and wire control](attach.md) — *in development*
+- [Runs, Control Depth, ps and top](runs.md)
+- [Policies and the warn default](policies.md)
+- [Run Keys and key custody](run-keys.md)
+- [Attach and wire control](attach.md)
 
 ## Concepts
 

@@ -5,7 +5,7 @@ description: "Hekma is not a model gateway. Put it in front of LiteLLM, Portkey 
 
 # Hekma in front of a gateway
 
-> **On main, not yet released.** The switch below ships with the next release. The two recipes are **examples**, not validated integrations; see [What these recipes are](#what-these-recipes-are).
+> **New in 0.12.0.** The switch below shipped in 0.12.0. The two recipes are **examples**, not validated integrations; see [What these recipes are](#what-these-recipes-are).
 
 > This page mirrors [hekma.ktesio.dev/docs/gateways/](https://hekma.ktesio.dev/docs/gateways/), where it is kept current.
 

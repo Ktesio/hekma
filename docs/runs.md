@@ -1,17 +1,17 @@
 ---
 title: "Runs, Control Depth, ps and top"
-description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget are on main; hekma top is planned."
+description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget shipped in 0.12.0; hekma top is planned."
 ---
 
 # Runs, Control Depth, ps and top
 
-> **Partly on main.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` are on main and ship in the next release. Runs Hekma did not start, at depth `wire` and through [announce](announce.md), are on main too. `hekma top` is planned, not yet built. Names, commands and defaults may change before these ship. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **New in 0.12.0.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` shipped in 0.12.0, and so did Runs Hekma did not start, at depth `wire` and through [announce](announce.md). `hekma top` is planned, not yet built. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/runs/](https://hekma.ktesio.dev/docs/runs/), where it is kept current.
 
-With a dozen agents on a laptop, you want one list of those that need you. With CrewAI or LangGraph flows in production, you want the flows that broke a limit, and one command for all of them. Hekma is making the **Run** the one thing every listing and verb acts on.
+With a dozen agents on a laptop, you want one list of those that need you. With CrewAI or LangGraph flows in production, you want the flows that broke a limit, and one command for all of them. Hekma makes the **Run** the one thing every listing and verb acts on.
 
-## What works on main
+## What works
 
 **Every supervised start is a Run.** `hekma agent start` creates a Run with a run id such as `run_01JZ6Q9G3S8V2X7K4M1N5P0R2T` (`run_` and a ULID, so ids sort by creation time), depth `supervised`, and the Run Status `active`. An agent whose model calls do not pass through Hekma's [metering proxy](metering-proxy.md) (a `self-reported` adapter) shows as `supervised (no wire)`. Ids recorded by older versions (`run-…`) stay valid.
 
@@ -127,15 +127,15 @@ A **Run** is one unit of agent work with a stable run id, a Control Depth, label
 
 | Part | Stage |
 |---|---|
-| Runs for supervised agents, run ids, labels from configuration, parent and child Runs, `hekma label` with `--selector`, `--dry-run` and `--yes` | On main |
-| `hekma ps`, Selectors on listings | On main |
-| Run Keys: a key per launch, child Run credentials, refresh, revocation | On main |
-| Selectors, `--dry-run` and `--yes` on `stop`, `pause`, `resume`, `drain` and `run close`; `hekma budget` | On main |
-| Hold, release, reroute and reject, one Run or a set (`hekma hold`, `release`, `reroute`, `reject`) | On main |
+| Runs for supervised agents, run ids, labels from configuration, parent and child Runs, `hekma label` with `--selector`, `--dry-run` and `--yes` | 0.12.0 |
+| `hekma ps`, Selectors on listings | 0.12.0 |
+| Run Keys: a key per launch, child Run credentials, refresh, revocation | 0.12.0 |
+| Selectors, `--dry-run` and `--yes` on `stop`, `pause`, `resume`, `drain` and `run close`; `hekma budget` | 0.12.0 |
+| Hold, release, reroute and reject, one Run or a set (`hekma hold`, `release`, `reroute`, `reject`) | 0.12.0 |
 | `hekma top` | Planned |
-| Runs Hekma did not start at depth `wire`: binding Runs, split and child Runs, the unattributed Run | On main |
-| Runs Hekma did not start at depths `announced` and `observed`: announce, Leases, `silent` | On main |
-| Inbound OTLP: `observed` Runs from their own telemetry | On main |
+| Runs Hekma did not start at depth `wire`: binding Runs, split and child Runs, the unattributed Run | 0.12.0 |
+| Runs Hekma did not start at depths `announced` and `observed`: announce, Leases, `silent` | 0.12.0 |
+| Inbound OTLP: `observed` Runs from their own telemetry | 0.12.0 |
 | CrewAI and LangGraph helpers | Planned |
 
 **Control Depth** says how far Hekma controls a Run, on a ladder where each rung includes the one below: `observed` (known from telemetry or an announcement only) < `wire` (its model calls pass through the **Metering Proxy**) < `announced` (wire, plus the Run declared itself and keeps a **Lease**, its claim to be alive) < `supervised` (Hekma owns the process). A Run keeps its id when its depth changes. A supervised agent whose calls skip the proxy shows as `supervised (no wire)`.
@@ -162,11 +162,11 @@ by name, or the default Policy) — plus the `depth-fallback` and
 
 **Run Status** is `active`, `held`, `silent` (no recent heartbeat or traffic), `stale` (its machine is unreachable) or `ended`. An **Anomaly** is a condition Hekma makes loud, such as a budget breach; `silent` is a status, listed the same way. Neither acts on a Run, and no Run is stopped for running long: only a verb you run or a [Policy](policies.md) you configure acts on one.
 
-## How it will work
+## How it works
 
-**Labels** are `key=value` pairs that record their source. Bound labels come from you or your Host: an agent's `labels` config key and `hekma label` (both on main), a [Run Key](run-keys.md), or a Metering Proxy endpoint. Caller labels come from the agent or framework itself (a **Caller**). A Caller cannot set a bound key, and only bound labels select Policies, so an agent cannot label its way into looser limits.
+**Labels** are `key=value` pairs that record their source. Bound labels come from you or your Host: an agent's `labels` config key and `hekma label`, a [Run Key](run-keys.md), or a Metering Proxy endpoint. Caller labels come from the agent or framework itself (a **Caller**). A Caller cannot set a bound key, and only bound labels select Policies, so an agent cannot label its way into looser limits.
 
-<a id="parent-runs"></a>**Parent Runs.** Runs are flat unless one names a parent (on main, as above). An Operator's hold, reject or reroute on a Run, and a breach's `block` (or a latched `pause` or `stop` on a Run that owns no process), reach every open Run beneath it. A hold also sets those that can reach the metering proxy `held`, and the sweep spares them until the release (see [held Runs](announce.md#held-runs)). Pausing, resuming or stopping the Run that owns a supervised process pauses, resumes or ends every open child Run inside it (`parent-paused`, `parent-resumed`, `parent-stopped`).
+<a id="parent-runs"></a>**Parent Runs.** Runs are flat unless one names a parent. An Operator's hold, reject or reroute on a Run, and a breach's `block` (or a latched `pause` or `stop` on a Run that owns no process), reach every open Run beneath it. A hold also sets those that can reach the metering proxy `held`, and the sweep spares them until the release (see [held Runs](announce.md#held-runs)). Pausing, resuming or stopping the Run that owns a supervised process pauses, resumes or ends every open child Run inside it (`parent-paused`, `parent-resumed`, `parent-stopped`).
 
 **When a Run ends, every Run beneath it ends too.** It does not matter what ended it (`hekma run close`, `stop` or `drain`, its binding removed, the sweep's silent window, its agent stopping) or how the Run beneath was created (opened with `hekma run open` or `POST /v0/runs`, named by an `x-hekma-run` hint, or [announced](announce.md)). Close a "review PR 42" Run and its "tests" and "lint" Runs end with it. Their Run Keys and refresh credentials are revoked in the same write, calls the proxy was holding for them are refused and never forwarded, and calls already sent complete. The cause is `parent-ended` (`parent-stopped` when an agent's stop ends them). A binding's split Runs and the Runs announced beneath it are top-level, not children. Other verbs (a label, a limit) act on one Run; use a Selector to act on several.
 
