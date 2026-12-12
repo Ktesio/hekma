@@ -203,11 +203,13 @@ Details:
   The target is an agent, a run id, or --selector key=value[,key=value...],
   which matches every open Run carrying all those labels. On the Run that
   owns an agent's process the verb is the agent's own. On a Run that owns no
-  process but whose calls pass through the metering proxy (a child Run, a
-  binding's Run, an announced client), the verb acts on its model calls:
-  pause holds them, resume releases them, and stop and drain refuse them and
-  end the Run. Closing or ending a Run ends every Run beneath it too. Any
-  other Run is refused, naming its depth. A child held only
+  process and has a wire path (a child Run, a binding's Run, an announced
+  client), the verb acts on its model calls: pause holds them, resume
+  releases them, and stop and drain refuse them and end the Run. A Run with
+  no wire path whose calls reach the proxy only through a Run Key is refused,
+  and the refusal names hekma hold, release or reject, which act on those
+  calls. Closing or ending a Run ends every Run beneath it too. Any other Run
+  is refused, naming its depth. A child held only
   because an ancestor is held or paused cannot be resumed: the refusal names
   that ancestor. When a Selector matches more than one Run, the set is
   listed and you are asked to confirm (--yes skips the question; without a

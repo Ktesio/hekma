@@ -995,3 +995,64 @@ fn a_release_where_nothing_reaches_the_proxy_says_what_the_run_holds() {
         "{said}"
     );
 }
+
+// Cites int-q6gcv0#ac1
+// Cites int-q6gcv0#ac2
+#[test]
+fn a_lifecycle_verb_names_the_hold_family_only_for_a_run_that_reaches_the_proxy() {
+    let store = store();
+    let said = |run: &RunId, verb: RunLifecycleVerb| {
+        let record = store.run_record(run).unwrap().unwrap();
+        lifecycle_target(&store, verb, &record)
+            .unwrap_err()
+            .to_string()
+    };
+    let keyed = no_wire_run(&store, "run_KEYED", None, ControlDepth::Announced);
+    run_key_for(&store, &keyed);
+    let bare = no_wire_run(&store, "run_BARE", None, ControlDepth::Announced);
+    let seen = no_wire_run(&store, "run_SEEN", None, ControlDepth::Observed);
+    // An observed Run's Lease is its telemetry's heartbeat, not a way in.
+    store
+        .set_run_lease(&seen, Some("2999-01-01T00:00:00Z"), None)
+        .unwrap();
+    for verb in RunLifecycleVerb::ALL {
+        let text = said(&keyed, verb);
+        assert!(
+            text.contains("hekma hold run_KEYED")
+                || text.contains("hekma release run_KEYED")
+                || text.contains("hekma reject run_KEYED"),
+            "{text}"
+        );
+        assert!(!text.contains("none of its model calls"), "{text}");
+        for run in [&bare, &seen] {
+            let text = said(run, verb);
+            assert!(text.contains("nothing to hold or refuse"), "{text}");
+            assert!(!text.contains("hekma hold"), "{text}");
+        }
+    }
+    // A Run with no key of its own is held for a keyed Run beneath it.
+    let group = no_wire_run(&store, "run_GROUP", None, ControlDepth::Announced);
+    let beneath = no_wire_run(&store, "run_BENEATH", Some(&group), ControlDepth::Announced);
+    assert!(said(&group, RunLifecycleVerb::Pause).contains("nothing to hold or refuse"));
+    run_key_for(&store, &beneath);
+    let text = said(&group, RunLifecycleVerb::Pause);
+    assert!(
+        text.contains("hekma hold run_GROUP") && text.contains("Run Key of a Run beneath it"),
+        "{text}"
+    );
+    // An observed Run that an endpoint announce gave a Run Key can be held,
+    // so the refusal names the hold family there too.
+    run_key_for(&store, &seen);
+    assert!(said(&seen, RunLifecycleVerb::Pause).contains("hekma hold run_SEEN"));
+    // A Run whose key was revoked reaches nothing: the first reason again.
+    store
+        .set_token_state(
+            &crate::domain::credential::TokenHash::of(keyed.as_str()),
+            crate::domain::credential::TokenState::Revoked,
+            "t",
+            "operator",
+        )
+        .unwrap();
+    let text = said(&keyed, RunLifecycleVerb::Stop);
+    assert!(text.contains("nothing to hold or refuse"), "{text}");
+}

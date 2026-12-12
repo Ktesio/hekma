@@ -3305,7 +3305,7 @@ impl Engine {
             // Story 23-4: on a wire Run the verb maps to a disposition.
             if crate::domain::runs::verbs::disposition_for(verb, &record).is_none() {
                 refuse_resume_under_held_ancestor(&registry, verb, &record)?;
-                crate::domain::runs::verbs::run_verb_target(verb, &record)?;
+                registry.lifecycle_target(verb, &record)?;
             } else if verb == RunLifecycleVerb::Resume
                 && record.status == crate::domain::RunStatus::Held
                 && !registry
@@ -3375,7 +3375,7 @@ impl Engine {
                     run_id: run_id.as_str().to_string(),
                 })?;
             refuse_resume_under_held_ancestor(&registry, verb, &record)?;
-            let instance = crate::domain::runs::verbs::run_verb_target(verb, &record)?;
+            let instance = registry.lifecycle_target(verb, &record)?;
             act(&registry, &mut supervisor, &instance).map_err(RunVerbError::Engine)
         })
         .await
@@ -5804,6 +5804,170 @@ mod tests {
             engine.blocking().event_subject_labels(&policy).unwrap(),
             None
         );
+    }
+
+    /// The refusal each lifecycle verb answers on `run`, by every route the
+    /// engine has: the plan (`--dry-run`) and the act.
+    fn lifecycle_refusals(facade: &Blocking<'_>, run: &str) -> Vec<(String, String)> {
+        let mut said = Vec::new();
+        for verb in RunLifecycleVerb::ALL {
+            let planned = facade.plan_run_verb(run, verb).unwrap_err().to_string();
+            said.push((format!("plan {}", verb.as_str()), planned));
+        }
+        said.push((
+            "act stop".to_string(),
+            facade.stop_run(run, None).unwrap_err().to_string(),
+        ));
+        said.push((
+            "act pause".to_string(),
+            facade.pause_run(run).unwrap_err().to_string(),
+        ));
+        said.push((
+            "act resume".to_string(),
+            facade.resume_run(run).unwrap_err().to_string(),
+        ));
+        said.push((
+            "act drain".to_string(),
+            facade.drain_run(run, None).unwrap_err().to_string(),
+        ));
+        said
+    }
+
+    // Cites int-q6gcv0#ac1
+    // Cites int-q6gcv0#ac2
+    #[test]
+    fn a_lifecycle_verb_on_a_keyed_run_with_no_wire_path_names_the_hold_family() {
+        use crate::domain::{ChildRunRequest, RunActor, RunParent};
+        let tmp = tempfile::TempDir::new().unwrap();
+        drop(Engine::open(Some(tmp.path().to_path_buf())).unwrap());
+        rusqlite::Connection::open(tmp.path().join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 process_owner, created_at, updated_at) \
+                 VALUES ('run_ROOT', 'announced', 0, 'active', '', 0, 't', 't'), \
+                 ('run_SEEN', 'observed', 0, 'active', '', 0, 't', 't');",
+            )
+            .unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let facade = engine.blocking();
+        let open = |issue: bool| {
+            let mut request = ChildRunRequest::under(RunParent::Run(RunId::from_wire("run_ROOT")));
+            request.issue_credentials = issue;
+            facade
+                .open_child_run_as(RunActor::Operator, request)
+                .unwrap()
+                .view
+                .record
+                .run_id
+                .to_string()
+        };
+        let keyed = open(true);
+        let bare = open(false);
+        let counterpart = |name: &str| match name.rsplit(' ').next().unwrap() {
+            "pause" => "hekma hold",
+            "resume" => "hekma release",
+            _ => "hekma reject",
+        };
+        // A Run with no wire path whose calls reach the proxy with its Run
+        // Key: refused, and the refusal names what acts on those calls.
+        for (route, said) in lifecycle_refusals(&facade, &keyed) {
+            assert!(
+                said.contains(&format!("{} {keyed}", counterpart(&route))),
+                "{route}: {said}"
+            );
+            assert!(
+                !said.contains("none of its model calls") && !said.contains("nothing to hold"),
+                "{route}: {said}"
+            );
+            assert!(said.contains("Run Key"), "{route}: {said}");
+            assert!(
+                said.contains("a wire path"),
+                "{route}: the reason is the verb's reach: {said}"
+            );
+            // The way out that ends the Run stays.
+            assert!(
+                said.contains(&format!("hekma run close {keyed}")),
+                "{route}: {said}"
+            );
+        }
+        // Held by an Operator's `hekma hold`, the keyed Run is not "held by
+        // its parent": the parent is active, and `release` frees it.
+        facade
+            .set_disposition(&keyed, crate::domain::DispositionVerb::Hold, "operator")
+            .unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &keyed) {
+            assert!(
+                !said.contains("parent-paused") && !said.contains("resume its parent"),
+                "{route}: {said}"
+            );
+            assert!(
+                said.contains(&format!("{} {keyed}", counterpart(&route))),
+                "{route}: {said}"
+            );
+        }
+        // Its key revoked while it is held, nothing reaches the proxy, but the
+        // hold stands and `release` frees it: still not "held by its parent".
+        facade.revoke_run_keys(&keyed, false).unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &keyed) {
+            if route.ends_with("resume") {
+                assert!(
+                    said.contains(&format!("hekma release {keyed}"))
+                        && !said.contains("parent-paused")
+                        && !said.contains("resume its parent"),
+                    "{route}: {said}"
+                );
+            }
+        }
+        facade
+            .set_disposition(&keyed, crate::domain::DispositionVerb::Release, "operator")
+            .unwrap();
+        // A keyless Run with a keyed Run beneath it is held for that Run's
+        // calls too, so it is told the same.
+        let group = open(false);
+        let mut request = ChildRunRequest::under(RunParent::Run(RunId::from_wire(&group)));
+        request.issue_credentials = true;
+        let beneath = facade
+            .open_child_run_as(RunActor::Operator, request)
+            .unwrap()
+            .view
+            .record
+            .run_id
+            .to_string();
+        for (route, said) in lifecycle_refusals(&facade, &group) {
+            assert!(
+                said.contains(&format!("{} {group}", counterpart(&route)))
+                    && said.contains("Run Key of a Run beneath it")
+                    && !said.contains("nothing to hold"),
+                "{route}: {said}"
+            );
+        }
+        // Held, then the Run Key beneath it revoked: nothing reaches the proxy
+        // now, and the hold is the Run's own, so `release` still frees it.
+        facade
+            .set_disposition(&group, crate::domain::DispositionVerb::Hold, "operator")
+            .unwrap();
+        facade.revoke_run_keys(&beneath, false).unwrap();
+        for (route, said) in lifecycle_refusals(&facade, &group) {
+            if route.ends_with("resume") {
+                assert!(
+                    said.contains(&format!("hekma release {group}"))
+                        && !said.contains("parent-paused"),
+                    "{route}: {said}"
+                );
+            }
+        }
+        // No key, a revoked key and an observed Run reach nothing.
+        facade.revoke_run_keys(&keyed, false).unwrap();
+        for run in [keyed.as_str(), bare.as_str(), "run_SEEN"] {
+            for (route, said) in lifecycle_refusals(&facade, run) {
+                assert!(
+                    said.contains("nothing to hold or refuse"),
+                    "{run} {route}: {said}"
+                );
+                assert!(!said.contains("hekma hold"), "{run} {route}: {said}");
+            }
+        }
     }
 
     #[test]

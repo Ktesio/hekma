@@ -459,9 +459,18 @@ fn article_for(word: &str) -> &'static str {
     }
 }
 
+/// The instance `verb` acts on for `record`, or the per-Run refusal.
+/// `reaches_proxy` says whether the Run's own model calls can reach the
+/// metering proxy ([`super::dispositions::lifecycle_target`] reads it: a
+/// wire path, a Lease or an active Run Key, an `observed` Run's heartbeat
+/// Lease not counting), or a Run beneath it does. It matters only for a Run
+/// with no wire path: the refusal then names the hold-family command that
+/// acts on the calls made with its Run Key (or a Run Key beneath it), or says
+/// nothing reaches the proxy.
 pub(crate) fn run_verb_target(
     verb: RunLifecycleVerb,
     record: &super::RunRecord,
+    reaches_proxy: bool,
 ) -> Result<String, super::RunError> {
     let run_id = record.run_id.as_str().to_string();
     if record.is_ended() {
@@ -488,35 +497,82 @@ pub(crate) fn run_verb_target(
             )
         })
         .unwrap_or_else(|| "the agent that hosts it".to_string());
+    // A held Run that owns no process reaches here only after the engine
+    // routes have refused a resume under an ancestor that really holds it
+    // ([`held_ancestor`], [`held_by_parent`]), so nothing above holds it: it
+    // holds itself (`hekma hold`), or carries a hold whose way to the proxy is
+    // gone. Either way `hekma release` frees it, and a release is never refused
+    // for reach.
     if verb == RunLifecycleVerb::Resume
         && record.status == super::RunStatus::Held
         && !record.process_owner
+        && !record.wire_path
+        && !reaches_proxy
     {
-        return Err(held_by_parent(record, None, "resume"));
+        return Err(super::RunError::VerbUnavailable {
+            run_id: run_id.clone(),
+            verb: verb.as_str().to_string(),
+            depth,
+            reason: format!(
+                "it is held and nothing above it holds it (nothing reaches the proxy now: no \
+                 wire path, no active Run Key, and none beneath it) — release it with `hekma release {run_id}`, or end the Run with \
+                 `hekma run close {run_id}`"
+            ),
+        });
     }
-    // Why the verb cannot act on this Run's calls. A Run whose calls do
-    // not pass through the metering proxy (an observed Run reports from
-    // its own telemetry) has nothing to hold or refuse; any other Run
-    // that reaches here shares its hosting agent's process.
-    let why = if record.wire_path {
-        "this Run shares the process of the agent that hosts it, so the verb acts on \
-         that agent"
-    } else {
-        "none of its model calls pass through Hekma's metering proxy, so there is \
-         nothing to hold or refuse"
+    let own_verb = match verb {
+        RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => "stop",
+        RunLifecycleVerb::Pause => "pause",
+        RunLifecycleVerb::Resume => "resume",
     };
-    let reason = format!(
-        "on {} {depth} Run, {} acts on its model calls ({}), but {why} — {} {host}, or end \
-         the Run with `hekma run close {run_id}`",
-        article_for(&depth),
-        verb.as_str(),
-        cell.note,
-        match verb {
-            RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => "stop",
-            RunLifecycleVerb::Pause => "pause",
-            RunLifecycleVerb::Resume => "resume",
-        },
-    );
+    // The reason the verb cannot act on this Run's calls. A Run with a wire
+    // path that reaches here shares its hosting agent's process. A Run with
+    // no wire path whose calls still reach the proxy through its Run Key (or
+    // a Lease) is not served by the lifecycle verbs, but the hold family
+    // acts on those calls: say so and name the counterpart. The hint says Run
+    // Key because a non-observed Run with no wire path and a Lease, and no key,
+    // is not reachable through any shipped surface (a Lease comes with a Run
+    // Key, or a wire path). Only a Run whose calls reach the proxy by no way
+    // at all, nor do those of any Run beneath it (an observed Run reports from
+    // its own telemetry, a revoked key, no key), has nothing to hold or refuse.
+    let reason = if record.wire_path {
+        format!(
+            "on {} {depth} Run, {} acts on its model calls ({}), but this Run shares the \
+             process of the agent that hosts it, so the verb acts on that agent — {own_verb} \
+             {host}, or end the Run with `hekma run close {run_id}`",
+            article_for(&depth),
+            verb.as_str(),
+            cell.note,
+        )
+    } else if reaches_proxy {
+        let (act, counterpart) = match verb {
+            RunLifecycleVerb::Pause => ("hold", "hekma hold"),
+            RunLifecycleVerb::Resume => ("release", "hekma release"),
+            RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => ("reject", "hekma reject"),
+        };
+        let kept = match verb {
+            RunLifecycleVerb::Stop | RunLifecycleVerb::Drain => " (a reject does not end the Run)",
+            RunLifecycleVerb::Pause | RunLifecycleVerb::Resume => "",
+        };
+        format!(
+            "on {} {depth} Run, {} acts on a Run's model calls only for a Run with a wire \
+             path, and this Run has none — {act} the calls made through the metering proxy \
+             with its Run Key (or the Run Key of a Run beneath it) using `{counterpart} \
+             {run_id}`{kept}, {own_verb} {host}, or end the Run with `hekma run close \
+             {run_id}`",
+            article_for(&depth),
+            verb.as_str(),
+        )
+    } else {
+        format!(
+            "on {} {depth} Run, {} acts on its model calls ({}), but none of its model calls \
+             pass through Hekma's metering proxy, so there is nothing to hold or refuse — \
+             {own_verb} {host}, or end the Run with `hekma run close {run_id}`",
+            article_for(&depth),
+            verb.as_str(),
+            cell.note,
+        )
+    };
     Err(super::RunError::VerbUnavailable {
         run_id,
         verb: verb.as_str().to_string(),
@@ -614,18 +670,18 @@ mod tests {
             assert_eq!(RunLifecycleVerb::from_wire(verb.as_str()), Some(verb));
             // The process-owning Run: the instance's own verb.
             assert_eq!(
-                run_verb_target(verb, &record(true, RunStatus::Active)).unwrap(),
+                run_verb_target(verb, &record(true, RunStatus::Active), false).unwrap(),
                 "agent"
             );
             // An ended Run: `run-ended`.
             assert_eq!(
-                run_verb_target(verb, &record(true, RunStatus::Ended))
+                run_verb_target(verb, &record(true, RunStatus::Ended), false)
                     .unwrap_err()
                     .code(),
                 "run-ended"
             );
             // A child: refused per Run, naming its depth and the calls.
-            let err = run_verb_target(verb, &record(false, RunStatus::Active)).unwrap_err();
+            let err = run_verb_target(verb, &record(false, RunStatus::Active), false).unwrap_err();
             assert_eq!(err.code(), "verb-unavailable");
             let text = err.to_string();
             assert!(
@@ -637,36 +693,35 @@ mod tests {
         }
         assert_eq!(RunLifecycleVerb::from_wire("start"), None);
         assert_eq!(RunLifecycleVerb::Drain.table_row(), RunVerb::Stop);
-        // A held child's resume names the parent that holds it.
-        let err = run_verb_target(RunLifecycleVerb::Resume, &record(false, RunStatus::Held))
+        // A held Run with no wire path that nothing above holds (the engine
+        // routes ruled out an ancestor first) is released by its own `release`.
+        let mut held = record(false, RunStatus::Held);
+        held.wire_path = false;
+        let err = run_verb_target(RunLifecycleVerb::Resume, &held, false)
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("parent Run `run_P`") && err.contains("parent-paused"),
+            err.contains("`hekma release run_X`") && !err.contains("parent-paused"),
             "{err}"
         );
-        assert!(err.contains("hekma agent resume agent"), "{err}");
         // A process-owning Run without an agent is a typed refusal.
         let mut orphan = record(true, RunStatus::Active);
         orphan.instance = None;
         assert_eq!(
-            run_verb_target(RunLifecycleVerb::Stop, &orphan)
+            run_verb_target(RunLifecycleVerb::Stop, &orphan, false)
                 .unwrap_err()
                 .code(),
             "invalid-request"
         );
-        let mut hostless = record(false, RunStatus::Held);
-        hostless.instance = None;
-        hostless.parent_run_id = None;
-        let err = run_verb_target(RunLifecycleVerb::Resume, &hostless)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("resume its parent"), "{err}");
-        assert!(run_verb_target(RunLifecycleVerb::Stop, &{
-            let mut child = record(false, RunStatus::Active);
-            child.instance = None;
-            child
-        })
+        assert!(run_verb_target(
+            RunLifecycleVerb::Stop,
+            &{
+                let mut child = record(false, RunStatus::Active);
+                child.instance = None;
+                child
+            },
+            false
+        )
         .unwrap_err()
         .to_string()
         .contains("the agent that hosts it"));
@@ -738,13 +793,74 @@ mod tests {
         }
     }
 
+    // Cites int-q6gcv0#ac1
+    // Cites int-q6gcv0#ac2
+    #[test]
+    fn a_verb_on_a_run_with_no_wire_path_says_what_acts_on_its_calls_only_when_something_does() {
+        let mut keyed = record(false, super::super::RunStatus::Active);
+        keyed.wire_path = false;
+        for (verb, counterpart) in [
+            (RunLifecycleVerb::Pause, "`hekma hold run_X`"),
+            (RunLifecycleVerb::Resume, "`hekma release run_X`"),
+            (RunLifecycleVerb::Stop, "`hekma reject run_X`"),
+            (RunLifecycleVerb::Drain, "`hekma reject run_X`"),
+        ] {
+            // Where its calls reach the proxy by its Run Key: the verb is
+            // refused, and the refusal names what acts on those calls.
+            let text = run_verb_target(verb, &keyed, true).unwrap_err().to_string();
+            assert!(text.contains(counterpart), "{text}");
+            assert!(
+                text.contains("only for a Run with a wire path")
+                    && text.contains("with its Run Key")
+                    && text.contains("hekma run close run_X"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("none of its model calls") && !text.contains("nothing to hold"),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("does not end the Run"),
+                matches!(verb, RunLifecycleVerb::Stop | RunLifecycleVerb::Drain),
+                "{text}"
+            );
+            // Held by `hekma hold`, it is not held by its parent: `release`
+            // frees it, whether or not its calls still reach the proxy.
+            if verb == RunLifecycleVerb::Resume {
+                let mut held = keyed.clone();
+                held.status = super::super::RunStatus::Held;
+                let text = run_verb_target(verb, &held, true).unwrap_err().to_string();
+                assert!(
+                    text.contains("`hekma release run_X`") && !text.contains("parent-paused"),
+                    "{text}"
+                );
+                let text = run_verb_target(verb, &held, false).unwrap_err().to_string();
+                assert!(
+                    text.contains("`hekma release run_X`") && !text.contains("parent-paused"),
+                    "{text}"
+                );
+            }
+            // Where they reach it by no way at all: nothing to hold or refuse.
+            let text = run_verb_target(verb, &keyed, false)
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains("nothing to hold or refuse"), "{text}");
+            assert!(
+                !text.contains("hekma hold") && !text.contains("hekma reject"),
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn a_verb_on_an_observed_run_is_refused_with_a_reason_that_is_true_now() {
         let mut observed = record(false, super::super::RunStatus::Active);
         observed.control_depth = ControlDepth::Observed;
         observed.wire_path = false;
         for verb in RunLifecycleVerb::ALL {
-            let text = run_verb_target(verb, &observed).unwrap_err().to_string();
+            let text = run_verb_target(verb, &observed, false)
+                .unwrap_err()
+                .to_string();
             assert!(text.contains("on an observed Run"), "{text}");
             assert!(!text.contains("a observed"), "{text}");
             assert!(
