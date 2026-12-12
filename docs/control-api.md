@@ -23,7 +23,7 @@ OS-chosen port, plain HTTP — and records it in `<state-dir>/control.json`:
   "pid": 4242,
   "addr": "127.0.0.1:53113",
   "token": "<64 hex digits>",
-  "hekma_version": "0.11.0",
+  "hekma_version": "0.12.0",
   "autostarted": false,
   "metering_proxy_url": "http://127.0.0.1:8400"
 }

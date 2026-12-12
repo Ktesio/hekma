@@ -67,10 +67,12 @@ dependency `hekma-adapters-hermes`) was prepared up front, and none of the
 publish steps execute until authorized. **Every HOLD
 gate below opens only on Islam's explicit go** (the standing non-negotiable:
 no deployments, no releases, no tags, nothing that costs money). Until that
-go, all four internal crate manifests still carry `publish = false` (pinned
-by `scripts/test_automation.py` — an accidental flip fails CI), hosts pin the
-git dependency per [Embedding the engine](embedding.md), and this page is the
-whole of the publish machinery.
+go (first given 2026-09-09), the internal crate manifests carried
+`publish = false`; today only `hekma-conformance` does (`hekma-host` became
+publishable with the v0.12.0 go). `scripts/test_automation.py` pins the
+three library crates and `hekma-host` as publishable and
+`hekma-conformance` as held, so an accidental flip fails CI.
+This page is the whole of the publish machinery.
 
 ### The go protocol
 
@@ -87,19 +89,26 @@ re-confirmation.
    coverage, docs.
 2. **Versions set and concrete.** The release version bump is a real commit:
    the root `[workspace.package]` `version` (inherited by the `hekma` CLI
-   crate) bumped to the release version, the crate-level versions confirmed
-   (`0.1.0` today for `hekma-adapter-api`, `hekma-adapters-hermes`,
-   `hekma-engine`), and `CHANGELOG.md` / `docs/RELEASE_NOTES.md` current for
+   crate) bumped to the release version, the crate-level versions of
+   `hekma-adapter-api`, `hekma-adapters-hermes`, `hekma-engine` and
+   `hekma-host` each confirmed against its changes since its published
+   version (any change under a crate's directory since its published
+   version needs a new version: crates.io never replaces one, and the
+   `hekma` CLI publish would otherwise build against the old code), and `CHANGELOG.md` / `docs/RELEASE_NOTES.md` current for
    everything shipping. The tag in step 6 goes ON that release commit.
 3. **Registry identity.** `cargo login` has been run locally with an account
    that will own the `hekma-*` crate names (this is what the manual `cargo
    publish` steps authenticate with; `CARGO_REGISTRY_TOKEN` is the CI
    secret the tag workflow uses), and the one-time name-availability check
-   below returned 404 (available) for all three.
-4. **Dependency chain closed.** Every NORMAL dependency of the three
-   publishable crates is either external (already on crates.io) or named in
-   this chain. Today that is exactly `hekma-adapter-api` +
-   `hekma-adapters-hermes` (both in the chain). If a new internal crate has
+   below returned 404 (available) for every crate name not yet published
+   (the three library names have been taken by these crates since
+   2026-09-09).
+4. **Dependency chain closed.** Every NORMAL dependency of the four
+   publishable crates, and of the `hekma` CLI crate the tag publishes, is
+   either external (already on crates.io) or named in this chain. For the
+   libraries that is exactly `hekma-adapter-api` + `hekma-adapters-hermes`
+   (both in the chain); the CLI also depends on `hekma-engine` and, since
+   v0.12.0, on `hekma-host` (in the chain as step 3h). If a new internal crate has
    since become a normal dependency, add it to the chain AHEAD of its
    dependents — the recovery is always "publish the missing dependency
    first", never a `--allow` style bypass.
@@ -113,7 +122,7 @@ One-time name-availability check (expect `404` = available today; a `200`
 means the name is TAKEN — stop and reconcile before anything else):
 
 ```bash
-for crate in hekma-adapter-api hekma-adapters-hermes hekma-engine; do
+for crate in hekma-adapter-api hekma-adapters-hermes hekma-engine hekma-host; do
   printf '%s: ' "$crate"
   curl -s -o /dev/null -w '%{http_code}\n' "https://crates.io/api/v1/crates/$crate"
 done
@@ -125,6 +134,7 @@ done
 cargo package --list -p hekma-adapter-api
 cargo package --list -p hekma-adapters-hermes
 cargo package --list -p hekma-engine
+cargo package --list -p hekma-host
 ```
 
 `cargo package --list` builds nothing remote and contacts no registry. Even
@@ -135,11 +145,15 @@ it against the real registry without the go.
 
 Order matters (precondition 4): crates.io refuses a package whose normal
 dependencies are not already published, so the chain is adapter-api →
-adapters-hermes → engine, each reviewed, then a from-crates.io host probe
-BEFORE the tag (which releases the `hekma` CLI crate, the binaries, the
+adapters-hermes → engine → hekma-host, each reviewed, then the
+from-crates.io embedder probe and a verifying `cargo package -p hekma`
+(step 4) BEFORE the tag (which releases the `hekma` CLI crate, the binaries, the
 GitHub Release, and the Homebrew tap update in one automated sweep).
 
-**Step 0 — flip the publish flags (part of the same go).** Remove
+**Step 0 — flip the publish flags (part of the same go).** Done on
+2026-09-09 for the three library crates, and in the v0.12.0 release PR
+(2026-12-12) for `hekma-host`; a later release flips nothing here unless a
+newly published crate joins the chain. Remove
 `publish = false` from `crates/hekma-adapter-api/Cargo.toml`,
 `crates/hekma-adapters-hermes/Cargo.toml`, and
 `crates/hekma-engine/Cargo.toml`, and update the three PUBLISH-HELD
@@ -149,13 +163,13 @@ published depends on it, and publishing it is a separate, undecided step.)
 Note: this flip intentionally FAILS the `test_automation.py` hold-pin until
 it lands as this step — that is the pin working.
 
-**Steps 1–3 — the publishes (each IRREVERSIBLE).** crates.io versions are
+**Steps 1–3h — the publishes (each IRREVERSIBLE).** crates.io versions are
 immutable: there is no true delete, only yank. Before EACH publish, build and
 review the exact tarball that would be uploaded:
 
 ```bash
 cargo package --no-verify -p hekma-adapter-api
-tar -tzf target/package/hekma-adapter-api-0.2.0.crate
+tar -tzf target/package/hekma-adapter-api-<version>.crate
 ```
 
 (Read the version off the manifest; extract the `.crate` — a plain
@@ -167,6 +181,9 @@ stray files, version and description match.) Release-surface changes (version bu
 2. `cargo +stable publish --locked -p hekma-adapters-hermes` (a normal
    dependency of the engine — step 3 fails without it)
 3. `cargo +stable publish --locked -p hekma-engine`
+3h. `cargo +stable publish --locked -p hekma-host` (from v0.12.0: a normal
+   dependency of the `hekma` CLI, which the step-6 tag publishes; its only
+   internal dependency is `hekma-engine`, so it follows step 3)
 
 A transient registry error: re-running that exact step is safe (crates.io
 rejects duplicates).
@@ -191,18 +208,27 @@ with no git/path override:
 ```bash
 cargo new /tmp/hekma-host-probe
 cd /tmp/hekma-host-probe
-cargo add hekma-engine@0.4.0
+cargo add hekma-engine@<the engine version just published>
 cargo build
 ```
 
-Only when this build pulls `hekma-engine` from crates.io and compiles does
-the chain proceed — the tag below fires release automation, and it must never
-fire ahead of a broken publish. Same go; recorded checkpoint.
+Then prove the `hekma` CLI itself, which the tag publishes, resolves and
+builds against the published crates (no upload; from the repository root):
+
+```bash
+cargo package -p hekma
+```
+
+Only when the probe pulls `hekma-engine` from crates.io and compiles, and
+`cargo package -p hekma` verifies against the published `hekma-engine` and
+`hekma-host`, does the chain proceed — the tag below fires release
+automation, and it must never fire ahead of a broken publish. Same go;
+recorded checkpoint.
 
 **Step 5 — POST-PUBLISH DOCS flip (the docs-currency gate).** On `main`,
 in the same release-commit series: switch [Embedding the
 engine](embedding.md)'s dependency form from the git pin to the published
-version line (`hekma-engine = "0.3"`) and rewrite its Availability section
+version line (`hekma-engine = "<major.minor>"`) and rewrite its Availability section
 from held to published; update the ONE remaining PUBLISH-HELD comment
 (`hekma-conformance`'s, whose flag stays); move the held-block banners in
 `CHANGELOG.md` / `docs/RELEASE_NOTES.md` into their release sections per
@@ -234,6 +260,30 @@ has proven itself. The decision lives in this section's decision log; never
 widen a gate or an allowlist to make a baseline pass.
 
 ### Decision log
+
+- **Release go (v0.12.0 + engine 0.12.0, adapter-api 0.3.0, adapters-hermes 0.3.0,
+  host 0.1.0):** GRANTED 2026-12-12 — Islam's explicit goal set for this release
+  session reads "1. Merge all when green (554 to 557) and 2. Verify/evidence Github
+  Copilot, Claude, and Gemini. 3. Update docs 4. Cut release"; the release prep then
+  posed two protocol questions, and Islam answered both the same day, in direct
+  response: "Publish hekma-host 0.1.0" and "Yes, publish hermes 0.3.0". The session
+  transcript is the recorded artifact, as for v0.11.0. Scope: the four publishes in
+  order — `hekma-adapter-api` 0.3.0, `hekma-adapters-hermes` 0.3.0, `hekma-engine`
+  0.12.0, `hekma-host` 0.1.0 (steps 1–3h) — the step-4 host probe, the step-5 docs
+  flip, the step-6 tag and the step-7 Homebrew check. Goal items 1–3 came first:
+  #554–#557 and the Copilot/Claude/Gemini run evidence (#559) are merged, and the
+  docs ship in the release PR. Why each new publish: the adapters-hermes publish does
+  NOT self-skip this time — its `HermesAdapter` implements adapter-api's
+  `AgentAdapter` trait, and the published 0.2.0 implements the 0.2 trait, so an engine
+  0.12.0 built against it fails to compile (proven by a local `cargo package` of
+  adapter-api + engine at the release prep). `hekma-host` becomes publishable
+  because the `hekma` CLI depends on it normally (added after v0.11.0): with it
+  unpublished, the tag workflow's `cargo publish -p hekma` fails, and since that
+  publish runs first in the workflow's publish job, the tag would leave the binaries
+  built but no GitHub Release, no Homebrew update and no release-docs PR (decision
+  17-2 had kept it unpublished until the release story decided). The ktesio-* shims
+  do not repeat. The coordinator executes the publishes and the tag only after both
+  review passes on the release PR and green CI.
 
 - **Release go (v0.11.0 + engine 0.7.0):** GRANTED 2026-10-17 — Islam's explicit go, given
   in direct response to the orchestrator's protocol question (the tree decision + the go,

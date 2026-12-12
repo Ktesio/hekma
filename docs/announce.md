@@ -5,7 +5,7 @@ description: "A client Hekma did not start tells Hekma who it is: an announce he
 
 # Announce and Leases
 
-> **On main, not yet released.** Announce and Leases ship with the next release, and so does the OpenTelemetry channel. The CrewAI and LangGraph helpers are still planned; see [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **New in 0.12.0.** Announce and Leases shipped in 0.12.0, and so did the OpenTelemetry channel. The CrewAI and LangGraph helpers are still planned; see [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/announce/](https://hekma.ktesio.dev/docs/announce/), where it is kept current.
 

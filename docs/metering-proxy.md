@@ -5,7 +5,7 @@ description: "One loopback proxy per state directory meters every model call, at
 
 # The metering proxy
 
-> **On main, not yet released.** The shared metering proxy ships with the next release. It replaces the per-agent metering listener. Key custody is a preview, not yet supported. Scent-Check Modes, [announce](announce.md) and [hold, release, reroute and reject](#hold-release-reroute-and-reject) are on main, and so is [serving beyond loopback](#beyond-loopback), over TLS and with a credential on every call from another machine. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **New in 0.12.0.** The shared metering proxy shipped in 0.12.0, replacing the per-agent metering listener. Key custody is a preview, not yet supported. Scent-Check Modes, [announce](announce.md), [hold, release, reroute and reject](#hold-release-reroute-and-reject) and [serving beyond loopback](#beyond-loopback), over TLS and with a credential on every call from another machine, shipped with it. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 Hekma meters model calls by sitting between a client and its model provider. The **metering proxy** is one HTTP listener, on `127.0.0.1` unless you [widen it](#beyond-loopback), owned by the Service Host (`hekma serve`). Each call it forwards is attributed to a [Run](runs.md), counted once in the usage ledger, checked against that Run's budgets, and relayed back. Supervised agents reach it through the base URL Hekma injects. Any other client reaches it through an **endpoint binding** you create.
 

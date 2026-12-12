@@ -434,7 +434,7 @@ mod tests {
         let rows = vec![vec![
             TableCell::skill("bmad-check-implementation-readiness"),
             TableCell::muted(
-                "/Users/imagdy/dev/in1t.com/.agents/skills/bmad-check-implementation-readiness",
+                "/Users/alice/dev/project/.agents/skills/bmad-check-implementation-readiness",
             ),
             TableCell::status("installed"),
         ]];
