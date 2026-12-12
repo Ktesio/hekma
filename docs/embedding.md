@@ -89,7 +89,7 @@ hop from the published 0.7.0: the in-tree 0.8.0–0.11.0 steps were never
 published. Exhaustive `match`es need new arms (among them `EngineEvent::Run`,
 `BreachAction::Block`, new `TransitionCause` arms), `RunId::mint` returns the
 ULID shape, and `state.db` migrates one way. The
-[changelog](../CHANGELOG.md)'s Unreleased banners list every change.
+[changelog](../CHANGELOG.md) lists every change (in its Unreleased banners until the v0.12.0 release notes land).
 
 Two things to know before depending: the engine's minimum supported Rust is
 **1.96.1** (the workspace `rust-version`; any toolchain at or above it

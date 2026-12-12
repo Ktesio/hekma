@@ -156,7 +156,7 @@ review the exact tarball that would be uploaded:
 
 ```bash
 cargo package --no-verify -p hekma-adapter-api
-tar -tzf target/package/hekma-adapter-api-0.2.0.crate
+tar -tzf target/package/hekma-adapter-api-<version>.crate
 ```
 
 (Read the version off the manifest; extract the `.crate` — a plain
@@ -242,7 +242,9 @@ widen a gate or an allowlist to make a baseline pass.
   and Gemini. 3. Update docs 4. Cut release"; the session transcript is the recorded
   artifact, as for v0.11.0. Scope: the step 1–3 publishes in order —
   `hekma-adapter-api` 0.3.0, then `hekma-adapters-hermes` 0.3.0, then `hekma-engine`
-  0.12.0 — the step-4 host probe, the step-5 docs flip and the step-6 tag. The
+  0.12.0 — the step-4 host probe, the step-5 docs flip, the step-6 tag and the
+  step-7 Homebrew check. Goal items 1–3 come first: #554–#557 are merged, and the
+  Copilot/Claude/Gemini run evidence (item 2) lands with #559 before the tag. The
   adapters-hermes publish does NOT self-skip this time: its `HermesAdapter` implements
   adapter-api's `AgentAdapter` trait, and the published 0.2.0 implements the 0.2 trait,
   so an engine 0.12.0 built against it fails to compile (proven by a local

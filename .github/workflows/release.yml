@@ -169,7 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          # The workspace has five member packages and `cargo metadata` order is
+          # The workspace has six member packages and `cargo metadata` order is
           # unspecified; select the shipping crates.io package explicitly.
           # (v0.8.0 Hekma rename: the `ktesio` package is frozen at 0.7.0 on
           # crates.io — preserved, never yanked — and `hekma` ships on.)
@@ -187,10 +187,14 @@ jobs:
           # libraries; the tag workflow must not run ahead of the library
           # publishes (release-process runbook step order). Fail with a
           # clear remediation instead of a dependency-verification abort.
+          # The guard asks for the EXACT version this tree carries: every
+          # library already exists on crates.io at an older version, so a
+          # crate-level 200 would pass a tag pushed ahead of the publishes.
           for lib in hekma-adapter-api hekma-adapters-hermes hekma-engine; do
-            lib_status="$(curl --silent --show-error --user-agent "$user_agent" --output /dev/null --write-out "%{http_code}" "https://crates.io/api/v1/crates/${lib}")" || lib_status=000
+            lib_version="$(cargo +stable metadata --no-deps --format-version 1 | python3 -c 'import json, sys; name = sys.argv[1]; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == name))' "$lib")"
+            lib_status="$(curl --silent --show-error --user-agent "$user_agent" --output /dev/null --write-out "%{http_code}" "https://crates.io/api/v1/crates/${lib}/${lib_version}")" || lib_status=000
             if [ "$lib_status" != "200" ]; then
-              echo "::error::${lib} is not on crates.io yet (HTTP ${lib_status}). The release runbook publishes the hekma-* libraries BEFORE the tag; execute those steps first (docs/release-process.md)."
+              echo "::error::${lib} ${lib_version} is not on crates.io yet (HTTP ${lib_status}). The release runbook publishes the hekma-* libraries BEFORE the tag; execute those steps first (docs/release-process.md)."
               exit 1
             fi
           done
