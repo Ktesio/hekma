@@ -203,6 +203,30 @@ Dollar fields are **omitted entirely** when no Rate is configured (`cumulative_d
 
 With no instances registered, the Fleet form still emits a valid document (all-zero totals) and prints a short registration hint to stderr, so an empty Fleet is never mistaken for instances that consumed nothing.
 
+### `hekma agent usage <name> --since <period> [--json]`
+
+One agent's ledger usage over a period that ends now, summed by the engine
+(`Engine::usage_for_period`): how many records, the tokens in, out and
+cached, and the estimated cost.
+
+```bash
+hekma agent usage my-agent --since 24h
+hekma agent usage my-agent --since 7d --json
+hekma agent usage my-agent --since 2026-12-01T00:00:00Z
+```
+
+`<period>` is a count and a unit, `m`, `h`, `d` or `w` (`90m`, `24h`, `7d`,
+`2w`), or an RFC 3339 time to start from. It needs an agent name: there is no
+Fleet-wide period form. Cached tokens read `unknown` when a record did not
+say, and the cost reads `—` when no Rate priced the records, naming how many
+were unpriced when only some were. `--json` prints `{"schema_version": 1,
+"instance", "from", "events", "input_tokens", "output_tokens",
+"cached_tokens", "cost_micros", "estimate_label", "unpriced_events"}`; see
+[JSON documents](output.md#hekma-agent-usage-name---since-period---json).
+
+Exit codes: `2` no name, or a period that is zero, malformed or reaches back
+past 1970; `3` no agent has the name; `0` otherwise.
+
 ## `hekma agent start <name> [--detach]`
 
 Start a registered Agent Instance.
@@ -505,7 +529,7 @@ Open, close and show Runs (see [Runs](runs.md)). Every started agent owns a
 Run; `open` starts a **child Run** under it for one unit of a Host's work.
 `open` and `close` are writes: like every `hekma agent` write they go through
 the state directory's local Service Host (started in the background when none
-runs). `show` only reads.
+runs). `show` only reads. Each takes the [end of a Run id](#run-ids-a-unique-suffix-is-enough) where it takes a Run id, and `open --parent` takes an agent's name first.
 
 ```bash
 hekma run open --parent my-agent --label task=review --token-budget 20000 --json
@@ -718,6 +742,147 @@ or a cursor past the last Run) and still prints the counts footer.
 Exit codes: `2` an invalid selector, cursor or limit; `1` a store failure;
 `0` otherwise — an empty listing included.
 
+## `hekma status [--json]`
+
+One screen on the state directory: the Service Host, the metering proxy, the
+Fleet, the Runs that need you and whether an update is out. It never starts a
+host. It finds a running one through `<state-dir>/control.json` and asks it
+two quick questions (`GET /v0/host` and `GET /v0/proxy`, five seconds at
+most); the rest it reads from the state database read-only. With no host
+running it still reports what the state holds, and on a database at an older
+schema it says the migration is pending instead of starting a host to run it.
+
+```bash
+hekma status
+hekma status --json
+```
+
+| Row | Says |
+|---|---|
+| **HOST** | `running · pid N · hekma X · control 127.0.0.1:P`, plus `auto-started, exits when idle` for a host a command started, and a `!` when the host is from another build; `not running`; or `stopped` when `control.json` names a process that is gone (a stale file the next host replaces) |
+| **PROXY** | The metering proxy's address and whether identity headers are on, from the host or, with none running, the port the proxy last used |
+| **STATE** | Only when something is wrong: `!` a migration is pending (the next host start runs it), or `✗` the state database cannot be read |
+| **FLEET** | How many agents are registered, by state (`running`, `paused`, `failed`...) |
+| **RUNS** | How many Runs need you (the ones `hekma ps` lists) and how many healthy open Runs it leaves out |
+| **UPDATE** | The last update check's result, from its cache: up to date, `! hekma X is available`, not checked yet, or turned off (naming `HEKMA_NO_UPDATE_CHECK`, `KTESIO_NO_UPDATE_CHECK` or `CI=true`) |
+
+The UPDATE row never reaches the network and never waits: it reads the cache
+the passive check writes after other commands, and `hekma status` itself runs
+no passive check.
+
+`--json` prints one document, `{"schema_version": 1, "host", "proxy",
+"state", "fleet", "runs", "update"}`, described in
+[JSON documents](output.md#hekma-status---json).
+
+Exit codes: `0` whatever it finds, a stopped host, a pending migration and an
+unreadable state database included (each is a row, not a failure).
+
+## `hekma events [--selector <sel>] [--kinds <kind,...>] [--since <seq>] [--json]`
+
+A live tail of the running Service Host's event stream (`GET /v0/events`):
+one line per event, or one NDJSON record per event with `--json`. It never
+starts a host. With none running it exits `1` and says to start one (`hekma
+serve`, or any agent command). An open stream keeps an auto-started host
+from idling out, for at most 8 hours from when it opened.
+
+```bash
+hekma events
+hekma events --kinds transition,budget_breach
+hekma events --selector team=core --json
+hekma events --since 1042 --json
+```
+
+| Flag | Meaning |
+|---|---|
+| `--selector key=value[,key=value...]` | Only events about Runs carrying all these labels |
+| `--kinds <kind,...>` | Only these event kinds: `transition`, `budget_breach`, `usage_update`, `run`, `policy`, `breach_default_upgraded`, `credential`, `binding`, `secret_revealed`, `proxy_setting`, `recovery`. A host from before the `events-kinds` feature gets the whole stream and the command filters it, with a note |
+| `--since <seq>` | Resume after this event's `seq`: the host replays what came after it from its outbox, then goes live |
+| `--json` | One record per line: `{"schema_version": 1, "seq": N, "event": {...}}` |
+
+A line reads `HH:MM:SSZ  subject  kind  detail`, the time in UTC; the subject
+is the agent or Run the event is about, whole. The host's own markers print
+as lines of their own: `! lagged: ...` when this stream fell behind the bus
+and the host skipped events, `! filter-error: ...` when the host could not read a Run's
+labels for the Selector, and `✗ replay-error: ...` when the replay after
+`--since` failed, which ends the stream. In `--json` they are records with
+`"seq": null` and the host's frame as `event`; see
+[JSON documents](output.md#hekma-events---json).
+
+When the host shuts down, the stream ends: the command prints one note on
+stderr and exits `0`. A reader that stops reading (`| head`) ends it cleanly
+with `0` too.
+
+Exit codes: `2` an invalid Selector or kind, a `--since` the outbox no longer
+holds (`cursor-below-retention`) or one past its tail (`cursor-past-tail`), or
+a replay that failed; `1` no host running, or a host that refused the stream
+for another reason; `0` when the host shuts down or the reader stops.
+
+## `hekma why <agent|run-id> [--json]`
+
+Why an agent or a Run is in the state it is in: since when, what holds it and
+what you can do. It prints the engine's explanation (`Engine::explain`) as it
+is and adds no reasoning of its own. A read-only read: it opens the state
+database read-only and starts no host (bar the
+[older-schema case](#how-the-cli-reaches-the-service-host)).
+
+```bash
+hekma why my-agent
+hekma why 5P0R2T
+hekma why run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --json
+```
+
+The target is an agent's name, a Run id, or the [end of a Run id](#run-ids-a-unique-suffix-is-enough).
+A registered agent's name wins over a suffix that spells the same characters.
+The first line names the target and its state, and the open Run of an agent;
+then one row per cause, in the order the engine gives them:
+
+| Row | Says |
+|---|---|
+| **WHY** | A cause: a latched Breach, a hold, a pause, a failure, an end. `nothing holds it` when the engine records none |
+| **LIMIT** | The limit behind a Breach, as `key · set by <source>` (a Policy, the agent's config, a Run's own budget) |
+| **SINCE** | When the state, or the cause, began (UTC) |
+| **NEXT** | A command that would change it, with the reason when it is not available now (**NOT NOW**) |
+
+`--json` prints `{"schema_version": 1, "target", "subject", "run_id",
+"state", "since", "causes", "remedies"}`; see
+[JSON documents](output.md#hekma-why-agentrun---json).
+
+Exit codes: `3` no agent has the name and no Run has the id (or ends in the
+suffix); `2` a suffix that ends more than one Run id, or a target that is
+neither a name nor a Run id; `1` a store failure; `0` otherwise.
+
+## `hekma doctor [--json]`
+
+Checks the local setup and says what to fix. It never starts a host: the
+checks that only a running host can make (`handoff`) report `not checked
+here` when none runs, and TLS is always the host's own check.
+
+```bash
+hekma doctor
+hekma doctor --json
+```
+
+| Check | Looks at | Fails or warns when |
+|---|---|---|
+| `state-dir` | The state directory | It cannot be read (fail) |
+| `state-dir-permissions` | The directory's own mode | Not checked here: the owner-only files in it are checked one by one |
+| `secrets-file`, `shim-host-key` | `secrets.toml` and the Shim's host key | The file is readable by anyone but its owner (fail; the fix line is a `chmod 600`). Not checked on a platform where the engine does not check owner-only files |
+| `control-file` | `control.json` | It names a process that has gone (warn: a stale file the next host replaces) |
+| `host-build` | The running host's build | The host is from another build than this command (warn: restart it) |
+| `schema` | The state database's schema | A migration is pending (warn: the next write runs it) or the database cannot be read (fail) |
+| `rate` | Rates on Policies | No Policy sets a Rate, so dollar figures read `—` (warn; a Rate in an agent's own config still prices that agent) |
+| `handoff` | Handoff on the running host | Its own handoff check failed (warn); not checked here with no host |
+| `tls` | TLS on the Control API and the proxy | Not checked here: `hekma serve` checks its own certificates when it starts |
+| `terminal-colour`, `terminal-utf8`, `terminal-width` | This terminal | The locale is not UTF-8 (warn; `✓` and `─` may not draw). Colour and width are reported, not judged |
+
+Each check prints one line, `✓`, `!`, `✗` or `-` (not checked here), with a
+fix line under the ones that need one, and a tally at the end. `--json`
+prints `{"schema_version": 1, "ok", "checks"}`; see
+[JSON documents](output.md#hekma-doctor---json).
+
+Exit codes: `1` when any check failed (a warning is not a failure); `0`
+otherwise.
+
 ## `hekma label set|remove <run-id|agent|--selector <selector>> <labels>... [--dry-run] [--yes] [--json]`
 
 Bind and unbind labels on Runs (see [Runs](runs.md#bound-labels)). `set`
@@ -869,7 +1034,7 @@ hekma calls show call_01KD7Q4A2B3C4D5E6F7G8H9J0K
 
 | Flag | Meaning |
 |---|---|
-| `--run <run-id>` | Only this Run's calls; a listing never includes its child Runs' calls |
+| `--run <run-id>` | Only this Run's calls; a listing never includes its child Runs' calls. The [end of the id](#run-ids-a-unique-suffix-is-enough) is enough |
 | `--token-id <id>` | Only calls that presented the Run Key with this token id: 12 lowercase hex characters, as `hekma run keys` lists them. Any other value exits `2` (and is not repeated in the message, in case it is a key) |
 | `--outcome`, `--disposition`, `--status-class`, `--depth` | Only calls with this value. A value this build does not know is refused |
 | `--model <name>`, `--binding <name>` | Only calls that named this model, or came through this binding |
@@ -882,6 +1047,36 @@ hekma calls show call_01KD7Q4A2B3C4D5E6F7G8H9J0K
 The table's columns are **CALL**, **RUN**, **OUTCOME** (with the disposition when the proxy did not pass the call, as in `refused (block)`), **STATUS**, **MODEL**, **TOKENS** (in/out, `?` when unknown) and **STARTED** (to the whole second, in UTC; `show` and `--json` carry the microseconds). The call id, the run id and the start time are never cut, so an id can be copied into `--run` or `calls show` and a time into `--from`; a narrow terminal takes the width from OUTCOME, MODEL and TOKENS first and wraps a row too wide for it. A model name over 28 characters is cut in the table with `…`; `show` prints it whole. A page the scan budget stopped says so on stderr, with the command that continues the search, and an empty one does not claim that no calls match: it found none in the part it searched. `hekma calls show <call-id>` prints one record field by field; `--json` prints the record as the listing's item.
 
 Exit codes: `2` an invalid flag, cursor, call id, Run id or time, or an `--outcome`, `--disposition`, `--status-class` or `--depth` value this build does not know; `1` an unknown call id or a store failure; `0` otherwise, an empty listing included.
+
+## `hekma calls summary [--by model|run|binding|day] [--from <time>] [--to <time>] [--run <run-id>] [--binding <name>] [--json]`
+
+The per-call records summed by group: how many calls, how many with a
+problem, the tokens and the estimated cost. A read-only read like
+`hekma calls list`; the engine does the sums (`Engine::calls_summary`, the
+same as `GET /v0/calls/summary`), so the figures match the records exactly.
+
+```bash
+hekma calls summary
+hekma calls summary --by day --from 2026-12-01T00:00:00Z
+hekma calls summary --by binding --run 5P0R2T --json
+```
+
+| Flag | Meaning |
+|---|---|
+| `--by <group>` | `model` (the default), `run`, `binding` or `day` (UTC) |
+| `--from <time>`, `--to <time>` | Only calls that started in this window, read as in `hekma calls list` |
+| `--run <run-id>` | Only this Run's calls; the [end of its id](#run-ids-a-unique-suffix-is-enough) is enough |
+| `--binding <name>` | Only calls that came through this binding |
+| `--json` | Print `{"schema_version": 1, "by", "from", "to", "groups", "totals", "scan_limited"}`, plus `skipped_files` when a calls file was skipped; see [JSON documents](output.md#hekma-calls-summary---json) |
+
+The table's columns are the group, **CALLS**, **PROBLEMS**, **TOKENS** (in/out,
+with `(+N ?)` for calls whose tokens are unknown) and **COST** (an
+estimate, `—` where no Rate prices the calls, and `(N unpriced)` when some
+are not). A `Total:` line follows. A summary the scan budget stopped says so on stderr.
+
+Exit codes: `2` an unknown `--by`, an invalid time or Run id, or a Run id
+suffix that ends more than one Run id; `3` no Run id ends in the suffix; `1`
+a store failure; `0` otherwise, no matching calls included.
 
 ## `hekma binding create|list|show|set|delete` / `route add|remove` / `credential issue|revoke|list`
 
@@ -1046,9 +1241,9 @@ Every `hekma` command returns one of these numeric exit codes, so failures can b
 | Code | Meaning | Typical causes |
 |------|---------|----------------|
 | `0` | Success | The command completed; `--help` and `--version` also exit `0` |
-| `1` | General error | An internal or unexpected failure: filesystem/IO, state store, config load, launch failure, an invalid or unreadable adapter manifest, an adapter manifest whose `contract_version` major does not match this engine's (the FR-30 negotiation gate — the error names both versions and the rule), an adapter declaring no capabilities or no metering source, a failed self-update, a `hekma serve` that could not START (state-dir creation, lock I/O, engine open, runtime build, signal registration — an environment/system failure, not an invocation error), or a local Service Host that could not be found, started, or stopped answering for a write (the diagnostic names `<state-dir>/serve.log`) |
-| `2` | Usage error | An invalid invocation: an unknown flag or a missing/invalid argument, an invalid instance name, an unknown adapter kind, an unknown config key, a duplicate instance name, a `hekma serve` on a state directory another host already serves (the diagnostic names the live holder PID and the stop-it-or-switch-roots remediation), or a serve option value outside its documented bounds (e.g. `--stop-window` outside `1..=86400`, a non-loopback `--listen` without `--tls-cert`/`--tls-key`, or an unreadable TLS PEM file) |
-| `3` | Not found | The named Agent Instance does not exist, no `adapter.toml` was found at the given `--manifest` path, or no Run has the given run id |
+| `1` | General error | An internal or unexpected failure: filesystem/IO, state store, config load, launch failure, an invalid or unreadable adapter manifest, an adapter manifest whose `contract_version` major does not match this engine's (the FR-30 negotiation gate — the error names both versions and the rule), an adapter declaring no capabilities or no metering source, a failed self-update, a `hekma serve` that could not START (state-dir creation, lock I/O, engine open, runtime build, signal registration — an environment/system failure, not an invocation error), a local Service Host that could not be found, started, or stopped answering for a write (the diagnostic names `<state-dir>/serve.log`), `hekma events` with no host running, or a `hekma doctor` check that failed |
+| `2` | Usage error | An invalid invocation: an unknown flag or a missing/invalid argument, an invalid instance name, an unknown adapter kind, an unknown config key, a duplicate instance name, a `hekma serve` on a state directory another host already serves (the diagnostic names the live holder PID and the stop-it-or-switch-roots remediation), a Run id suffix that ends more than one Run id (the message lists them), or a serve option value outside its documented bounds (e.g. `--stop-window` outside `1..=86400`, a non-loopback `--listen` without `--tls-cert`/`--tls-key`, or an unreadable TLS PEM file) |
+| `3` | Not found | The named Agent Instance does not exist, no `adapter.toml` was found at the given `--manifest` path, or no Run has the given run id, or no Run id ends in the given suffix |
 | `4` | Invalid state | The instance is not in a state that permits the operation: not running, an invalid lifecycle transition, removing a running instance without `--force`, attaching/detaching a Memory Backing on a non-terminal instance, attaching a different kind than the one already attached, a stop that could not be confirmed, or a second `send` to an `acp` instance while an ACP turn is still in flight (the first turn is unaffected) |
 | `5` | Unsupported capability | Either the agent's Capability Declaration forbids the operation on this OS (e.g. `pause` or `send` declared `unsupported`), or the operation needs a live interaction channel this session cannot reach — `hekma agent send` to an instance adopted from an earlier session has no recoverable stdin pipe. `hekma agent resume` of a `paused` instance whose CURRENT pause declaration reads `unsupported` lands here too (the dedicated resume diagnostic names the state + the `stop`/`start` recovery), and so does `hekma agent start --detach` of an `engine-observed` instance (its loopback listener dies with the starting command — the refusal fires before anything changes) |
 | `6` | Timed out | A bounded operation exceeded its deadline (e.g. `send` when the agent is not draining its input) |
@@ -1072,6 +1267,28 @@ Every command that writes machine-readable output to stdout keeps that output pu
 
 These codes are a **v1 compatibility surface**, governed by the same deprecation policy as the `--json` schemas: a breaking change is announced in the release notes, carries at least a one-minor notice window, and is removed only at a major version. Compatibility tests assert each documented condition returns its documented code, so an unannounced change fails CI.
 
+### Run ids: a unique suffix is enough
+
+Every command that takes a Run id also takes its last 6 to 26 characters, in
+either case and with or without a leading `…`: `hekma run show 5P0R2T`,
+`hekma why 5p0r2t`, `hekma calls list --run 5P0R2T`. The commands are `run
+show|close|keys|revoke-keys|reconcile`, `run open --parent`, `label`,
+`budget`, `hold`, `release`, `reject`, `reroute`, the `hekma agent` lifecycle
+verbs, `calls list --run`, `calls summary --run` and `why`.
+
+- **A suffix that ends one Run id** acts on that Run, as the full id would.
+- **A suffix that ends several** exits `2` and lists the candidates, one per
+  line, so you can copy the one you mean (at most 20, then `more than 20`).
+- **A suffix that ends none** exits `3` and says to list the Runs with
+  `hekma ps --all`.
+- **A registered agent's name wins.** Where a command takes an agent or a Run,
+  a name that is registered is read as the agent, even when it is also the end
+  of a Run id.
+
+The lookup is a read: it opens the state database read-only, and on a database
+at an older schema it asks the running host (`GET /v0/runs/resolve`) instead
+of starting one.
+
 ### State colours
 
 On a colour terminal, the state words in `hekma agent list`, `hekma agent show` (the State row and the capability levels), the capability levels `hekma agent register` prints, and `hekma ps` take the colour of what they mean, by default in the terminal's own 16 colours so its theme picks the shades (`HEKMA_THEME=brand` draws them in the site's shades instead; see [Palette](output.md#palette)): `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting`, `stopping` and anything else stay plain. A cell is read by its first word, so `held (3 calls, oldest 12s)` is yellow as a whole. Only the colour is added: the words never change, so piped output prints exactly what it did before, and `--json` is unchanged.
@@ -1094,7 +1311,7 @@ Some commands read more variables, documented with the command: `HEKMA_LOGS_BACK
 
 ### Update checks
 
-When a `hekma` subcommand runs, Hekma checks whether a newer GitHub Release is available, using an hourly cache. If an update is available, it prints a short stderr notice asking you to run `hekma self-update`. Machine-readable JSON on stdout is unaffected. `hekma serve` is exempt — a long-running host is not a point-in-time command, and its stderr stream carries host diagnostics, not update notices. Disable checks with `HEKMA_NO_UPDATE_CHECK=1` (or the legacy `KTESIO_NO_UPDATE_CHECK=1`; also skipped when `CI=true`).
+When a `hekma` subcommand runs, Hekma checks whether a newer GitHub Release is available, using an hourly cache. If an update is available, it prints a short stderr notice asking you to run `hekma self-update`. Machine-readable JSON on stdout is unaffected. `hekma serve` is exempt — a long-running host is not a point-in-time command, and its stderr stream carries host diagnostics, not update notices. `hekma status` runs no check either: its UPDATE row reads the last check's cache, so it never reaches the network or waits. Disable checks with `HEKMA_NO_UPDATE_CHECK=1` (or the legacy `KTESIO_NO_UPDATE_CHECK=1`; also skipped when `CI=true`).
 
 ### `hekma self-update [--no-restart]`
 

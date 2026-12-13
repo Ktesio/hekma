@@ -154,6 +154,11 @@ KT_COMMANDS = {
     "release",
     "reroute",
     "reject",
+    # The terminal plan's read commands (crates/hekma/src/lib.rs `Commands`).
+    "status",
+    "events",
+    "why",
+    "doctor",
 }
 # `hekma run` owns its own subcommand tree (crates/hekma/src/lib.rs `RunCommands`).
 RUN_COMMANDS = {"open", "close", "show", "keys", "revoke-keys", "retention", "reconcile", "sweep"}
@@ -170,7 +175,7 @@ POLICY_COMMANDS = {"list", "show", "create", "change", "delete"}
 BINDING_COMMANDS = {"list", "show", "create", "set", "delete", "route", "credential"}
 # `hekma calls` owns its own subcommand tree (crates/hekma/src/lib.rs
 # `CallsCommands`).
-CALLS_COMMANDS = {"list", "show"}
+CALLS_COMMANDS = {"list", "show", "summary"}
 # `hekma agent` owns its own subcommand tree (crates/hekma/src/lib.rs `AgentCommands`).
 # Model it the same way as the top level — an allowlist per nesting level — so the
 # agent-runner surface validates without a blanket bypass.

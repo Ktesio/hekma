@@ -4,6 +4,19 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — `hekma status`, `events`, `why` and `doctor`; `hekma calls summary`; `hekma agent usage --since`; and the end of a Run id works wherever a Run id does.**
+>
+> Announced ahead of the release that ships it. The new commands' `--json` documents are at `schema_version` 1 and listed in `docs/output.md`; no existing `--json` document or exit code changes.
+>
+> - **Added: `hekma status [--json]`**, one screen on the state directory: HOST, PROXY, FLEET, RUNS and UPDATE. It never starts a host (it finds one through `control.json` and reads the state read-only), says when a migration is pending instead of running it, and its UPDATE row reads the last update check's cache only, never the network; `HEKMA_NO_UPDATE_CHECK`, `KTESIO_NO_UPDATE_CHECK` and `CI=true` show as turned off. `hekma status` runs no passive update check itself. Exits `0` whatever it finds.
+> - **Added: `hekma events [--selector] [--kinds] [--since <seq>] [--json]`**, a live tail of the running host's event stream: one line per event, or NDJSON records `{"schema_version":1,"seq":N,"event":{...}}`, with the host's `lagged`, `filter-error` and `replay-error` markers as records with `"seq": null`. It never starts a host: with none running it exits `1`. A `--since` the outbox no longer holds, or one past its tail, exits `2`; when the host shuts down the command exits `0`.
+> - **Added: `hekma why <agent|run-id> [--json]`** prints the engine's explanation of a state: since when, its causes (a latched breach and the limit and Policy behind it, a hold, a pause, a failure, an end) and the commands that would change it. Exit `3` when no agent has the name and no Run id matches.
+> - **Added: `hekma doctor [--json]`** checks the state directory, `secrets.toml` and the Shim's host key (owner-only, with a `chmod 600` fix; not checked on Windows), a stale `control.json`, a host from another build, a pending migration, no Policy Rate, the running host's handoff check, and the terminal's colour, UTF-8 and width. It never starts a host; the host-only checks say "not checked here". Exits `1` when a check fails.
+> - **Added: `hekma calls summary --by model|run|binding|day [--from --to --run --binding] [--json]`**, the per-call records summed by the engine, with the estimated cost (`—` where no Rate prices the calls); `--json` is the `GET /v0/calls/summary` document.
+> - **Added: `hekma agent usage <name> --since <period> [--json]`**, one agent's usage since `30m`, `24h`, `7d`, `2w` or an RFC 3339 time, summed by the engine. Without `--since` the command is unchanged.
+> - **Added: the end of a Run id is enough.** Every command that takes a Run id also takes its last 6 to 26 characters (`hekma run show 5P0R2T`). A suffix that ends several Run ids exits `2` and lists them; one that ends none exits `3`. A registered agent's name still wins over a suffix that spells it. Before, a suffix was refused as an unknown Run id or agent.
+> - **Engine surface within `hekma-engine`:** additive, `owner_only_file_check_applies()`, whether `check_owner_only_file` really inspects a file's permissions on this platform.
+
 > **Unreleased — Control API additions for live views: `features[]`, available verbs and dry runs, burn rate, latch times, calls summary, Run lookup by suffix, event kinds, and an open event stream keeps an auto-started host alive (hekma-engine, hekma-host).**
 >
 > Announced ahead of the release that ships it. Every addition is on `/v0`, for the Operator bearer only, marked "since 0.13.0" in `docs/control-api.md`; `schema_version` stays `1`, and `GET /v0/runs` (the `hekma ps --json` document) and `GET /v0/runs/{id}` are byte-identical unless a request asks with `?include=`.
