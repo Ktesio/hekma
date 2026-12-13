@@ -249,6 +249,122 @@ The tag workflow updates the GitHub Release immediately and then opens a pull re
 > The product formerly released as Ktesio ships as **Hekma**: the commands are `hekma` (primary) and `hkm` (short alias — same CLI, both standalone); the crate is `hekma` (the `ktesio` crate is frozen at 0.7.0 on crates.io, preserved, never yanked); the engine family continues its line as `hekma-engine` 0.4.0, `hekma-adapter-api` 0.2.0, `hekma-adapters-hermes` 0.2.0; the Homebrew formula renames in the same tap to `ktesio/tap/hekma`; docs live at `hekma.ktesio.dev`. **Ktesio remains the publisher** — Hekma is a ktesio.dev project; the license (Ktesio Noncommercial-Attribution License 1.0.0) is unchanged in this release (v0.9.0 moved Hekma to Apache-2.0).
 > **For `kt` users (deliberate, no compatibility window):** old `kt` binaries cannot self-update to 0.8.0 — release archives carry only the `hekma-*` family. Re-run the installer (`curl -fsSL https://cli.ktesio.dev/hekma/install.sh | sh`), or `cargo install hekma --force`, or `brew upgrade ktesio/tap/hekma`. **Your data is untouched** — the same state directory is read, nothing is moved or reset; `KTESIO_*` environment settings keep working (with new `HEKMA_*` aliases); JSON output, exit codes, the `KTESIO_USAGE` sentinel, `HERMES_HOME`, and the adapter contract are unchanged. Full details: the [migration guide](migration.md).
 
+## v0.13.0
+
+Comparison: [v0.12.0...v0.13.0](https://github.com/Ktesio/hekma/compare/v0.12.0...v0.13.0)
+
+| Platform | Target | Archive | Checksum |
+|----------|--------|---------|----------|
+| macOS Intel | `x86_64-apple-darwin` | [hekma-v0.13.0-x86_64-apple-darwin.tar.gz](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-x86_64-apple-darwin.tar.gz) | [sha256](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-x86_64-apple-darwin.tar.gz.sha256) |
+| macOS Apple Silicon | `aarch64-apple-darwin` | [hekma-v0.13.0-aarch64-apple-darwin.tar.gz](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-aarch64-apple-darwin.tar.gz) | [sha256](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-aarch64-apple-darwin.tar.gz.sha256) |
+| Windows x64 | `x86_64-pc-windows-msvc` | [hekma-v0.13.0-x86_64-pc-windows-msvc.zip](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-x86_64-pc-windows-msvc.zip) | [sha256](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-x86_64-pc-windows-msvc.zip.sha256) |
+| Linux x64 | `x86_64-unknown-linux-gnu` | [hekma-v0.13.0-x86_64-unknown-linux-gnu.tar.gz](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-x86_64-unknown-linux-gnu.tar.gz) | [sha256](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-x86_64-unknown-linux-gnu.tar.gz.sha256) |
+| Linux x64 (static musl) | `x86_64-unknown-linux-musl` | [hekma-v0.13.0-x86_64-unknown-linux-musl.tar.gz](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-x86_64-unknown-linux-musl.tar.gz) | [sha256](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-x86_64-unknown-linux-musl.tar.gz.sha256) |
+| All | checksums | [hekma-v0.13.0-checksums.txt](https://github.com/Ktesio/hekma/releases/download/v0.13.0/hekma-v0.13.0-checksums.txt) | - |
+
+### Features
+
+- actions with host plans and confirmations, budget editor, reroute, remote --host (#576) ([a2c3d2b](https://github.com/Ktesio/hekma/commit/a2c3d2b))
+- actions with host plans and confirmations, budget editor, reroute, remote --host ([4236eff](https://github.com/Ktesio/hekma/commit/4236eff))
+- hekma top, read-only: board, live host source over SSE, tabs, Run detail (#575) ([4cc40ac](https://github.com/Ktesio/hekma/commit/4cc40ac))
+- structured errors, grouped help, richer agent logs, verb feedback and --json on agent start/register/remove/send (#574) ([3c5ef48](https://github.com/Ktesio/hekma/commit/3c5ef48))
+- hekma top, read-only: board, live host source over SSE, tabs, Run detail ([f8fbcfc](https://github.com/Ktesio/hekma/commit/f8fbcfc))
+- treat a silent event stream as a lost host after 45 s ([ec9ef84](https://github.com/Ktesio/hekma/commit/ec9ef84))
+- hekma status, events, why, doctor, calls summary, agent usage --since, short run ids (#573) ([f23b468](https://github.com/Ktesio/hekma/commit/f23b468))
+- structured errors, grouped help, richer agent logs, verb feedback and --json on agent start/register/remove/send ([4f6493e](https://github.com/Ktesio/hekma/commit/4f6493e))
+- line-mode look — ui modules, state marks, budget meters, priority-drop tables, cards, one usage note (#572) ([a3a4a07](https://github.com/Ktesio/hekma/commit/a3a4a07))
+- hekma status, events, why, doctor, calls summary, agent usage --since, short run ids ([02fce69](https://github.com/Ktesio/hekma/commit/02fce69))
+- Control API additions for the terminal — version features, available verbs and dry runs, burn rate, calls summary, run lookup by suffix, event kinds, SSE keeps an auto-started host alive (#571) ([7d0c060](https://github.com/Ktesio/hekma/commit/7d0c060))
+- narrow cards keep every figure, the Fleet total folds to ASCII, a look-invariance test ([e5ce270](https://github.com/Ktesio/hekma/commit/e5ce270))
+- cards for policy, binding, proxy, run keys, retention and sweep ([eff214a](https://github.com/Ktesio/hekma/commit/eff214a))
+- run show and budget show print one card ([4cf2f94](https://github.com/Ktesio/hekma/commit/4cf2f94))
+- line-mode look — ui modules, state marks, meters, priority tables, cards ([eddcd32](https://github.com/Ktesio/hekma/commit/eddcd32))
+- BudgetView::limit_uses() and tightest() for limit meters ([c948ee7](https://github.com/Ktesio/hekma/commit/c948ee7))
+- features[], ?include=, verb dry runs, calls summary, runs resolve, events kinds, SSE holds the host ([3e4be90](https://github.com/Ktesio/hekma/commit/3e4be90))
+- verbs, dry-run plans, burn rate, latch times, suffix lookup, calls summary, usage by period, explain ([22ef563](https://github.com/Ktesio/hekma/commit/22ef563))
+- palette roles (ok/warn/bad/handle/quiet); 16-colour default; HEKMA_THEME=brand (#570) ([ed965e1](https://github.com/Ktesio/hekma/commit/ed965e1))
+- palette roles (ok/warn/bad/handle/quiet); 16-colour default; HEKMA_THEME=brand ([2b6942f](https://github.com/Ktesio/hekma/commit/2b6942f))
+- --color auto|always|never; colour decided per stream; TERM=dumb (#569) ([6021c6c](https://github.com/Ktesio/hekma/commit/6021c6c))
+- --color auto|always|never; colour decided per stream; TERM=dumb ([7fd60f8](https://github.com/Ktesio/hekma/commit/7fd60f8))
+
+### Fixes
+
+- review fixes: no user@ in --host, sets re-checked on y, cancelled resume still reports, quit says marked Runs go one at a time, remote lost line says why ([c78d55c](https://github.com/Ktesio/hekma/commit/c78d55c))
+- remote log pane says it is unavailable, remote header names the hekma build, dialogs wrap in full ([e6efd89](https://github.com/Ktesio/hekma/commit/e6efd89))
+- reads are passive and bounded; a replaced stream stops ([c3dde47](https://github.com/Ktesio/hekma/commit/c3dde47))
+- list hekma top in the help's "See what happens" group ([9b954f5](https://github.com/Ktesio/hekma/commit/9b954f5))
+- put an event's detail on its own line when the pane is narrow ([fcdddbc](https://github.com/Ktesio/hekma/commit/fcdddbc))
+- call the board card's record time "changed", not "last seen" ([00a7668](https://github.com/Ktesio/hekma/commit/00a7668))
+- wrap the empty events pane and stop padding the detail's status ([3e73f7d](https://github.com/Ktesio/hekma/commit/3e73f7d))
+- keep a space between a long limit name and its meter ([5f714f4](https://github.com/Ktesio/hekma/commit/5f714f4))
+- the waiting line shows a bound only when the command sets it ([754103f](https://github.com/Ktesio/hekma/commit/754103f))
+- doctor is no longer a retired top-level name; review fixes ([9b694f1](https://github.com/Ktesio/hekma/commit/9b694f1))
+- events puts the kind before the subject and words its cursor refusals itself; doctor says a fix once; evidence for the read commands ([b857f26](https://github.com/Ktesio/hekma/commit/b857f26))
+- budget show never calls a set ceiling "no limit" ([7317246](https://github.com/Ktesio/hekma/commit/7317246))
+- ASCII cells and card values fold their separators; reconcile's ✓ follows the look ([a3d5e1b](https://github.com/Ktesio/hekma/commit/a3d5e1b))
+- parse the dry_run flag with the verbs' one body reader ([b079999](https://github.com/Ktesio/hekma/commit/b079999))
+- the ps count line folds to ASCII with the rest ([b63418c](https://github.com/Ktesio/hekma/commit/b63418c))
+- nothing in a narrow card or title runs past the width ([a2d2a60](https://github.com/Ktesio/hekma/commit/a2d2a60))
+- read the verb bodies' dry_run flag through a typed shape ([aa26454](https://github.com/Ktesio/hekma/commit/aa26454))
+- review fixes for the live-view additions ([9a27b62](https://github.com/Ktesio/hekma/commit/9a27b62))
+- offer reroute before its route is chosen in verbs and dry runs ([50d091a](https://github.com/Ktesio/hekma/commit/50d091a))
+- document --color in agent config set; pin COLUMNS in colour tests ([2fe7234](https://github.com/Ktesio/hekma/commit/2fe7234))
+- colour lifecycle states, Run statuses and capability levels (#568) ([6fd5fca](https://github.com/Ktesio/hekma/commit/6fd5fca))
+- colour lifecycle states, Run statuses and capability levels ([4557f31](https://github.com/Ktesio/hekma/commit/4557f31))
+- keep the generated release body under GitHub's 125,000-character cap (#566) ([1cd91c8](https://github.com/Ktesio/hekma/commit/1cd91c8))
+- keep the generated release body under GitHub's 125,000-character cap ([8958c97](https://github.com/Ktesio/hekma/commit/8958c97))
+
+### Documentation
+
+- v0.13.0 step-5 docs flip — published crates, shipped banners, steps 1–4 recorded (#578) ([a30f6e9](https://github.com/Ktesio/hekma/commit/a30f6e9))
+- v0.13.0 flip review fixes — 'shipped it', the summary banner, 'go above', why banners stay ([a88124e](https://github.com/Ktesio/hekma/commit/a88124e))
+- v0.13.0 step-5 docs flip — published crates, shipped banners, steps 1–4 recorded ([f8bc300](https://github.com/Ktesio/hekma/commit/f8bc300))
+- drop a stray 'and' from the page description ([fe07a39](https://github.com/Ktesio/hekma/commit/fe07a39))
+- the page description says hekma top shipped in 0.13.0 ([bf6f87a](https://github.com/Ktesio/hekma/commit/bf6f87a))
+- v0.13.0 release surface — release banner, Before you upgrade, 0.13.0 is the current release ([df37358](https://github.com/Ktesio/hekma/commit/df37358))
+- hekma top actions and remote host captures, light and dark ([ed51c10](https://github.com/Ktesio/hekma/commit/ed51c10))
+- actions, the ask-first rule, the key map and --host; remote URL tests ([7780dae](https://github.com/Ktesio/hekma/commit/7780dae))
+- real-terminal captures of hekma top, light and dark ([5f9edd0](https://github.com/Ktesio/hekma/commit/5f9edd0))
+- hekma top page, commands, README, CHANGELOG; events' silent-stream note ([3b2aa70](https://github.com/Ktesio/hekma/commit/3b2aa70))
+- error block and its stable codes, verb lines, agent logs columns; CHANGELOG, intent and evidence ([16a7e87](https://github.com/Ktesio/hekma/commit/16a7e87))
+- status, events, why, doctor, calls summary, usage --since and short Run ids; their JSON documents; changelog ([e3c9850](https://github.com/Ktesio/hekma/commit/e3c9850))
+- reflow the ps --help paragraph to its 76-column measure ([33337a9](https://github.com/Ktesio/hekma/commit/33337a9))
+- line-mode look before and after, 80/120 columns, light and dark, 40-column cards, ASCII ([151d8d1](https://github.com/Ktesio/hekma/commit/151d8d1))
+- marks, the meter, priority tables and cards; CHANGELOG entry ([a6d2328](https://github.com/Ktesio/hekma/commit/a6d2328))
+- the 0.13.0 live-view additions; CHANGELOG and intent ([11d8fbd](https://github.com/Ktesio/hekma/commit/11d8fbd))
+- colour means a state or something you can type ([8cca7c6](https://github.com/Ktesio/hekma/commit/8cca7c6))
+- name agent register's capability levels among the coloured cells ([fb2d8e8](https://github.com/Ktesio/hekma/commit/fb2d8e8))
+- terminal visual language and hekma top architecture (#567) ([94d9143](https://github.com/Ktesio/hekma/commit/94d9143))
+- align the terminal goal and decisions with their sources ([20c7d4f](https://github.com/Ktesio/hekma/commit/20c7d4f))
+- terminal visual language and hekma top architecture ([1196443](https://github.com/Ktesio/hekma/commit/1196443))
+- update release notes for v0.12.0 (#565) ([1e5167f](https://github.com/Ktesio/hekma/commit/1e5167f))
+- update release notes for v0.12.0 ([9db96d1](https://github.com/Ktesio/hekma/commit/9db96d1))
+
+### Tests
+
+- cover the action threads, the action rules, the editors and --host flags (coverage gate) ([ab54242](https://github.com/Ktesio/hekma/commit/ab54242))
+- the error headline hangs nine columns, under its text ([494eef4](https://github.com/Ktesio/hekma/commit/494eef4))
+- the colour test compares with the grouped help ([93ee582](https://github.com/Ktesio/hekma/commit/93ee582))
+- a single planned refusal is said once in the label and budget pins; verb names in pause and drain pins ([734fdcc](https://github.com/Ktesio/hekma/commit/734fdcc))
+- pin send parsing, verb documents, log cuts, breach marking and set rows ([c580a56](https://github.com/Ktesio/hekma/commit/c580a56))
+- an engine failure on the event stream keeps its own exit class ([20b4238](https://github.com/Ktesio/hekma/commit/20b4238))
+- the read commands against seeded state and a real host; why names a suffix that matches nothing ([265c628](https://github.com/Ktesio/hekma/commit/265c628))
+- the facade audit covers the engine's submodules ([32a376a](https://github.com/Ktesio/hekma/commit/32a376a))
+- pin the cards and priority tables in the integration tests ([dbde67f](https://github.com/Ktesio/hekma/commit/dbde67f))
+- name the look tuple in the invariance test ([7076911](https://github.com/Ktesio/hekma/commit/7076911))
+
+### Maintenance
+
+- prepare v0.13.0 — the terminal release; engine 0.13.0, host 0.2.0 (#577) ([c52d12b](https://github.com/Ktesio/hekma/commit/c52d12b))
+- v0.13.0 release intent and versions decision; the terminal goal and story 21.7 done, attach split out ([6d5740c](https://github.com/Ktesio/hekma/commit/6d5740c))
+- bump hekma to 0.13.0, hekma-engine to 0.13.0 and hekma-host to 0.2.0 ([ed3f77d](https://github.com/Ktesio/hekma/commit/ed3f77d))
+- hekma top read-only intent (C5); story 21.7 in progress ([6e7bae0](https://github.com/Ktesio/hekma/commit/6e7bae0))
+- record the line-mode look intent (int-115qb4) ([2d518ed](https://github.com/Ktesio/hekma/commit/2d518ed))
+
+### Other Changes
+
+- ratatui behind the default-on top feature, with features and musl CI legs ([bee9d26](https://github.com/Ktesio/hekma/commit/bee9d26))
+
 ## v0.12.0
 
 Comparison: [v0.11.0...v0.12.0](https://github.com/Ktesio/hekma/compare/v0.11.0...v0.12.0)
