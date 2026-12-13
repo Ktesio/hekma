@@ -1716,7 +1716,8 @@ class CiChangesTests(unittest.TestCase):
 
     GATED = (
         "clippy", "test", "build", "perf-budgets", "agents-in-ci", "boundary",
-        "semver", "audit", "msrv", "governance-vectors", "coverage",
+        "semver", "audit", "msrv", "features", "musl", "governance-vectors",
+        "coverage",
     )
     GATE = "needs.changes.outputs.rust != 'false'"
 
