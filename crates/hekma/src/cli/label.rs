@@ -173,6 +173,7 @@ fn apply(
                 code: "service-host".to_string(),
                 diagnostic: AgentIo {
                     message: message.clone(),
+                    ..Default::default()
                 }
                 .into(),
                 message,
@@ -298,7 +299,11 @@ fn parse(args: &LabelArgs) -> Result<(Target, LabelChange), Box<dyn std::error::
 }
 
 fn invalid(message: String) -> Box<dyn std::error::Error> {
-    RunInvalid { message }.into()
+    RunInvalid {
+        message,
+        ..Default::default()
+    }
+    .into()
 }
 
 #[cfg(test)]
@@ -436,6 +441,7 @@ mod tests {
         let refused = reclassed(
             ServiceHostRefused {
                 message: "bad body".into(),
+                ..Default::default()
             }
             .into(),
             "2 of 3 Runs were not labeled".into(),
@@ -445,6 +451,7 @@ mod tests {
         let unavailable = reclassed(
             ServiceHostUnavailable {
                 message: "gone".into(),
+                ..Default::default()
             }
             .into(),
             "1 of 2 Runs were not labeled".into(),

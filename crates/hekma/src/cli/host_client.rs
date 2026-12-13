@@ -95,9 +95,17 @@ impl CallError {
     /// `map_config_error`).
     pub(crate) fn host_diagnostic(message: String, refused: bool) -> Box<dyn std::error::Error> {
         if refused {
-            ServiceHostRefused { message }.into()
+            ServiceHostRefused {
+                message,
+                ..Default::default()
+            }
+            .into()
         } else {
-            ServiceHostUnavailable { message }.into()
+            ServiceHostUnavailable {
+                message,
+                ..Default::default()
+            }
+            .into()
         }
     }
 }

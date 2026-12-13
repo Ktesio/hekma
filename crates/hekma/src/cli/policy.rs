@@ -69,6 +69,7 @@ pub struct WriteArgs {
 fn invalid(message: impl Into<String>) -> Box<dyn std::error::Error> {
     RunInvalid {
         message: message.into(),
+        ..Default::default()
     }
     .into()
 }

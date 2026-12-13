@@ -551,6 +551,7 @@ fn result_rows(
                      per-Run results; the acts may still have committed — check the Runs with: \
                      hekma ps --all"
                 ),
+                ..Default::default()
             }
             .into()
         })
@@ -582,6 +583,7 @@ pub(crate) fn select_on_host(
                  or its Runs; nothing was changed",
                 answer.host_pid
             ),
+            ..Default::default()
         }
         .into()),
     }
@@ -623,21 +625,57 @@ pub(crate) fn reclassed(
     // code with a broader family; keep their own class so the summary still
     // names a silent or refusing Service Host.
     if diagnostic.is::<ServiceHostRefused>() {
-        return ServiceHostRefused { message }.into();
+        return ServiceHostRefused {
+            message,
+            ..Default::default()
+        }
+        .into();
     }
     if diagnostic.is::<ServiceHostUnavailable>() {
-        return ServiceHostUnavailable { message }.into();
+        return ServiceHostUnavailable {
+            message,
+            ..Default::default()
+        }
+        .into();
     }
     if diagnostic.is::<AgentNotFound>() {
-        return AgentNotFound { message }.into();
+        return AgentNotFound {
+            message,
+            ..Default::default()
+        }
+        .into();
     }
     match crate::exit_code::classify(&*diagnostic) {
-        ExitCode::NotFound => RunNotFound { message }.into(),
-        ExitCode::Usage => RunInvalid { message }.into(),
-        ExitCode::InvalidState => RunInvalidState { message }.into(),
-        ExitCode::Unsupported => AgentCapabilityUnsupported { message }.into(),
-        ExitCode::TimedOut => AgentInteractionTimedOut { message }.into(),
-        _ => AgentStore { message }.into(),
+        ExitCode::NotFound => RunNotFound {
+            message,
+            ..Default::default()
+        }
+        .into(),
+        ExitCode::Usage => RunInvalid {
+            message,
+            ..Default::default()
+        }
+        .into(),
+        ExitCode::InvalidState => RunInvalidState {
+            message,
+            ..Default::default()
+        }
+        .into(),
+        ExitCode::Unsupported => AgentCapabilityUnsupported {
+            message,
+            ..Default::default()
+        }
+        .into(),
+        ExitCode::TimedOut => AgentInteractionTimedOut {
+            message,
+            ..Default::default()
+        }
+        .into(),
+        _ => AgentStore {
+            message,
+            ..Default::default()
+        }
+        .into(),
     }
 }
 
@@ -679,7 +717,7 @@ pub(crate) fn finish(
     flags: FanoutFlags,
     matched: usize,
     results: Vec<ActResult>,
-    failure: Option<Box<dyn std::error::Error>>,
+    mut failure: Option<Box<dyn std::error::Error>>,
     render: &dyn Fn(&ActResult) -> Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if flags.json {
@@ -693,6 +731,18 @@ pub(crate) fn finish(
         };
         println!("{}", serde_json::to_string_pretty(&document)?);
     } else {
+        // A single Run's planned refusal is its stdout plan line; the
+        // command still exits with the refusal's code, but the error block
+        // would say the same thing again on stderr.
+        let said_once = flags.dry_run
+            && results.len() == 1
+            && results[0].outcome == "refused"
+            && results[0].error.is_some();
+        if said_once {
+            failure = failure.map(|err| {
+                Box::new(crate::error::AlreadyReported(err)) as Box<dyn std::error::Error>
+            });
+        }
         for result in &results {
             if result.outcome == "refused" {
                 if flags.dry_run {
@@ -709,6 +759,15 @@ pub(crate) fn finish(
                 println!("{line}");
             }
         }
+        // A note every row carries (`budget set`'s Run-scoped note) is said
+        // once, after the rows, not on each of them.
+        let note = results
+            .iter()
+            .filter(|result| result.outcome != "refused")
+            .find_map(|result| result.field("note").and_then(Value::as_str));
+        if let Some(note) = note {
+            ui::info(note);
+        }
     }
     match failure {
         Some(err) => Err(err),
@@ -717,7 +776,11 @@ pub(crate) fn finish(
 }
 
 pub(crate) fn invalid(message: String) -> Box<dyn std::error::Error> {
-    RunInvalid { message }.into()
+    RunInvalid {
+        message,
+        ..Default::default()
+    }
+    .into()
 }
 
 #[cfg(test)]
@@ -937,24 +1000,28 @@ mod tests {
             (
                 Box::new(crate::error::AgentCapabilityUnsupported {
                     message: "x".into(),
+                    ..Default::default()
                 }) as Box<dyn std::error::Error>,
                 5,
             ),
             (
                 Box::new(crate::error::AgentInteractionTimedOut {
                     message: "x".into(),
+                    ..Default::default()
                 }),
                 6,
             ),
             (
                 Box::new(crate::error::AgentIo {
                     message: "x".into(),
+                    ..Default::default()
                 }),
                 1,
             ),
             (
                 Box::new(RunInvalid {
                     message: "x".into(),
+                    ..Default::default()
                 }),
                 2,
             ),
@@ -975,6 +1042,7 @@ mod tests {
         // exit code while silently changing the summary's class.
         let diagnostic = Box::new(crate::error::AgentNotFound {
             message: "agent `a` is not running".into(),
+            ..Default::default()
         }) as Box<dyn std::error::Error>;
         let again = reclassed(
             diagnostic,

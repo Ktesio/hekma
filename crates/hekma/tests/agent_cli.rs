@@ -611,7 +611,105 @@ fn start_prints_running_state_and_exits_zero() {
     let run = run_hekma_agent(&["agent", "start", "svc"], &ctx.project_dir, state_dir);
     assert!(run.success, "start should exit 0; stderr={}", run.stderr);
     assert!(run.stdout.contains("running"), "stdout={}", run.stdout);
-    assert!(run.stdout.contains("Started"), "stdout={}", run.stdout);
+    assert!(run.stdout.contains("svc started"), "stdout={}", run.stdout);
+    let first = run.stdout.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("✓ svc started   ")
+            && first.contains("registered → ")
+            && first.contains("host pid "),
+        "the verb line names both states and the host: {}",
+        run.stdout
+    );
+    // The bare state word stays the last line for one more release (D7).
+    assert_eq!(run.stdout.lines().last(), Some("running"), "{}", run.stdout);
+}
+
+// Cites int-zmhadn#ac4
+
+#[test]
+fn verb_lines_and_versioned_json_on_register_start_stop_and_remove() {
+    // Plan PR 6.4: a verb line names the state before and after, the bare
+    // state word stays the last stdout line (D7), and register, start and
+    // remove print a versioned `--json` document (D12).
+    let ctx = TestContext::new();
+    let state = TestContext::new();
+    let state_dir = state.project_dir.as_path();
+    let m = fake_agent_manifest(&ctx.project_dir, &["--linger-ms", "600000"]);
+    let json = |stdout: &str| -> serde_json::Value {
+        serde_json::from_str(stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+    };
+
+    let run = run_hekma_agent(
+        &[
+            "agent",
+            "register",
+            "vj",
+            "--manifest",
+            m.to_str().unwrap(),
+            "--json",
+        ],
+        &ctx.project_dir,
+        state_dir,
+    );
+    assert!(run.success, "stderr={}", run.stderr);
+    let doc = json(&run.stdout);
+    assert_eq!(doc["schema_version"], 1, "{doc}");
+    assert_eq!(doc["verb"], "register");
+    assert_eq!(doc["name"], "vj");
+    assert_eq!(doc["instance"]["state"], "registered");
+    let pid = helpers::expect_host_pid(state_dir, "a host serves the state root");
+    assert_eq!(doc["host_pid"], pid);
+
+    let run = run_hekma_agent(
+        &["agent", "start", "vj", "--json"],
+        &ctx.project_dir,
+        state_dir,
+    );
+    assert!(run.success, "stderr={}", run.stderr);
+    let doc = json(&run.stdout);
+    assert_eq!(doc["schema_version"], 1, "{doc}");
+    assert_eq!(doc["verb"], "start");
+    assert_eq!(doc["prior_state"], "registered");
+    assert_eq!(doc["instance"]["state"], "running");
+    assert_eq!(doc["detached"], false);
+    assert_eq!(doc["host_pid"], pid);
+    // Under --json the stderr notes are not printed.
+    assert!(
+        !run.stderr
+            .contains("keeps running after this command exits"),
+        "stderr={}",
+        run.stderr
+    );
+
+    let run = run_hekma_agent(&["agent", "stop", "vj"], &ctx.project_dir, state_dir);
+    assert!(run.success, "stderr={}", run.stderr);
+    let first = run.stdout.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("✓ vj stopped   ")
+            && first.contains("running → ")
+            && first.contains("after "),
+        "stdout={}",
+        run.stdout
+    );
+    assert_eq!(run.stdout.lines().last(), Some("stopped"), "{}", run.stdout);
+
+    let run = run_hekma_agent(
+        &["agent", "remove", "vj", "--json"],
+        &ctx.project_dir,
+        state_dir,
+    );
+    assert!(run.success, "stderr={}", run.stderr);
+    let doc = json(&run.stdout);
+    assert_eq!(
+        doc,
+        serde_json::json!({
+            "schema_version": 1,
+            "verb": "remove",
+            "name": "vj",
+            "disposition": "retain",
+            "host_pid": pid,
+        })
+    );
 }
 
 #[test]
@@ -2109,7 +2207,11 @@ fn pause_prints_paused_state_and_exits_zero_guaranteed_unix() {
         paused.stderr
     );
     assert!(paused.stdout.contains("paused"), "stdout={}", paused.stdout);
-    assert!(paused.stdout.contains("Paused"), "stdout={}", paused.stdout);
+    assert!(
+        paused.stdout.contains("svc paused"),
+        "stdout={}",
+        paused.stdout
+    );
     // A guaranteed pause emits NO best-effort qualifier on stderr.
     assert!(
         !paused.stderr.contains("best-effort"),
@@ -2213,7 +2315,7 @@ fn pause_after_windows_engine_death_reconciles_and_fails_honestly_windows() {
     );
     // NEVER a fabricated success: no `paused` result line on stdout.
     assert!(
-        !paused.stdout.contains("Paused"),
+        !paused.stdout.contains("be paused"),
         "pause must not claim success for a reconciled-dead instance; stdout={}",
         paused.stdout
     );
@@ -2317,7 +2419,7 @@ fn resume_on_a_seeded_paused_row_prints_running_and_exits_zero() {
         resumed.stderr
     );
     assert!(
-        resumed.stdout.contains("Resumed Agent Instance"),
+        resumed.stdout.contains("rz resumed"),
         "stdout should carry the resume confirmation; stdout={}",
         resumed.stdout
     );
@@ -2535,7 +2637,7 @@ fn drain_completes_and_exits_zero_unix() {
         run.stdout
     );
     assert!(
-        run.stdout.contains("Drained"),
+        run.stdout.contains("svc drained"),
         "the success line is on stdout: {}",
         run.stdout
     );
@@ -6457,7 +6559,7 @@ fn logs_reads_retained_output_after_the_instance_stops_unix() {
     let logs = run_hekma_agent(&["agent", "logs", "svc"], &ctx.project_dir, state_dir);
     assert!(logs.success, "logs should exit 0; stderr={}", logs.stderr);
     assert!(
-        logs.stdout.contains("[agent-out]"),
+        logs.stdout.contains("  out     "),
         "attributed agent-out lines must be present; stdout={}",
         logs.stdout
     );
@@ -6467,7 +6569,7 @@ fn logs_reads_retained_output_after_the_instance_stops_unix() {
         logs.stdout
     );
     assert!(
-        logs.stdout.contains("[engine]"),
+        logs.stdout.contains("  engine  engine: "),
         "an engine-attributed transition line must be present; stdout={}",
         logs.stdout
     );
@@ -6602,7 +6704,7 @@ fn logs_follow_on_an_adopted_instance_reads_history_and_exits_cleanly_on_stop_un
     }
 
     assert!(
-        stdout.contains("[agent-out]"),
+        stdout.contains("  out     "),
         "the pre-crash captured history must be readable via follow's initial dump; stdout={stdout}"
     );
     assert!(stdout.contains("heartbeat"), "stdout={stdout}");
@@ -7650,15 +7752,89 @@ fn assert_ndjson_log_lines(stdout: &str, instance: &str) -> Vec<String> {
         );
         texts.push(line["text"].as_str().expect("text is a string").to_string());
     }
-    // Stdout is PURE NDJSON — the human `<at> [<stream>] <text>` rendering never
+    // Stdout is PURE NDJSON — the human `<at>  <stream>  <text>` rendering never
     // leaks into it, and every notice rides stderr (AD-12/DC-3).
     assert!(
-        !stdout.contains("[agent-out]")
-            && !stdout.contains("[agent-err]")
-            && !stdout.contains("[engine]"),
+        !stdout.contains("  out     ")
+            && !stdout.contains("  err     ")
+            && !stdout.contains("  engine  "),
         "stdout must be pure NDJSON, not the human form; stdout={stdout}",
     );
     texts
+}
+
+/// The text of one human `agent logs` line, `<at>  <stream>  <text>` with
+/// the stream padded to six columns.
+fn human_log_text(line: &str) -> Option<&str> {
+    let (_at, rest) = line.split_once("  ")?;
+    rest.get(8..)
+}
+
+// Cites int-zmhadn#ac3
+
+#[test]
+fn logs_tail_and_stream_cut_the_dump_on_every_os() {
+    // Plan PR 6.3: `--stream` keeps one stream and `--tail N` the last N
+    // lines of it, in the human columns and in NDJSON alike.
+    let (ctx, state) = registered_mock("cut");
+    let state_dir = state.project_dir.as_path();
+    use hekma_engine::LogStream::{AgentErr, AgentOut, Engine};
+    append_captured_log_lines(
+        state_dir,
+        "cut",
+        &[
+            captured("cut", AgentOut, "o1"),
+            captured("cut", Engine, "engine: e1"),
+            captured("cut", AgentOut, "o2"),
+            captured("cut", AgentErr, "r1"),
+            captured("cut", AgentOut, "o3"),
+        ],
+    );
+    let texts = |args: &[&str]| -> Vec<String> {
+        let run = run_hekma_agent(args, &ctx.project_dir, state_dir);
+        assert_eq!(run.code, Some(0), "{args:?}: stderr={}", run.stderr);
+        run.stdout
+            .lines()
+            .map(|line| human_log_text(line).unwrap_or(line).to_string())
+            .collect()
+    };
+    assert_eq!(
+        texts(&["agent", "logs", "cut", "--tail", "2"]),
+        ["r1", "o3"]
+    );
+    assert_eq!(
+        texts(&["agent", "logs", "cut", "--stream", "out", "--tail", "2"]),
+        ["o2", "o3"]
+    );
+    assert_eq!(texts(&["agent", "logs", "cut", "--stream", "err"]), ["r1"]);
+    assert_eq!(
+        texts(&["agent", "logs", "cut", "--stream", "engine"]),
+        ["engine: e1"]
+    );
+    assert!(texts(&["agent", "logs", "cut", "--tail", "0"]).is_empty());
+    // The human columns: timestamp, the stream padded to six, the text.
+    let run = run_hekma_agent(&["agent", "logs", "cut"], &ctx.project_dir, state_dir);
+    assert_eq!(
+        run.stdout.lines().next(),
+        Some("2026-07-20T12:00:00Z  out     o1"),
+        "{}",
+        run.stdout
+    );
+    // NDJSON keeps its shape; the cut applies to it too.
+    let run = run_hekma_agent(
+        &["agent", "logs", "cut", "--json", "--stream", "err"],
+        &ctx.project_dir,
+        state_dir,
+    );
+    assert_eq!(run.code, Some(0), "stderr={}", run.stderr);
+    let lines: Vec<serde_json::Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one NDJSON object a line"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{}", run.stdout);
+    assert_eq!(lines[0]["stream"], "agent-err");
+    assert_eq!(lines[0]["text"], "r1");
 }
 
 #[test]
@@ -7712,7 +7888,7 @@ fn logs_json_wire_shape_is_frozen_ndjson_on_every_os() {
         .stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| l.split_once("] ").map(|(_, text)| text.to_string()))
+        .filter_map(|l| human_log_text(l).map(str::to_string))
         .collect();
     assert_eq!(texts, human_texts, "both modes share one order");
 }
@@ -8119,10 +8295,10 @@ fn logs_json_emits_newline_delimited_self_versioned_loglines_in_append_order_uni
         texts.push(line["text"].as_str().expect("text is a string").to_string());
     }
 
-    // Stdout is PURE NDJSON: the human `<at> [<stream>]` rendering never leaks
+    // Stdout is PURE NDJSON: the human `<at>  <stream>` rendering never leaks
     // into it, and notices ride stderr (AD-12/DC-3).
     assert!(
-        !run.stdout.contains("[agent-out]") && !run.stdout.contains("[engine]"),
+        !run.stdout.contains("  out     ") && !run.stdout.contains("  engine  "),
         "stdout must be pure NDJSON, not the human form; stdout={}",
         run.stdout
     );
@@ -8134,8 +8310,8 @@ fn logs_json_emits_newline_delimited_self_versioned_loglines_in_append_order_uni
         .stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
-        // Human form is `<at> [<stream>] <text>` — take everything after "] ".
-        .filter_map(|l| l.split_once("] ").map(|(_, text)| text.to_string()))
+        // Human form is `<at>  <stream>  <text>`, the stream padded to 6.
+        .filter_map(|l| human_log_text(l).map(str::to_string))
         .collect();
     assert_eq!(
         texts, human_texts,

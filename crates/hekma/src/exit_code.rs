@@ -107,6 +107,10 @@ impl ExitCode {
 /// diagnostic without an arm here — falls to [`ExitCode::General`] (`1`), the
 /// documented catch-all that preserves the pre-4-3 behavior.
 pub fn classify(err: &(dyn std::error::Error + 'static)) -> ExitCode {
+    // A refusal the command already printed keeps its own class.
+    if let Some(reported) = err.downcast_ref::<crate::error::AlreadyReported>() {
+        return classify(reported.0.as_ref());
+    }
     // 3 — not found.
     if err.is::<AgentNotFound>()
         || err.is::<AgentManifestNotFound>()
@@ -217,39 +221,50 @@ mod tests {
         for err in [
             boxed(AgentIo {
                 message: "io".into(),
+                ..Default::default()
             }),
             boxed(AgentStore {
                 message: "store".into(),
+                ..Default::default()
             }),
             boxed(AgentConfig {
                 message: "config".into(),
+                ..Default::default()
             }),
             boxed(AgentLaunchFailed {
                 message: "launch".into(),
+                ..Default::default()
             }),
             boxed(AgentManifestInvalid {
                 message: "invalid".into(),
+                ..Default::default()
             }),
             boxed(AgentContractIncompatible {
                 message: "incompatible contract".into(),
+                ..Default::default()
             }),
             boxed(AgentManifestUnreadable {
                 message: "unreadable".into(),
+                ..Default::default()
             }),
             boxed(AgentNoMeteringSource {
                 message: "no-metering".into(),
+                ..Default::default()
             }),
             boxed(AgentNoCapabilities {
                 message: "no-caps".into(),
+                ..Default::default()
             }),
             boxed(SelfUpdateFailed {
                 message: "self-update".into(),
+                ..Default::default()
             }),
             // Story 18-4: the adapter's own lifecycle command failed (nonzero
             // exit / spawn failure / bound overrun) — neither a usage error
             // nor a capability refusal, so it rides the documented catch-all.
             boxed(crate::error::AgentPauseCommandFailed {
                 message: "pause command failed".into(),
+                ..Default::default()
             }),
         ] {
             assert_eq!(
@@ -265,15 +280,19 @@ mod tests {
         for err in [
             boxed(AgentInvalidName {
                 message: "bad".into(),
+                ..Default::default()
             }),
             boxed(AgentUnknownKind {
                 message: "kind".into(),
+                ..Default::default()
             }),
             boxed(AgentUnknownConfigKey {
                 message: "key".into(),
+                ..Default::default()
             }),
             boxed(AgentDuplicateName {
                 message: "dup".into(),
+                ..Default::default()
             }),
             // Story 17-2: the serve refusals join the frozen `2` class —
             // no new exit-code number was minted (DC-4). Review finding 8:
@@ -281,15 +300,18 @@ mod tests {
             // invalid option value; the startup failure moved to `1`.
             boxed(crate::error::ServeStateDirBusy {
                 message: "already served".into(),
+                ..Default::default()
             }),
             boxed(crate::error::ServeOptionsInvalid {
                 message: "invalid stop window".into(),
+                ..Default::default()
             }),
             // Story 18-4: the programmatic drain-bound refusal joins the
             // frozen `2` class (the CLI's clap range refuses it at parse
             // time; this covers the embedding path).
             boxed(crate::error::AgentDrainBoundInvalid {
                 message: "invalid drain bound".into(),
+                ..Default::default()
             }),
         ] {
             assert_eq!(
@@ -308,6 +330,7 @@ mod tests {
         // code-1 class, NOT usage.
         let err = boxed(crate::error::ServeStartupFailed {
             message: "could not create the state directory".into(),
+            ..Default::default()
         });
         assert_eq!(
             classify(err.as_ref()),
@@ -321,9 +344,11 @@ mod tests {
         for err in [
             boxed(AgentNotFound {
                 message: "gone".into(),
+                ..Default::default()
             }),
             boxed(AgentManifestNotFound {
                 message: "no-manifest".into(),
+                ..Default::default()
             }),
         ] {
             assert_eq!(
@@ -339,23 +364,29 @@ mod tests {
         for err in [
             boxed(AgentNotRunning {
                 message: "not-running".into(),
+                ..Default::default()
             }),
             boxed(AgentRunningRequiresForce {
                 message: "force".into(),
+                ..Default::default()
             }),
             boxed(AgentInvalidTransition {
                 message: "transition".into(),
+                ..Default::default()
             }),
             boxed(AgentStopUnconfirmed {
                 message: "stop".into(),
+                ..Default::default()
             }),
             // Story 5-1: the two memory-guard diagnostics join code 4 — no new
             // exit-code number was minted (DC-4).
             boxed(crate::error::AgentMemoryHotSwap {
                 message: "hot-swap".into(),
+                ..Default::default()
             }),
             boxed(crate::error::AgentMemoryKindConflict {
                 message: "kind-conflict".into(),
+                ..Default::default()
             }),
         ] {
             assert_eq!(
@@ -371,20 +402,24 @@ mod tests {
         for err in [
             boxed(AgentCapabilityUnsupported {
                 message: "unsupported".into(),
+                ..Default::default()
             }),
             // AI-7: the dedicated resume-under-unsupported-pause diagnostic joins
             // code 5 — the same capability-unsupported class, no new number (DC-4).
             boxed(crate::error::AgentResumeUnsupported {
                 message: "resume-unsupported".into(),
+                ..Default::default()
             }),
             boxed(AgentInteractionUnavailable {
                 message: "unavailable".into(),
+                ..Default::default()
             }),
             // Story 12-1: the detached-start refusal joins code 5 — "cannot be
             // done for this instance" (its engine-observed listener dies with
             // the command), the same unsupported class, no new number (DC-4).
             boxed(AgentDetachRefused {
                 message: "detach-refused".into(),
+                ..Default::default()
             }),
         ] {
             assert_eq!(
@@ -399,6 +434,7 @@ mod tests {
     fn timed_out_diagnostic_maps_to_six() {
         let err = boxed(AgentInteractionTimedOut {
             message: "timed out".into(),
+            ..Default::default()
         });
         assert_eq!(classify(err.as_ref()), ExitCode::TimedOut);
     }

@@ -1519,6 +1519,9 @@ enum AgentCommands {
         /// Mutually exclusive with --kind.
         #[arg(long)]
         manifest: Option<String>,
+        /// Print the result as one versioned JSON document
+        #[arg(long)]
+        json: bool,
     },
     /// Remove an Agent Instance from the Fleet
     Remove {
@@ -1533,6 +1536,9 @@ enum AgentCommands {
         /// Remove even if the instance is running
         #[arg(long)]
         force: bool,
+        /// Print the result as one versioned JSON document
+        #[arg(long)]
+        json: bool,
     },
     /// Start a registered Agent Instance
     Start {
@@ -1550,6 +1556,13 @@ enum AgentCommands {
         /// in the host).
         #[arg(long)]
         detach: bool,
+        /// Once it runs, follow its output as `hekma agent logs <name>
+        /// --follow` does
+        #[arg(long, short = 'f', conflicts_with = "json")]
+        follow: bool,
+        /// Print the result as one versioned JSON document
+        #[arg(long)]
+        json: bool,
     },
     /// Stop a running Agent Instance (graceful, then forced after the window)
     #[command(after_help = SET_VERB_AFTER_HELP)]
@@ -1564,7 +1577,11 @@ enum AgentCommands {
         #[arg(long)]
         timeout: Option<u64>,
     },
-    /// Pause a running Agent Instance (honest per-OS: guaranteed/best-effort/unsupported)
+    /// Pause a running Agent Instance
+    ///
+    /// Honest per OS: a guaranteed pause suspends the process, a best-effort
+    /// one proceeds cooperatively and says so, and an unsupported one is
+    /// refused quoting the Capability Declaration.
     #[command(after_help = SET_VERB_AFTER_HELP)]
     Pause {
         /// The Agent Instance to pause, or a run id (its agent's Run)
@@ -1582,10 +1599,12 @@ enum AgentCommands {
         #[command(flatten)]
         set: SetFlags,
     },
-    /// Drain a running Agent Instance: pause it via its adapter's declared
-    /// `[lifecycle.pause]` COMMAND (cooperative — no OS signal), wait —
-    /// bounded — for the declared idle signal, then stop it. A drain that
-    /// outlives its bound STILL stops (the outcome is reported honestly).
+    /// Pause a running Agent Instance, wait for it to go idle, then stop it
+    ///
+    /// Pauses it via its adapter's declared `[lifecycle.pause]` COMMAND
+    /// (cooperative — no OS signal), waits — bounded — for the declared idle
+    /// signal, then stops it. A drain that outlives its bound STILL stops (the
+    /// outcome is reported honestly).
     #[command(after_help = SET_VERB_AFTER_HELP)]
     Drain {
         /// The Agent Instance to drain, or a run id (its agent's Run)
@@ -1601,21 +1620,27 @@ enum AgentCommands {
     },
     /// Send text input to a running Agent Instance's native input channel
     ///
-    /// Text that looks like a flag, such as "-5 degrees" or "--help", is sent
-    /// as input, so --help does not work here; run `hekma agent help send`
-    /// to see this help.
+    /// Flags go before the text: hekma agent send <name> --json <text>. After
+    /// the name, text that looks like a flag, such as "-5 degrees" or
+    /// "--help", is sent as input; put -- before the text to send any text as
+    /// it is. hekma agent send --help, with --help straight after send, shows
+    /// this help.
     // `--help`/`-h` are disabled on this subcommand and `text` accepts
     // leading-hyphen values, so a payload that looks like a flag is delivered
     // literally. Intercepting it as help would print help and exit 0 without
     // sending anything, and a caller checking only the exit code would wrongly
-    // believe the send succeeded.
+    // believe the send succeeded. Only `--help` (or `-h`) straight after
+    // `send`, where no text can be yet, is help (`send_help_args`).
     #[command(disable_help_flag = true)]
     Send {
         /// Name of the Agent Instance to send input to
         name: String,
+        /// Print the result as one versioned JSON document (before the text)
+        #[arg(long)]
+        json: bool,
         /// The text to send (a trailing newline is added if missing). A value
         /// that starts with - or --, such as "-5 degrees", is sent as is, but
-        /// --color and --color=... are the global flag: send them after --.
+        /// --json, --color and --color=... are flags: send them after --.
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
@@ -1632,9 +1657,19 @@ enum AgentCommands {
         /// diagnostics go to stderr.
         #[arg(long)]
         json: bool,
+        /// Print only the last N lines of the retained output (with
+        /// --follow, the live lines after them all print)
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
+        /// Print one stream only: the agent's stdout (out), its stderr (err)
+        /// or the engine's lines about it (engine)
+        #[arg(long, value_enum, value_name = "STREAM")]
+        stream: Option<cli::agent::LogStreamArg>,
     },
-    /// Report Usage Ledger token totals (and derived dollar cost) for one
-    /// instance, or Fleet-wide totals when no name is given
+    /// Report token totals and estimated cost, for one agent or the Fleet
+    ///
+    /// Reads the Usage Ledger's token totals (and the dollar cost derived from
+    /// them) for one instance, or the Fleet-wide totals when no name is given.
     Usage {
         /// Optional Agent Instance name; omitted reports the Fleet-wide totals
         name: Option<String>,
@@ -1674,9 +1709,10 @@ enum AgentCommands {
         #[command(subcommand)]
         command: MemoryCommands,
     },
-    /// Print the governance conformance vectors — the versioned,
-    /// SHA-256-checksummed decision artifact a Host pins to prove its
-    /// external guard matches the engine's budget/cost rules
+    /// Print the governance conformance vectors
+    ///
+    /// The versioned, SHA-256-checksummed decision artifact a Host pins to
+    /// prove its external guard matches the engine's budget/cost rules.
     GovernanceVectors {
         /// Emit the raw artifact bytes verbatim (byte-identical to the
         /// released `vectors-v1.json` — the pin target for a checksum match)
@@ -1790,6 +1826,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     message: format!(
                         "{message} (hekma shim is internal: the Service Host starts it)"
                     ),
+                    ..Default::default()
                 }) as Box<dyn std::error::Error>
             }),
         Some(Commands::Serve {
@@ -1862,21 +1899,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 name,
                 kind,
                 manifest,
+                json,
             } => {
                 let adapter = cli::agent::AdapterArg::from_flags(kind, manifest)?;
-                cli::agent::register(&name, &adapter)
+                cli::agent::register(&name, &adapter, json)
             }
             AgentCommands::Remove {
                 name,
                 delete,
                 retain,
                 force,
+                json,
             } => cli::agent::remove(
                 &name,
                 cli::agent::DispositionArg::from_flags(delete, retain),
                 force,
+                json,
             ),
-            AgentCommands::Start { name, detach } => cli::agent::start(&name, detach),
+            AgentCommands::Start {
+                name,
+                detach,
+                follow,
+                json,
+            } => cli::agent::start(&name, detach, follow, json),
             AgentCommands::Stop { name, set, timeout } => cli::lifecycle::run(
                 hekma_engine::RunLifecycleVerb::Stop,
                 lifecycle_args(name, set, timeout, None),
@@ -1897,8 +1942,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 hekma_engine::RunLifecycleVerb::Drain,
                 lifecycle_args(name, set, None, timeout_ms),
             ),
-            AgentCommands::Send { name, text } => cli::agent::send(&name, &text),
-            AgentCommands::Logs { name, follow, json } => cli::agent::logs(&name, follow, json),
+            AgentCommands::Send { name, json, text } => cli::agent::send(&name, &text, json),
+            AgentCommands::Logs {
+                name,
+                follow,
+                json,
+                tail,
+                stream,
+            } => cli::agent::logs(
+                &name,
+                cli::agent::LogsArgs {
+                    follow,
+                    json,
+                    tail,
+                    stream,
+                },
+            ),
             AgentCommands::Usage {
                 name,
                 since: Some(since),
@@ -2398,9 +2457,22 @@ fn lifecycle_args(
 
 /// The CLI's clap command, its colour and styles following `colour`.
 fn cli_command(colour: ColorChoice) -> clap::Command {
-    Cli::command()
+    let styles = ui::color::clap_styles(ui::palette::palette());
+    let command = Cli::command()
         .color(colour.for_clap())
-        .styles(ui::color::clap_styles(ui::palette::palette()))
+        .styles(styles.clone());
+    // The top-level help lists the commands in groups (`ui::help`).
+    let template = ui::help::grouped_template(&command, &styles);
+    command.help_template(template)
+}
+
+/// The binary's command with colour off, for tests of its help.
+#[cfg(test)]
+pub(crate) fn cli_command_for_tests() -> clap::Command {
+    cli_command(ColorChoice {
+        stdout: false,
+        stderr: false,
+    })
 }
 
 /// Parse `args` (the program name first) as [`Cli::parse`] would, with clap's
@@ -2408,8 +2480,53 @@ fn cli_command(colour: ColorChoice) -> clap::Command {
 /// comes back as the `clap::Error` that prints it.
 fn parse_cli(args: &[std::ffi::OsString], colour: ColorChoice) -> Result<Cli, clap::Error> {
     let mut command = cli_command(colour);
+    let help;
+    let args = match send_help_args(args) {
+        Some(asked) => {
+            help = asked;
+            &help[..]
+        }
+        None => args,
+    };
     let mut matches = command.try_get_matches_from_mut(args)?;
     Cli::from_arg_matches_mut(&mut matches).map_err(|err| err.format(&mut command))
+}
+
+/// `hekma agent send --help` (or `-h`), with the flag straight after
+/// `send`, as `hekma agent help send`: `send` takes no help flag, so text
+/// that looks like one is sent (see [`AgentCommands::Send`]), but straight
+/// after `send` the name is still to come and no text can be meant. Any
+/// other argv is `None`.
+fn send_help_args(args: &[std::ffi::OsString]) -> Option<Vec<std::ffi::OsString>> {
+    let mut words = Vec::new();
+    let mut send_at = 0;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].to_str()?;
+        match arg {
+            "--" => return None,
+            // The global flag and its value, wherever it sits.
+            "--color" => index += 1,
+            _ if arg.starts_with("--color=") => {}
+            "--help" | "-h" if words == ["agent", "send"] => {
+                let mut asked: Vec<std::ffi::OsString> = args[..send_at].to_vec();
+                asked.extend(args[send_at + 1..index].iter().cloned());
+                asked.push("help".into());
+                asked.push("send".into());
+                return Some(asked);
+            }
+            _ if arg.starts_with('-') => return None,
+            _ => {
+                words.push(arg);
+                if words.len() > 2 {
+                    return None;
+                }
+                send_at = index;
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 fn should_check_for_updates(command: &Option<Commands>) -> bool {
@@ -2417,7 +2534,8 @@ fn should_check_for_updates(command: &Option<Commands>) -> bool {
 }
 
 /// Classify a returned diagnostic into the documented, stable numeric exit
-/// code (story 4-3, FR-26 / PRD §7), print it, and terminate the process.
+/// code (story 4-3, FR-26 / PRD §7), print its error block (`ui::diag`), and
+/// terminate the process.
 /// clap's own usage/parse errors already exit `2` and `--help`/`--version`
 /// exit `0` from [`run`]'s parse (`clap::Error::exit`), so they never reach here; this maps
 /// only the runtime diagnostics, with any unmapped error falling to `1`
@@ -2425,7 +2543,12 @@ fn should_check_for_updates(command: &Option<Commands>) -> bool {
 #[cfg(not(tarpaulin_include))]
 pub fn handle_error_and_exit(err: Box<dyn std::error::Error>) -> ! {
     let code = exit_code::classify(err.as_ref());
-    ui::error(err);
+    // A refusal the command already printed (a dry run's plan line) keeps
+    // its exit code and is not said twice.
+    if !err.is::<error::AlreadyReported>() {
+        let near = ui::diag::subject(err.as_ref()).and_then(cli::agent::nearest_registered);
+        ui::error_block(err.as_ref(), code.code(), near);
+    }
     std::process::exit(code.code());
 }
 
@@ -2787,7 +2910,7 @@ mod tests {
         let parsed = Cli::try_parse_from(["hekma", "agent", "send", "x", "-5 degrees"])
             .expect("a hyphen-leading text value must parse, not error");
         let Some(Commands::Agent {
-            command: AgentCommands::Send { name, text },
+            command: AgentCommands::Send { name, text, .. },
         }) = parsed.command
         else {
             panic!("expected Agent(Send)");
@@ -2803,7 +2926,7 @@ mod tests {
         let parsed = Cli::try_parse_from(["hekma", "agent", "send", "x", "--help"])
             .expect("--help as a text value must not be intercepted as CLI help");
         let Some(Commands::Agent {
-            command: AgentCommands::Send { name, text },
+            command: AgentCommands::Send { name, text, .. },
         }) = parsed.command
         else {
             panic!("expected Agent(Send)");
@@ -2821,6 +2944,142 @@ mod tests {
             panic!("expected Agent(Send)");
         };
         assert_eq!(text, "-h");
+    }
+
+    /// `agent send` as [`parse_cli`] parses it: the send's name, text and
+    /// `--json`, or the clap error.
+    fn parse_send(args: &[&str]) -> Result<(String, String, bool), clap::Error> {
+        let argv: Vec<std::ffi::OsString> = std::iter::once("hekma")
+            .chain(args.iter().copied())
+            .map(Into::into)
+            .collect();
+        let cli = parse_cli(
+            &argv,
+            ColorChoice {
+                stdout: false,
+                stderr: false,
+            },
+        )?;
+        let Some(Commands::Agent {
+            command: AgentCommands::Send { name, json, text },
+        }) = cli.command
+        else {
+            panic!("expected Agent(Send) for {args:?}");
+        };
+        Ok((name, text, json))
+    }
+
+    // Cites int-zmhadn#ac2
+
+    #[test]
+    fn test_agent_send_help_straight_after_send_prints_the_help() {
+        for flag in ["--help", "-h"] {
+            let err = parse_send(&["agent", "send", flag]).expect_err("help, not a send");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{flag}");
+            let text = err.to_string();
+            assert!(text.contains("Usage: hekma agent send"), "{text}");
+            assert!(text.contains("--json"), "{text}");
+            assert_eq!(err.exit_code(), 0);
+        }
+        // The global colour flag may sit anywhere before it.
+        for args in [
+            &["--color", "never", "agent", "send", "--help"][..],
+            &["agent", "--color=never", "send", "-h"][..],
+        ] {
+            let err = parse_send(args).expect_err("help, not a send");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_send_help_args_rewrites_only_a_help_flag_straight_after_send() {
+        let os =
+            |args: &[&str]| -> Vec<std::ffi::OsString> { args.iter().map(Into::into).collect() };
+        assert_eq!(
+            send_help_args(&os(&["hekma", "agent", "send", "--help"])),
+            Some(os(&["hekma", "agent", "help", "send"]))
+        );
+        assert_eq!(
+            send_help_args(&os(&["hekma", "--color", "always", "agent", "send", "-h"])),
+            Some(os(&["hekma", "--color", "always", "agent", "help", "send"]))
+        );
+        // After the name, after `--`, under another verb or with a flag in
+        // between, nothing is rewritten.
+        for args in [
+            &["hekma", "agent", "send", "a", "--help"][..],
+            &["hekma", "agent", "send", "--", "--help"][..],
+            &["hekma", "agent", "logs", "--help"][..],
+            &["hekma", "agent", "send", "--json", "--help"][..],
+            &["hekma", "run", "agent", "send", "--help"][..],
+            &["hekma"][..],
+        ] {
+            assert_eq!(send_help_args(&os(args)), None, "{args:?}");
+        }
+    }
+
+    // Cites int-zmhadn#ac2
+
+    #[test]
+    fn test_agent_send_keeps_flag_like_text_and_takes_flags_before_the_text() {
+        // An unknown flag after the name is text, and so is anything after `--`.
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--foo"]).unwrap(),
+            ("a".into(), "--foo".into(), false)
+        );
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--", "-x"]).unwrap(),
+            ("a".into(), "-x".into(), false)
+        );
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--", "--json"]).unwrap(),
+            ("a".into(), "--json".into(), false)
+        );
+        // `--help` after the name is still text (sending it, never help).
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--help"]).unwrap(),
+            ("a".into(), "--help".into(), false)
+        );
+        // Flags go before the text: `--json` before or after the name.
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--json", "hello"]).unwrap(),
+            ("a".into(), "hello".into(), true)
+        );
+        assert_eq!(
+            parse_send(&["agent", "send", "--json", "a", "hello"]).unwrap(),
+            ("a".into(), "hello".into(), true)
+        );
+        // Unquoted words after the text are a usage error, not more text.
+        let err = parse_send(&["agent", "send", "a", "hello", "world"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn test_agent_verb_json_and_logs_flags_parse() {
+        for args in [
+            &["hekma", "agent", "start", "a", "--json"][..],
+            &["hekma", "agent", "start", "a", "--follow"][..],
+            &["hekma", "agent", "start", "a", "-f", "--detach"][..],
+            &[
+                "hekma", "agent", "register", "a", "--kind", "mock", "--json",
+            ][..],
+            &["hekma", "agent", "remove", "a", "--json"][..],
+            &["hekma", "agent", "logs", "a", "--tail", "5"][..],
+            &[
+                "hekma", "agent", "logs", "a", "--stream", "engine", "--follow",
+            ][..],
+            &[
+                "hekma", "agent", "logs", "a", "--stream", "out", "--tail", "0",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["hekma", "agent", "start", "a", "--follow", "--json"][..],
+            &["hekma", "agent", "logs", "a", "--stream", "stdout"][..],
+            &["hekma", "agent", "logs", "a", "--tail", "-1"][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
@@ -2841,7 +3100,9 @@ mod tests {
         // --json sets json.
         let parsed = Cli::try_parse_from(["hekma", "agent", "logs", "svc"]).unwrap();
         let Some(Commands::Agent {
-            command: AgentCommands::Logs { name, follow, json },
+            command: AgentCommands::Logs {
+                name, follow, json, ..
+            },
         }) = parsed.command
         else {
             panic!("expected Agent(Logs)");
@@ -3121,12 +3382,14 @@ mod tests {
         let help = parse("hekma --help").err().expect("help is clap's exit");
         assert_eq!(help.exit_code(), 0);
         assert!(!help.use_stderr());
-        // Uncoloured, the help clap renders is the derive's own help.
+        // Uncoloured, the help clap renders is the grouped help with no
+        // escape codes: the colour settings change no words.
         assert_eq!(
             help.to_string(),
-            Cli::command().render_help().to_string(),
+            cli_command_for_tests().render_help().to_string(),
             "the colour settings change no words"
         );
+        assert!(!help.to_string().contains('\u{1b}'));
     }
 
     #[test]

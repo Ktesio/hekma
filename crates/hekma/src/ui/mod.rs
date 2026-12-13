@@ -12,11 +12,17 @@
 //! | [`meter`] | the 17-cell budget meter |
 //! | [`table`] | priority-drop and shrink tables |
 //! | [`card`] | the label/value card of every `show` view |
+//! | [`diag`] | the error block: headline, why, fix, code and exit |
+//! | [`help`] | the grouped top-level `--help` |
+//! | [`ticker`] | the once-a-second waiting line of a slow verb |
+//! | [`verb`] | a verb's result line: the state it left and the one it is in |
 
 use std::fmt::Display;
 
 pub(crate) mod card;
 pub(crate) mod color;
+pub(crate) mod diag;
+pub(crate) mod help;
 pub(crate) mod look;
 pub(crate) mod marks;
 pub(crate) mod meter;
@@ -25,6 +31,8 @@ pub(crate) mod status;
 pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod testing;
+pub(crate) mod ticker;
+pub(crate) mod verb;
 
 pub(crate) use look::Look;
 use palette::Role;
@@ -42,8 +50,47 @@ pub fn warning(message: impl Display) {
     eprintln!("{}", warning_text(message));
 }
 
-pub fn error(message: impl Display) {
-    eprintln!("{}", error_text(message));
+/// Print the error block for `err` (`ui::diag`) to stderr: the headline, why,
+/// a near name, the fix, and the miette code with the exit number. On a
+/// terminal long values wrap under their column; piped, each stays one line.
+pub(crate) fn error_block(
+    err: &(dyn std::error::Error + 'static),
+    exit: i32,
+    near: Option<String>,
+) {
+    let term = console::Term::stderr();
+    let width = term
+        .is_term()
+        .then(|| usize::from(term.size().1))
+        .filter(|width| *width > 0);
+    eprint!(
+        "{}",
+        diag::Block::of(err, exit)
+            .suggesting(near)
+            .render(Look::stderr(), width)
+    );
+}
+
+/// Print a result line that already carries its `✓` (`ui::verb`).
+pub(crate) fn success_line(line: String) {
+    println!("{line}");
+}
+
+/// A dim `  next: <command>` hint on stderr, only when stderr is a
+/// terminal: a pipe, a script or a log never sees it.
+pub(crate) fn next_hint(command: &str) {
+    if console::Term::stderr().is_term() {
+        eprintln!("{}", next_hint_text(Look::stderr(), command));
+    }
+}
+
+/// The text of [`next_hint`].
+pub(crate) fn next_hint_text(look: Look, command: &str) -> String {
+    format!(
+        "  {} {}",
+        look.paint(Role::Quiet, "next:"),
+        look.paint(Role::Handle, command)
+    )
 }
 
 /// Print an informational NOTICE to stderr (AD-12: results → stdout,

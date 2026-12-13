@@ -1,6 +1,6 @@
 ---
 title: Output and colour
-description: Where hekma writes what, when it colours its output (--color, NO_COLOR, CLICOLOR_FORCE, TERM=dumb), what each colour means and which shades draw it (HEKMA_THEME), the state marks and their ASCII twins (HEKMA_ASCII), the budget meter, how tables and cards fit the width (--wide), and what stays the same for scripts.
+description: Where hekma writes what, when it colours its output (--color, NO_COLOR, CLICOLOR_FORCE, TERM=dumb), what each colour means and which shades draw it (HEKMA_THEME), the state marks and their ASCII twins (HEKMA_ASCII), the budget meter, how tables and cards fit the width (--wide), the error block and its stable codes, what a lifecycle verb and agent logs print, and what stays the same for scripts.
 ---
 
 # Output and colour
@@ -10,7 +10,7 @@ description: Where hekma writes what, when it colours its output (--color, NO_CO
 ## Streams
 
 - **stdout** carries a command's result: a table, a card, a `✓` line, or a `--json` document.
-- **stderr** carries everything else: errors (`✗`), warnings (`!`), notes (`• note:`), the update notice, the footers of paged listings (the `hekma ps` count line among them) and the line naming the [columns a table hid](#tables).
+- **stderr** carries everything else: [errors](#errors) (`✗`), warnings (`!`), notes (`• note:`), the update notice, the footers of paged listings (the `hekma ps` count line among them) and the line naming the [columns a table hid](#tables).
 - **After `--json`, stderr carries only what a script may need:** the update notice, a dry run's notes, and a command's own warnings. The usage note `hekma agent list` used to print every time is gone; one conditional line (`dollars are off: no Rate configured …`) shows in the human view only, when no Rate is set.
 
 So `--json` on stdout is always machine-parseable, whatever else the command says. The [exit codes](commands.md#exit-codes) carry the outcome, so a script never has to parse stderr.
@@ -168,6 +168,104 @@ ON BREACH    pause
 - **Labels are upper case and dim, values line up.** A value too long for the width wraps at its spaces onto lines indented to the value column; it is never cut.
 - **A limits grid that does not fit** prints each limit as its own small card under its `BUDGET (est. $)` header.
 - **A write that happened leads with `✓`.** `hekma policy create` (and `change`, `delete`) and `hekma binding create` print a `✓` line; a dry run does not.
+
+## Errors
+
+A failure prints one block on stderr:
+
+```text
+✗ error: No Agent Instance named 'ech01' is registered
+  did you mean: echo1
+  fix:  List the Fleet with: hekma agent list
+  code: hekma::agent::not_found · exit 3
+```
+
+- **`✗ error:`** carries what went wrong, in the bad colour (red). `--json` changes nothing here: the block is the same, and stdout stays empty or holds the command's own JSON.
+- **`why:`** says what made it wrong, when the error knows: `why:  name must start with a lowercase letter or digit ([a-z0-9])`.
+- **`did you mean:`** names a registered agent one or two letters away from a name that was not found.
+- **`fix:`** says what to do next, often a command to run.
+- **`code:`** is the error's stable code, then the [exit code](commands.md#exit-codes). An error without a code of its own (a usage error clap reports, for example) shows only `code: exit N`.
+- **On a terminal the lines wrap** at the width, under their label. In a pipe each part is one line.
+- **A refusal is said once.** A `--dry-run` on one Run that would be refused prints its `would refuse` line on stdout and exits with the refusal's code, with no block on stderr.
+
+The words of `why:` and `fix:` may change in a minor version, as all human text may. The codes do not: they are a stable surface, like the exit codes and the `--json` schemas, and a code is only ever added, or removed at a major version.
+
+| Code | Exit | Meaning |
+|------|------|---------|
+| `hekma::agent::invalid_name` | `2` | The name does not match `^[a-z0-9][a-z0-9_-]*$` |
+| `hekma::agent::unknown_kind` | `2` | No native adapter has that kind |
+| `hekma::agent::unknown_config_key` | `2` | The config key is not a known key |
+| `hekma::agent::duplicate_name` | `2` | An Agent Instance already has that name |
+| `hekma::agent::drain_bound_invalid` | `2` | A drain bound outside 1..=600000 ms |
+| `hekma::run::invalid` | `2` | A Run request that cannot be honoured as given |
+| `hekma::top::not_a_terminal` | `2` | `hekma top` needs a terminal on stdin and stdout, and refuses under `CI` |
+| `hekma::serve::state_dir_busy` | `2` | Another host already serves the state directory |
+| `hekma::serve::options_invalid` | `2` | A `hekma serve` option value is out of range |
+| `hekma::agent::not_found` | `3` | No Agent Instance has that name |
+| `hekma::agent::manifest_not_found` | `3` | No `adapter.toml` at the `--manifest` path |
+| `hekma::run::not_found` | `3` | No Run has that id |
+| `hekma::agent::not_running` | `4` | The agent is not running |
+| `hekma::agent::running_requires_force` | `4` | Removing a running agent needs `--force` |
+| `hekma::agent::invalid_transition` | `4` | The agent's state does not allow the verb |
+| `hekma::agent::stop_unconfirmed` | `4` | The stop could not be confirmed |
+| `hekma::agent::acp_turn_in_flight` | `4` | An ACP turn is still in flight |
+| `hekma::agent::memory_hot_swap` | `4` | Memory Backing changes need a stopped agent |
+| `hekma::agent::memory_kind_conflict` | `4` | A different Memory Backing kind is attached |
+| `hekma::run::invalid_state` | `4` | The Run's state, or its parent's, forbids the request |
+| `hekma::agent::capability_unsupported` | `5` | The Capability Declaration forbids it on this OS |
+| `hekma::agent::resume_unsupported` | `5` | Resume of an agent whose pause is unsupported here |
+| `hekma::agent::interaction_unavailable` | `5` | No input channel this session can reach |
+| `hekma::agent::detach_refused` | `5` | A detached start of an `engine-observed` agent |
+| `hekma::agent::interaction_timed_out` | `6` | The agent did not take its input in time |
+| `hekma::agent::io` | `1` | A file or I/O failure |
+| `hekma::agent::store` | `1` | The state store failed or is busy |
+| `hekma::agent::config` | `1` | The config could not be loaded or applied |
+| `hekma::agent::launch_failed` | `1` | The agent's process did not start |
+| `hekma::agent::manifest_invalid` | `1` | The manifest is not valid |
+| `hekma::agent::manifest_unreadable` | `1` | The manifest could not be read |
+| `hekma::agent::contract_incompatible` | `1` | The manifest's contract major is not this engine's |
+| `hekma::agent::no_metering_source` | `1` | The adapter declares no usable Metering Source |
+| `hekma::agent::no_capabilities` | `1` | The adapter declares no capabilities |
+| `hekma::agent::pause_command_failed` | `1` | The adapter's declared pause command failed |
+| `hekma::host::unavailable` | `1` | The local Service Host could not be reached or started |
+| `hekma::host::refused` | `1` | The Service Host refused the request |
+| `hekma::serve::startup_failed` | `1` | `hekma serve` could not start |
+| `hekma::self_update::failed` | `1` | `hekma self-update` failed |
+
+A message the engine or the Service Host writes whole (a Run's refusal, for example) is shown on the `error:` line as it is, without `why:` or `fix:`.
+
+## Verb lines
+
+A lifecycle verb on an agent says what changed, on stdout:
+
+```text
+✓ echo1 started   ○ registered → ● running   session · host pid 4812
+running
+✓ echo1 paused   ● running → ‖ paused
+paused
+✓ echo1 stopped   ● running → ■ stopped   after 12 s
+stopped
+```
+
+- **The state it left, then the state it is in now**, each with its [mark](#marks). A state that could not be read before the verb is left out rather than guessed.
+- **Facts follow, dim:** how a started agent is supervised and the host's pid; how long a stop or a drain waited.
+- **The bare state word** (`running`, `paused`, `stopped`) still follows on its own line. It goes in the next minor version; a script should read `--json` (`agent start`, `register`, `remove` and `send` print one versioned document) or the exit code.
+- **A waiting line.** When stderr is a terminal and `start`, `stop` or `drain` has waited a second, a dim line counts the seconds, `… stopping echo1 · 12 s`, against the window when `stop --timeout` sets one (`… stopping echo1 · 12 s of 30 s`), and is cleared when the verb returns. In a pipe, or under `--json`, there is none.
+- **A next step.** When stderr is a terminal, `start` adds `next: hekma agent logs <name> --follow` and `pause` adds `next: hekma agent resume <name>`, dim, on stderr.
+- **A set says it once.** A verb on a Selector prints one summary, `✓ Stopped 2 Runs matching team=core`, then one row per Run with its columns aligned (see [Selectors on the lifecycle verbs](commands.md#selectors-on-the-lifecycle-verbs)). A note every row would carry, such as `budget set`'s Run-scoped note, is printed once after the rows.
+
+## Agent logs
+
+`hekma agent logs` prints three columns: the timestamp (dim), the stream (`out`, `err` in the warn colour, `engine` in the handle colour, padded to six) and the line as captured:
+
+```text
+2026-12-13T03:12:43Z  err     cache miss on returns.csv, fetching again
+2026-12-13T03:12:47Z  engine  ▴ engine: running -> paused (breach: cumulative tokens)
+! nightly is paused: breach of cumulative tokens. No further output until it is resumed.
+  resume  hekma agent resume nightly
+```
+
+The engine line a budget breach wrote is marked `▴` (`!` in ASCII) in bold red. The mark comes from the agent's recorded transitions, never from the words, so output that says the same thing is not marked. When `--follow` ends because a breach paused or stopped the agent, the last lines (stderr) name the breach and the command that undoes it. `--json` stays one NDJSON record per line, unchanged; `--tail N` and `--stream` cut both forms the same way.
 
 ## Environment variables
 

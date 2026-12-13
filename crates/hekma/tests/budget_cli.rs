@@ -211,9 +211,10 @@ fn a_run_limit_says_it_is_run_scoped_and_a_fresh_run_carries_none_unix() {
         "{}",
         run.stdout
     );
-    assert!(
-        run.stdout.contains("set on this Run only"),
-        "{}",
+    assert_eq!(
+        run.stdout.matches("set on this Run only").count(),
+        1,
+        "the note is said once, after the rows: {}",
         run.stdout
     );
     assert!(

@@ -957,6 +957,10 @@ source = "self-reported"
         "{}",
         both(&dry)
     );
+    // A single Run's planned refusal is said once, on stdout: the exit code
+    // stays the refusal's, and no error block repeats it on stderr.
+    assert_eq!(dry.code, Some(4), "{}", both(&dry));
+    assert!(!dry.stderr.contains("error:"), "{}", dry.stderr);
     // Its own hold, though, is the Operator's to place and release; the
     // pause above still holds it, so a second release is refused again.
     let run = hekma(&["hold", &child]);
@@ -1202,11 +1206,16 @@ fn a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls(
         args.extend_from_slice(extra);
         hekma(&args)
     };
-    let rows = |run: &KtRun, past: &str, said: &str| {
+    // One summary, then one aligned row per Run.
+    let rows = |run: &KtRun, summary: &str, said: &str| {
         let out = both(run);
+        assert!(
+            out.contains(&format!("\u{2713} {summary} 2 Runs matching team=core")),
+            "{out}"
+        );
         let lines: Vec<&str> = out
             .lines()
-            .filter(|line| line.contains(&format!(" {past} (")))
+            .filter(|line| line.starts_with("  run_"))
             .collect();
         assert_eq!(lines.len(), 2, "{out}");
         for line in lines {
@@ -1225,7 +1234,7 @@ fn a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls(
             assert_eq!(row["acts_on"], "calls", "{document}");
         }
     };
-    let kept = "(its model calls; the process keeps running)";
+    let kept = "its model calls; the process keeps running";
     let dry = set("stop", &["--dry-run"]);
     assert_eq!(
         both(&dry).matches("would stop (its model calls)").count(),
@@ -1234,16 +1243,16 @@ fn a_selector_verb_over_runs_with_no_process_says_it_acted_on_their_model_calls(
         both(&dry)
     );
     json_rows(&set("stop", &["--dry-run", "--json"]));
-    rows(&set("pause", &[]), "paused", kept);
-    rows(&set("resume", &[]), "resumed", "(its model calls)");
+    rows(&set("pause", &[]), "Paused", kept);
+    rows(&set("resume", &[]), "Resumed", "its model calls");
     json_rows(&set("pause", &["--json"]));
     json_rows(&set("resume", &["--json"]));
-    rows(&set("stop", &[]), "stopped", kept);
+    rows(&set("stop", &[]), "Stopped", kept);
     // The next call under the binding opens a fresh Run.
     call_through(&base);
     let parent = first_open_run(&|args| hekma(args));
     hekma(&["run", "open", "--parent", &parent, "--label", "team=core"]);
-    rows(&set("drain", &[]), "drained", kept);
+    rows(&set("drain", &[]), "Drained", kept);
 }
 
 /// A set `resume` or `release` over a held Run and a child held only by it
@@ -1460,11 +1469,11 @@ fn a_selector_row_for_a_run_inside_an_agent_names_the_agent() {
     };
     says(
         &kid("pause", &[]),
-        format!("Run {child} paused (agent capped; its model calls; the process keeps running)"),
+        format!("{child}   capped   its model calls; the process keeps running"),
     );
     says(
         &kid("resume", &[]),
-        format!("Run {child} resumed (agent capped; its model calls)"),
+        format!("{child}   capped   its model calls"),
     );
     let document = json(&kid("pause", &["--json"]));
     assert_eq!(document["results"][0]["acts_on"], "calls", "{document}");
@@ -1478,22 +1487,16 @@ fn a_selector_row_for_a_run_inside_an_agent_names_the_agent() {
     // child's row claims nothing about it.
     let both_runs = ["agent", "pause", "--selector", "team=capped", "--yes"];
     let paused = hekma(&both_runs);
+    says(&paused, format!("{child}   capped   its model calls"));
     says(
         &paused,
-        format!("Run {child} paused (agent capped; its model calls)"),
-    );
-    says(
-        &paused,
-        format!("Run {owner} paused (agent capped: paused)"),
+        format!("{owner}   capped   \u{25cf} running \u{2192} \u{2016} paused"),
     );
     let stopped = hekma(&["agent", "stop", "--selector", "team=capped", "--yes"]);
+    says(&stopped, format!("{child}   capped   its model calls"));
     says(
         &stopped,
-        format!("Run {child} stopped (agent capped; its model calls)"),
-    );
-    says(
-        &stopped,
-        format!("Run {owner} stopped (agent capped: stopped)"),
+        format!("{owner}   capped   \u{2016} paused \u{2192} \u{25a0} stopped"),
     );
 }
 
@@ -1543,7 +1546,7 @@ fn a_run_inside_a_paused_agent_is_never_told_the_process_keeps_running() {
     let set_says_nothing = |verb: &str| {
         let set = both(&hekma(&["agent", verb, "--selector", "grp=kid", "--yes"]));
         assert!(
-            set.contains("(agent capped; its model calls)") && !set.contains("keeps running"),
+            set.contains("capped   its model calls") && !set.contains("keeps running"),
             "{verb}: {set}"
         );
     };

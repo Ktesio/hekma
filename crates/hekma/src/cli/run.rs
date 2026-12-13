@@ -257,6 +257,7 @@ pub fn revoke_keys(
                  check it with: hekma run keys {run_id}",
                 routed.host_pid
             ),
+            ..Default::default()
         }
         .into());
     };
@@ -604,6 +605,7 @@ pub fn retention(
         engine.blocking().retention().map_err(|err| {
             Box::new(AgentStore {
                 message: format!("the retention settings could not be read: {err}"),
+                ..Default::default()
             }) as Box<dyn std::error::Error>
         })?
     } else {
@@ -709,6 +711,7 @@ pub fn sweep(
         engine.blocking().lease_settings().map_err(|err| {
             Box::new(AgentStore {
                 message: format!("the sweep settings could not be read: {err}"),
+                ..Default::default()
             }) as Box<dyn std::error::Error>
         })?
     } else {
@@ -841,6 +844,7 @@ fn routed_run(
                      its answer; check it with: hekma run show <run-id>",
                     routed.host_pid
                 ),
+                ..Default::default()
             }
             .into()
         })
@@ -852,41 +856,44 @@ pub(crate) fn map_run_code(code: &str, message: String) -> Box<dyn std::error::E
     match code {
         "run-not-found" => RunNotFound {
             message: format!("{message}. Check the id with `hekma run show <run-id>`."),
+            ..Default::default()
         }
         .into(),
         "instance-not-found" => instance_not_found(message),
         // Story 21-3.
         "policy-not-found" => RunNotFound {
             message: format!("{message}. List them with `hekma policy list`."),
+            ..Default::default()
         }
         .into(),
-        "policy-exists" => RunInvalid { message }.into(),
+        "policy-exists" => RunInvalid { message, ..Default::default() }.into(),
         // Story 23-1: the endpoint bindings.
         "binding-not-found" | "binding-route-not-found" => RunNotFound {
             message: format!("{message}. List them with `hekma binding list`."),
+            ..Default::default()
         }
         .into(),
         "binding-invalid" | "binding-exists" | "binding-prefix-taken" | "binding-limit"
-        | "binding-legacy-route" => RunInvalid { message }.into(),
+        | "binding-legacy-route" => RunInvalid { message, ..Default::default() }.into(),
         // Story 21-3: the default Policy's reserved shape is an Operator
         // refusal (2).
-        "policy-default" => RunInvalid { message }.into(),
+        "policy-default" => RunInvalid { message, ..Default::default() }.into(),
         "nesting-too-deep" | "action-unavailable" | "invalid-request" | "too-many-runs"
         // Story 21-6.
         | "scope-unavailable"
         // Story 22-1.
         | "run-out-of-scope" | "credential-revoked" | "unauthorized" | "too-many-children" => {
-            RunInvalid { message }.into()
+            RunInvalid { message, ..Default::default() }.into()
         }
         // The sweep settings (a window out of range, an empty change).
-        "invalid-sweep" => RunInvalid { message }.into(),
+        "invalid-sweep" => RunInvalid { message, ..Default::default() }.into(),
         "no-open-run" | "parent-ended" | "owns-process" | "run-ended" | "label-from-config"
         | "label-not-bound" | "label-bound"
         // Story 21-6.
         | "verb-unavailable" | "raise-forbidden"
         // Story 19-5.
-        | "reconciliation-conflict" | "run-compacted" => RunInvalidState { message }.into(),
-        _ => AgentStore { message }.into(),
+        | "reconciliation-conflict" | "run-compacted" => RunInvalidState { message, ..Default::default() }.into(),
+        _ => AgentStore { message, ..Default::default() }.into(),
     }
 }
 
@@ -894,6 +901,7 @@ pub(crate) fn map_run_code(code: &str, message: String) -> Box<dyn std::error::E
 fn instance_not_found(message: String) -> Box<dyn std::error::Error> {
     AgentNotFound {
         message: format!("{message}. List the agents with: hekma agent list"),
+        ..Default::default()
     }
     .into()
 }
@@ -959,7 +967,11 @@ pub(crate) fn looks_like_run_id(raw: &str) -> bool {
 }
 
 fn invalid(message: String) -> Box<dyn std::error::Error> {
-    RunInvalid { message }.into()
+    RunInvalid {
+        message,
+        ..Default::default()
+    }
+    .into()
 }
 
 /// Map a [`RunError`] to the documented exit classes: not found `3`, a
@@ -978,6 +990,7 @@ pub(crate) fn run_error_class(err: &RunError, message: String) -> Box<dyn std::e
     match err {
         RunError::NotFound { .. } => RunNotFound {
             message: format!("{message}. Check the id with `hekma run show <run-id>`."),
+            ..Default::default()
         }
         .into(),
         RunError::InstanceNotFound { .. } => instance_not_found(message),
@@ -985,18 +998,19 @@ pub(crate) fn run_error_class(err: &RunError, message: String) -> Box<dyn std::e
         // request that cannot be honored (2).
         RunError::PolicyNotFound { .. } => RunNotFound {
             message: format!("{message}. List them with `hekma policy list`."),
+            ..Default::default()
         }
         .into(),
-        RunError::PolicyExists { .. } => RunInvalid { message }.into(),
+        RunError::PolicyExists { .. } => RunInvalid { message, ..Default::default() }.into(),
         // Story 21-3: the default Policy's reserved shape is a refusal the
         // Operator fixes on the command line (2).
-        RunError::PolicyDefault { .. } => RunInvalid { message }.into(),
+        RunError::PolicyDefault { .. } => RunInvalid { message, ..Default::default() }.into(),
         RunError::NestingTooDeep { .. }
         | RunError::ActionUnavailable { .. }
         | RunError::TooManyRuns { .. }
         // Story 21-5: a listing cursor that is not the codec's form.
         | RunError::InvalidCursor { .. }
-        | RunError::Invalid { .. } => RunInvalid { message }.into(),
+        | RunError::Invalid { .. } => RunInvalid { message, ..Default::default() }.into(),
         RunError::NoOpenRun { .. }
         | RunError::ParentEnded { .. }
         | RunError::OwnsProcess { .. }
@@ -1011,9 +1025,9 @@ pub(crate) fn run_error_class(err: &RunError, message: String) -> Box<dyn std::e
         // Story 19-5: the reference is already stored with other figures.
         | RunError::ReconciliationConflict { .. }
         // A compacted Run can no longer be reconciled.
-        | RunError::RunCompacted { .. } => RunInvalidState { message }.into(),
+        | RunError::RunCompacted { .. } => RunInvalidState { message, ..Default::default() }.into(),
         // Story 21-6: a limit scope the Run cannot carry (the request).
-        RunError::ScopeUnavailable { .. } => RunInvalid { message }.into(),
+        RunError::ScopeUnavailable { .. } => RunInvalid { message, ..Default::default() }.into(),
         // Story 22-1: a credential refusal or the Caller breadth cap is a
         // request that cannot be honored (2); no credential could be issued
         // (the random source failed) is a system failure (1).
@@ -1021,9 +1035,9 @@ pub(crate) fn run_error_class(err: &RunError, message: String) -> Box<dyn std::e
         | RunError::CredentialRevoked
         | RunError::CredentialUnknown
         | RunError::TooManyChildren { .. }
-        | RunError::TooManyCallerRuns { .. } => RunInvalid { message }.into(),
-        RunError::CredentialUnavailable { .. } => AgentStore { message }.into(),
-        RunError::Store(_) => AgentStore { message }.into(),
+        | RunError::TooManyCallerRuns { .. } => RunInvalid { message, ..Default::default() }.into(),
+        RunError::CredentialUnavailable { .. } => AgentStore { message, ..Default::default() }.into(),
+        RunError::Store(_) => AgentStore { message, ..Default::default() }.into(),
     }
 }
 

@@ -21,6 +21,7 @@ const RELEASE_BASE_URL: &str = "https://github.com/Ktesio/hekma/releases/downloa
 pub fn run(no_restart: bool) -> Result<(), Box<dyn std::error::Error>> {
     let exe_path = std::env::current_exe().map_err(|error| SelfUpdateFailed {
         message: format!("Could not locate current hekma executable: {error}"),
+        ..Default::default()
     })?;
     let runner = SystemCommandRunner;
     let release_client = UreqReleaseClient::new();
@@ -283,6 +284,7 @@ fn release_target(platform: &Platform) -> Result<ReleaseTarget, SelfUpdateFailed
                 "No prebuilt Hekma binary is available for {}/{}. Install Rust and run: cargo install hekma --force",
                 platform.os, platform.arch
             ),
+            ..Default::default()
         }),
     }
 }
@@ -299,12 +301,14 @@ fn verify_checksum(
         .filter(|value| value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit()))
         .ok_or_else(|| SelfUpdateFailed {
             message: format!("Checksum file for {asset} did not contain a valid SHA-256 value."),
+            ..Default::default()
         })?;
     let actual = sha256_hex(archive);
 
     if expected != actual {
         return Err(SelfUpdateFailed {
             message: format!("Checksum verification failed for {asset}."),
+            ..Default::default()
         });
     }
 
@@ -327,6 +331,7 @@ fn extract_binaries(
         extension => {
             return Err(SelfUpdateFailed {
                 message: format!("Unsupported release archive extension: {extension}"),
+                ..Default::default()
             })
         }
     }
@@ -341,6 +346,7 @@ fn extract_binaries(
     if !missing.is_empty() {
         return Err(SelfUpdateFailed {
             message: format!("Release archive did not contain {}.", missing.join(", ")),
+            ..Default::default()
         });
     }
     Ok(found)
@@ -365,14 +371,17 @@ fn extract_from_tar_gz(
     let mut archive = tar::Archive::new(decoder);
     let entries = archive.entries().map_err(|error| SelfUpdateFailed {
         message: format!("Could not read release archive: {error}"),
+        ..Default::default()
     })?;
 
     for entry in entries {
         let mut entry = entry.map_err(|error| SelfUpdateFailed {
             message: format!("Could not read release archive entry: {error}"),
+            ..Default::default()
         })?;
         let path = entry.path().map_err(|error| SelfUpdateFailed {
             message: format!("Could not read release archive entry path: {error}"),
+            ..Default::default()
         })?;
         if let Some(name) = wanted_binary_name(path.file_name().and_then(|n| n.to_str()), wanted) {
             let mut binary = Vec::new();
@@ -380,6 +389,7 @@ fn extract_from_tar_gz(
                 .read_to_end(&mut binary)
                 .map_err(|error| SelfUpdateFailed {
                     message: format!("Could not extract {name} from release archive: {error}"),
+                    ..Default::default()
                 })?;
             found.push((name, binary));
         }
@@ -396,14 +406,17 @@ fn extract_from_zip(
     let mut archive =
         zip::ZipArchive::new(Cursor::new(archive)).map_err(|error| SelfUpdateFailed {
             message: format!("Could not read release archive: {error}"),
+            ..Default::default()
         })?;
 
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).map_err(|error| SelfUpdateFailed {
             message: format!("Could not read release archive entry: {error}"),
+            ..Default::default()
         })?;
         let entry_name = file.name().map_err(|error| SelfUpdateFailed {
             message: format!("Could not read release archive entry name: {error}"),
+            ..Default::default()
         })?;
         let path = Path::new(entry_name.as_ref());
         if let Some(name) = wanted_binary_name(path.file_name().and_then(|n| n.to_str()), wanted) {
@@ -411,6 +424,7 @@ fn extract_from_zip(
             file.read_to_end(&mut binary)
                 .map_err(|error| SelfUpdateFailed {
                     message: format!("Could not extract {name} from release archive: {error}"),
+                    ..Default::default()
                 })?;
             found.push((name, binary));
         }
@@ -441,6 +455,7 @@ fn display_version(tag: &str) -> String {
 fn self_update_error(message: impl Into<String>) -> SelfUpdateFailed {
     SelfUpdateFailed {
         message: message.into(),
+        ..Default::default()
     }
 }
 

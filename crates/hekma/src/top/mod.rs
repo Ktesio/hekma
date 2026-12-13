@@ -130,7 +130,8 @@ fn canonical_selector(raw: Option<&str>) -> Result<Option<String>, Box<dyn Error
             .map(|selector| selector.to_string())
             .map_err(|err| {
                 Box::new(RunInvalid {
-                    message: format!("selector: {err}"),
+                    message: format!("--selector: {err}"),
+                    ..Default::default()
                 }) as Box<dyn Error>
             })
     })
@@ -157,13 +158,13 @@ fn refuse_without_terminal(stdin: bool, stdout: bool, ci: bool) -> Result<(), To
     } else {
         return Ok(());
     };
-    Err(TopNeedsTerminal {
-        message: format!(
-            "hekma top draws a full-screen view and needs a terminal, but {why}; for the same \
-             data in a script or a log, use hekma ps --json (the Runs) or hekma events (the live \
-             events)"
-        ),
-    })
+    Err(TopNeedsTerminal::split_why(
+        "hekma top draws a full-screen view and needs a terminal",
+        ", but ",
+        why,
+        "; for the same data in a script or a log, use ",
+        "hekma ps --json (the Runs) or hekma events (the live events)",
+    ))
 }
 
 fn send(inbox: &Sender<Inbox>, requests: Vec<Request>) {
