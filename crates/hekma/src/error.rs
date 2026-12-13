@@ -336,6 +336,60 @@ mod tests {
         assert_eq!(ALL_CODES.len(), 38);
     }
 
+    /// D10: the codes are a public, stable surface, listed in
+    /// `docs/output.md`. Every code has its row there, with the exit code
+    /// the classifier gives it, and the table lists no other.
+    // Cites int-zmhadn#ac1
+    #[test]
+    fn every_code_is_listed_in_the_output_docs_with_its_exit_code() {
+        let docs =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/output.md"))
+                .expect("read docs/output.md");
+        let listed: std::collections::BTreeMap<&str, &str> = docs
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.strip_prefix("| `hekma::")?.split('|');
+                let code = cells.next()?.trim().trim_end_matches('`');
+                let exit = cells.next()?.trim().trim_matches('`');
+                Some((code, exit))
+            })
+            .collect();
+        assert_eq!(listed.len(), ALL_CODES.len(), "{listed:?}");
+        for code in ALL_CODES {
+            let short = code.strip_prefix("hekma::").unwrap();
+            assert!(
+                listed.contains_key(short),
+                "{code} is not in docs/output.md"
+            );
+        }
+        // The documented exit codes are the classifier's.
+        let exit_of =
+            |err: Box<dyn std::error::Error>| crate::exit_code::classify(err.as_ref()) as i32;
+        let samples: Vec<(&str, Box<dyn std::error::Error>)> = vec![
+            ("agent::not_found", Box::new(AgentNotFound::default())),
+            ("agent::invalid_name", Box::new(AgentInvalidName::default())),
+            ("agent::not_running", Box::new(AgentNotRunning::default())),
+            (
+                "agent::capability_unsupported",
+                Box::new(AgentCapabilityUnsupported::default()),
+            ),
+            (
+                "agent::interaction_timed_out",
+                Box::new(AgentInteractionTimedOut::default()),
+            ),
+            ("agent::io", Box::new(AgentIo::default())),
+            ("host::refused", Box::new(ServiceHostRefused::default())),
+            ("run::invalid_state", Box::new(RunInvalidState::default())),
+        ];
+        for (code, err) in samples {
+            assert_eq!(
+                listed[code],
+                exit_of(err).to_string(),
+                "the exit code documented for {code}"
+            );
+        }
+    }
+
     #[test]
     fn an_already_reported_error_reads_as_its_inner_one() {
         let inner: Box<dyn std::error::Error> = Box::new(RunNotFound {

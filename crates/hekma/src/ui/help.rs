@@ -83,6 +83,8 @@ pub(crate) fn grouped_template(command: &Command, styles: &Styles) -> String {
 mod tests {
     use super::*;
 
+    // Cites int-zmhadn#ac2
+
     #[test]
     fn every_visible_command_sits_in_exactly_one_group() {
         // `help` is clap's own, added when the command is built.

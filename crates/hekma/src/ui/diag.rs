@@ -213,6 +213,8 @@ mod tests {
         Look::forced(false, Palette::Ansi, Glyphs::Unicode)
     }
 
+    // Cites int-zmhadn#ac1
+
     #[test]
     fn a_split_diagnostic_prints_its_headline_fix_and_code() {
         let err: Box<dyn std::error::Error> = Box::new(

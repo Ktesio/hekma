@@ -2738,6 +2738,8 @@ mod tests {
         Ok((name, text, json))
     }
 
+    // Cites int-zmhadn#ac2
+
     #[test]
     fn test_agent_send_help_straight_after_send_prints_the_help() {
         for flag in ["--help", "-h"] {
@@ -2783,6 +2785,8 @@ mod tests {
             assert_eq!(send_help_args(&os(args)), None, "{args:?}");
         }
     }
+
+    // Cites int-zmhadn#ac2
 
     #[test]
     fn test_agent_send_keeps_flag_like_text_and_takes_flags_before_the_text() {

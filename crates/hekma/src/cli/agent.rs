@@ -7196,6 +7196,8 @@ mod tests {
         assert!(painted.contains("breach"), "{painted:?}");
     }
 
+    // Cites int-zmhadn#ac3
+
     #[test]
     fn stream_and_tail_keep_the_last_lines_of_one_stream() {
         use hekma_engine::LogStream;
@@ -7222,6 +7224,8 @@ mod tests {
         let engine = LogView::new("logsy", true, Some(LogStreamArg::Engine));
         assert_eq!(texts(engine.last(lines, None)), ["e1"]);
     }
+
+    // Cites int-zmhadn#ac3
 
     #[test]
     fn a_breach_line_is_found_from_the_recorded_transition_not_its_words() {
@@ -7333,6 +7337,8 @@ mod tests {
             }
         );
     }
+
+    // Cites int-zmhadn#ac4
 
     #[test]
     fn verb_documents_are_versioned_with_their_keys_in_order() {

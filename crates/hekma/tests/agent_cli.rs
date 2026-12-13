@@ -624,6 +624,8 @@ fn start_prints_running_state_and_exits_zero() {
     assert_eq!(run.stdout.lines().last(), Some("running"), "{}", run.stdout);
 }
 
+// Cites int-zmhadn#ac4
+
 #[test]
 fn verb_lines_and_versioned_json_on_register_start_stop_and_remove() {
     // Plan PR 6.4: a verb line names the state before and after, the bare
@@ -7763,6 +7765,8 @@ fn human_log_text(line: &str) -> Option<&str> {
     let (_at, rest) = line.split_once("  ")?;
     rest.get(8..)
 }
+
+// Cites int-zmhadn#ac3
 
 #[test]
 fn logs_tail_and_stream_cut_the_dump_on_every_os() {
