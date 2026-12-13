@@ -479,6 +479,25 @@ fn plan_with(
     Ok((record, qualifier))
 }
 
+/// [`plan`] for a reroute ON before its route is chosen: the Run's own
+/// refusals (ended, nothing reaches the proxy) and the qualifier, without the
+/// route check the act makes once it names one. The live views' availability
+/// and dry run of `reroute` (since 0.13.0).
+pub(crate) fn plan_reroute_unrouted(
+    store: &SqliteStore,
+    run_id: &RunId,
+) -> Result<(RunRecord, Option<String>), RunError> {
+    let verb = DispositionVerb::Reroute(Some(String::new()));
+    let record = store
+        .run_record(run_id)?
+        .ok_or_else(|| RunError::NotFound {
+            run_id: run_id.as_str().to_string(),
+        })?;
+    gate(store, &record, &verb)?;
+    let qualifier = qualifier(store, &record, &verb, true)?;
+    Ok((record, qualifier))
+}
+
 /// The route a reroute names, checked: it exists, and a Run under custody
 /// is not taken off its key's origin.
 fn check_route(store: &SqliteStore, record: &RunRecord, route: &str) -> Result<(), RunError> {

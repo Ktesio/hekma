@@ -278,6 +278,12 @@ fn every_route(addr: &str) -> Vec<(&'static str, String)> {
         ("POST", format!("http://{addr}/v0/runs/limits")),
         // The per-call read surface (the Operator family's newest rows).
         ("GET", format!("http://{addr}/v0/calls")),
+        // Since 0.13.0: the calls summary and the Run lookup by suffix.
+        ("GET", format!("http://{addr}/v0/calls/summary")),
+        (
+            "GET",
+            format!("http://{addr}/v0/runs/resolve?suffix=ABCDEF"),
+        ),
         (
             "GET",
             format!("http://{addr}/v0/calls/call_01JZ6Q9G3S8V2X7K4M1N5P0R2T"),
@@ -413,6 +419,10 @@ fn every_route_401s_without_a_bearer_and_a_wrong_bearer_and_reaches_its_handler_
         // The calls listing (story 19-4): no calls recorded is a valid EMPTY
         // listing too (the by-id read keeps its 404).
         || (method == "GET" && url.ends_with("/v0/calls"))
+        // Since 0.13.0: no calls is a valid EMPTY summary, and a suffix no
+        // Run has is a valid EMPTY match list.
+        || (method == "GET" && url.ends_with("/v0/calls/summary"))
+        || (method == "GET" && url.contains("/v0/runs/resolve?"))
         // Story 21-8: the proxy's settings read answers 200.
         || (method == "GET" && url.ends_with("/v0/proxy"))
         // Story 24-4: the retention read answers 200.
@@ -8750,4 +8760,196 @@ fn the_host_route_names_the_mode_and_the_service_manager_check() {
         host["recovery"].is_null(),
         "a fresh start reconciles nothing: {host}"
     );
+    // Since 0.13.0: no event stream is open, so none holds the host.
+    assert_eq!(host["event_streams"]["open"], 0, "{host}");
+    assert_eq!(host["event_streams"]["hold_cap_secs"], 28_800);
+    assert!(host["event_streams"]["hold_remaining_secs"].is_null());
+}
+
+// ---------------------------------------------------------------------------
+// Since 0.13.0: the additions for live views — `features[]`, `?include=` on
+// the Run reads, the verb dry run, the Run lookup by suffix and the calls
+// summary.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_live_view_additions_answer_beside_the_unchanged_documents() {
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle);
+    let client = client();
+    let base = format!("http://{}", server.addr);
+
+    // A0: the version document names what this host serves.
+    let mut version = get_ok(&client, &server.addr, "/v0/version");
+    let version = json_body(&mut version);
+    let features: Vec<&str> = version["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|feature| feature.as_str().unwrap())
+        .collect();
+    for feature in [
+        "include-verbs",
+        "include-rate",
+        "include-latched",
+        "run-dry-run",
+        "calls-summary",
+        "runs-resolve",
+        "events-kinds",
+        "sse-holds-host",
+    ] {
+        assert!(features.contains(&feature), "{feature}: {version}");
+    }
+
+    // A wire Run: one call through a binding (the upstream is unreachable;
+    // the Run and its call record exist all the same).
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/bindings"),
+        Some(serde_json::json!({
+            "name": "openai", "prefix": "/openai",
+            "upstream": "http://127.0.0.1:9/v1", "labels": [["team", "core"]],
+        })),
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        json_body(&mut response)
+    );
+    let mut proxy = get_ok(&client, &server.addr, "/v0/proxy");
+    let proxy_url = json_body(&mut proxy)["url"].as_str().unwrap().to_string();
+    let _ = client
+        .post(format!("{proxy_url}/openai/chat"))
+        .send_json(serde_json::json!({"model": "m", "messages": []}));
+    let mut plain = get_ok(&client, &server.addr, "/v0/runs?view=all");
+    let plain = json_body(&mut plain);
+    let item = plain["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["identity"][0] == "binding")
+        .unwrap_or_else(|| panic!("{plain}"))
+        .clone();
+    let run_id = item["run_id"].as_str().unwrap().to_string();
+    // Without `include`, the listing carries none of the new keys.
+    assert!(
+        item.get("verbs").is_none() && item.get("rate").is_none(),
+        "{item}"
+    );
+
+    // A1/A2: `?include=` adds verbs, rate and latch times per item.
+    let mut decorated = get_ok(
+        &client,
+        &server.addr,
+        "/v0/runs?view=all&include=verbs,rate,latched",
+    );
+    let decorated = json_body(&mut decorated);
+    let item = decorated["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["run_id"] == run_id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(item["verbs"]["hold"]["available"], true, "{item}");
+    // A reroute is offered before its route is chosen (the act checks it).
+    assert_eq!(item["verbs"]["reroute"]["available"], true, "{item}");
+    let verbs = item["verbs"].as_object().unwrap();
+    for verb in hekma_engine::RUN_VERB_KINDS {
+        let entry = &verbs[verb.as_str()];
+        // An unavailable verb names the refusal its act would answer.
+        assert_eq!(
+            entry["available"] == false,
+            entry["code"].is_string(),
+            "{verb:?}: {item}"
+        );
+    }
+    let refused = verbs
+        .iter()
+        .find(|(_, entry)| entry["available"] == false)
+        .map(|(verb, entry)| (verb.clone(), entry["code"].clone()));
+    assert!(item["rate"].is_null(), "no usage, so no rate: {item}");
+    assert_eq!(item["latched_since"], serde_json::json!([]));
+    let response = get_ok(&client, &server.addr, "/v0/runs?include=tightest");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let mut response = get_ok(&client, &server.addr, "/v0/runs?include=tightest");
+    assert_eq!(json_body(&mut response)["error"]["code"], "invalid-include");
+    let mut shown = get_ok(
+        &client,
+        &server.addr,
+        &format!("/v0/runs/{run_id}?include=verbs"),
+    );
+    let shown = json_body(&mut shown);
+    assert_eq!(shown["run"]["run_id"], run_id.as_str());
+    assert_eq!(shown["verbs"]["hold"]["available"], true, "{shown}");
+    assert!(shown.get("rate").is_none(), "{shown}");
+
+    // A1: a dry run plans the act and changes nothing.
+    let runs = format!("{base}/v0/runs/{run_id}");
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{runs}/hold"),
+        Some(serde_json::json!({"dry_run": true})),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let plan = json_body(&mut response);
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["schema_version"], 1);
+    assert_eq!(plan["verb"], "hold");
+    assert_eq!(plan["to"], "held", "{plan}");
+    assert_eq!(plan["affected_runs"][0], run_id.as_str(), "{plan}");
+    let mut after = get_ok(&client, &server.addr, &format!("/v0/runs/{run_id}"));
+    assert_ne!(json_body(&mut after)["run"]["status"], "held");
+    let mut response = call(
+        &client,
+        "POST",
+        &format!("{runs}/reroute"),
+        Some(serde_json::json!({"dry_run": true})),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(&mut response)["verb"], "reroute");
+    // A verb the Run cannot take answers the refusal `include=verbs` named.
+    if let Some((verb, code)) = refused {
+        let mut response = call(
+            &client,
+            "POST",
+            &format!("{runs}/{verb}"),
+            Some(serde_json::json!({"dry_run": true})),
+        );
+        let refusal = json_body(&mut response);
+        assert_eq!(refusal["error"]["code"], code, "{verb}: {refusal}");
+    }
+
+    // A5: the Run lookup by suffix.
+    let suffix = &run_id[run_id.len() - 8..];
+    let mut response = get_ok(
+        &client,
+        &server.addr,
+        &format!("/v0/runs/resolve?suffix={}", suffix.to_lowercase()),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let resolved = json_body(&mut response);
+    assert_eq!(resolved["unique"], true, "{resolved}");
+    assert_eq!(resolved["matches"], serde_json::json!([run_id.as_str()]));
+    for bad in ["/v0/runs/resolve", "/v0/runs/resolve?suffix=ABC"] {
+        let mut response = get_ok(&client, &server.addr, bad);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(json_body(&mut response)["error"]["code"], "invalid-suffix");
+    }
+
+    // A4: the calls summary.
+    let mut response = get_ok(&client, &server.addr, "/v0/calls/summary?by=run");
+    assert_eq!(response.status(), StatusCode::OK);
+    let summary = json_body(&mut response);
+    assert_eq!(summary["by"], "run", "{summary}");
+    assert!(summary["groups"].is_array(), "{summary}");
+    let mut response = get_ok(&client, &server.addr, "/v0/calls/summary?by=week");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&mut response)["error"]["code"], "invalid-by");
+
+    server.stop().unwrap();
 }

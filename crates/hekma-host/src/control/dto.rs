@@ -78,6 +78,9 @@ pub(crate) struct VersionDocument {
     /// the version document, the typed read refusals, and the Fleet's
     /// `capture-off` gap cell).
     pub log_capture: &'static str,
+    /// What this host serves beyond a 0.12 host (since 0.13.0): the words
+    /// in `control::insight::FEATURES`. A host without the field has none.
+    pub features: &'static [&'static str],
 }
 
 /// The engine-side wire-schema versions [`VersionDocument`] carries — the
@@ -353,8 +356,10 @@ mod tests {
                 run: hekma_engine::RUN_EVENT_SCHEMA_VERSION,
             },
             log_capture: hekma_engine::LogCaptureMode::Full.as_str(),
+            features: &["calls-summary"],
         };
         let json = serde_json::to_value(&document).unwrap();
+        assert_eq!(json["features"], serde_json::json!(["calls-summary"]));
         assert_eq!(json["api"], "hekma-control-api");
         assert_eq!(json["version"], "v0");
         assert_eq!(json["stability"], "unstable");
@@ -1037,6 +1042,9 @@ pub(crate) struct SetActRequest {
 pub(crate) struct RerouteRequest {
     /// `<binding>/<route>`, or `null`.
     pub route: Option<String>,
+    /// `true` asks for the plan instead of the act (since 0.13.0).
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// The hold-family set forms (story 23-4): the set token, and for reroute

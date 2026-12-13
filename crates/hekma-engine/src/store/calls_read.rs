@@ -43,7 +43,8 @@ const SEGMENT_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 /// The column list every read selects, BY NAME — never `SELECT *` into a
 /// pass-through, so a column a later story adds is not exposed by accident
 /// until the reader names it.
-const CALL_COLUMNS: &str = "call_id, run_id, token_id, control_depth, binding, disposition, \
+pub(super) const CALL_COLUMNS: &str =
+    "call_id, run_id, token_id, control_depth, binding, disposition, \
      hold_end, outcome, status, status_class, model, input_tokens, output_tokens, cached_tokens, \
      started_at, ended_at, latency_us, upstream_us";
 
@@ -339,7 +340,7 @@ pub(crate) fn probe_statement(call_id: &str) -> CallsStatement {
 /// The `calls/*.db` segment files, newest name first. `-wal`/`-shm` sidecar
 /// files and anything else in the directory are ignored (their extensions
 /// differ); a directory that does not exist is an empty list.
-fn segments_newest_first(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn segments_newest_first(dir: &Path) -> Vec<PathBuf> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
@@ -358,7 +359,7 @@ fn segments_newest_first(dir: &Path) -> Vec<PathBuf> {
 
 /// Open one segment read-only. `Err(reason)` names why the file cannot be
 /// served (it is then skipped and counted, never a failed listing).
-fn open_segment(path: &Path) -> Result<Connection, String> {
+pub(super) fn open_segment(path: &Path) -> Result<Connection, String> {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -382,7 +383,7 @@ fn open_segment(path: &Path) -> Result<Connection, String> {
 /// One row as a record. The model text is masked at this boundary — the
 /// stored value is never returned when it is shaped like a Hekma
 /// credential, and bytes outside visible ASCII become `?`.
-fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallRecord> {
+pub(super) fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallRecord> {
     let status: Option<i64> = row.get(8)?;
     Ok(CallRecord {
         call_id: row.get(0)?,
@@ -603,7 +604,7 @@ impl SegmentWalk<'_> {
 }
 
 /// The skip reason for a segment that opened but could not be read.
-fn unreadable_segment(path: &Path, err: &rusqlite::Error) -> String {
+pub(super) fn unreadable_segment(path: &Path, err: &rusqlite::Error) -> String {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -616,7 +617,7 @@ fn unreadable_segment(path: &Path, err: &rusqlite::Error) -> String {
 /// filters on the stored values, plus the window's EXACT `started_at`
 /// edges (the id bounds in the SQL carry 1 ms of slack; these hold the
 /// half-open window to the microsecond).
-fn residual_matches(query: &ResolvedCallsQuery, record: &CallRecord) -> bool {
+pub(super) fn residual_matches(query: &ResolvedCallsQuery, record: &CallRecord) -> bool {
     if let Some(token_id) = &query.token_id {
         if record.token_id.as_deref() != Some(token_id.as_str()) {
             return false;

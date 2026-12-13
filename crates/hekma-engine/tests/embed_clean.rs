@@ -1387,8 +1387,57 @@ fn every_public_async_engine_entry_point_has_a_blocking_facade_counterpart() {
         .find("pub struct EventSubscription")
         .map(|i| facade_start + i)
         .expect("EventSubscription follows the Blocking impl");
-    let async_region = &engine_text[engine_start..facade_start];
-    let facade_region = &engine_text[facade_start..facade_end];
+    let mut async_region = engine_text[engine_start..facade_start].to_string();
+    let mut facade_region = engine_text[facade_start..facade_end].to_string();
+    // The facade's submodules (`src/engine/*.rs`, since 0.13.0's insight
+    // reads): each holds one `impl Engine` region followed by its
+    // `impl Blocking` twin, which runs to the end of the file. Their regions
+    // join engine.rs's, so the same inventory, signature and block_on checks
+    // cover them.
+    let submodules = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
+    let mut files: Vec<_> = std::fs::read_dir(&submodules)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "rs")
+                        && !path
+                            .file_stem()
+                            .is_some_and(|stem| stem.to_string_lossy().ends_with("_tests"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    for path in files {
+        let text =
+            clean_source(&std::fs::read_to_string(&path).expect("read a submodule")).join("\n");
+        let (Some(engine_at), Some(facade_at)) =
+            (text.find("impl Engine {"), text.find("impl Blocking<'_> {"))
+        else {
+            assert!(
+                !text.contains("pub async fn "),
+                "{} has async entry points outside an `impl Engine` region with a \
+                 `impl Blocking` twin",
+                path.display()
+            );
+            continue;
+        };
+        assert!(
+            engine_at < facade_at
+                && text.matches("impl Engine {").count() == 1
+                && text.matches("impl Blocking<'_> {").count() == 1,
+            "{}: one `impl Engine` region, then one `impl Blocking` region",
+            path.display()
+        );
+        async_region.push('\n');
+        async_region.push_str(&text[engine_at..facade_at]);
+        facade_region.push('\n');
+        facade_region.push_str(&text[facade_at..]);
+    }
+    let async_region = async_region.as_str();
+    let facade_region = facade_region.as_str();
 
     let engine_async = inventory_map(async_region, "pub async fn ");
     // The whole-crate parse is authoritative; the region parse must never

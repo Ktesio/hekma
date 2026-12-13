@@ -866,6 +866,19 @@ impl Registry {
             .snapshot(|store| Ok(crate::domain::runs::dispositions::plan(store, run_id, verb)))?
     }
 
+    /// [`Registry::plan_disposition`] for a reroute whose route is not chosen
+    /// yet ([`crate::domain::runs::dispositions::plan_reroute_unrouted`]).
+    pub(crate) fn plan_reroute_unrouted(
+        &self,
+        run_id: &crate::domain::RunId,
+    ) -> Result<(crate::domain::RunRecord, Option<String>), crate::domain::RunError> {
+        self.store.snapshot(|store| {
+            Ok(crate::domain::runs::dispositions::plan_reroute_unrouted(
+                store, run_id,
+            ))
+        })?
+    }
+
     /// [`Registry::plan_disposition`] for a Run the Run holding it is about to
     /// lift: the refusal of a held ancestor is left out
     /// ([`crate::domain::runs::dispositions::plan_lifted`]).

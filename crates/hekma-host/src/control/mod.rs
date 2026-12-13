@@ -23,6 +23,7 @@
 pub(crate) mod auth;
 mod dto;
 pub(crate) mod error;
+mod insight;
 pub(crate) mod notes;
 mod routes;
 pub(crate) mod sets;
@@ -99,15 +100,29 @@ pub(crate) struct ApiState {
 /// The API's request activity (story 21-4): how many authenticated requests
 /// are in flight and when the last one began or ended — the auto-started
 /// host idles out only with none in flight and none for its idle window.
+///
+/// Since 0.13.0 an open `GET /v0/events` stream counts as in flight too, for
+/// at most [`STREAM_HOLD_CAP`] from when it opened: a live view left open
+/// keeps an auto-started host alive, but not for ever. Past the cap the
+/// stream stays open and the idle window starts from the cap.
 #[derive(Clone)]
 pub(crate) struct Activity {
     inner: Arc<ActivityInner>,
 }
 
+/// How long one open event stream keeps an auto-started host alive (D8:
+/// 8 hours).
+pub(crate) const STREAM_HOLD_CAP: Duration = Duration::from_secs(8 * 60 * 60);
+
 struct ActivityInner {
     origin: Instant,
     in_flight: AtomicUsize,
     last_ms: AtomicU64,
+    /// The open event streams: id → when it opened (ms since `origin`).
+    streams: std::sync::Mutex<std::collections::HashMap<u64, u64>>,
+    next_stream: AtomicU64,
+    /// [`STREAM_HOLD_CAP`], in ms (a test shortens it).
+    stream_cap_ms: u64,
 }
 
 /// One in-flight request; dropping it ends the request (and stamps it).
@@ -115,21 +130,50 @@ pub(crate) struct ActivityGuard {
     inner: Arc<ActivityInner>,
 }
 
+/// One open event stream (since 0.13.0); dropping it ends the hold, and
+/// stamps the activity clock at the drop or at the cap, whichever is first.
+pub(crate) struct StreamHold {
+    inner: Arc<ActivityInner>,
+    id: u64,
+}
+
+/// What the open event streams hold, for `GET /v0/host`.
+pub(crate) struct StreamHoldView {
+    /// How many event streams are open.
+    pub(crate) open: usize,
+    /// How much longer the longest-held stream keeps the host from idling
+    /// out; `None` when no open stream holds it (none open, or all past the
+    /// cap).
+    pub(crate) remaining: Option<Duration>,
+}
+
 impl Activity {
     /// A fresh clock: "the last activity" starts now (a host that has just
     /// started is not idle yet).
     pub(crate) fn new() -> Self {
+        Self::with_stream_cap(STREAM_HOLD_CAP)
+    }
+
+    /// A fresh clock whose streams hold for `cap`.
+    pub(crate) fn with_stream_cap(cap: Duration) -> Self {
         Activity {
             inner: Arc::new(ActivityInner {
                 origin: Instant::now(),
                 in_flight: AtomicUsize::new(0),
                 last_ms: AtomicU64::new(0),
+                streams: std::sync::Mutex::new(std::collections::HashMap::new()),
+                next_stream: AtomicU64::new(0),
+                stream_cap_ms: cap.as_millis() as u64,
             }),
         }
     }
 
+    fn now_ms(inner: &ActivityInner) -> u64 {
+        inner.origin.elapsed().as_millis() as u64
+    }
+
     fn stamp(inner: &ActivityInner) {
-        let now = inner.origin.elapsed().as_millis() as u64;
+        let now = Self::now_ms(inner);
         inner.last_ms.fetch_max(now, Ordering::AcqRel);
     }
 
@@ -142,15 +186,59 @@ impl Activity {
         }
     }
 
-    /// How long the API has been idle: `None` while a request is in flight,
-    /// else the time since the last request began or ended.
+    /// Begin one event stream's hold (since 0.13.0).
+    pub(crate) fn hold_stream(&self) -> StreamHold {
+        let id = self.inner.next_stream.fetch_add(1, Ordering::AcqRel);
+        let now = Self::now_ms(&self.inner);
+        if let Ok(mut streams) = self.inner.streams.lock() {
+            streams.insert(id, now);
+        }
+        Self::stamp(&self.inner);
+        StreamHold {
+            inner: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
+    /// How long the API has been idle: `None` while a request is in flight
+    /// or an open event stream is inside its cap, else the time since the
+    /// last request began or ended (or a stream's cap passed).
     pub(crate) fn idle_for(&self) -> Option<Duration> {
         if self.inner.in_flight.load(Ordering::Acquire) > 0 {
             return None;
         }
-        let now = self.inner.origin.elapsed().as_millis() as u64;
-        let last = self.inner.last_ms.load(Ordering::Acquire);
+        let now = Self::now_ms(&self.inner);
+        let cap = self.inner.stream_cap_ms;
+        let mut last = self.inner.last_ms.load(Ordering::Acquire);
+        if let Ok(streams) = self.inner.streams.lock() {
+            for start in streams.values() {
+                let until = start.saturating_add(cap);
+                if now < until {
+                    return None;
+                }
+                last = last.max(until);
+            }
+        }
         Some(Duration::from_millis(now.saturating_sub(last)))
+    }
+
+    /// The open event streams and how much longer they hold the host.
+    pub(crate) fn stream_holds(&self) -> StreamHoldView {
+        let now = Self::now_ms(&self.inner);
+        let cap = self.inner.stream_cap_ms;
+        let (open, remaining) = match self.inner.streams.lock() {
+            Ok(streams) => (
+                streams.len(),
+                streams
+                    .values()
+                    .map(|start| start.saturating_add(cap).saturating_sub(now))
+                    .filter(|left| *left > 0)
+                    .max()
+                    .map(Duration::from_millis),
+            ),
+            Err(_) => (0, None),
+        };
+        StreamHoldView { open, remaining }
     }
 }
 
@@ -158,6 +246,24 @@ impl Drop for ActivityGuard {
     fn drop(&mut self) {
         Activity::stamp(&self.inner);
         self.inner.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for StreamHold {
+    fn drop(&mut self) {
+        let start = self
+            .inner
+            .streams
+            .lock()
+            .ok()
+            .and_then(|mut streams| streams.remove(&self.id));
+        if let Some(start) = start {
+            // A stream that ends inside its cap is activity now; one that
+            // ends past it last counted at the cap.
+            let now = Activity::now_ms(&self.inner);
+            let at = now.min(start.saturating_add(self.inner.stream_cap_ms));
+            self.inner.last_ms.fetch_max(at, Ordering::AcqRel);
+        }
     }
 }
 
@@ -233,12 +339,16 @@ fn router(state: ApiState) -> Router {
         // Story 21-5: the listing (`GET /v0/runs`) — the same document
         // `hekma ps --json` prints.
         .route("/v0/runs", get(routes::runs_list).post(routes::run_open))
+        // Since 0.13.0: the Run lookup by id suffix (a static path, so it
+        // wins over `{id}`).
+        .route("/v0/runs/resolve", get(insight::runs_resolve))
         .route("/v0/runs/{id}", get(routes::run_show))
         .route("/v0/runs/{id}/close", post(routes::run_close))
         // The per-call read surface over the calls store: the listing and
         // the by-id record, both in the Operator route family (the auth
         // layer's matrix — every other credential class answers 403).
         .route("/v0/calls", get(routes::calls_list))
+        .route("/v0/calls/summary", get(insight::calls_summary))
         .route("/v0/calls/{call_id}", get(routes::call_show))
         // Story 22-1: Run Keys — trade a refresh credential (no id in the
         // path: the credential names its Run), revoke a Run's keys, list
@@ -696,5 +806,39 @@ mod tests {
         assert_eq!(activity.idle_for(), None, "one is still in flight");
         drop(second);
         assert!(activity.idle_for().is_some());
+    }
+
+    #[test]
+    fn an_open_event_stream_counts_as_in_flight_until_its_cap() {
+        // D8: an open stream holds an auto-started host, for at most the cap.
+        let activity = Activity::new();
+        assert_eq!(activity.stream_holds().open, 0);
+        assert_eq!(activity.stream_holds().remaining, None);
+        let stream = activity.hold_stream();
+        assert_eq!(activity.idle_for(), None, "an open stream is in flight");
+        let held = activity.stream_holds();
+        assert_eq!(held.open, 1);
+        let left = held.remaining.expect("time left");
+        assert!(left <= STREAM_HOLD_CAP && left > STREAM_HOLD_CAP - Duration::from_secs(60));
+        drop(stream);
+        assert!(activity.idle_for().unwrap() < Duration::from_secs(5));
+        assert_eq!(activity.stream_holds().open, 0);
+
+        // Past the cap the stream stays open but no longer holds the host:
+        // the idle time runs from the cap.
+        let capped = Activity::with_stream_cap(Duration::from_millis(20));
+        let stream = capped.hold_stream();
+        assert_eq!(capped.idle_for(), None);
+        std::thread::sleep(Duration::from_millis(60));
+        let idle = capped.idle_for().expect("past the cap the host can idle");
+        assert!(idle >= Duration::from_millis(30), "{idle:?}");
+        assert_eq!(capped.stream_holds().open, 1);
+        assert_eq!(capped.stream_holds().remaining, None);
+        // A request in flight still holds it.
+        let request = capped.enter();
+        assert_eq!(capped.idle_for(), None);
+        drop(request);
+        drop(stream);
+        assert!(capped.idle_for().unwrap() < Duration::from_secs(5));
     }
 }

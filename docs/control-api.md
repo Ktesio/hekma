@@ -50,6 +50,11 @@ it serves only the local endpoint, ignores SIGHUP (closing the terminal does
 not end it), and drains and exits once no agent is `starting`, `running`,
 `paused` or `stopping` and no request has arrived for 30 seconds — or when
 its state directory is deleted. An explicit `hekma serve` never idle-exits.
+Since 0.13.0 an open `GET /v0/events` stream counts as a request in flight,
+for at most 8 hours from when it opened: a live view left open keeps the host
+up, but not for ever. Past the cap the stream stays open and the 30-second
+idle window starts from the cap. `GET /v0/host` reports the open streams and
+how much longer they hold the host (`event_streams`, below).
 
 ## The operator listener (`--listen`)
 
@@ -134,7 +139,7 @@ masked, exactly as the CLI displays it).
 
 | Method | Path | Purpose | Success |
 |--------|------|---------|---------|
-| `GET` | `/v0/version` | Self-description: identity, `v0`/`unstable` marker, and the engine schema versions this build projects | 200 |
+| `GET` | `/v0/version` | Self-description: identity, `v0`/`unstable` marker, the engine schema versions this build projects, and (since 0.13.0) `features`, the [additions](#live-view-additions-since-0130) this host serves | 200 |
 | `GET` | `/v0/fleet` | Every instance's Fleet row (the `list --json` document, verbatim) | 200 |
 | `POST` | `/v0/instances` | Register from exactly one adapter source: `{"name","kind"}` or `{"name","manifest"}` (an ABSOLUTE `adapter.toml` directory path) — both or neither is a 400 | 201 + `Location: /v0/instances/{name}` + read-back |
 | `GET` | `/v0/instances/{name}` | One instance's Fleet row (the `show --json` document) | 200 |
@@ -158,8 +163,9 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/export` | The global outbox pull (below): ONE bounded batch of committed events in ONE global order, ack-cursor-resumable | 200 |
 | `POST` | `/v0/export/ack` | Advance the durable export ack cursor: `{"seq": N}` — monotonic and idempotent, the cursor as persisted comes back | 200 |
 | `POST` | `/v0/runs` | Open a child Run (below): exactly one of `parent_run_id` or `parent_instance`, plus optional `labels`, `token_budget`, `dollar_cap`, `breach_action`, `external_id` and `issue_credentials` (default `true`: the response carries the child's Run Key and refresh credential once) | 201 + `Location: /v0/runs/{id}` + the Run |
-| `GET` | `/v0/runs` | The Run listing (below): `?selector=&view=exceptions\|all&limit=&cursor=` — the same document `hekma ps --json` prints | 200 |
-| `GET` | `/v0/runs/{id}` | One Run: its row, labels, limits, subtree usage and open children | 200 |
+| `GET` | `/v0/runs` | The Run listing (below): `?selector=&view=exceptions\|all&limit=&cursor=` — the same document `hekma ps --json` prints. Since 0.13.0, `&include=verbs,rate,latched` adds per-Run keys to each item ([below](#include-on-the-run-reads)) | 200 |
+| `GET` | `/v0/runs/{id}` | One Run: its row, labels, limits, subtree usage and open children. Since 0.13.0, `?include=verbs,rate,latched` adds the same keys beside `run` | 200 |
+| `GET` | `/v0/runs/resolve?suffix=` | Since 0.13.0: the Runs whose id ends in the suffix ([below](#run-lookup-by-suffix)) | 200 |
 | `POST` | `/v0/runs/{id}/close` | Close a child Run and every Run beneath it (idempotent; a Run that owns an agent's process is a 409 — stop the instance) | 200 + the Run |
 | `POST` | `/v0/runs/refresh` | Trade a refresh credential (the bearer) once for a new Run Key and refresh credential (below) | 200 + the new pair |
 | `POST` | `/v0/runs/announce` | Announce a Run beneath the bearer announce credential's binding: `{"external_id", "labels"?}` (below) | 201 + `Location` + the Run and its pair once, or 200 + the renewed Run |
@@ -193,10 +199,11 @@ masked, exactly as the CLI displays it).
 | `GET` | `/v0/bindings/{name}/credentials` | The binding's credentials: token ids, classes and states, never a value | 200 |
 | `GET` | `/v0/proxy` | Where the metering proxy listens (`running`, `url`, `port`, `bind`, `tls`, and `public_url` when it binds beyond loopback and `--proxy-public-host` names the address clients use; `url` is the address a supervised agent uses, `http://127.0.0.1:<port>` or the loopback address the proxy is bound to), or why it is not running (`error`); and whether forwarded calls carry the identity headers (`identity_headers`, `stored_identity_headers`, `forced_by_flag`) | 200 |
 | `PATCH` | `/v0/proxy` | Turn the outbound identity headers on or off: `{"identity_headers": false}`. Stored, and applied to the very next forwarded call unless this host was started with an identity-header flag (then from the next start without it); one `proxy_setting` event. Answers the `GET` document | 200 (`400` a body that is not JSON, `415` no JSON `Content-Type`, `422` a bad value) |
-| `GET` | `/v0/host` | This Service Host: `schema_version`, `pid`, `hekma_version`, its Handoff Mode (`handoff`, and `handoff_chosen` when a flag or the environment set it), whether agents run in their own Shim (`shim`), whether the service manager keeps them running when the host stops (`handoff_check`: `verified`, `unsafe` or `unverified`, with `handoff_check_detail`), and `recovery`: the `recovery` event this start recorded after acting on what the previous host left, in the event's own shape (`kind: "recovery"` among its fields), or `null` when it found nothing to reconcile ([hosting](hosting.md)). Operator only | 200 |
+| `GET` | `/v0/host` | This Service Host: `schema_version`, `pid`, `hekma_version`, its Handoff Mode (`handoff`, and `handoff_chosen` when a flag or the environment set it), whether agents run in their own Shim (`shim`), whether the service manager keeps them running when the host stops (`handoff_check`: `verified`, `unsafe` or `unverified`, with `handoff_check_detail`), and `recovery`: the `recovery` event this start recorded after acting on what the previous host left, in the event's own shape (`kind: "recovery"` among its fields), or `null` when it found nothing to reconcile ([hosting](hosting.md)); since 0.13.0, `event_streams`: `{"open", "hold_cap_secs", "hold_remaining_secs"}`, how many `GET /v0/events` streams are open, the 8-hour hold cap, and how much longer the open streams keep an auto-started host from idling out (`null` when none holds it). Operator only | 200 |
 | `POST` | `/v0/host/upgrade` | Hand this host over in place to a fresh copy of its binary (the one now installed): `{"schema_version": 1, "upgrading": true}` once the request is taken. The new host's pid replaces this one in `control.json` once it serves. Operator only; `409 upgrade-unsupported` on an OS without the hand-over (Windows today). `hekma serve --upgrade` calls it | 202 |
 | `GET` | `/v0/calls?run=&token_id=&outcome=&disposition=&status_class=&model=&depth=&binding=&from=&to=&view=all\|problems&limit=&cursor=` | The metering proxy's per-call records, newest first (see [Per-call records](#per-call-records)) | 200 |
 | `GET` | `/v0/calls/{call_id}` | One per-call record | 200 + `{"schema_version", "call"}` |
+| `GET` | `/v0/calls/summary?by=model\|run\|binding\|day&from=&to=&run=&binding=` | Since 0.13.0: the per-call records summed by group, with their estimated cost ([below](#calls-summary)) | 200 |
 
 The identity-bearing reads return the engine's own documents — the same wire
 shapes (and schema versions) the CLI already renders. A `POST` lifecycle verb
@@ -255,6 +262,157 @@ A refusal carries an `error.code`:
 | `invalid-call-id` | 400 | The path's id is not a call id |
 | `call-not-found` | 404 | No record has the call id |
 | `calls-unavailable` | 503 | The calls store could not be read, or a lookup by id met a calls file it could not read (the record might be in it); retry |
+
+## Live-view additions (since 0.13.0)
+
+These additions serve live views such as a terminal dashboard. Every one is
+additive on `/v0`, for the Operator bearer only (a Run Key, refresh or
+announce credential gets `403 forbidden`), and `schema_version` stays `1`.
+The documents that existed before are unchanged unless a request asks:
+`GET /v0/runs` stays byte-identical to `hekma ps --json` without `include`.
+
+**`features` on `GET /v0/version`.** The additions this host serves, so a
+client can grey out what an older host lacks (a host without the field has
+none of them):
+
+| Feature | What it means |
+|---|---|
+| `include-verbs` | `?include=verbs` on the Run reads |
+| `include-rate` | `?include=rate` on the Run reads |
+| `include-latched` | `?include=latched` on the Run reads |
+| `run-dry-run` | `{"dry_run": true}` on the per-Run verbs |
+| `calls-summary` | `GET /v0/calls/summary` |
+| `runs-resolve` | `GET /v0/runs/resolve` |
+| `events-kinds` | `?kinds=` on `GET /v0/events` |
+| `sse-holds-host` | An open event stream keeps an auto-started host alive (at most 8 hours) |
+
+### `include` on the Run reads
+
+`GET /v0/runs?include=verbs,rate,latched` (any subset, any order) adds keys
+to each item; `GET /v0/runs/{id}?include=…` adds them beside `run`. An
+unknown word is `400 invalid-include`.
+
+- **`verbs`**: an object keyed by verb (`pause`, `hold`, `stop`, `resume`,
+  `drain`, `release`, `reject`, `reroute`, `close`), each
+  `{"available": bool, "code"?, "reason"?}`. A verb that is not available
+  carries the `error.code` and the reason its act would answer now: the same
+  planners answer both, so `available: false` with `code: "verb-unavailable"`
+  means `POST /v0/runs/{id}/{verb}` answers that `409`. `close` on an ended
+  Run is reported unavailable (`run-ended`), though the act itself answers
+  `200` and changes nothing. `reroute` is planned as a reroute to a route;
+  the route itself is checked only by the act.
+- **`rate`**: the Run's burn rate over the trailing 60 seconds, from the
+  usage ledger's timestamps (second precision), or `null` with fewer than 2
+  usage records in the window. `{"window_secs": 60, "samples", "tokens",
+  "tokens_per_sec_milli", "since_host_start": false, "projection"?}`:
+  `tokens_per_sec_milli` is tokens per second × 1000, and the figures cover
+  the Run's subtree. `projection`, when the Run has a token limit, is the
+  tightest one: `{"dimension", "remaining_tokens", "secs_to_limit"}`
+  (`dimension` is `tokens_per_run` or `tokens_cumulative`; `secs_to_limit` is
+  rounded up, and `0` once the limit is reached). Dollar limits are not
+  projected yet.
+- **`latched_since`**: each latched breach with when it latched,
+  `[{"dimension", "scope", "action", "since"}]` (`since` is RFC 3339 UTC).
+  The listing's own `latched` entries are unchanged.
+
+A Run that is compacted away between the listing and the decoration gets
+`null` for `verbs` and `latched_since`.
+
+### Dry runs on the per-Run verbs
+
+`POST /v0/runs/{id}/{verb}` with `{"dry_run": true}` in its body (`pause`,
+`resume`, `stop`, `drain`, `hold`, `release`, `reject`, `reroute`, `close`)
+plans the verb and changes nothing:
+
+```json
+{
+  "schema_version": 1,
+  "dry_run": true,
+  "run_id": "run_…",
+  "verb": "hold",
+  "would": "hold",
+  "acts_on": "calls",
+  "from": "active",
+  "to": "held",
+  "reasons": [],
+  "affected_runs": ["run_…"]
+}
+```
+
+`would` is the act the verb maps to on this Run: on a Run with a wire path
+and no process, `pause` would `hold` its calls and `stop` would `reject`
+them. `from` is the Run's status now and `to` the status the act leaves it
+in; `reasons` adds what still stands after the act or how far it reaches.
+`acts_on` is `process` (the verb reaches the agent's process, so every open
+Run of that agent; `agent` names it), `calls` (the Run's model calls at the
+metering proxy) or `run` (the Run's own row: `close`). `affected_runs` is the
+Run and every open Run beneath it. A verb the Run cannot take answers the
+act's own refusal (the `409` and code `include=verbs` names). A dry run is
+for the Operator bearer only, on `close` too, where a Run Key may act. An
+older host ignores `dry_run` and acts, so check `features` for `run-dry-run`
+first.
+
+### Run lookup by suffix
+
+`GET /v0/runs/resolve?suffix=7K4M1N5P` answers the Runs whose id ends in the
+suffix, newest first:
+
+```json
+{ "schema_version": 1, "suffix": "7K4M1N5P", "matches": ["run_…"], "unique": true, "truncated": false }
+```
+
+The suffix is 6 to 26 Crockford base32 characters, any case (`I`, `L`, `O`
+and `U` are refused, never mapped). A Run id is `run_` plus a ULID whose
+last 16 characters are random, so 6 characters (32⁶, about a billion
+values) keep the chance that a given suffix names a second Run under 0.01%
+with 100,000 Runs. No match is a `200` with an empty list; more than 20
+matches lists 20 with `truncated: true`. A missing or malformed suffix is
+`400 invalid-suffix`.
+
+### Calls summary
+
+`GET /v0/calls/summary?by=model|run|binding|day&from=&to=&run=&binding=`
+sums the [per-call records](#per-call-records) by group (`by` defaults to
+`model`; `day` is the call's start date in UTC). `from`, `to`, `run` and
+`binding` filter as on `GET /v0/calls`, with the same refusals; without
+`from` and `to` every kept record counts. A `by` outside the list is
+`400 invalid-by`.
+
+```json
+{
+  "schema_version": 1,
+  "by": "model",
+  "from": null,
+  "to": null,
+  "groups": [
+    { "key": "gpt-5", "calls": 12, "problems": 1,
+      "tokens": { "input": 9000, "output": 2100, "cached": 0 },
+      "unknown_token_calls": 1,
+      "cost": { "micros": 34800, "estimate_label": "estimated" },
+      "unpriced_calls": 0 }
+  ],
+  "totals": { "calls": 12, "problems": 1, "…": "…" },
+  "scan_limited": false
+}
+```
+
+`problems` counts calls with a non-`pass` disposition, a non-`completed`
+outcome or a status outside 2xx and 3xx (the `view=problems` rule). A group
+without a key (a call with no model, Run or binding) has no `key`. Money is
+in micro-dollars (`34800` is $0.0348) with its estimate label: the cost is
+the sum of the usage-ledger rows charged to the group's calls at the rates
+those rows stored, so a call the ledger has no priced row for counts in
+`unpriced_calls` and not in `cost`; `cost` is `null` when no call in the
+group is priced. `scan_limited` is `true` when more than 1,000,000 records
+matched and the summary stopped there; `skipped_files` names a calls file
+that could not be read, as on `GET /v0/calls`.
+
+| Code | Status | When |
+|---|---|---|
+| `invalid-include` | 400 | `include` names a word other than `verbs`, `rate` or `latched` |
+| `invalid-kinds` | 400 | `kinds` on `GET /v0/events` names an unknown kind, or none |
+| `invalid-by` | 400 | `by` on `GET /v0/calls/summary` is not `model`, `run`, `binding` or `day` |
+| `invalid-suffix` | 400 | `suffix` on `GET /v0/runs/resolve` is missing, shorter than 6 or longer than 26 characters, or not Crockford base32 |
 
 ## Runs
 
@@ -899,8 +1057,9 @@ their own: the Run and Policy routes (see [Runs](#runs)), the call records
 agent start that key custody refuses (`409 custody-refused`),
 `PUT /v0/retention` (`invalid-retention`, including a `413` for an oversized
 body), `PATCH /v0/sweep` (`invalid-sweep`), the event stream (`/v0/events`:
-`invalid-selector`, `invalid-cursor`, `cursor-below-retention` and
-`cursor-past-tail`) and the upgrade route (`POST /v0/host/upgrade`:
+`invalid-selector`, `invalid-kinds`, `invalid-cursor`, `cursor-below-retention` and
+`cursor-past-tail`), the 0.13.0 additions (`invalid-include`, `invalid-by`,
+`invalid-suffix`; see [below](#live-view-additions-since-0130)) and the upgrade route (`POST /v0/host/upgrade`:
 `upgrade-unsupported`). Any other refusal carries no `code`: branch on `kind`.
 
 When the failure is an engine error, the `error` object also carries the
@@ -1039,6 +1198,24 @@ design: labels-at-event-time is not stored anywhere, so the filter cannot
 see it. A failed filter read surfaces a `{"kind":"filter-error",…}` frame
 (no id) and drops that one event — surfaced, never a silent skip. A
 malformed `selector` is the `400 invalid-selector` envelope.
+
+**Filter — `?kinds=transition,run,…` (since 0.13.0).** Only events of the
+listed kinds are delivered; it combines with `?selector=` (an event must pass
+both) and with `Last-Event-ID` (the replay is filtered the same way). The
+kinds are the engine's event kinds: `transition`, `budget_breach`,
+`usage_update`, `run`, `policy`, `breach_default_upgraded`, `credential`,
+`binding`, `secret_revealed`, `proxy_setting` and `recovery`. The stream's
+own frames (`lagged`, `filter-error`, `replay-error`) are always delivered.
+An unknown kind, or a `kinds` with none, is the `400 invalid-kinds`
+envelope, naming the kinds this build knows. A client checks that
+`GET /v0/version`'s `features` lists `events-kinds` first: an older host
+ignores the parameter and delivers every kind.
+
+**An open stream holds an auto-started host (since 0.13.0).** While a stream
+is open the host counts it as a request in flight, so an
+[auto-started host](#the-local-endpoint-every-serve) does not idle out under
+a live view. The hold lasts at most 8 hours from when the stream opened;
+`GET /v0/host`'s `event_streams` says how much is left.
 
 **Durable — `GET /v0/instances/{name}/events?cursor=…`.** The engine's
 `resync` batch for one instance, verbatim: family-major, cursor-lossless, read
