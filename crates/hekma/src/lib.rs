@@ -296,10 +296,10 @@ Details:
   --cursor value that continues the listing. The table follows the
   terminal width: when it is too narrow, whole columns drop, lowest priority
   first, and a stderr note names them (--wide shows every column); below 60
-  columns each Run prints as a card. --json carries every figure whole. A read-only read: no
-  host is started and nothing is written. Exit codes: 2 an invalid
-  selector, cursor or limit; 1 a store failure; 0 otherwise — an empty
-  listing included.
+  columns each Run prints as a card. --json carries every figure whole.
+  A read-only read: no host is started and nothing is written. Exit codes:
+  2 an invalid selector, cursor or limit; 1 a store failure; 0 otherwise —
+  an empty listing included.
 
 Examples:
   hekma ps
