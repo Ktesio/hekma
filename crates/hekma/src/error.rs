@@ -244,6 +244,11 @@ diagnostics! {
     /// cap, a Breach Action the child's depth cannot execute, a malformed label
     /// or limit (exit `2`, the usage class).
     RunInvalid => "hekma::run::invalid";
+    /// `hekma top` needs a terminal on both stdin and stdout, and refuses to
+    /// draw under `CI` (exit `2`, the usage class). The message names the
+    /// line-mode reads that work anywhere: `hekma ps --json` and
+    /// `hekma events`.
+    TopNeedsTerminal => "hekma::top::not_a_terminal";
     /// Story 21-2: the Run's (or its parent's) state forbids the request — no
     /// open Run on the instance, an ended parent, a process-owning Run closed
     /// (exit `4`, the invalid-state class).
@@ -333,7 +338,7 @@ mod tests {
             assert!(code.starts_with("hekma::"), "{code}");
             assert!(seen.insert(code), "{code} is used twice");
         }
-        assert_eq!(ALL_CODES.len(), 38);
+        assert_eq!(ALL_CODES.len(), 39);
     }
 
     /// D10: the codes are a public, stable surface, listed in
@@ -380,6 +385,7 @@ mod tests {
             ("agent::io", Box::new(AgentIo::default())),
             ("host::refused", Box::new(ServiceHostRefused::default())),
             ("run::invalid_state", Box::new(RunInvalidState::default())),
+            ("top::not_a_terminal", Box::new(TopNeedsTerminal::default())),
         ];
         for (code, err) in samples {
             assert_eq!(

@@ -272,7 +272,7 @@ pub(crate) async fn live_events(
     .await?;
     Ok(
         Sse::new(event_stream_with(state, rx, selector, kinds, replay))
-            .keep_alive(KeepAlive::default()),
+            .keep_alive(KeepAlive::new().interval(crate::SSE_KEEP_ALIVE)),
     )
 }
 

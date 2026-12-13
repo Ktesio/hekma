@@ -36,6 +36,7 @@ These are the rules the control plane is built to; what does not make them true 
 | **Budgets** | Token and dollar ceilings, per run or over the agent's life, with the action you choose — `warn`, `pause` or `stop` — applied at the usage event that crossed the line, or `block`, which makes the metering proxy refuse further model calls. Dollar figures are estimates from rates you set. |
 | **Any agent** | A built-in `acp` kind for Agent Client Protocol agents (OpenCode, Hermes Agent, GitHub Copilot CLI and Claude Code, through a third-party adapter, are tested against it), and an `adapter.toml` manifest for anything else you can start as a process. The [adapter gallery](https://hekma.ktesio.dev/docs/adapters/) is the validated index of which agents run today, with per-capability honesty tables. |
 | **Scripting** | Versioned JSON output and stable exit codes on every command. |
+| **Live view** | Unreleased: `hekma top`, a read-only terminal view of every open Run, attention first, with budget meters, the 60-second burn rate, live events, Fleet, Policies, calls and the host, and one Run's budget, events and log. It never starts a host and changes nothing. [hekma top](https://hekma.ktesio.dev/docs/top/) |
 | **Embedding** | The engine is the `hekma-engine` crate, with an event stream, so your program can run the fleet without the CLI. |
 
 ## Runs, Policies and wire control
@@ -49,7 +50,7 @@ New in 0.12.0. Each item links to its docs page, which marks any part that is st
 | **Always-on host** | `hekma serve` supervises all the time, and the CLI starts a local one on demand, so agents outlive your terminal. [Run Hekma as a service](https://hekma.ktesio.dev/docs/hosting/) |
 | **Run Keys** | Each Run's own credential: a key per supervised launch in `HEKMA_RUN_KEY`, shown once, stored as a hash, revoked on exit, end or `hekma run revoke-keys`. Key custody (a preview, not yet supported): the Run Key in the agent's API-key slot, so the real provider key never leaves Hekma. [Run Keys](https://hekma.ktesio.dev/docs/run-keys/) |
 | **Attach and wire control** | Framework flows join through one shared proxy, a header or inbound OpenTelemetry; hold a Run's next model call with its state intact, then release, reroute or reject it; sit in front of a gateway such as LiteLLM or Portkey, which can attribute each call by its Run id and labels; and serve clients on other machines over TLS, each call carrying a credential. [Attach](https://hekma.ktesio.dev/docs/attach/) |
-| **Never the reason prod stops** | A preview (Unix): agents in their own Shim survive host crashes and in-place upgrades, and, with Handoff Mode, host restarts; a Shim flags calls that go around the proxy. Planned: `hekma top` shows it all live. [Roadmap](https://hekma.ktesio.dev/docs/status/#roadmap) |
+| **Never the reason prod stops** | A preview (Unix): agents in their own Shim survive host crashes and in-place upgrades, and, with Handoff Mode, host restarts; a Shim flags calls that go around the proxy. Unreleased: `hekma top` shows it all live, read-only ([hekma top](https://hekma.ktesio.dev/docs/top/)). [Roadmap](https://hekma.ktesio.dev/docs/status/#roadmap) |
 
 ## Install
 
@@ -119,7 +120,7 @@ Letting an agent loose in CI? The [Agents in GitHub Actions](https://hekma.ktesi
 | `hekma agent remove` | Remove an agent |
 | `hekma self-update` | Update Hekma through the channel you installed it with |
 
-For Runs and Policies: `hekma run`, `hekma label`, `hekma ps`, `hekma policy` and `hekma budget` (limits on one Run), with `--selector` on `stop`, `pause`, `resume`, `drain` and `run close`; for wire control, `hekma hold`, `release`, `reroute`, `reject`, `hekma binding` and `hekma calls`; `hekma serve` for the Service Host; and for a look at the whole setup, `hekma status`, `hekma events` (a live tail), `hekma why <agent|run>` and `hekma doctor`.
+For Runs and Policies: `hekma run`, `hekma label`, `hekma ps`, `hekma policy` and `hekma budget` (limits on one Run), with `--selector` on `stop`, `pause`, `resume`, `drain` and `run close`; for wire control, `hekma hold`, `release`, `reroute`, `reject`, `hekma binding` and `hekma calls`; `hekma serve` for the Service Host; and for a look at the whole setup, `hekma status`, `hekma events` (a live tail), `hekma why <agent|run>` and `hekma doctor`; and `hekma top` (unreleased) to watch it all live.
 
 The [CLI reference](https://hekma.ktesio.dev/docs/commands/) has every flag, the [exit codes](https://hekma.ktesio.dev/docs/exit-codes/) and the [JSON documents](https://hekma.ktesio.dev/docs/json-output/).
 

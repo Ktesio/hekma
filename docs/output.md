@@ -198,6 +198,7 @@ The words of `why:` and `fix:` may change in a minor version, as all human text 
 | `hekma::agent::duplicate_name` | `2` | An Agent Instance already has that name |
 | `hekma::agent::drain_bound_invalid` | `2` | A drain bound outside 1..=600000 ms |
 | `hekma::run::invalid` | `2` | A Run request that cannot be honoured as given |
+| `hekma::top::not_a_terminal` | `2` | `hekma top` needs a terminal on stdin and stdout, and refuses under `CI` |
 | `hekma::serve::state_dir_busy` | `2` | Another host already serves the state directory |
 | `hekma::serve::options_invalid` | `2` | A `hekma serve` option value is out of range |
 | `hekma::agent::not_found` | `3` | No Agent Instance has that name |

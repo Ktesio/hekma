@@ -20,8 +20,21 @@
 //! line, not the last one seen: the host's gap and error markers (`lagged`,
 //! `filter-error`, `replay-error`) carry none on purpose, and a reader must
 //! not give them the previous event's position.
+//!
+//! A half-open TCP connection (a host machine that slept, a dropped route)
+//! never errors on its own, so a reader that only blocks would wait for
+//! ever. [`TimedReader`] reads on its own thread and gives up when nothing,
+//! not even the host's keep-alive comment, has arrived for
+//! [`SILENCE_LIMIT`]: three missed keep-alives read as a lost host.
 
 use std::io::{self, BufRead};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// How long a stream may stay silent before it reads as lost: three of the
+/// host's keep-alive intervals ([`hekma_host::SSE_KEEP_ALIVE`], 15 s).
+pub(crate) const SILENCE_LIMIT: Duration =
+    Duration::from_secs(hekma_host::SSE_KEEP_ALIVE.as_secs() * 3);
 
 /// One dispatched event-stream frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -145,6 +158,80 @@ impl<R: BufRead> SseReader<R> {
                     line.extend_from_slice(buf);
                     self.inner.consume(len);
                 }
+            }
+        }
+    }
+}
+
+/// What [`TimedReader::next`] read.
+#[derive(Debug)]
+pub(crate) enum Timed {
+    /// A frame or a comment.
+    Item(SseItem),
+    /// The stream ended (the host closed it).
+    End,
+    /// Nothing arrived within the silence limit: the connection is treated
+    /// as lost (the reading thread is left to end on its own).
+    Silent(Duration),
+    /// The read failed.
+    Broken(io::Error),
+}
+
+/// An [`SseReader`] read on its own thread, with a limit on silence.
+pub(crate) struct TimedReader {
+    items: mpsc::Receiver<io::Result<Option<SseItem>>>,
+    limit: Duration,
+    finished: bool,
+}
+
+impl TimedReader {
+    /// Start reading `inner` on a thread of its own. A blocking read cannot
+    /// be cancelled, so the thread is never joined: it ends when the stream
+    /// does, or at its next item once this reader is dropped.
+    pub(crate) fn spawn<R: BufRead + Send + 'static>(inner: R, limit: Duration) -> Self {
+        let (tx, items) = mpsc::sync_channel(256);
+        let failed = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hekma-sse".into())
+            .spawn(move || {
+                let mut reader = SseReader::new(inner);
+                loop {
+                    let item = reader.next_item();
+                    let last = !matches!(item, Ok(Some(_)));
+                    if tx.send(item).is_err() || last {
+                        break;
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            // No thread to read with: the first item says why.
+            let _ = failed.send(Err(err));
+        }
+        Self {
+            items,
+            limit,
+            finished: false,
+        }
+    }
+
+    /// The next item, or why there is none.
+    pub(crate) fn next(&mut self) -> Timed {
+        if self.finished {
+            return Timed::End;
+        }
+        match self.items.recv_timeout(self.limit) {
+            Ok(Ok(Some(item))) => Timed::Item(item),
+            Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.finished = true;
+                Timed::End
+            }
+            Ok(Err(err)) => {
+                self.finished = true;
+                Timed::Broken(err)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.finished = true;
+                Timed::Silent(self.limit)
             }
         }
     }
@@ -287,5 +374,59 @@ data: {\"kind\":\"filter-error\",\"detail\":\"d\"}\n\n";
             sse.next_item().unwrap_err().kind(),
             io::ErrorKind::ConnectionReset
         );
+    }
+
+    #[test]
+    fn the_silence_limit_is_three_keep_alives() {
+        assert_eq!(SILENCE_LIMIT, hekma_host::SSE_KEEP_ALIVE * 3);
+    }
+
+    #[test]
+    fn a_timed_reader_hands_on_items_then_the_end() {
+        let raw: &'static [u8] = b":ka\ndata: x\n\n";
+        let mut timed = TimedReader::spawn(raw, Duration::from_secs(5));
+        assert!(matches!(timed.next(), Timed::Item(SseItem::Comment(_))));
+        assert!(matches!(timed.next(), Timed::Item(SseItem::Frame(_))));
+        assert!(matches!(timed.next(), Timed::End));
+        // Once finished it stays finished.
+        assert!(matches!(timed.next(), Timed::End));
+    }
+
+    /// A body that never sends a byte (a half-open connection).
+    struct Stalled(std::sync::mpsc::Receiver<()>);
+    impl io::Read for Stalled {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn a_silent_stream_reads_as_lost_after_the_limit() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut timed =
+            TimedReader::spawn(io::BufReader::new(Stalled(wait)), Duration::from_millis(50));
+        match timed.next() {
+            Timed::Silent(limit) => assert_eq!(limit, Duration::from_millis(50)),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(timed.next(), Timed::End));
+        drop(release);
+    }
+
+    #[test]
+    fn a_broken_read_is_handed_on() {
+        struct Reset;
+        impl io::Read for Reset {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let mut timed = TimedReader::spawn(io::BufReader::new(Reset), Duration::from_secs(5));
+        match timed.next() {
+            Timed::Broken(err) => assert_eq!(err.kind(), io::ErrorKind::ConnectionReset),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(timed.next(), Timed::End));
     }
 }

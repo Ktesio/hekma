@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &Theme::monochrome(), 80, 24)"
+---
+┌─ hekma top ───────────── no Service Host · read-only · state read every 2 s ─┐
+│ ! No Service Host is running. This is the state directory as it is on disk.  │
+│   Live events need a host. top never starts one; hekma serve does.           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  1 Runs   2 Fleet   3 Policies   4 Calls  [5 HOST]     5 listed · 3 need you │
+├─ SERVICE HOST ───────────────────────────────────────────────────────────────┤
+│                                                                              │
+│   No Service Host is running, so there is nothing to show here.              │
+│   hekma serve starts one; top moves to it as it starts.                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · 1–5 tabs · ? help · q quit                                       │
+└──────────────────────────────────────────────────────────────────────────────┘

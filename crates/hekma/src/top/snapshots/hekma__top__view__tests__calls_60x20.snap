@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────── ● live · 14:02:07Z ─┐
+│  1 Runs   2 Fleet   3 Policies  [4 CALLS]  5 Host        │
+├─ CALLS · problems · 1 ───────────────────────────────────┤
+│ TIME      RUN          MODEL            STATUS OUTCOME   │
+│ 14:01:58  …H9DNQFHXN9  claude-sonnet-5  529    upstream- │
+├─ CALLS · newest first ───────────────────────────────────┤
+│ TIME      RUN          MODEL            STATUS OUTCOME   │
+│ 14:01:58  …H9DNQFHXN9  claude-sonnet-5  200    completed │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · 1–5 tabs · ? help · q quit                   │
+└──────────────────────────────────────────────────────────┘

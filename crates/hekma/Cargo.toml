@@ -23,6 +23,14 @@ path = "src/main.rs"
 name = "hkm"
 path = "src/bin/hkm.rs"
 
+[features]
+# `hekma top` (D2): the live terminal dashboard, on by default. Release
+# builds keep it; `cargo install hekma --no-default-features` leaves the
+# dashboard and its rendering dependency out, and CI builds, lints and
+# tests that path so it does not rot.
+default = ["top"]
+top = ["dep:ratatui"]
+
 [dependencies]
 hekma-engine = { workspace = true }
 # Story 17-2 (AD-2 amendment): the long-running Service Host — the `serve`
@@ -44,6 +52,8 @@ flate2 = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 zip = { workspace = true }
+# `hekma top` only (the `top` feature): see the workspace entry.
+ratatui = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

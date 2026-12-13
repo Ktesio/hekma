@@ -19,7 +19,9 @@
 //!   `{"kind":"replay-error","detail":…}` (the `--since` replay could not
 //!   continue; the command then exits `2`).
 //! * **The end.** When the host shuts down it closes the stream, and the
-//!   command exits `0` after a stderr note. An open stream keeps an
+//!   command exits `0` after a stderr note. A stream that sends nothing for
+//!   45 s, not even the host's 15 s keep-alive, is a lost connection and ends
+//!   the same way. An open stream keeps an
 //!   auto-started host alive for at most 8 hours (since 0.13.0).
 //! * **`--kinds`** asks the host to filter (`?kinds=`, since 0.13.0). An
 //!   older host does not list `events-kinds` in its features and would send
@@ -32,7 +34,7 @@ use serde_json::Value;
 
 use super::agent::state_root;
 use super::host_client::{segment, CallError, HostClient};
-use super::sse::{SseItem, SseReader};
+use super::sse::{SseItem, Timed, TimedReader, SILENCE_LIMIT};
 use crate::error::RunInvalid;
 use crate::ui;
 use crate::ui::palette::Role;
@@ -91,16 +93,22 @@ pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
     let body = host
         .open_stream(&path, args.since)
         .map_err(|err| stream_refusal(err, args.since))?;
-    let mut reader = SseReader::new(BufReader::new(body));
+    let mut reader = TimedReader::spawn(BufReader::new(body), SILENCE_LIMIT);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     loop {
-        let item = match reader.next_item() {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
+        let item = match reader.next() {
+            Timed::Item(item) => item,
+            Timed::End => break,
             // A reset or a dropped connection: the host went away.
-            Err(err) => {
+            Timed::Broken(err) => {
                 ui::note(format!("the event stream broke off: {err}"));
+                return Ok(());
+            }
+            // Not even a keep-alive: a half-open connection, read as a
+            // host that went away.
+            Timed::Silent(limit) => {
+                ui::note(silent_note(limit));
                 return Ok(());
             }
         };
@@ -132,6 +140,17 @@ pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     ui::note("the Service Host closed the event stream (it has stopped)");
     Ok(())
+}
+
+/// The note for a stream that went silent: the host sends a keep-alive
+/// every 15 s, so silence this long means the connection is gone.
+fn silent_note(limit: std::time::Duration) -> String {
+    format!(
+        "the event stream sent nothing for {} s, not even the host's keep-alive (every {} s), \
+         so the host is treated as gone; run the command again to reconnect",
+        limit.as_secs(),
+        hekma_host::SSE_KEEP_ALIVE.as_secs()
+    )
 }
 
 /// `--kinds a,b`: each word one of the engine's event kinds.
@@ -342,7 +361,7 @@ impl Record {
 }
 
 /// The event's time of day, in UTC (`14:02:05Z`), or `--:--:--Z`.
-fn time_of(event: &Value) -> String {
+pub(crate) fn time_of(event: &Value) -> String {
     let at = event["at"]
         .as_str()
         .or_else(|| event["occurred_at"].as_str())
@@ -356,7 +375,7 @@ fn time_of(event: &Value) -> String {
 
 /// What the event is about: its agent, else its Run, else what it names
 /// (the metering proxy, for a proxy setting).
-fn subject_of(event: &Value) -> String {
+pub(crate) fn subject_of(event: &Value) -> String {
     if event["kind"] == "proxy_setting" {
         return "proxy".to_string();
     }
@@ -371,15 +390,18 @@ fn subject_of(event: &Value) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// The few words that say what happened, by kind.
+/// The few words that say what happened, by kind, with each state word in
+/// its colour.
 fn detail_of(kind: &str, event: &Value) -> String {
+    detail_with(kind, event, ui::status::state_word)
+}
+
+/// [`detail_of`] with the state words drawn by `word` (`hekma top` draws
+/// its own colour, so it passes them through plain).
+pub(crate) fn detail_with(kind: &str, event: &Value, word: impl Fn(&str) -> String) -> String {
     let text = |key: &str| event[key].as_str().unwrap_or("").to_string();
     match kind {
-        "transition" => format!(
-            "{} → {}",
-            text("prior_state"),
-            ui::status::state_word(&text("new_state"))
-        ),
+        "transition" => format!("{} → {}", text("prior_state"), word(&text("new_state"))),
         "budget_breach" => format!(
             "{} {} · {}",
             text("dimension"),
@@ -395,16 +417,8 @@ fn detail_of(kind: &str, event: &Value) -> String {
             )
         }
         "run" => match event["prior_status"].as_str() {
-            Some(prior) => format!(
-                "{} · {prior} → {}",
-                text("change"),
-                ui::status::state_word(&text("status"))
-            ),
-            None => format!(
-                "{} · {}",
-                text("change"),
-                ui::status::state_word(&text("status"))
-            ),
+            Some(prior) => format!("{} · {prior} → {}", text("change"), word(&text("status"))),
+            None => format!("{} · {}", text("change"), word(&text("status"))),
         },
         "proxy_setting" => format!("{} {}", text("setting"), text("value")),
         _ => text("change"),
@@ -422,6 +436,14 @@ mod tests {
 
     fn plain(text: &str) -> String {
         console::strip_ansi_codes(text).into_owned()
+    }
+
+    #[test]
+    fn a_silent_stream_says_how_long_and_why() {
+        let note = silent_note(std::time::Duration::from_secs(45));
+        assert!(note.contains("nothing for 45 s"), "{note}");
+        assert!(note.contains("keep-alive (every 15 s)"), "{note}");
+        assert!(note.contains("run the command again"), "{note}");
     }
 
     #[test]

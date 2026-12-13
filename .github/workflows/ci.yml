@@ -1864,6 +1864,125 @@ jobs:
         # contributor's local build.
         run: cargo +1.96.1 check --workspace --all-targets
 
+  features:
+    name: features
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
+      - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ runner.os }}-cargo-features-${{ hashFiles('**/Cargo.lock') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/
+          restore-keys: ${{ runner.os }}-cargo-features-
+      - name: Lint the CLI without its default features
+        if: needs.changes.outputs.rust != 'false'
+        # `hekma top` sits behind the default-on `top` feature (D2); the
+        # build without it (`cargo install hekma --no-default-features`)
+        # must not rot: it builds, lints clean and passes its unit tests.
+        run: cargo +stable clippy -p hekma --no-default-features --all-targets -- -D warnings
+      - name: Test the CLI without its default features
+        if: needs.changes.outputs.rust != 'false'
+        run: cargo +stable test -p hekma --no-default-features --lib
+      - name: Report what the top feature adds to the binary
+        if: needs.changes.outputs.rust != 'false'
+        # Plan PR 4.1a's size proof, measured where the release is built:
+        # the stripped release hekma with and without `top`, into the job
+        # summary. Informational; the job fails only if a build does.
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable build --release -p hekma --bin hekma --no-default-features
+          cp target/release/hekma /tmp/hekma-without-top
+          cargo +stable build --release -p hekma --bin hekma
+          cp target/release/hekma /tmp/hekma-with-top
+          strip /tmp/hekma-without-top /tmp/hekma-with-top
+          without=$(stat -c %s /tmp/hekma-without-top)
+          with=$(stat -c %s /tmp/hekma-with-top)
+          {
+            echo "### Stripped release hekma (x86_64-unknown-linux-gnu)"
+            echo ""
+            echo "| build | bytes |"
+            echo "|---|---|"
+            echo "| --no-default-features | ${without} |"
+            echo "| default (with top) | ${with} |"
+            echo "| top adds | $((with - without)) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  musl:
+    name: musl
+    needs: changes
+    # Runs even if `changes` failed (then its output is empty and every
+    # step below runs): a failed detector must never skip a required check.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Rust jobs skipped (docs/records-only change)
+        # The changes job proved this push touches no Rust input; every
+        # step below is skipped, never the job (a skipped job leaves a
+        # required check unreported). See scripts/ci_changes.py.
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "::notice title=${{ github.job }} skipped::No Rust input changed; see the changes job for the file list."
+      - name: Checkout
+        if: needs.changes.outputs.rust != 'false'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install musl tools
+        # Build-time CI provision only, as in release.yml: musl-gcc compiles
+        # the C dependencies (the bundled SQLite, ring's assembly).
+        if: needs.changes.outputs.rust != 'false'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install Rust
+        if: needs.changes.outputs.rust != 'false'
+        run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+      - name: Cache cargo
+        if: needs.changes.outputs.rust != 'false'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ runner.os }}-cargo-musl-${{ hashFiles('**/Cargo.lock') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/
+          restore-keys: ${{ runner.os }}-cargo-musl-
+      - name: Build the static CLI
+        if: needs.changes.outputs.rust != 'false'
+        # The release's static Linux leg, on every Rust change rather than
+        # only at a tag: a dependency that cannot build for musl (plan PR
+        # 4.1a asks this of ratatui and crossterm) reds here first.
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo +stable build --release --target x86_64-unknown-linux-musl -p hekma
+      - name: Verify static
+        if: needs.changes.outputs.rust != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in hekma hkm; do
+            file "target/x86_64-unknown-linux-musl/release/${bin}" | grep -Eq 'static(ally|-pie) linked'
+          done
+
   governance-vectors:
     name: governance-vectors
     needs: changes

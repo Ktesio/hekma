@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top › …5YY37YCD ───────────── ● live · 14:02:07Z ─┐
+│ run_01M9NGAVZGGNTH8H105YY37YCD                           │
+├──────────────────────────────────────────────────────────┤
+│ ! This Run was compacted past the retention window. Its  │
+│                                                          │
+│ ended      2026-12-01T15:02:00Z (completed)              │
+│ control    announced                                     │
+│ tokens     in 182M · out 26.0M · cached 0                │
+│ opened     2026-12-01T13:41:10Z                          │
+│ compacted  2026-12-09T03:00:00Z                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ esc back · ? help · q quit                               │
+└──────────────────────────────────────────────────────────┘

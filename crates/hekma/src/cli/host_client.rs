@@ -131,6 +131,9 @@ pub(crate) struct HostClient {
     /// The call only PLANS (a `dry_run`): a timeout says nothing was
     /// changed, not that acts may still be committing.
     planning: bool,
+    /// Each `GET` carries [`hekma_host::PASSIVE_READ_HEADER`], so it does not
+    /// keep an auto-started host from idling out (`hekma top`'s polling).
+    passive: bool,
 }
 
 /// The `ureq` agent every call uses: status codes are answers (never
@@ -253,8 +256,10 @@ impl HostClient {
         path: &str,
         last_event_id: Option<u64>,
     ) -> Result<ureq::BodyReader<'static>, CallError> {
-        let mut request = self
-            .agent
+        // A stream is read for as long as it lasts, so it never takes a
+        // bounded client's overall timeout ([`HostClient::bounded`]); its
+        // reader bounds the silence instead (`sse::TimedReader`).
+        let mut request = agent(None)
             .get(format!("{}{path}", self.base))
             .header("Authorization", format!("Bearer {}", self.token))
             .header("Accept", "text/event-stream");
@@ -271,6 +276,33 @@ impl HostClient {
             .read_to_string()
             .map_err(|err| self.transport_error(err))?;
         Err(decode_failure(status, serde_json::from_str(&text).ok()))
+    }
+
+    /// A `GET` whose answer the caller reads whole, refusals included: the
+    /// status and the JSON body, when there is one. Only a transport failure
+    /// is an error. (`hekma top` reads a `410 run-compacted` answer's kept
+    /// summary this way; [`HostClient::call`] would keep only its message.)
+    // Read by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn get_document(&self, path: &str) -> Result<(u16, Option<Value>), CallError> {
+        let response = self
+            .get_request(&format!("{}{path}", self.base))
+            .call()
+            .map_err(|err| self.transport_error(err))?;
+        let status = response.status().as_u16();
+        let text = response
+            .into_body()
+            .read_to_string()
+            .map_err(|err| self.transport_error(err))?;
+        Ok((status, serde_json::from_str(&text).ok()))
+    }
+
+    /// Decode a non-2xx answer [`HostClient::get_document`] returned, as
+    /// [`HostClient::call`] would have.
+    // Read by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn refusal(status: u16, body: Option<Value>) -> CallError {
+        decode_failure(status, body)
     }
 
     /// One stderr note when the host is from another hekma build (it is used
@@ -330,6 +362,7 @@ impl HostClient {
             state_root: state_root.to_path_buf(),
             bound: None,
             planning: false,
+            passive: false,
         })
     }
 
@@ -350,6 +383,31 @@ impl HostClient {
         self
     }
 
+    /// The same client with each `GET` marked a passive read: it does not
+    /// keep an auto-started host from idling out (D8: only an event stream,
+    /// inside its cap, holds the host for a live view). A host older than
+    /// 0.13 ignores the mark.
+    // Used by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn passive(mut self) -> Self {
+        self.passive = true;
+        self
+    }
+
+    /// A `GET` request to `url` with the bearer, and the passive mark when
+    /// this client sends it.
+    fn get_request(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        let request = self
+            .agent
+            .get(url)
+            .header("Authorization", format!("Bearer {}", self.token));
+        if self.passive {
+            request.header(hekma_host::PASSIVE_READ_HEADER, "1")
+        } else {
+            request
+        }
+    }
+
     /// One Control API call. `Ok(Some(json))` for a 2xx with a body,
     /// `Ok(None)` for a 2xx without one; a failure decodes as [`CallError`].
     pub(crate) fn call(
@@ -361,7 +419,7 @@ impl HostClient {
         let url = format!("{}{path}", self.base);
         let auth = format!("Bearer {}", self.token);
         let sent = match (method, body) {
-            ("GET", _) => self.agent.get(&url).header("Authorization", &auth).call(),
+            ("GET", _) => self.get_request(&url).call(),
             ("DELETE", _) => self
                 .agent
                 .delete(&url)
@@ -746,6 +804,30 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_document_read_keeps_the_refusal_body_whole() {
+        let host = fake_host(|method, path| match (method, path) {
+            ("GET", "/v0/version") => Some((200, r#"{"api":"hekma-control-api"}"#)),
+            ("GET", "/v0/runs/run_x") => Some((
+                410,
+                r#"{"error":{"code":"run-compacted","message":"m"},"compacted_run":{"run_id":"run_x"}}"#,
+            )),
+            _ => Some((200, "")),
+        });
+        let root = discovery_at(host, env!("CARGO_PKG_VERSION"));
+        let client = HostClient::find(root.path()).expect("a live host");
+        let (status, body) = client.get_document("/v0/runs/run_x").unwrap();
+        assert_eq!(status, 410);
+        let body = body.unwrap();
+        assert_eq!(body["compacted_run"]["run_id"], "run_x");
+        match HostClient::refusal(status, Some(body)) {
+            CallError::Coded { code, .. } => assert_eq!(code, "run-compacted"),
+            other => panic!("{other:?}"),
+        }
+        let (status, body) = client.get_document("/v0/empty").unwrap();
+        assert_eq!((status, body), (200, None));
     }
 
     #[test]

@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────── ● live · 14:02:07Z ─┐
+│┌─ KEYS ─────────────────────────────── ? or esc closes ─┐│
+├│ MOVE                                                   │┤
+││ ↑ ↓  j k        move                  1–5     switch … ││
+││ PgUp PgDn  g G  page, first, last     enter   open th… ││
+││ esc             back, cancel          ctrl-c  quit     ││
+││                                                        ││
+││ FIND                                  VIEW             ││
+││ /   Selector, as --selector           s   sort: atten… ││
+││ f   find by name or id                    newest, name ││
+││                                       x   exceptions … ││
+││                                       Z   clear ended… ││
+││                                                        ││
+││ This view reads; it changes nothing. hekma agent, hek… ││
+││ hekma budget act on agents and Runs.                   ││
+││                                                        ││
+││ m   mouse on/off (off keeps the terminal's own select… ││
+├│ ctrl-r  read and reconnect now    ctrl-l  redraw    q… │┤
+│└────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────┘

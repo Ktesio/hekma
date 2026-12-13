@@ -136,6 +136,8 @@ pub fn classify(err: &(dyn std::error::Error + 'static)) -> ExitCode {
         || err.is::<crate::error::AgentDrainBoundInvalid>()
         // Story 21-2: a Run request that cannot be honored as given.
         || err.is::<crate::error::RunInvalid>()
+        // `hekma top` without a terminal, or under CI.
+        || err.is::<crate::error::TopNeedsTerminal>()
     {
         ExitCode::Usage
     // 4 — invalid state: the instance is not in a state that permits the op.

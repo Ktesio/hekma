@@ -1590,6 +1590,44 @@ fn kt_consumes_the_engine_only_through_the_blocking_facade() {
         "the CLI must not declare a tokio dependency (the facade is the only runtime \
          bridge): {tokio_refs:?}"
     );
+
+    // `hekma top` (D5): ratatui is used synchronously through its own
+    // crossterm re-export. crossterm's `event-stream` feature pulls futures
+    // into the CLI, and a direct crossterm edge risks a second copy in the
+    // tree, so neither the CLI's manifest nor the workspace entry it
+    // inherits may name them (TOML `#` comments excluded).
+    let workspace_manifest = std::fs::read_to_string(
+        kt_src
+            .ancestors()
+            .nth(3)
+            .expect("the workspace root")
+            .join("Cargo.toml"),
+    )
+    .expect("read the workspace Cargo.toml");
+    for (name, text) in [
+        ("crates/hekma/Cargo.toml", manifest.as_str()),
+        ("Cargo.toml", workspace_manifest.as_str()),
+    ] {
+        let named: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter(|l| l.contains("event-stream"))
+            .collect();
+        assert!(
+            named.is_empty(),
+            "{name} must not name crossterm's `event-stream` feature (top stays \
+             synchronous): {named:?}"
+        );
+    }
+    let crossterm: Vec<&str> = manifest
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| l.trim_start().starts_with("crossterm"))
+        .collect();
+    assert!(
+        crossterm.is_empty(),
+        "the CLI uses crossterm only through ratatui's re-export: {crossterm:?}"
+    );
 }
 
 #[test]

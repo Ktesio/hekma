@@ -2,6 +2,9 @@ mod cli;
 mod error;
 mod exit_code;
 mod install_channel;
+#[cfg(feature = "top")]
+#[doc(hidden)]
+pub mod top;
 mod ui;
 mod update_check;
 
@@ -336,6 +339,25 @@ Examples:
   hekma events --selector env=prod --kinds transition,budget_breach
   hekma events --since 120 --json";
 
+#[cfg(feature = "top")]
+const TOP_AFTER_HELP: &str = "\
+Details:
+  A live, read-only view of the Fleet: every open Run, attention first (an
+  Anomaly, then held, silent and stale), with its budget meter and burn rate,
+  the live events, and tabs for the Fleet, Policies, calls and the Service
+  Host. enter opens a Run's budget, usage, events and its agent's log, read
+  from this machine's disk (--read-only hides the log). It changes nothing
+  and never starts a host: with none running it reads the state directory
+  every 2 s, and it moves to a host when one starts. It needs a terminal on
+  stdin and stdout and refuses under CI (exit 2); hekma ps --json and hekma
+  events give the same data in line mode. ? lists the keys; q or ctrl-c
+  quits. If the terminal is left raw after a kill, reset restores it.
+
+Examples:
+  hekma top
+  hekma top --selector env=prod
+  hekma top --read-only --limit 500";
+
 const WHY_AFTER_HELP: &str = "\
 Details:
   Why an agent or a Run is in its state (a breach, with the config key that
@@ -554,6 +576,29 @@ enum Commands {
         /// Print one NDJSON record per event
         #[arg(long)]
         json: bool,
+    },
+    /// Watch the Fleet live: Runs, budgets, burn rate and events
+    #[cfg(feature = "top")]
+    #[command(
+        about = "Watch the Fleet live: Runs, budgets, burn rate and events",
+        after_help = TOP_AFTER_HELP
+    )]
+    Top {
+        /// Only Runs carrying all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// How many healthy Runs to read per page (default 200, at most
+        /// 1000; 0 means the maximum); the Runs that need you are always
+        /// read in full
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+        /// Hide the agent log pane, for a wall screen or a screen share
+        #[arg(long)]
+        read_only: bool,
+        /// Capture the mouse: click selects, the wheel scrolls, a
+        /// double-click opens (m toggles it)
+        #[arg(long)]
+        mouse: bool,
     },
     /// Say why an agent or Run is in its state, and what undoes it
     #[command(
@@ -2314,6 +2359,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             kinds,
             since,
             json,
+        }),
+        #[cfg(feature = "top")]
+        Some(Commands::Top {
+            selector,
+            limit,
+            read_only,
+            mouse,
+        }) => top::run(top::TopArgs {
+            selector,
+            limit,
+            read_only,
+            mouse,
         }),
         Some(Commands::Why { target, json }) => cli::why::run(&target, json),
         Some(Commands::Doctor { json }) => cli::doctor::run(json),

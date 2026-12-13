@@ -54,7 +54,11 @@ Since 0.13.0 an open `GET /v0/events` stream counts as a request in flight,
 for at most 8 hours from when it opened: a live view left open keeps the host
 up, but not for ever. Past the cap the stream stays open and the 30-second
 idle window starts from the cap. `GET /v0/host` reports the open streams and
-how much longer they hold the host (`event_streams`, below).
+how much longer they hold the host (`event_streams`, below). A `GET` sent with
+the header `X-Hekma-Passive: 1` is not counted as a request at all (since
+0.13.0): `hekma top` marks its 2-second reads that way, so only its event
+stream, inside the cap, holds the host. Any other method counts whatever it
+carries.
 
 ## The operator listener (`--listen`)
 
@@ -1168,7 +1172,9 @@ it is a gap, not an event). The stream ends when the engine is gone **or
 the API shuts down** — a client sees the connection close and can
 reconnect; the engine is unaffected. (The end fires even if the shutdown
 already fired before the stream's first poll — a late subscriber is never
-left hanging.)
+left hanging.) An idle stream carries an SSE comment line every 15 seconds,
+the keep-alive; `hekma events` and `hekma top` treat a stream that sends
+nothing for 45 seconds as a connection that died without closing.
 
 **Resume — `Last-Event-ID: <seq>`.** A reconnect that presents the last id
 it saw is validated BEFORE streaming: a seq below the outbox's retained

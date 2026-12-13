@@ -1,0 +1,6 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+terminal too small (60×12 needed) · use
+hekma ps

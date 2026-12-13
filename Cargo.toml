@@ -111,6 +111,15 @@ thiserror = "2"
 # tree through `ring` (rustls); a direct edge adds no crate (NFR-8).
 getrandom = "0.4"
 ureq = { version = "3", features = ["json"] }
+# `hekma top` (D2, D5, plan PR 4.1a): the terminal dashboard's rendering,
+# behind the `hekma` crate's default-on `top` feature. Synchronous, and used
+# through ratatui's OWN crossterm re-export (`ratatui::crossterm`), so
+# crossterm is never a direct dependency and the tree holds one copy of it;
+# crossterm's `event-stream` feature (futures) stays off (the embed-clean
+# audit pins that neither manifest names it). `default-features = false`
+# leaves ratatui's optional extras (macros, layout cache, extra widgets) out.
+# NFR-8 sign-off: dec-37q9rg, conditional on the 4.1a proof in the PR body.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 semver = "1"
 flate2 = "1"
 sha2 = "0.11"

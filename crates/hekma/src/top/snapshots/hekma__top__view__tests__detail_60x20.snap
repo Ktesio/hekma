@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top › pay-triage ──────────── ● live · 14:02:07Z ─┐
+│ ● active · supervised · hermes       last seen 14:02:01Z │
+│ run_01M9NG78Z7HVPA9WH9DNQFHXN9                  esc back │
+├─ BUDGET ─────────────────────────────────────────────────┤
+│ tokens per run     █████░░░░░│   56%  88.0M left         │
+│ on breach          warn · from Policy fleet-prod         │
+│ burn               ≈ 840 tok/s, 60 s average             │
+│ at this rate       ≈ 28 h to the per-run token limit     │
+├─ EVENTS · this Run · newest first ───────────────────────┤
+│ 14:02:03  usage_update   in 800 / out 90                 │
+│ 13:20:04  transition     starting → running              │
+├─ LOG · read from this machine's disk ────────────────────┤
+│ 14:00:50  out   PAY-2309 routed to billing               │
+│ 14:00:52  out   PAY-2310 routed to billing               │
+│ 14:00:54  out   PAY-2311 routed to billing               │
+│ 14:00:56  out   PAY-2312 routed to billing               │
+│ 14:00:58  out   PAY-2313 routed to billing               │
+├──────────────────────────────────────────────────────────┤
+│ esc back · ? help · q quit                               │
+└──────────────────────────────────────────────────────────┘

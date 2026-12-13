@@ -206,6 +206,19 @@ pub struct ServeOptions {
 /// request before it drains and exits (the tmux-server pattern).
 pub const AUTOSTART_IDLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How often `GET /v0/events` writes a keep-alive comment on an idle stream.
+/// A client that hears nothing for several of these (`hekma events` and
+/// `hekma top` wait three) treats the connection as lost: a half-open TCP
+/// connection never errors on its own.
+pub const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The request header that marks a `GET` as a passive read (since 0.13.0):
+/// the auto-started host does not count it as activity, so it never keeps
+/// the host from idling out. `hekma top` sends it on its 2-second reads, so
+/// the only thing that holds the host for it is its event stream, inside
+/// that stream's 8-hour cap (D8). Any other method counts as always.
+pub const PASSIVE_READ_HEADER: &str = "x-hekma-passive";
+
 /// How often the auto-started host checks for idleness and for its state
 /// root.
 const AUTOSTART_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
