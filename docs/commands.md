@@ -827,12 +827,47 @@ labels for the Selector, and `✗ replay-error: ...` when the replay after
 
 When the host shuts down, the stream ends: the command prints one note on
 stderr and exits `0`. A reader that stops reading (`| head`) ends it cleanly
-with `0` too.
+with `0` too. The host writes a keep-alive comment every 15 seconds; a stream
+that sends nothing for 45 seconds, not even that, is treated as a host that
+went away without closing the connection: the command says so on stderr and
+exits `0`.
 
 Exit codes: `2` an invalid Selector or kind, a `--since` the outbox no longer
 holds (`cursor-below-retention`) or one past its tail (`cursor-past-tail`), or
 a replay that failed; `1` no host running, or a host that refused the stream
 for another reason; `0` when the host shuts down or the reader stops.
+
+## `hekma top [--selector <sel>] [--limit <n>] [--read-only] [--mouse]`
+
+A live, full-screen, read-only view: every open Run attention first, with its
+budget meter and 60-second burn rate, the live events, tabs for the Fleet,
+Policies, calls and the Service Host, and `enter` for one Run's budget, usage,
+events and agent log (read from this machine's disk; `--read-only` hides it).
+It never starts a host: with none running it reads the state directory every
+2 seconds, and it moves to a host when one starts. No key changes anything.
+The page is [hekma top](top.md).
+
+```bash
+hekma top
+hekma top --selector env=prod
+hekma top --read-only
+```
+
+| Flag | Meaning |
+|---|---|
+| `--selector key=value[,key=value...]` | Only Runs carrying all these labels; `/` changes it while `top` runs |
+| `--limit <n>` | Healthy Runs read per page (default 200, at most 1000, `0` the most); the Runs that need you are always read in full |
+| `--read-only` | Hide the agent log pane (for a wall screen or a screen share) |
+| `--mouse` | Click selects, the wheel scrolls, a double-click opens; off by default so the terminal's own copy works (`m` toggles it) |
+
+`top` is exempt from `--json`, `--dry-run` and `--yes`: it prints no document
+and confirms nothing. Exit codes: `2` without a terminal on stdin and stdout,
+under `CI` set to a true value, or with an invalid Selector; the message names
+`hekma ps --json` and `hekma events`, which give the same data in line mode.
+`0` on `q` or `ctrl-c`. The terminal is restored on exit and on a panic; after
+a `SIGTERM` or `SIGHUP` it may be left raw, and `reset` restores it. Release
+builds include `top`; `cargo install hekma --no-default-features` leaves it
+out.
 
 ## `hekma why <agent|run-id> [--json]`
 
@@ -1264,7 +1299,7 @@ Every `hekma` command returns one of these numeric exit codes, so failures can b
 |------|---------|----------------|
 | `0` | Success | The command completed; `--help` and `--version` also exit `0` |
 | `1` | General error | An internal or unexpected failure: filesystem/IO, state store, config load, launch failure, an invalid or unreadable adapter manifest, an adapter manifest whose `contract_version` major does not match this engine's (the FR-30 negotiation gate — the error names both versions and the rule), an adapter declaring no capabilities or no metering source, a failed self-update, a `hekma serve` that could not START (state-dir creation, lock I/O, engine open, runtime build, signal registration — an environment/system failure, not an invocation error), a local Service Host that could not be found, started, or stopped answering for a write (the diagnostic names `<state-dir>/serve.log`), `hekma events` with no host running, or a `hekma doctor` check that failed |
-| `2` | Usage error | An invalid invocation: an unknown flag or a missing/invalid argument, an invalid instance name, an unknown adapter kind, an unknown config key, a duplicate instance name, a `hekma serve` on a state directory another host already serves (the diagnostic names the live holder PID and the stop-it-or-switch-roots remediation), a Run id suffix that ends more than one Run id (the message lists them), or a serve option value outside its documented bounds (e.g. `--stop-window` outside `1..=86400`, a non-loopback `--listen` without `--tls-cert`/`--tls-key`, or an unreadable TLS PEM file) |
+| `2` | Usage error | An invalid invocation: an unknown flag or a missing/invalid argument, an invalid instance name, an unknown adapter kind, an unknown config key, a duplicate instance name, a `hekma serve` on a state directory another host already serves (the diagnostic names the live holder PID and the stop-it-or-switch-roots remediation), a Run id suffix that ends more than one Run id (the message lists them), `hekma top` without a terminal or under `CI`, or a serve option value outside its documented bounds (e.g. `--stop-window` outside `1..=86400`, a non-loopback `--listen` without `--tls-cert`/`--tls-key`, or an unreadable TLS PEM file) |
 | `3` | Not found | The named Agent Instance does not exist, no `adapter.toml` was found at the given `--manifest` path, or no Run has the given run id, or no Run id ends in the given suffix |
 | `4` | Invalid state | The instance is not in a state that permits the operation: not running, an invalid lifecycle transition, removing a running instance without `--force`, attaching/detaching a Memory Backing on a non-terminal instance, attaching a different kind than the one already attached, a stop that could not be confirmed, or a second `send` to an `acp` instance while an ACP turn is still in flight (the first turn is unaffected) |
 | `5` | Unsupported capability | Either the agent's Capability Declaration forbids the operation on this OS (e.g. `pause` or `send` declared `unsupported`), or the operation needs a live interaction channel this session cannot reach — `hekma agent send` to an instance adopted from an earlier session has no recoverable stdin pipe. `hekma agent resume` of a `paused` instance whose CURRENT pause declaration reads `unsupported` lands here too (the dedicated resume diagnostic names the state + the `stop`/`start` recovery), and so does `hekma agent start --detach` of an `engine-observed` instance (its loopback listener dies with the starting command — the refusal fires before anything changes) |

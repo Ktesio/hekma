@@ -159,6 +159,8 @@ KT_COMMANDS = {
     "events",
     "why",
     "doctor",
+    # `hekma top`, the live read-only view (the default-on `top` feature).
+    "top",
 }
 # `hekma run` owns its own subcommand tree (crates/hekma/src/lib.rs `RunCommands`).
 RUN_COMMANDS = {"open", "close", "show", "keys", "revoke-keys", "retention", "reconcile", "sweep"}

@@ -1168,7 +1168,9 @@ it is a gap, not an event). The stream ends when the engine is gone **or
 the API shuts down** — a client sees the connection close and can
 reconnect; the engine is unaffected. (The end fires even if the shutdown
 already fired before the stream's first poll — a late subscriber is never
-left hanging.)
+left hanging.) An idle stream carries an SSE comment line every 15 seconds,
+the keep-alive; `hekma events` and `hekma top` treat a stream that sends
+nothing for 45 seconds as a connection that died without closing.
 
 **Resume — `Last-Event-ID: <seq>`.** A reconnect that presents the last id
 it saw is validated BEFORE streaming: a seq below the outbox's retained
