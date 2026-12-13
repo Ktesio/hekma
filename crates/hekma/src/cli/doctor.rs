@@ -193,14 +193,16 @@ fn owner_only_check(id: &'static str, path: &Path, applies: bool) -> Check {
             format!("{name} is readable only by its owner"),
         ),
         Err(message) => {
-            // The engine's message ends with its own remedy; the check's fix
-            // line carries it, so it is said once.
-            let detail = message
-                .split_once("; fix it with:")
-                .map_or(message.as_str(), |(detail, _)| detail)
-                .to_string();
-            let fix = format!("chmod 600 '{}'", path.display());
-            Check::new(id, Outcome::Fail, detail).fix(fix)
+            // A mode refusal ends with the engine's own remedy; the check's
+            // fix line carries it, so it is said once. Any other refusal (an
+            // unreadable file) has no chmod remedy to offer.
+            match message.split_once("; fix it with:") {
+                Some((detail, remedy)) => {
+                    Check::new(id, Outcome::Fail, detail).fix(remedy.trim().to_string())
+                }
+                None => Check::new(id, Outcome::Fail, message.clone())
+                    .fix("check that the file exists and this user can read it"),
+            }
         }
     }
 }

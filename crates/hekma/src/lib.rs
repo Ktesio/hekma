@@ -2513,7 +2513,6 @@ mod tests {
             "publish",
             "list",
             "show",
-            "doctor",
             "uninstall",
             "remove",
         ] {
@@ -2522,6 +2521,10 @@ mod tests {
                 "retired command `{retired}` must not exist at the top level",
             );
         }
+        // `doctor` was the skill manager's, retired in 0.6.0; 0.13.0 brings
+        // the name back for the agent runner's own checks (the terminal
+        // plan's 6.5, schema approved under D12), not the old command.
+        assert!(cmd.find_subcommand("doctor").is_some());
     }
 
     #[test]

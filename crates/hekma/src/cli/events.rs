@@ -223,7 +223,9 @@ fn stream_refusal(err: CallError, since: Option<u64>) -> Box<dyn std::error::Err
         CallError::Unavailable(message) | CallError::NotSent(message) => {
             CallError::host_diagnostic(message, false)
         }
-        other => CallError::host_diagnostic(format!("{other:?}"), true),
+        // An engine family the host decoded keeps its own diagnostic and
+        // exit class.
+        other => super::agent::RoutedError::Call(other).into_diagnostic(),
     }
 }
 
