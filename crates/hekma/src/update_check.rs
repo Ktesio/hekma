@@ -29,6 +29,66 @@ pub(crate) fn maybe_notice() -> Option<UpdateNotice> {
     )
 }
 
+/// What the last passive check left in its cache, for `hekma status`'s
+/// UPDATE row: read from the cache only, never the network, so it never
+/// blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CachedUpdate {
+    /// Checks are turned off by this variable (`HEKMA_NO_UPDATE_CHECK`,
+    /// `KTESIO_NO_UPDATE_CHECK` or `CI`).
+    Disabled(&'static str),
+    /// No check has recorded a release yet.
+    Unknown,
+    /// The cached latest release is not newer than this build.
+    UpToDate {
+        latest: String,
+        checked_at_unix_secs: u64,
+    },
+    /// The cached latest release is newer.
+    Available {
+        latest: String,
+        checked_at_unix_secs: u64,
+    },
+}
+
+/// [`CachedUpdate`] for this build, from the default cache file.
+pub(crate) fn cached_update() -> CachedUpdate {
+    match disabled_by() {
+        Some(name) => CachedUpdate::Disabled(name),
+        None => cached_update_from(&default_cache_file(), env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// [`CachedUpdate`] read from `cache_file` for `current_version` (checks
+/// enabled).
+fn cached_update_from(cache_file: &Path, current_version: &str) -> CachedUpdate {
+    let Some(cache) = load_cache(cache_file) else {
+        return CachedUpdate::Unknown;
+    };
+    let Some(tag) = cache.latest_tag else {
+        return CachedUpdate::Unknown;
+    };
+    let latest = display_version(&tag);
+    if is_newer_version(current_version, &tag) {
+        CachedUpdate::Available {
+            latest,
+            checked_at_unix_secs: cache.checked_at_unix_secs,
+        }
+    } else {
+        CachedUpdate::UpToDate {
+            latest,
+            checked_at_unix_secs: cache.checked_at_unix_secs,
+        }
+    }
+}
+
+/// The variable that turns the passive check off, when one does.
+fn disabled_by() -> Option<&'static str> {
+    [UPDATE_OPT_OUT_ENV, UPDATE_OPT_OUT_ENV_LEGACY, "CI"]
+        .into_iter()
+        .find(|name| truthy_env(name))
+}
+
 fn check_for_update<T, C>(
     transport: &T,
     clock: &C,
@@ -100,7 +160,7 @@ const UPDATE_OPT_OUT_ENV_LEGACY: &str = "KTESIO_NO_UPDATE_CHECK";
 const UPDATE_OPT_OUT_ENV: &str = "HEKMA_NO_UPDATE_CHECK";
 
 fn automatic_checks_enabled() -> bool {
-    !truthy_env(UPDATE_OPT_OUT_ENV_LEGACY) && !truthy_env(UPDATE_OPT_OUT_ENV) && !truthy_env("CI")
+    disabled_by().is_none()
 }
 
 fn truthy_env(name: &str) -> bool {
@@ -433,6 +493,68 @@ mod tests {
         let notice = check_for_update(&transport, &FakeClock { now: 42 }, &cache_file, "0.3.0");
 
         assert!(notice.is_none());
+    }
+
+    #[test]
+    fn the_cached_update_reads_the_cache_and_never_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cache_file(&dir);
+        assert_eq!(cached_update_from(&path, "0.12.0"), CachedUpdate::Unknown);
+        save_cache(
+            &path,
+            &UpdateCheckCache {
+                checked_at_unix_secs: 7,
+                latest_tag: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_update_from(&path, "0.12.0"), CachedUpdate::Unknown);
+        save_cache(
+            &path,
+            &UpdateCheckCache {
+                checked_at_unix_secs: 7,
+                latest_tag: Some("v0.13.0".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cached_update_from(&path, "0.12.0"),
+            CachedUpdate::Available {
+                latest: "0.13.0".into(),
+                checked_at_unix_secs: 7
+            }
+        );
+        assert_eq!(
+            cached_update_from(&path, "0.13.0"),
+            CachedUpdate::UpToDate {
+                latest: "0.13.0".into(),
+                checked_at_unix_secs: 7
+            }
+        );
+    }
+
+    #[test]
+    fn the_cached_update_names_the_variable_that_turns_checks_off() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved: Vec<_> = ["CI", "KTESIO_NO_UPDATE_CHECK", "HEKMA_NO_UPDATE_CHECK"]
+            .into_iter()
+            .map(|name| (name, env::var_os(name)))
+            .collect();
+        for (name, _) in &saved {
+            env::remove_var(name);
+        }
+        assert_eq!(disabled_by(), None);
+        env::set_var("CI", "true");
+        assert_eq!(cached_update(), CachedUpdate::Disabled("CI"));
+        env::set_var("KTESIO_NO_UPDATE_CHECK", "1");
+        assert_eq!(disabled_by(), Some("KTESIO_NO_UPDATE_CHECK"));
+        env::set_var("HEKMA_NO_UPDATE_CHECK", "yes");
+        assert_eq!(disabled_by(), Some("HEKMA_NO_UPDATE_CHECK"));
+        for (name, value) in saved {
+            restore_env(name, value);
+        }
     }
 
     #[test]

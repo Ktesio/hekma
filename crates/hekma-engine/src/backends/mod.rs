@@ -166,8 +166,12 @@ svc:x:1002:1002::/srv:/usr/sbin/nologin
 
 #[cfg(unix)]
 pub use unix::check_secrets_file_permissions;
+#[cfg(unix)]
+pub use unix::OWNER_ONLY_FILES_CHECKED;
 #[cfg(windows)]
 pub use windows::check_secrets_file_permissions;
+#[cfg(windows)]
+pub use windows::OWNER_ONLY_FILES_CHECKED;
 
 // ---- Story 22-2: home isolation's per-OS variable list ----
 

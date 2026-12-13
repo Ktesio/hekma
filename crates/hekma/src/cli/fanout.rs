@@ -97,11 +97,26 @@ impl Target {
             other => other,
         }
     }
+
+    /// An agent target that is not a registered agent's name but is the end
+    /// of exactly one Run's id is that Run (plan 7.3: short Run ids). A
+    /// suffix that names several Runs is refused (exit `2`) listing them;
+    /// one that names none stays the agent name, so the agent's own answer
+    /// applies.
+    pub(crate) fn resolve_suffix(self) -> Result<Self, Box<dyn std::error::Error>> {
+        match self {
+            Target::Instance(raw) => Ok(match super::run_ref::agent_or_run(&raw)? {
+                Some(run_id) => Target::Run(run_id),
+                None => Target::Instance(raw),
+            }),
+            other => Ok(other),
+        }
+    }
 }
 
 /// Whether an agent named `name` is registered (a read-only look; no
 /// state directory or no such agent is `false`).
-fn is_registered_agent(name: &str) -> bool {
+pub(crate) fn is_registered_agent(name: &str) -> bool {
     super::agent::open_read_only_engine()
         .is_ok_and(|engine| engine.blocking().fleet_entry(name).is_ok())
 }

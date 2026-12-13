@@ -119,7 +119,7 @@ Letting an agent loose in CI? The [Agents in GitHub Actions](https://hekma.ktesi
 | `hekma agent remove` | Remove an agent |
 | `hekma self-update` | Update Hekma through the channel you installed it with |
 
-For Runs and Policies: `hekma run`, `hekma label`, `hekma ps`, `hekma policy` and `hekma budget` (limits on one Run), with `--selector` on `stop`, `pause`, `resume`, `drain` and `run close`; for wire control, `hekma hold`, `release`, `reroute`, `reject`, `hekma binding` and `hekma calls`; and `hekma serve` for the Service Host.
+For Runs and Policies: `hekma run`, `hekma label`, `hekma ps`, `hekma policy` and `hekma budget` (limits on one Run), with `--selector` on `stop`, `pause`, `resume`, `drain` and `run close`; for wire control, `hekma hold`, `release`, `reroute`, `reject`, `hekma binding` and `hekma calls`; `hekma serve` for the Service Host; and for a look at the whole setup, `hekma status`, `hekma events` (a live tail), `hekma why <agent|run>` and `hekma doctor`.
 
 The [CLI reference](https://hekma.ktesio.dev/docs/commands/) has every flag, the [exit codes](https://hekma.ktesio.dev/docs/exit-codes/) and the [JSON documents](https://hekma.ktesio.dev/docs/json-output/).
 

@@ -253,7 +253,7 @@ fn parse(args: &LabelArgs) -> Result<(Target, LabelChange), Box<dyn std::error::
             let target = if looks_like_run_id(first) {
                 Target::Run(first.clone()).prefer_agent()
             } else {
-                Target::Instance(first.clone())
+                Target::Instance(first.clone()).resolve_suffix()?
             };
             (target, rest)
         }

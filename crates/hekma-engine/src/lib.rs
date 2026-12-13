@@ -141,6 +141,14 @@ pub fn check_owner_only_file(path: &std::path::Path) -> Result<(), String> {
         other => other.to_string(),
     })
 }
+
+/// Whether [`check_owner_only_file`] really inspects a file's permissions on
+/// this platform (since 0.13.0): `true` on Unix (mode bits); `false` on
+/// Windows, where it is a documented no-op and a caller such as
+/// `hekma doctor` must say "not checked here" rather than report a pass.
+pub fn owner_only_file_check_applies() -> bool {
+    backends::OWNER_ONLY_FILES_CHECKED
+}
 pub use domain::custody::{SecretRevealedEvent, SECRET_REVEALED_SCHEMA_VERSION};
 pub use domain::recovery::{
     RecoveryChange, RecoveryEvent, RecoveryPosture, RECOVERY_SCHEMA_VERSION,
