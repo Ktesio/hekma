@@ -206,6 +206,12 @@ pub struct ServeOptions {
 /// request before it drains and exits (the tmux-server pattern).
 pub const AUTOSTART_IDLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How often `GET /v0/events` writes a keep-alive comment on an idle stream.
+/// A client that hears nothing for several of these (`hekma events` and
+/// `hekma top` wait three) treats the connection as lost: a half-open TCP
+/// connection never errors on its own.
+pub const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// How often the auto-started host checks for idleness and for its state
 /// root.
 const AUTOSTART_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
