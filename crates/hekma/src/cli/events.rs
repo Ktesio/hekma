@@ -583,12 +583,17 @@ mod tests {
             CallError::Refused("r".into()),
             CallError::Unavailable("u".into()),
             CallError::NotSent("n".into()),
-            CallError::Engine(hekma_engine::EngineError::NotFound { name: "w".into() }),
         ] {
             assert_eq!(
                 classify(stream_refusal(err, None).as_ref()),
                 ExitCode::General
             );
         }
+        // An engine family the host decoded keeps its own exit class.
+        let engine = stream_refusal(
+            CallError::Engine(hekma_engine::EngineError::NotFound { name: "w".into() }),
+            None,
+        );
+        assert_eq!(classify(engine.as_ref()), ExitCode::NotFound);
     }
 }
