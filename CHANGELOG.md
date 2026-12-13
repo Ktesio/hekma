@@ -4,6 +4,19 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — Control API additions for live views: `features[]`, available verbs and dry runs, burn rate, latch times, calls summary, Run lookup by suffix, event kinds, and an open event stream keeps an auto-started host alive (hekma-engine, hekma-host).**
+>
+> Announced ahead of the release that ships it. Every addition is on `/v0`, for the Operator bearer only, marked "since 0.13.0" in `docs/control-api.md`; `schema_version` stays `1`, and `GET /v0/runs` (the `hekma ps --json` document) and `GET /v0/runs/{id}` are byte-identical unless a request asks with `?include=`.
+>
+> - **Added: `GET /v0/version` carries `features`**, the additions this host serves (`include-verbs`, `include-rate`, `include-latched`, `run-dry-run`, `calls-summary`, `runs-resolve`, `events-kinds`, `sse-holds-host`), so a client can tell an older host apart.
+> - **Added: `?include=verbs,rate,latched` on `GET /v0/runs` and `GET /v0/runs/{id}`.** `verbs` gives each verb's `{available, code, reason}` from the same planners that answer the verbs' `409`s; `rate` is the burn rate over the trailing 60 s from the usage ledger's timestamps (`null` below 2 records), projected to the tightest token limit; `latched_since` says when each latched breach latched. An unknown word is `400 invalid-include`.
+> - **Added: `{"dry_run": true}` on `POST /v0/runs/{id}/pause|resume|stop|drain|hold|release|reject|reroute|close`** answers `{schema_version, dry_run: true, run_id, verb, would, acts_on, from, to, reasons, affected_runs}` and changes nothing; a verb the Run cannot take answers the act's own refusal.
+> - **Added: `GET /v0/calls/summary?by=model|run|binding|day&from=&to=&run=&binding=`**: the per-call records summed by group, with the estimated cost in micro-dollars and its estimate label (`400 invalid-by` for another `by`).
+> - **Added: `GET /v0/runs/resolve?suffix=`**: the Runs whose id ends in a 6 to 26 character suffix, with `unique` (`400 invalid-suffix` for a bad one).
+> - **Added: `GET /v0/events?kinds=`** delivers only the listed event kinds, filtered at the stream (`400 invalid-kinds` for an unknown kind).
+> - **Changed: an open `GET /v0/events` stream counts as a request in flight**, so an auto-started host no longer idles out under a live view, for at most 8 hours from when the stream opened. `GET /v0/host` adds `event_streams` (`open`, `hold_cap_secs`, `hold_remaining_secs`).
+> - **Engine surface within `hekma-engine`:** additive, `Engine::run_verbs`, `plan_verb`, `run_rates`, `latched_since`, `resolve_run_suffix`, `calls_summary`, `usage_for_period` (one instance's ledger usage between two times) and `explain` (an agent's or Run's state, since when, causes and remedies), each with its blocking twin; `EngineEvent::kind` and `ENGINE_EVENT_KINDS`; and the types in `hekma_engine::domain::insight`.
+
 > **Unreleased — palette roles, and the site's shades behind `HEKMA_THEME=brand`.**
 >
 > Announced ahead of the release that ships it:
