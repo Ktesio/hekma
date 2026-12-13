@@ -393,21 +393,24 @@ pub fn reconcile(args: ReconcileArgs) -> Result<(), Box<dyn std::error::Error>> 
         );
     } else {
         println!(
-            "✓ Run {} reconciled: {} in / {} out{} ({}, reference {})",
-            args.run_id,
-            args.input,
-            args.output,
-            cost_micros
-                .map(|micros| format!(
-                    ", {}",
-                    hekma_engine::render_dollars(
-                        hekma_engine::Micros(micros),
-                        hekma_engine::EstimateLabel::Reconciled
-                    )
-                ))
-                .unwrap_or_default(),
-            args.source,
-            reference
+            "{}",
+            ui::success_text(format!(
+                "Run {} reconciled: {} in / {} out{} ({}, reference {})",
+                args.run_id,
+                args.input,
+                args.output,
+                cost_micros
+                    .map(|micros| format!(
+                        ", {}",
+                        hekma_engine::render_dollars(
+                            hekma_engine::Micros(micros),
+                            hekma_engine::EstimateLabel::Reconciled
+                        )
+                    ))
+                    .unwrap_or_default(),
+                args.source,
+                reference
+            ))
         );
         println!("  Show the drift with: hekma run show {}", args.run_id);
     }

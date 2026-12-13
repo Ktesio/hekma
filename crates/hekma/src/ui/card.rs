@@ -94,16 +94,19 @@ impl Card {
             })
             .max()
             .unwrap_or(0);
-        let mut lines = vec![self.heading.clone()];
+        // In the ASCII set every separator folds (`·`, `—`, `…`), each value
+        // before it is measured for wrapping.
+        let fold = |text: &str| look.glyphs.fold(text);
+        let mut lines = vec![fold(&self.heading)];
         for block in &self.blocks {
             lines.push(String::new());
             match block {
                 Block::Fields(fields) => {
                     for (label, value) in fields {
-                        lines.extend(field_lines(look, label, value, label_width, width));
+                        lines.extend(field_lines(look, label, &fold(value), label_width, width));
                     }
                 }
-                Block::Lines(block) => lines.extend(block.iter().cloned()),
+                Block::Lines(block) => lines.extend(block.iter().map(|line| fold(line))),
                 Block::Grid(columns, rows) => lines.extend(grid_at(look, columns, rows, width)),
             }
         }
@@ -323,6 +326,34 @@ mod tests {
         assert_eq!(
             field_lines(plain(), "KIND", "mock", 20, 40),
             ["KIND                  mock"]
+        );
+    }
+
+    #[test]
+    fn an_ascii_card_and_its_cells_fold_every_separator() {
+        let ascii = testing::look(false, Glyphs::Ascii);
+        let lines = Card::new(heading(ascii, "Run run_X", Some("held")))
+            .fields(vec![(
+                "CONTROL".into(),
+                "supervised · custody off — none…".into(),
+            )])
+            .grid(
+                vec![TableColumn::new("LIMIT", 1, 20)],
+                vec![vec![TableCell::plain("tokens · per run")]],
+            )
+            .lines(vec!["≈ $1.00 · estimated".into()])
+            .render(ascii, 80);
+        assert!(lines.iter().all(|line| line.is_ascii()), "{lines:#?}");
+        assert!(lines.contains(&"CONTROL  supervised - custody off - none...".to_string()));
+        assert!(
+            lines.contains(&"tokens - per run".to_string()),
+            "{lines:#?}"
+        );
+        assert!(lines.contains(&"~ $1.00 - estimated".to_string()));
+        // Unicode keeps them.
+        assert_eq!(
+            TableCell::plain("a · b").styled_text(plain()),
+            "a · b".to_string()
         );
     }
 

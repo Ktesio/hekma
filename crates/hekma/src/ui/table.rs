@@ -70,16 +70,19 @@ impl TableCell {
         }
     }
 
-    /// The cell as it is drawn in `look`.
+    /// The cell as it is drawn in `look`. In the ASCII set its separators
+    /// fold too (`supervised · custody on` reads `supervised - custody on`),
+    /// before it is measured, so the columns still line up.
     pub(crate) fn styled_text(&self, look: Look) -> String {
         if self.text == DASH {
             return look.paint(Role::Quiet, look.glyphs.dash());
         }
+        let text = look.glyphs.fold(&self.text);
         match self.style {
-            CellStyle::Plain => self.text.clone(),
-            CellStyle::Muted => look.paint(Role::Quiet, &self.text),
-            CellStyle::Skill => look.paint_bold(Role::Handle, &self.text),
-            CellStyle::Status => status_label_on(look, &self.text),
+            CellStyle::Plain => text,
+            CellStyle::Muted => look.paint(Role::Quiet, &text),
+            CellStyle::Skill => look.paint_bold(Role::Handle, &text),
+            CellStyle::Status => status_label_on(look, &text),
         }
     }
 }

@@ -5,7 +5,7 @@ expression: "testing::render(&table, 80, false, Glyphs::Ascii)"
 > Fleet  2 agents · 1 running · 1 registered
 
 NAME   STATE         BUDGET (tok, est. $)             USAGE (tok, est. $)
-echo1  * running     ░░░░░░░░░░│    0%  1000 left +3  in 0 / out 0 · $0.00
+echo1  * running     ░░░░░░░░░░│    0%  1000 left +3  in 0 / out 0 - $0.00
 demo   o registered  -                                in 0 / out 0
 --- stderr
 hidden at this width: kind, supervision, restarts - --wide shows all
