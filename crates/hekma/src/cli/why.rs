@@ -16,10 +16,11 @@
 
 use serde::Serialize;
 
-use hekma_engine::{ExplainSubject, Explanation};
+use hekma_engine::{ExplainSubject, Explanation, RunError};
 
 use super::agent::open_read_only_engine;
 use crate::cli::run::{looks_like_run_id, run_error_class};
+use crate::error::RunNotFound;
 use crate::ui;
 use crate::ui::palette::{paint, Role, Stream};
 
@@ -39,16 +40,32 @@ const LABEL_WIDTH: usize = 8;
 
 /// `hekma why <agent|run> [--json]`.
 pub fn run(target: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let target = if looks_like_run_id(target) {
-        target.to_string()
+    let typed = target;
+    let target = if looks_like_run_id(typed) {
+        typed.to_string()
     } else {
-        super::run_ref::agent_or_run(target)?.unwrap_or_else(|| target.to_string())
+        super::run_ref::agent_or_run(typed)?.unwrap_or_else(|| typed.to_string())
     };
+    // An argument that could be the end of a Run id, but names no Run and
+    // no agent, is not found either way: say both.
+    let could_be_suffix =
+        !looks_like_run_id(typed) && super::run_ref::suffix_shape(typed).is_some();
     let engine = open_read_only_engine()?;
     let explanation = engine
         .blocking()
         .explain(&target)
-        .map_err(|err| run_error_class(&err, err.to_string()))?;
+        .map_err(|err| match err {
+            RunError::InstanceNotFound { .. } | RunError::Invalid { .. } if could_be_suffix => {
+                RunNotFound {
+                    message: format!(
+                        "no agent is named `{typed}` and no Run id ends in it. List the agents \
+                         with `hekma agent list`, the Runs with `hekma ps --all`"
+                    ),
+                }
+                .into()
+            }
+            other => run_error_class(&other, other.to_string()),
+        })?;
     if json {
         let document = WhyDocument {
             schema_version: WHY_SCHEMA_VERSION,
