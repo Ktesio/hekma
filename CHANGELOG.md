@@ -4,7 +4,7 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
-> **Unreleased — v0.13.0, the terminal release: `hekma-engine` 0.13.0 and `hekma-host` 0.2.0 publish to crates.io; `hekma-adapter-api` and `hekma-adapters-hermes` stay at 0.3.0.**
+> **Shipped in v0.13.0 — v0.13.0, the terminal release: `hekma-engine` 0.13.0 and `hekma-host` 0.2.0 publish to crates.io; `hekma-adapter-api` and `hekma-adapters-hermes` stay at 0.3.0.**
 >
 > - **`hekma` 0.13.0** (the CLI the tag publishes) ships every Unreleased banner below, from "state words are coloured by what they mean" up to "`hekma top` acts".
 > - **`hekma-engine` 0.12.0 → 0.13.0** is additive for hosts: the reads behind the live views, listed in the banners below as "Engine surface within `hekma-engine` 0.13.0". Nothing a 0.12.0 host builds, matches or implements changes, and `state.db` keeps its schema.
@@ -12,7 +12,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **`hekma-adapter-api` and `hekma-adapters-hermes` stay at 0.3.0**: nothing under their directories changed since v0.12.0, so their publish steps skip.
 > - **Human-readable output changes in this minor release; `--json` documents and exit codes do not.** The release notes' "Before you upgrade" lists what a script that reads human text should check.
 
-> **Unreleased — `hekma top` acts: pause, stop, hold, budget and more, each asking first with the host's plan; `hekma top --host` watches a remote host.**
+> **Shipped in v0.13.0 — `hekma top` acts: pause, stop, hold, budget and more, each asking first with the host's plan; `hekma top --host` watches a remote host.**
 >
 > Announced ahead of the release that ships it:
 >
@@ -23,7 +23,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Changed: `hekma top --read-only` now also turns every action key off and never starts a host**, besides hiding the log pane.
 > - **Unchanged:** no `--json` document or exit code changes. `hekma agent … --selector` and `hekma budget set`'s breach warning print byte-identical text; their plan steps are now shared with `top`.
 
-> **Unreleased — `hekma top`, a live read-only view of the Fleet; `hekma events` notices a silent stream.**
+> **Shipped in v0.13.0 — `hekma top`, a live read-only view of the Fleet; `hekma events` notices a silent stream.**
 >
 > Announced ahead of the release that ships it:
 >
@@ -32,7 +32,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Added (Control API): a `GET` with `X-Hekma-Passive: 1` is not counted as host activity.** `hekma top` marks its 2-second reads so, so only its event stream holds an auto-started host, for at most 8 hours, and the host idles out after that as it should. Any other method counts as before.
 > - **Build:** `hekma top` is behind the `hekma` crate's default-on `top` cargo feature, with ratatui as its one new dependency (crossterm through ratatui's own re-export, without the `event-stream` feature). `cargo install hekma --no-default-features` builds the CLI without it. No `--json` document or existing exit code changes.
 
-> **Unreleased — errors that say why and what next, help in groups, agent logs in columns, verb lines with both states, and `--json` on `agent start`, `register`, `remove` and `send`.**
+> **Shipped in v0.13.0 — errors that say why and what next, help in groups, agent logs in columns, verb lines with both states, and `--json` on `agent start`, `register`, `remove` and `send`.**
 >
 > Announced ahead of the release that ships it:
 >
@@ -45,7 +45,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Scripts:** exit codes and every existing `--json` document are unchanged. A script that greps human text needs a look: error lines, `agent logs` lines, verb lines and set rows read differently.
 > - **Engine surface within `hekma-engine` 0.13.0:** additive, `TransitionEvent::engine_line_text`, the text of the `engine` capture line a transition writes.
 
-> **Unreleased — `hekma status`, `events`, `why` and `doctor`; `hekma calls summary`; `hekma agent usage --since`; and the end of a Run id works wherever a Run id does.**
+> **Shipped in v0.13.0 — `hekma status`, `events`, `why` and `doctor`; `hekma calls summary`; `hekma agent usage --since`; and the end of a Run id works wherever a Run id does.**
 >
 > Announced ahead of the release that ships it. The new commands' `--json` documents are at `schema_version` 1 and listed in `docs/output.md`; no existing `--json` document or exit code changes.
 >
@@ -58,7 +58,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Added: the end of a Run id is enough.** Every command that takes a Run id also takes its last 6 to 26 characters (`hekma run show 5P0R2T`). A suffix that ends several Run ids exits `2` and lists them; one that ends none exits `3`. A registered agent's name still wins over a suffix that spells it. Before, a suffix was refused as an unknown Run id or agent.
 > - **Engine surface within `hekma-engine` 0.13.0:** additive, `owner_only_file_check_applies()`, whether `check_owner_only_file` really inspects a file's permissions on this platform.
 
-> **Unreleased — the line-mode look: state marks, budget meters, tables that drop whole columns, one card per `show`, one usage note.**
+> **Shipped in v0.13.0 — the line-mode look: state marks, budget meters, tables that drop whole columns, one card per `show`, one usage note.**
 >
 > Announced ahead of the release that ships it:
 >
@@ -69,7 +69,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Changed: the 280-character Usage Ledger note is gone from every command.** `hekma agent list` and `hekma agent usage` print one line, `dollars are off: no Rate configured (cost.rate.input / cost.rate.output)`, only when no Rate is set; the full text is in `hekma agent list --help` and the docs. Nothing follows a `--json` document on stderr but the notes that were already there for a reason (the update notice, a dry run's notes).
 > - **Scripts are unaffected:** every `--json` document and exit code is byte-identical across `--color`, `NO_COLOR`, `CLICOLOR_FORCE`, `HEKMA_ASCII`, `TERM`, the locale, `HEKMA_THEME` and `COLUMNS`, and a test now pins that. A script that greps the human tables or cards needs a look: headers and labels are upper case, and `agent show` no longer prints the "Capabilities for" and "Runtime status" headings.
 
-> **Unreleased — Control API additions for live views: `features[]`, available verbs and dry runs, burn rate, latch times, calls summary, Run lookup by suffix, event kinds, and an open event stream keeps an auto-started host alive (hekma-engine 0.13.0, hekma-host 0.2.0).**
+> **Shipped in v0.13.0 — Control API additions for live views: `features[]`, available verbs and dry runs, burn rate, latch times, calls summary, Run lookup by suffix, event kinds, and an open event stream keeps an auto-started host alive (hekma-engine 0.13.0, hekma-host 0.2.0).**
 >
 > Announced ahead of the release that ships it. Every addition is on `/v0`, for the Operator bearer only, marked "since 0.13.0" in `docs/control-api.md`; `schema_version` stays `1`, and `GET /v0/runs` (the `hekma ps --json` document) and `GET /v0/runs/{id}` are byte-identical unless a request asks with `?include=`.
 >
@@ -82,7 +82,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Changed: an open `GET /v0/events` stream counts as a request in flight**, so an auto-started host no longer idles out under a live view, for at most 8 hours from when the stream opened. `GET /v0/host` adds `event_streams` (`open`, `hold_cap_secs`, `hold_remaining_secs`).
 > - **Engine surface within `hekma-engine` 0.13.0:** additive, `Engine::run_verbs`, `plan_verb`, `run_rates`, `latched_since`, `resolve_run_suffix`, `calls_summary`, `usage_for_period` (one instance's ledger usage between two times) and `explain` (an agent's or Run's state, since when, causes and remedies), each with its blocking twin; `EngineEvent::kind` and `ENGINE_EVENT_KINDS`; and the types in `hekma_engine::domain::insight`.
 
-> **Unreleased — palette roles, and the site's shades behind `HEKMA_THEME=brand`.**
+> **Shipped in v0.13.0 — palette roles, and the site's shades behind `HEKMA_THEME=brand`.**
 >
 > Announced ahead of the release that ships it:
 >
@@ -90,7 +90,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Changed: every colour is one of six roles** (ok, warn, bad, handle, quiet, text; listed in `docs/output.md`), and clap's help and errors use the same palette. Table column headers are now dim instead of bold 256-colour cyan, and the `▸` before a table's title and the `•` before an info line are now dim instead of cyan: colour is kept for state and for what you can type.
 > - This change leaves the words as they were (the line-mode look, above, reshapes them): piped output prints the same characters as before, and `--json` and exit codes are untouched under every theme.
 
-> **Unreleased — `--color auto|always|never`, and colour decided per stream.**
+> **Shipped in v0.13.0 — `--color auto|always|never`, and colour decided per stream.**
 >
 > Announced ahead of the release that ships it:
 >
@@ -100,7 +100,7 @@ Release automation updates this file with a pull request after each `vMAJOR.MINO
 > - **Changed: clap's usage errors and `--help` follow the same choice** (`hekma --color never bogus` prints no colour), in the CLI's colours: flags and commands you can type are cyan, placeholders dim, `error:` red and bold, a rejected value yellow and headings bold, no longer underlined. Help now lists `--color` under every command's Options, and the usage line reads `hekma [OPTIONS] [COMMAND]`.
 > - `--json` output and exit codes are unchanged: stdout is byte-identical under `--color always` and `--color never`. The command reference's environment table now names `HEKMA_STATE_DIR` and `HEKMA_NO_UPDATE_CHECK`, with the `KTESIO_*` names as legacy.
 
-> **Unreleased — state words are coloured by what they mean.**
+> **Shipped in v0.13.0 — state words are coloured by what they mean.**
 >
 > Announced ahead of the release that ships it:
 >

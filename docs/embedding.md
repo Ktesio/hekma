@@ -94,7 +94,7 @@ literals need the new public fields (among them `SpawnSpec.inherit_env`,
 migrates one way. The
 [changelog](../CHANGELOG.md) lists every change under v0.12.0.
 
-**0.13.0** (ships with Hekma v0.13.0) is additive for hosts: nothing a
+**0.13.0** (published with Hekma v0.13.0) is additive for hosts: nothing a
 0.12.0 host builds, matches or implements changes, and `state.db` keeps its
 schema. It adds the reads behind the live views: `Engine::run_verbs`,
 `plan_verb`, `run_rates`, `latched_since`, `resolve_run_suffix`,
@@ -104,8 +104,7 @@ twin) and the types in `hekma_engine::domain::insight`; `BudgetView`'s
 `ScopeUsage`); `EngineEvent::kind`
 and `ENGINE_EVENT_KINDS`; `TransitionEvent::engine_line_text`; and
 `owner_only_file_check_applies()`. The
-[changelog](../CHANGELOG.md) lists them (in its Unreleased banners until the
-v0.13.0 release notes land).
+[changelog](../CHANGELOG.md) lists them under v0.13.0.
 
 Two things to know before depending: the engine's minimum supported Rust is
 **1.96.1** (the workspace `rust-version`; any toolchain at or above it
@@ -492,12 +491,14 @@ does. Four instruments keep that statement honest:
 
 ## Availability
 
-**Published (2026-12-12, with Hekma v0.12.0):** `hekma-engine` 0.12.0,
-`hekma-adapter-api` 0.3.0, `hekma-adapters-hermes` 0.3.0 and `hekma-host`
-0.1.0 (the Service Host the `hekma` CLI depends on) are live on
-[crates.io](https://crates.io). Earlier published lines: `hekma-engine`
-0.4.0 (2026-09-18) and 0.7.0 (with v0.11.0), `hekma-adapter-api` and
-`hekma-adapters-hermes` 0.2.0 (2026-09-18) — the renamed line continuing
+**Published (2026-12-13, with Hekma v0.13.0):** `hekma-engine` 0.13.0
+and `hekma-host` 0.2.0 (the Service Host the `hekma` CLI depends on) are
+live on [crates.io](https://crates.io), beside `hekma-adapter-api` 0.3.0
+and `hekma-adapters-hermes` 0.3.0 (published 2026-12-12 with v0.12.0 and
+unchanged since). Earlier published lines: `hekma-engine` 0.4.0
+(2026-09-18), 0.7.0 (with v0.11.0) and 0.12.0 (with v0.12.0), `hekma-host`
+0.1.0 (with v0.12.0), `hekma-adapter-api` and `hekma-adapters-hermes` 0.2.0
+(2026-09-18) — the renamed line continuing
 the pre-rename `ktesio-*` history (ktesio-engine 0.1.0–0.3.0,
 ktesio-adapter-api 0.1.0, ktesio-adapters-hermes 0.1.0; first release
 v0.7.0, 2026-09-09). The old names each carry ONE final deprecation-shim
