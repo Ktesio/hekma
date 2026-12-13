@@ -6,10 +6,10 @@ expression: "frame(&model, &theme, width, height)"
 │ ● active · supervised · hermes       last seen 14:02:01Z │
 │ run_01M9NG78Z7HVPA9WH9DNQFHXN9                  esc back │
 ├─ BUDGET ─────────────────────────────────────────────────┤
-│ tokens per run   █████░░░░░│   56%  88.0M left           │
-│ on breach        warn · from Policy fleet-prod           │
-│ burn             ≈ 840 tok/s, 60 s average               │
-│ at this rate     ≈ 28 h to the per-run token limit       │
+│ tokens per run     █████░░░░░│   56%  88.0M left         │
+│ on breach          warn · from Policy fleet-prod         │
+│ burn               ≈ 840 tok/s, 60 s average             │
+│ at this rate       ≈ 28 h to the per-run token limit     │
 ├─ EVENTS · this Run · newest first ───────────────────────┤
 │ 14:02:03  usage_update   in 800 / out 90                 │
 │ 13:20:04  transition     starting → running              │

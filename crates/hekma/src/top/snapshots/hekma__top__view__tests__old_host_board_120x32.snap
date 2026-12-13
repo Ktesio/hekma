@@ -24,8 +24,8 @@ expression: "frame(&model, &theme, 120, 32)"
 │ ANOMALY    ▴ breach[warn], still running                    │                          in 800 / out 90               │
 │ ON BREACH  warn (from Policy fleet-prod)                    │ 13:58:41  budget_breach  …5YY37YCD                     │
 │                                                             │                          tokens per run · warn         │
-│ tokens per run   ██████████│█ 104%  over 8.0M               │ 13:52:10  transition     docs-writer                   │
-│ burn             — not reported by this host (hekma 0.12.0) │                          running → paused              │
+│ tokens per run     ██████████│█ 104%  over 8.0M             │ 13:52:10  transition     docs-writer                   │
+│ burn               — not reported by this host (hekma 0.12. │                          running → paused              │
 │                                                             │ 13:20:04  transition     pay-triage                    │
 │                                                             │                          starting → running            │
 │                                                             │                                                        │

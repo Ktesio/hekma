@@ -26,8 +26,8 @@ expression: "frame(&model, &theme, width, height)"
 │ ANOMALY    ▴ breach[warn], still running                    │                          in 800 / out 90               │
 │ ON BREACH  warn (from Policy fleet-prod)                    │ 13:58:41  budget_breach  …5YY37YCD                     │
 │                                                             │                          tokens per run · warn         │
-│ tokens per run   ██████████│█ 104%  over 8.0M               │ 13:52:10  transition     docs-writer                   │
-│ burn             ≈ 1.2k tok/s, 60 s average                 │                          running → paused              │
+│ tokens per run     ██████████│█ 104%  over 8.0M             │ 13:52:10  transition     docs-writer                   │
+│ burn               ≈ 1.2k tok/s, 60 s average               │                          running → paused              │
 │                                                             │ 13:20:04  transition     pay-triage                    │
 │                                                             │                          starting → running            │
 │                                                             │                                                        │

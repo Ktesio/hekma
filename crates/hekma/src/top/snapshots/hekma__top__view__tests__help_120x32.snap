@@ -24,8 +24,8 @@ expression: "frame(&model, &theme, width, height)"
 │ ANOMALY    ▴ breach[wa│ hekma budget act on agents and Runs.                                 │/ out 90               │
 │ ON BREACH  warn (from │                                                                      │CD                     │
 │                       │ m   mouse on/off (off keeps the terminal's own select and copy)      │per run · warn         │
-│ tokens per run   █████│ ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit          │iter                   │
-│ burn             ≈ 1.2│                                                                      │ → paused              │
+│ tokens per run     ███│ ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit          │iter                   │
+│ burn               ≈ 1│                                                                      │ → paused              │
 │                       └──────────────────────────────────────────────────────────────────────┘age                    │
 │                                                             │                          starting → running            │
 │                                                             │                                                        │

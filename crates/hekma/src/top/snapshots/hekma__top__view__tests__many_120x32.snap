@@ -23,8 +23,8 @@ expression: "frame(&model, &theme, width, height)"
 │ STATUS     ● active · last seen 14:02:05Z                   │ 14:02:03  usage_update   pay-triage                    │
 │ ON BREACH  warn (from Policy fleet-prod)                    │                          in 800 / out 90               │
 │                                                             │ 13:58:41  budget_breach  …5YY37YCD                     │
-│ tokens per run   ████░░░░░░│   45%  110M left               │                          tokens per run · warn         │
-│ burn             — tok/s                                    │ 13:52:10  transition     docs-writer                   │
+│ tokens per run     ████░░░░░░│   45%  110M left             │                          tokens per run · warn         │
+│ burn               — tok/s                                  │ 13:52:10  transition     docs-writer                   │
 │                                                             │                          running → paused              │
 │                                                             │ 13:20:04  transition     pay-triage                    │
 │                                                             │                          starting → running            │

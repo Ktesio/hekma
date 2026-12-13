@@ -8,10 +8,10 @@ expression: "frame(&model, &theme, width, height)"
 ├─ ANOMALIES ──────────────────────────────────────────────────────────────────┤
 │ ▴ breach          tokens per run warn since 13:58:41Z, still running         │
 ├─ BUDGET ─────────────────────────────────────────────────────────────────────┤
-│ tokens per run   ██████████│█ 104%  208M of 200M  over 8.0M                  │
-│ on breach        warn · from Policy fleet-prod                               │
-│ burn             ≈ 1.2k tok/s, 60 s average                                  │
-│ at this rate     ≈ 28 h to the per-run token limit                           │
+│ tokens per run     ██████████│█ 104%  208M of 200M  over 8.0M                │
+│ on breach          warn · from Policy fleet-prod                             │
+│ burn               ≈ 1.2k tok/s, 60 s average                                │
+│ at this rate       ≈ 28 h to the per-run token limit                         │
 ├─ EVENTS · this Run · newest first ───────────────────────────────────────────┤
 │ 14:02:05  usage_update   in 1200 / out 140                                   │
 │ 13:58:41  budget_breach  tokens per run · warn                               │

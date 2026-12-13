@@ -4,6 +4,8 @@
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
+use hekma_engine::{BreachAction, ControlDepth, Micros};
+
 use super::*;
 use crate::top::data::{Detail, Feed, Request, SourceState, Tab};
 use crate::top::fixtures;
@@ -398,6 +400,47 @@ fn no_frame_advertises_an_action_key() {
         ] {
             assert!(!text.contains(offer), "{offer} in\n{text}");
         }
+    }
+}
+
+#[test]
+fn every_limit_name_keeps_a_space_before_its_meter() {
+    let mut summary = fixtures::budgeted(
+        fixtures::summary(
+            "run_01M9NG78Z7HVPA9WH9DNQFHXN9",
+            Some("pay-triage"),
+            true,
+            RunStatus::Active,
+            ControlDepth::Supervised,
+        ),
+        112_000,
+        200_000,
+        BreachAction::Warn,
+    );
+    let budget = summary.budget.as_mut().unwrap();
+    budget.view.cumulative_limit = Some(400_000);
+    budget.view.cumulative_remaining = Some(288_000);
+    budget.view.cumulative_cost_cap = Some(Micros(5_000_000));
+    budget.view.cumulative_dollars_remaining = Some(Micros(5_000_000));
+    let lines: Vec<String> = budget_lines(&summary, &Theme::monochrome(), 60)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect();
+    for name in ["tokens per run", "tokens cumulative", "dollars cumulative"] {
+        let line = lines
+            .iter()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} line in {lines:#?}"));
+        let meter = line.chars().nth(LABEL_W).unwrap();
+        assert!(
+            line.chars().nth(LABEL_W - 1) == Some(' ') && meter != ' ',
+            "{name}: the meter starts after a space at column {LABEL_W}: {line:?}"
+        );
     }
 }
 

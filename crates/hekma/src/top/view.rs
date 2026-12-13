@@ -44,6 +44,9 @@ const WIDE_WIDTH: u16 = 110;
 /// the events tail, and the Run detail splits into columns.
 const SPLIT_WIDTH: u16 = 100;
 const SPLIT_HEIGHT: u16 = 28;
+/// The detail's budget label column: the longest limit name,
+/// `dollars cumulative`, and a space before its meter.
+const LABEL_W: usize = 19;
 
 /// Where the board's rows landed, for the mouse and for paging.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1194,7 +1197,7 @@ fn run_card(
     lines.push(Line::raw(""));
     lines.extend(budget_lines(summary, theme, 60));
     lines.push(Line::from(vec![
-        Span::styled(format!("{:<17}", "burn"), theme.role(Role::Quiet)),
+        Span::styled(format!("{:<LABEL_W$}", "burn"), theme.role(Role::Quiet)),
         Span::raw(burn_words(model, rate, summary.record.status, theme)),
     ]));
     lines
@@ -1218,7 +1221,7 @@ fn budget_lines(summary: &RunSummary, theme: &Theme, width: u16) -> Vec<Line<'st
         .unwrap_or_default();
     if uses.is_empty() {
         return vec![Line::from(vec![
-            Span::styled(format!("{:<17}", "budget"), theme.role(Role::Quiet)),
+            Span::styled(format!("{:<LABEL_W$}", "budget"), theme.role(Role::Quiet)),
             Span::styled(
                 format!("{} no limit", theme.dash()),
                 theme.role(Role::Quiet),
@@ -1228,7 +1231,7 @@ fn budget_lines(summary: &RunSummary, theme: &Theme, width: u16) -> Vec<Line<'st
     uses.iter()
         .map(|limit| {
             let mut spans = vec![Span::styled(
-                format!("{:<17}", limit_label(limit.dimension, limit.scope)),
+                format!("{:<LABEL_W$}", limit_label(limit.dimension, limit.scope)),
                 theme.role(Role::Quiet),
             )];
             spans.extend(meter_spans(limit.used, limit.limit, theme));
@@ -1466,18 +1469,24 @@ fn detail(p: &mut Painter, model: &Model) {
             LimitSource::Unset => String::new(),
         };
         budget.push(Line::from(vec![
-            Span::styled(format!("{:<17}", "on breach"), theme.role(Role::Quiet)),
+            Span::styled(
+                format!("{:<LABEL_W$}", "on breach"),
+                theme.role(Role::Quiet),
+            ),
             Span::raw(format!("{}{source}", budget_view.effective_action.as_str())),
         ]));
     }
     budget.push(Line::from(vec![
-        Span::styled(format!("{:<17}", "burn"), theme.role(Role::Quiet)),
+        Span::styled(format!("{:<LABEL_W$}", "burn"), theme.role(Role::Quiet)),
         Span::raw(burn_words(model, open.rate.as_ref(), record.status, &theme)),
     ]));
     if let Some(projection) = open.rate.as_ref().and_then(|rate| rate.projection.as_ref()) {
         if record.status == RunStatus::Active {
             budget.push(Line::from(vec![
-                Span::styled(format!("{:<17}", "at this rate"), theme.role(Role::Quiet)),
+                Span::styled(
+                    format!("{:<LABEL_W$}", "at this rate"),
+                    theme.role(Role::Quiet),
+                ),
                 Span::raw(projection_words(projection, &theme)),
             ]));
         }

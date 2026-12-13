@@ -6,10 +6,10 @@ expression: "frame(&model, &theme, width, height)"
 │ ● active · supervised · hermes                                                                   last seen 14:02:01Z │
 │ run_01M9NG78Z7HVPA9WH9DNQFHXN9                                                                              esc back │
 ├─ BUDGET ─────────────────────────────────────────────────────────────────────┬─ USAGE ───────────────────────────────┤
-│ tokens per run   █████░░░░░│   56%  112M of 200M  88.0M left                 │ in         98.0M tok                  │
-│ on breach        warn · from Policy fleet-prod                               │ out        14.0M tok                  │
-│ burn             ≈ 840 tok/s, 60 s average                                   │ cached     —                          │
-│ at this rate     ≈ 28 h to the per-run token limit                           │ children   2 open                     │
+│ tokens per run     █████░░░░░│   56%  112M of 200M  88.0M left               │ in         98.0M tok                  │
+│ on breach          warn · from Policy fleet-prod                             │ out        14.0M tok                  │
+│ burn               ≈ 840 tok/s, 60 s average                                 │ cached     —                          │
+│ at this rate       ≈ 28 h to the per-run token limit                         │ children   2 open                     │
 ├─ LOG · read from this machine's disk ────────────────────────────────────────┼─ EVENTS · this Run ───────────────────┤
 │ 14:00:20  out   PAY-2294 routed to billing                                   │ 14:02:03  usage_update   in 800 / out │
 │ 14:00:22  out   PAY-2295 routed to billing                                   │ 13:20:04  transition     starting → r │
