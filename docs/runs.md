@@ -1,6 +1,6 @@
 ---
 title: "Runs, Control Depth, ps and top"
-description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget shipped in 0.12.0; hekma top, a live view with actions that ask first, in 0.13.0."
+description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget shipped in 0.12.0; and hekma top, a live view with actions that ask first, shipped in 0.13.0."
 ---
 
 # Runs, Control Depth, ps and top
