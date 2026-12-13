@@ -1,6 +1,6 @@
 [package]
 name = "hekma-host"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Hekma long-running Service Host; drives the engine as a supervised, signal-aware service"
@@ -12,9 +12,10 @@ repository.workspace = true
 # ("Publish hekma-host 0.1.0") made it publishable, because the `hekma` CLI
 # depends on it normally and crates.io refuses a crate whose normal
 # dependencies are unpublished. Its version stays its own line (not the
-# workspace release train). Publication actions always require Islam's
-# explicit go — never flip, tag, or publish autonomously
-# (docs/release-process.md).
+# workspace release train): 0.2.0 publishes with v0.13.0, for the Control
+# API additions and the engine 0.13.0 it depends on. Publication actions
+# always require Islam's explicit go — never flip, tag, or publish
+# autonomously (docs/release-process.md).
 # The TLS test fixtures are throwaway localhost keys used only by the
 # repository's tests; they stay out of the published tarball.
 exclude = ["tests/fixtures/"]
