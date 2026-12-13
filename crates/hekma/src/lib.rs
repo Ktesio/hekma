@@ -3079,12 +3079,14 @@ mod tests {
         let help = parse("hekma --help").err().expect("help is clap's exit");
         assert_eq!(help.exit_code(), 0);
         assert!(!help.use_stderr());
-        // Uncoloured, the help clap renders is the derive's own help.
+        // Uncoloured, the help clap renders is the grouped help with no
+        // escape codes: the colour settings change no words.
         assert_eq!(
             help.to_string(),
-            Cli::command().render_help().to_string(),
+            cli_command_for_tests().render_help().to_string(),
             "the colour settings change no words"
         );
+        assert!(!help.to_string().contains('\u{1b}'));
     }
 
     #[test]
