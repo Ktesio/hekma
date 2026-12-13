@@ -781,6 +781,11 @@ impl Model {
             }
             Verb::Labels | Verb::Reroute => {
                 let Target::Runs(runs) = &target else {
+                    self.notice = Some(
+                        "v reroutes the selected Run, not a whole Selector: press * to turn it \
+                         off first"
+                            .to_string(),
+                    );
                     return Vec::new();
                 };
                 if verb == Verb::Reroute && runs.len() > 1 {
@@ -870,10 +875,27 @@ impl Model {
                 }
                 Vec::new()
             }
-            Dialog::Planning { .. } => {
+            Dialog::Planning { action } => {
                 if matches!(key, Action::No | Action::Back | Action::Quit) {
-                    // The plan that arrives later finds no dialog and is
-                    // dropped; nothing was done.
+                    if action.verb.may_act_at_once() {
+                        // Resume, release and a label edit act on their
+                        // thread without coming back when the plan reaches
+                        // only this Run, so cancelling cannot stop them:
+                        // keep the action in flight, so its result (and
+                        // undo line) still shows, and say so.
+                        self.notice = Some(format!(
+                            "{} {} may already be done: it acts at once when it reaches only \
+                             this Run, so its result shows here when the host answers",
+                            action.verb.word(),
+                            action.target.words()
+                        ));
+                        self.inflight.push(InFlight {
+                            action,
+                            since: super::source::clock_now(),
+                        });
+                    }
+                    // Any other plan that arrives later finds no dialog and
+                    // is dropped; nothing was done.
                     self.close_dialog();
                 }
                 Vec::new()

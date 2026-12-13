@@ -224,7 +224,9 @@ again. If a Run changed since the dialog opened (it moved, ended, or gained
 Runs beneath it), nothing is done and the dialog comes back with the new plan
 and why. The whole Selector is the host's minted set (`POST
 /v0/runs/select`): exactly the Runs it lists, never others, held for 10
-minutes and used once. A set token about to expire, or one the host refuses
+minutes and used once. On `y` the set is minted again; if its table (each
+Run, its status, control and agent) differs from the one shown, nothing is
+done and the new table is shown, else the fresh token is the one acted on. A set token about to expire, or one the host refuses
 (`set-token-expired`, `set-token-used`, `set-token-not-found`), is minted
 again and shown again. A Selector matching more than 1000 Runs is refused,
 never cut, and says so in its own dialog.
@@ -236,8 +238,10 @@ CLI or restart the host, and nothing is done.
 **In flight.** Each action runs on its own thread, so a 30-second stop never
 holds up a pause behind it. The footer's rule shows the queue: `1 in flight:
 stopping pay-triage since 14:02:09Z (up to 30 s)`. Quitting does not cancel
-an action: the host finishes it whatever the connection does (a stop runs its
-whole window). `q` with actions in flight asks first and says so.
+an action the host was sent: the host finishes it whatever the connection
+does (a stop runs its whole window). Marked Runs are sent one request at a
+time, so quitting part-way leaves the ones not yet sent as they were. `q`
+with actions in flight asks first and says so.
 
 **No host running.** The first action with no host asks: `This starts a
 Service Host on <state dir>. Continue? [y/N]`. `top` never starts one
@@ -262,8 +266,10 @@ token comes from the environment variable `FLEET_TOKEN`, then from
 `secrets.toml` in the state directory, as `hekma serve` reads its secrets.
 HTTPS uses the same rustls build as the rest of hekma, trusting the
 built-in web roots; `--ca-cert <file>` adds a private CA's certificates,
-tried after them. Plain `http://` is accepted only on a loopback address.
-A `401` says to check `--bearer-secret`.
+tried after them. Plain `http://` is accepted only on a loopback address,
+and a URL with a `user@` part is refused. A host that cannot be read says
+why on the banner's retry line: a `401` says to check `--bearer-secret`, a
+certificate no trusted root signed says so.
 
 The header names the host: `remote https://fleet.example:7420 · hekma 0.13.0
 · ● live`. The agent log pane is not available (the log file is on the

@@ -982,3 +982,31 @@ fn the_help_lists_the_actions_unless_read_only() {
     act(&mut model, Action::Help);
     two_sizes("help_read_only", &model);
 }
+
+/// Quitting with a marked-Runs action in flight says that the Runs not yet
+/// sent are not acted on (they go one request at a time).
+#[test]
+fn quitting_with_marked_runs_in_flight_says_the_rest_are_not_sent() {
+    use crate::top::action::{Action as Act, Payload, RunRef, Target, Verb};
+    use crate::top::model::{Dialog, InFlight};
+    let mut model = live_board();
+    let run = |id: &str| RunRef {
+        run_id: id.into(),
+        name: id.into(),
+        agent: None,
+    };
+    model.inflight.push(InFlight {
+        action: Act {
+            id: 1,
+            verb: Verb::Hold,
+            target: Target::Runs(vec![run("run_a"), run("run_b")]),
+            payload: Payload::Plain,
+        },
+        since: "14:02:09Z".into(),
+    });
+    model.dialog = Some(Dialog::Quit);
+    let text = frame(&model, &Theme::monochrome(), 120, 32);
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("one at a time"), "{text}");
+    assert!(flat.contains("not acted on"), "{text}");
+}

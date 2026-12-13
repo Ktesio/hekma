@@ -179,6 +179,15 @@ impl std::fmt::Debug for RemoteHost {
 #[cfg(feature = "top")]
 pub(crate) fn remote_url(raw: &str) -> Result<String, String> {
     let url = raw.trim().trim_end_matches('/');
+    // A `user@` part would hide the real host behind the loopback check
+    // (`http://localhost:80@fleet.example` is fleet.example, in the clear),
+    // and a bearer travels in its own header anyway: refused on any scheme.
+    if url.contains('@') {
+        return Err(format!(
+            "--host {url}: give the host without a user@ part (https://<host>:<port>); the \
+             bearer comes from --bearer-secret"
+        ));
+    }
     let rest = if let Some(rest) = url.strip_prefix("https://") {
         rest
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -1373,6 +1382,10 @@ mod tests {
         assert!(remote_url("ftp://fleet.example").is_err());
         assert!(remote_url("https://fleet.example/v0").is_err());
         assert!(remote_url("https://").is_err());
+        // userinfo would hide the real host behind the loopback check.
+        let hidden = remote_url("http://localhost:80@fleet.example").unwrap_err();
+        assert!(hidden.contains("user@"), "{hidden}");
+        assert!(remote_url("https://user:pw@fleet.example:7420").is_err());
     }
 
     #[cfg(feature = "top")]

@@ -2623,6 +2623,17 @@ fn dialog_lines(
                  whole window). Their results will not show here; hekma ps shows them after.",
                 Style::new(),
             ));
+            // Marked Runs go to the host one request at a time: quitting
+            // ends the thread before it sends the rest.
+            if model.inflight.iter().any(
+                |inflight| matches!(&inflight.action.target, Target::Runs(runs) if runs.len() > 1),
+            ) {
+                lines.extend(wrap(
+                    "Marked Runs are sent one at a time, so the ones not yet sent when you quit \
+                     are not acted on.",
+                    Style::new(),
+                ));
+            }
             lines.push(Line::raw(""));
             lines.push(Line::from(vec![
                 Span::styled("[y/N]  ", theme.strong(Role::Text)),

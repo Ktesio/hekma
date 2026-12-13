@@ -335,6 +335,68 @@ fn a_set_token_the_host_refuses_is_minted_again() {
 }
 
 #[test]
+fn y_on_a_set_whose_runs_changed_comes_back_and_acts_on_nothing() {
+    let (connector, seen) = fake(&[], |_, path, _| match path {
+        "/v0/runs/select" => (200, selection()),
+        _ => (200, json!({"results": []})),
+    });
+    // The table shown listed one active Run; the fresh mint lists none.
+    let shown = Plan::Set {
+        token: "set_shown".into(),
+        rows: vec![crate::cli::fanout::PlanRow {
+            run_id: RUN.into(),
+            control: "supervised".into(),
+            status: "active".into(),
+            agent: "pay-triage".into(),
+        }],
+        minted: Instant::now(),
+    };
+    let feed = run(
+        &connector,
+        ActionRequest::Act {
+            action: selector_action(Verb::Stop),
+            shown,
+        },
+    );
+    match feed {
+        ActionFeed::Replanned { why, plan, .. } => {
+            assert!(why.contains("Selector matches changed"), "{why}");
+            assert!(matches!(plan, Plan::Set { ref token, .. } if token == "set_fresh"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let paths: Vec<String> = seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
+    assert_eq!(paths, ["/v0/runs/select"], "nothing acted");
+}
+
+#[test]
+fn y_on_an_unchanged_set_acts_with_the_fresh_token() {
+    let (connector, seen) = fake(&[], |_, path, _| match path {
+        "/v0/runs/select" => (200, selection()),
+        _ => (200, json!({"results": []})),
+    });
+    let shown = Plan::Set {
+        token: "set_shown".into(),
+        rows: Vec::new(),
+        minted: Instant::now(),
+    };
+    let feed = run(
+        &connector,
+        ActionRequest::Act {
+            action: selector_action(Verb::Pause),
+            shown,
+        },
+    );
+    assert!(matches!(feed, ActionFeed::Done { .. }), "{feed:?}");
+    let acted = acts(&seen);
+    let pause = acted
+        .iter()
+        .find(|(_, path, _)| path == "/v0/runs/pause")
+        .expect("the set act");
+    assert_eq!(pause.2["set_token"], "set_fresh");
+}
+
+#[test]
 fn more_than_a_thousand_matches_is_refused_never_cut() {
     let (connector, _) = fake(&[], |_, _, _| {
         (

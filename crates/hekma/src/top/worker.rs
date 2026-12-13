@@ -9,8 +9,10 @@
 //!   verb on a Selector mints a set (`POST /v0/runs/select`), exactly as the
 //!   CLI's fan-out does (more than 1000 Runs is refused, never cut). A
 //!   budget change asks for its own dry run (what breaches at once).
-//! * **Act.** On `y` the plan is asked again; a change (a Run that moved,
-//!   ended or grew children) comes back as a fresh plan instead of acting.
+//! * **Act.** On `y` the plan is asked again (a set is minted again and
+//!   its rows compared); a change (a Run that moved, ended or grew
+//!   children, or a set whose Runs changed) comes back as a fresh plan
+//!   instead of acting.
 //!   A set token older than its 10 minutes (or refused as expired, used or
 //!   forgotten, since a host remembers only 64) is minted again and comes
 //!   back as a fresh plan too.
@@ -281,22 +283,30 @@ fn act(client: &HostClient, action: Action, shown: &Plan) -> ActionFeed {
             "the set token was about to expire (it lives 10 minutes), so the host was asked again",
         );
     }
-    if !matches!(shown, Plan::Set { .. }) {
-        let fresh = match fresh_plan(client, &action) {
-            Ok(plan) => plan,
-            Err(refused) => return ActionFeed::Failed { id, refused },
+    // Re-check on `y`: ask the host again. A set is minted again too (its
+    // token is single-use, so the shown one is never spent on a re-check),
+    // and its rows — each Run, its status, its control and agent — must
+    // match the table shown; the fresh token is the one acted on.
+    let fresh = match fresh_plan(client, &action) {
+        Ok(plan) => plan,
+        Err(refused) => return ActionFeed::Failed { id, refused },
+    };
+    if !shown.same_as(&fresh) {
+        let what = if matches!(shown, Plan::Set { .. }) {
+            "the Runs the Selector matches changed"
+        } else {
+            "the Run changed"
         };
-        if !shown.same_as(&fresh) {
-            return ActionFeed::Replanned {
-                id,
-                plan: fresh,
-                why: "the Run changed since this plan was shown, so here is the host's new plan; \
-                      nothing was done"
-                    .to_string(),
-            };
-        }
+        return ActionFeed::Replanned {
+            id,
+            plan: fresh,
+            why: format!(
+                "{what} since this plan was shown, so here is the host's new plan; nothing was \
+                 done"
+            ),
+        };
     }
-    run_plan(client, &action, shown)
+    run_plan(client, &action, &fresh)
 }
 
 /// Ask for a fresh plan after `why`.

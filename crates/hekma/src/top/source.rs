@@ -74,6 +74,20 @@ const LOG_LINES: usize = 200;
 pub(crate) const REMOTE_LOG: &str = "the agent's log is a file on the host's own disk, and this \
      view is remote (--host), so it is not shown here; on the host, hekma agent logs reads it";
 
+/// Why a remote host could not be read, in the client's own words.
+fn remote_failure(err: CallError) -> String {
+    match err {
+        CallError::Coded { message, .. }
+        | CallError::Refused(message)
+        | CallError::Unavailable(message)
+        | CallError::NotSent(message) => message,
+        CallError::Engine(err) => err.to_string(),
+        CallError::EngineParked(parked) => parked.0.to_string(),
+        CallError::Registry(err) => err.to_string(),
+        CallError::Config(err) => err.to_string(),
+    }
+}
+
 /// The event kinds the board follows.
 pub(crate) const TOP_KINDS: [&str; 4] = ["transition", "budget_breach", "usage_update", "run"];
 
@@ -186,24 +200,28 @@ impl Feeder {
         let mut attempt = 0u32;
         let since = clock_now();
         while !self.closed {
-            if let Some(host) = self.locate() {
-                attempt = 0;
-                self.serve_host(host);
-                continue;
-            }
+            let Some(spec) = self.remote.clone() else {
+                return;
+            };
+            // The host's own words for why not (a refused bearer says to
+            // check --bearer-secret; an unknown issuer names the trust), never
+            // a generic line in their place.
+            let reason = match HostClient::remote(&spec) {
+                Ok(host) => {
+                    attempt = 0;
+                    self.serve_host(host.passive().planning(READ_BOUND));
+                    continue;
+                }
+                Err(err) => remote_failure(err),
+            };
             attempt += 1;
             let wait = backoff(attempt);
-            let url = self
-                .remote
-                .as_ref()
-                .map(|r| r.url.clone())
-                .unwrap_or_default();
             self.source(SourceState::Lost {
                 since: since.clone(),
                 data_age_secs: 0,
                 attempt,
                 retry_in_secs: wait.as_secs(),
-                reason: format!("{url} could not be reached with the given bearer and trust"),
+                reason,
             });
             let deadline = Instant::now() + wait;
             while let Some(left) = deadline.checked_duration_since(Instant::now()) {

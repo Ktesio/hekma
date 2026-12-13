@@ -185,3 +185,53 @@ fn a_replaced_stream_stops_and_hands_nothing_on() {
     forward(raw, 7, &live, tx);
     assert!(rx.try_recv().is_err());
 }
+
+/// A remote host that cannot be read says why in its own words: a refused
+/// bearer names `--bearer-secret`, never a generic line in its place.
+#[test]
+fn a_remote_host_that_refuses_the_bearer_says_so() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"error":{"code":"unauthorized","message":"no"}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 401 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (out, feed) = std::sync::mpsc::channel();
+    let (inbox_tx, inbox) = std::sync::mpsc::channel();
+    let feeder = Feeder::new(
+        dir.path().to_path_buf(),
+        false,
+        50,
+        None,
+        out,
+        inbox,
+        inbox_tx.clone(),
+    )
+    .remote(Some(RemoteHost {
+        url: format!("http://{addr}"),
+        token: std::sync::Arc::new(hekma_engine::SecretString::new("t")),
+        ca_certs: Vec::new(),
+    }));
+    std::thread::spawn(move || feeder.run());
+    match feed.recv_timeout(Duration::from_secs(10)).unwrap() {
+        Feed::Source(SourceState::Lost {
+            reason, attempt, ..
+        }) => {
+            assert_eq!(attempt, 1);
+            assert!(reason.contains("--bearer-secret"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(inbox_tx);
+}

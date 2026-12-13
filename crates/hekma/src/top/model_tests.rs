@@ -1000,3 +1000,64 @@ fn a_plan_for_a_cancelled_dialog_is_dropped() {
     );
     assert!(model.dialog.is_none());
 }
+
+#[test]
+fn cancelling_a_resume_while_it_plans_still_shows_what_it_did() {
+    let mut model = live_model();
+    select(&mut model, DOCS_WRITER);
+    let action = planned_action(&act(&mut model, Action::Verb(Verb::Resume)));
+    // esc while the host plans: a resume acts at once on its thread, so it
+    // cannot be called back; the screen says so and keeps it in flight.
+    act(&mut model, Action::Back);
+    assert!(model.dialog.is_none());
+    assert!(model
+        .notice
+        .as_deref()
+        .unwrap()
+        .contains("may already be done"));
+    assert_eq!(model.inflight.len(), 1);
+    action_feed(
+        &mut model,
+        ActionFeed::Done {
+            id: action.id,
+            results: vec![RunResult {
+                run_id: DOCS_WRITER.into(),
+                result: Ok("resumed".into()),
+            }],
+            notes: Vec::new(),
+            undo: None,
+        },
+    );
+    assert!(model.inflight.is_empty());
+    let done = model.done.clone().unwrap();
+    assert!(done.contains("docs-writer resumed"), "{done}");
+    // A resume that reached more than one Run came back as a plan instead:
+    // with its dialog gone it is dropped, and nothing was done.
+    let action = planned_action(&act(&mut model, Action::Verb(Verb::Resume)));
+    act(&mut model, Action::Back);
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan: plan_for(&action, "resume", "held", "active"),
+        },
+    );
+    assert!(model.dialog.is_none());
+    assert!(model.inflight.is_empty());
+}
+
+#[test]
+fn reroute_with_the_whole_selector_on_says_why_it_does_nothing() {
+    let mut model = Model::new(false, false, Some("team=pay".into()));
+    feed(&mut model, Feed::Source(fixtures::live()));
+    feed(&mut model, Feed::Snapshot(Box::new(fixtures::snapshot())));
+    act(&mut model, Action::WholeSelector);
+    let requests = act(&mut model, Action::Verb(Verb::Reroute));
+    assert!(requests.is_empty());
+    assert!(model.dialog.is_none());
+    assert!(model
+        .notice
+        .as_deref()
+        .unwrap()
+        .contains("press * to turn it off"));
+}
