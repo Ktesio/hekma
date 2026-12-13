@@ -153,8 +153,7 @@ fn remote_host(
         }
         return Ok(None);
     };
-    let url =
-        crate::cli::host_client::remote_url(raw).map_err(|why| usage(format!("--host: {why}")))?;
+    let url = crate::cli::host_client::remote_url(raw).map_err(usage)?;
     let Some(name) = args.bearer_secret.as_deref() else {
         return Err(usage(
             "--host needs --bearer-secret <NAME>: the secret holding the host's bearer token \

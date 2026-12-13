@@ -25,7 +25,7 @@ Hekma is a [Ktesio](https://ktesio.com) project, developed in the open at [ktesi
 
 ## The control plane
 
-New in 0.12.0. Each page marks what is a preview (key custody, the Shim) or planned (the framework helpers, `hekma top`'s action keys); [`hekma top`](top.md), read-only, is unreleased.
+New in 0.12.0. Each page marks what is a preview (key custody, the Shim) or planned (the framework helpers); [`hekma top`](top.md), with its action keys, is unreleased.
 
 - [Runs, Control Depth, ps and top](runs.md)
 - [Policies and the warn default](policies.md)

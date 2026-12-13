@@ -1345,4 +1345,61 @@ mod tests {
             .downcast_ref::<ServiceHostUnavailable>()
             .is_some());
     }
+
+    #[cfg(feature = "top")]
+    #[test]
+    fn a_remote_url_is_https_or_loopback_http_with_no_path() {
+        assert_eq!(
+            remote_url("https://fleet.example:7420/").unwrap(),
+            "https://fleet.example:7420"
+        );
+        assert!(remote_url("http://127.0.0.1:7420").is_ok());
+        assert!(remote_url("http://localhost:7420").is_ok());
+        assert!(remote_url("http://[::1]:7420").is_ok());
+        let clear = remote_url("http://fleet.example:7420").unwrap_err();
+        assert!(clear.contains("use https://"), "{clear}");
+        assert!(remote_url("ftp://fleet.example").is_err());
+        assert!(remote_url("https://fleet.example/v0").is_err());
+        assert!(remote_url("https://").is_err());
+    }
+
+    #[cfg(feature = "top")]
+    #[test]
+    fn a_ca_cert_file_must_hold_a_certificate() {
+        let err = ca_certs_of(b"not a pem", "ca.pem").unwrap_err();
+        assert!(err.contains("no PEM certificate"), "{err}");
+    }
+
+    #[cfg(feature = "top")]
+    #[test]
+    fn a_remote_host_is_checked_under_its_bearer() {
+        let spec = |addr: std::net::SocketAddr| RemoteHost {
+            url: format!("http://{addr}"),
+            token: std::sync::Arc::new(hekma_engine::SecretString::new("t")),
+            ca_certs: Vec::new(),
+        };
+        let refused = fake_host(|_, _| Some((401, r#"{"error":{"code":"unauthorized"}}"#)));
+        match HostClient::remote(&spec(refused)) {
+            Err(CallError::Coded { code, message }) => {
+                assert_eq!(code, "unauthorized");
+                assert!(message.contains("--bearer-secret"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a 401 is not a host"),
+        }
+        let foreign = fake_host(|_, _| Some((200, r#"{"api":"something-else"}"#)));
+        assert!(HostClient::remote(&spec(foreign)).is_err());
+        let host = fake_host(|_, _| {
+            Some((
+                200,
+                r#"{"api":"hekma-control-api","host_version":"0.13.0"}"#,
+            ))
+        });
+        let client = HostClient::remote(&spec(host)).unwrap();
+        assert!(client.is_remote());
+        assert_eq!(client.hekma_version(), "0.13.0");
+        assert!(client.describe().starts_with("the Service Host at http://"));
+        // The token never shows in a debug print.
+        assert!(!format!("{:?}", spec(host)).contains("\"t\""));
+    }
 }

@@ -1,6 +1,6 @@
 ---
 title: "hekma top"
-description: "A live, read-only terminal view of the Fleet: Runs attention first, budget meters, burn rate, events, and a detail view for each Run."
+description: "A live terminal view of the Fleet: Runs attention first, budget meters, burn rate, events, a detail view for each Run, and actions that ask first."
 ---
 
 # `hekma top`
@@ -11,25 +11,30 @@ meter and burn rate, the live events, and tabs for the Fleet, Policies,
 calls and the Service Host. `enter` opens one Run: its budget, usage, its
 own events and its agent's log.
 
-It only reads. No key in `top` pauses, stops, holds or changes anything, and
-it never starts a Service Host. Use `hekma agent`, `hekma hold` and
-`hekma budget` to act.
+It can also act: pause, resume, hold, release, drain, stop, reject, close,
+reroute, a Run's budget and its labels. Anything that ends, parks or
+breaches a Run asks first, with the host's own plan (see
+[Actions](#actions)). `--read-only` turns every action key off.
 
 ```bash
 hekma top
 hekma top --selector env=prod
 hekma top --read-only --limit 500
+hekma top --host https://fleet.example:7420 --bearer-secret FLEET_TOKEN
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--selector key=value[,key=value...]` | Only Runs carrying all these labels, as on `hekma ps`. It is sent to the host (`?selector=` on `/v0/runs` and `/v0/events`); `/` changes it while `top` runs |
 | `--limit <n>` | How many healthy Runs to read per page: default 200, at most 1000, `0` means the most. The Runs that need you are always read in full |
-| `--read-only` | Hide the agent log pane. Agents print secrets to their logs; use this on a wall screen or in a screen share |
+| `--read-only` | Only read: every action key is off, no Service Host is ever started, and the agent log pane is hidden (agents print secrets to their logs). Use it on a wall screen or in a screen share |
 | `--mouse` | Capture the mouse: a click selects, the wheel scrolls, a double-click opens. Off by default, because capturing the mouse stops the terminal's own select and copy of a Run id. `m` turns it on and off |
+| `--host <url>` | Watch and act on a remote Service Host instead of this state directory's own: `https://…`, or `http://` on a loopback address. See [A remote host](#a-remote-host) |
+| `--bearer-secret <NAME>` | With `--host`: the secret holding the host's bearer token, resolved as `hekma serve` resolves its secrets (the environment variable `NAME`, then `secrets.toml`) |
+| `--ca-cert <file>` | With `--host`: a PEM file of certificates to trust for the host (a private CA), tried after the built-in web roots |
 
 `top` has no `--json`, `--dry-run` or `--yes`: it is an interactive view with
-no document to print and nothing to confirm. For the same data in a script,
+no document to print, and its own dialogs are its confirmation. For the same data in a script,
 use `hekma ps --json` (the Runs) and `hekma events --json` (the live events).
 
 ## Where the data comes from
@@ -126,7 +131,12 @@ agent's transitions, for the Run that owns the process) and the agent's log.
 
 The log pane is titled `LOG · read from this machine's disk`: it is the same
 file `hekma agent logs` reads, on this machine, not something the host sends.
-`--read-only` hides it.
+`--read-only` hides it, and it is not available for a remote host (the file
+is on the host's machine); the pane says so.
+
+When the host lists `include-verbs`, the detail also says which action keys
+work on this Run (`keys here: p pause · t stop · …`) and which do not, with
+the host's reason code (`not here: c close (owns-process)`).
 
 A Run that ends while open says so. A Run compacted past the retention window
 (`410` from the host) shows the summary the host kept. A host older than 0.13
@@ -149,10 +159,10 @@ cannot say when a breach latched, and the detail says that instead.
 | `↑` `↓`, `j` `k` | Move |
 | `PgUp` `PgDn`, `g` `G` | Page, first, last |
 | `enter` | Open the selected Run |
-| `esc` | Back, or cancel what you are typing |
+| `esc` | Back, cancel what you are typing, or clear the marks |
 | `1` to `5` | Switch tab |
 | `/` | A Selector, in the `--selector` grammar, sent to the host. An empty one clears it |
-| `f` | Find by name or id among the loaded rows |
+| `f` | Find by name or id among the loaded rows; the end of a Run id that no loaded row matches (6 or more letters and digits) is looked up and opens |
 | `s` | Sort: attention, fullest budget, fastest burn, newest, name |
 | `x` | Only the Runs that need you, or every open Run |
 | `Z` | Clear ended Runs from the board |
@@ -160,9 +170,105 @@ cannot say when a breach latched, and the detail says that instead.
 | `?` | The key help |
 | `ctrl-r` | Read and reconnect now |
 | `ctrl-l` | Redraw the screen |
-| `q`, `ctrl-c` | Quit |
+| `q`, `ctrl-c` | Quit (asks first while an action is in flight) |
+
+Action keys (off with `--read-only`):
+
+| Key | Does | Asks first |
+|---|---|---|
+| `p` | Pause the agent (a wire Run: hold its calls) | yes |
+| `r` | Resume | no, when it reaches only this Run |
+| `h` | Hold the Run's calls at the metering proxy | yes |
+| `u` | Release a hold | no, when it reaches only this Run |
+| `d` | Drain the agent | yes |
+| `t` | Stop the agent, or end a wire Run; `-` and `+` change the graceful window in the dialog | yes |
+| `w` | Reject the Run's calls | yes |
+| `c` | Close a Run that owns no process | yes |
+| `v` | Reroute the Run's calls via `<binding>/<route>`, or back to their own route | yes |
+| `b` | The budget editor, on this Run only | yes |
+| `e` | Edit the Run's bound labels: `key=value` binds, `-key` unbinds | no |
+| `space` | Mark the selected Run (the next action takes the marked Runs) | |
+| `*` | The next action takes every Run the Selector matches | |
+
+No key does something harmless in one case and something destructive in
+the other: every action key is lower case and its capital does nothing, and
+the only capitals that do anything (`G`, `Z`) are not actions. Caps lock
+never turns a view key into an action.
 
 The footer shows only the keys that work where you are.
+
+## Actions
+
+**What asks first.** Anything that ends, parks or breaches a Run asks:
+pause, hold, drain, stop, reject, close, reroute, any budget change, and any
+action on more than one Run (marks, the whole Selector, or an agent with
+several Runs). The dialog shows the host's plan (each Run's dry run: what it
+would do, `active → held`, and its blast radius, such as `pauses agent
+pay-triage: 3 Runs`), the CLI command that does the same, and `[y/N]`. Only
+`y` confirms; `n` and `esc` cancel, and `enter` never confirms, it says so.
+
+Resume, release and a label edit act at once, and only when the host's plan
+reaches exactly this Run. Each leaves an undo line in the footer:
+`✓ docs-writer resumed · p pauses it again (asks first)`, or, for labels,
+`✓ pay-triage labels set · undo: e then env=staging`.
+
+**The Runs an action takes.** The open detail's Run; else every Run the
+Selector matches when `*` is on; else the marked Runs; else the selected
+Run. Every action is bound to the Run ids it was pressed on, never a row.
+The board's order holds (`order held` in its title) while a dialog or a mark
+is open, so nothing moves under the cursor. The budget and label editors
+always take the selected Run only.
+
+**Re-checked on `y`.** When `y` is pressed the host is asked for the plan
+again. If a Run changed since the dialog opened (it moved, ended, or gained
+Runs beneath it), nothing is done and the dialog comes back with the new plan
+and why. The whole Selector is the host's minted set (`POST
+/v0/runs/select`): exactly the Runs it lists, never others, held for 10
+minutes and used once. A set token about to expire, or one the host refuses
+(`set-token-expired`, `set-token-used`, `set-token-not-found`), is minted
+again and shown again. A Selector matching more than 1000 Runs is refused,
+never cut, and says so in its own dialog.
+
+**A host without dry runs.** A host older than 0.13 would act on a dry-run
+request, so `top` never sends it one: actions on that host say to use the
+CLI or restart the host, and nothing is done.
+
+**In flight.** Each action runs on its own thread, so a 30-second stop never
+holds up a pause behind it. The footer's rule shows the queue: `1 in flight:
+stopping pay-triage since 14:02:09Z (up to 30 s)`. Quitting does not cancel
+an action: the host finishes it whatever the connection does (a stop runs its
+whole window). `q` with actions in flight asks first and says so.
+
+**No host running.** The first action with no host asks: `This starts a
+Service Host on <state dir>. Continue? [y/N]`. `top` never starts one
+otherwise, never with `--read-only`, and never a remote one.
+
+**The budget editor.** `b` opens the selected Run's limits: tokens per Run,
+tokens cumulative, dollars per Run, dollars cumulative, and the breach
+action. Tokens are whole numbers (`150000000`, not `150M`); dollars are read
+by the engine's own parser (`12.50`). A blank field leaves its limit, `-`
+clears the Run's own. The limits are set on this Run only: they end with it,
+and a fresh start does not keep them (use `budget.*` or a Policy for that).
+A new ceiling at or below what the Run has used is flagged as breaching at
+once, and the confirm dialog says what the Breach Action does then: `warn`
+serves the next call with a warning, `pause` parks it, `stop` ends the Run,
+`block` refuses it with HTTP 402.
+
+## A remote host
+
+`hekma top --host https://fleet.example:7420 --bearer-secret FLEET_TOKEN`
+watches and acts on a host on another machine, through its Control API. The
+token comes from the environment variable `FLEET_TOKEN`, then from
+`secrets.toml` in the state directory, as `hekma serve` reads its secrets.
+HTTPS uses the same rustls build as the rest of hekma, trusting the
+built-in web roots; `--ca-cert <file>` adds a private CA's certificates,
+tried after them. Plain `http://` is accepted only on a loopback address.
+A `401` says to check `--bearer-secret`.
+
+The header names the host: `remote https://fleet.example:7420 · hekma 0.13.0
+· ● live`. The agent log pane is not available (the log file is on the
+host's machine), and a remote host is never started: with it gone, `top`
+shows the last rows and keeps trying.
 
 ## Colour, glyphs and the terminal
 

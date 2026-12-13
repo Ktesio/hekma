@@ -1,11 +1,11 @@
 ---
 title: "Runs, Control Depth, ps and top"
-description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget shipped in 0.12.0; hekma top, a live read-only view, is unreleased."
+description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget shipped in 0.12.0; hekma top, a live view with actions that ask first, is unreleased."
 ---
 
 # Runs, Control Depth, ps and top
 
-> **New in 0.12.0.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` shipped in 0.12.0, and so did Runs Hekma did not start, at depth `wire` and through [announce](announce.md). [`hekma top`](top.md), a live read-only view of the Runs, is unreleased: it ships in the next release, and its action keys are planned. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **New in 0.12.0.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` shipped in 0.12.0, and so did Runs Hekma did not start, at depth `wire` and through [announce](announce.md). [`hekma top`](top.md), a live view of the Runs with action keys that ask first, is unreleased: it ships in the next release. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/runs/](https://hekma.ktesio.dev/docs/runs/), where it is kept current.
 
@@ -132,8 +132,8 @@ A **Run** is one unit of agent work with a stable run id, a Control Depth, label
 | Run Keys: a key per launch, child Run credentials, refresh, revocation | 0.12.0 |
 | Selectors, `--dry-run` and `--yes` on `stop`, `pause`, `resume`, `drain` and `run close`; `hekma budget` | 0.12.0 |
 | Hold, release, reroute and reject, one Run or a set (`hekma hold`, `release`, `reroute`, `reject`) | 0.12.0 |
-| `hekma top`, read-only: the board, burn rate, events, tabs and the Run detail ([hekma top](top.md)) | Unreleased |
-| `hekma top` action keys (pause, stop, hold, a limit) | Planned |
+| `hekma top`: the board, burn rate, events, tabs and the Run detail ([hekma top](top.md)) | Unreleased |
+| `hekma top` action keys (pause, stop, hold, a limit, labels; each asks first with the host's plan) and `--host` for a remote host | Unreleased |
 | Runs Hekma did not start at depth `wire`: binding Runs, split and child Runs, the unattributed Run | 0.12.0 |
 | Runs Hekma did not start at depths `announced` and `observed`: announce, Leases, `silent` | 0.12.0 |
 | Inbound OTLP: `observed` Runs from their own telemetry | 0.12.0 |
