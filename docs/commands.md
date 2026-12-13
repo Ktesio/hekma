@@ -799,7 +799,7 @@ hekma events --since 1042 --json
 | `--since <seq>` | Resume after this event's `seq`: the host replays what came after it from its outbox, then goes live |
 | `--json` | One record per line: `{"schema_version": 1, "seq": N, "event": {...}}` |
 
-A line reads `HH:MM:SSZ  subject  kind  detail`, the time in UTC; the subject
+A line reads `HH:MM:SSZ  kind  subject  detail`, the time in UTC; the subject
 is the agent or Run the event is about, whole. The host's own markers print
 as lines of their own: `! lagged: ...` when this stream fell behind the bus
 and the host skipped events, `! filter-error: ...` when the host could not read a Run's

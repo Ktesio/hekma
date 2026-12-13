@@ -193,8 +193,14 @@ fn owner_only_check(id: &'static str, path: &Path, applies: bool) -> Check {
             format!("{name} is readable only by its owner"),
         ),
         Err(message) => {
+            // The engine's message ends with its own remedy; the check's fix
+            // line carries it, so it is said once.
+            let detail = message
+                .split_once("; fix it with:")
+                .map_or(message.as_str(), |(detail, _)| detail)
+                .to_string();
             let fix = format!("chmod 600 '{}'", path.display());
-            Check::new(id, Outcome::Fail, message).fix(fix)
+            Check::new(id, Outcome::Fail, detail).fix(fix)
         }
     }
 }
@@ -456,12 +462,12 @@ impl TerminalFacts {
 
 /// Colour, UTF-8 and width.
 pub(crate) fn terminal_checks(facts: &TerminalFacts) -> Vec<Check> {
-    let word = |on: bool| if on { "on" } else { "off" };
+    let word = |on: bool| if on { "coloured" } else { "plain" };
     let colour = Check::new(
         "terminal-colour",
         Outcome::Ok,
         format!(
-            "colour {} on stdout, {} on stderr (see `hekma --help` for --color)",
+            "stdout {}, stderr {} (--color, NO_COLOR and CLICOLOR_FORCE decide)",
             word(facts.stdout_colour),
             word(facts.stderr_colour)
         ),
@@ -608,6 +614,11 @@ mod tests {
         assert!(status.success());
         let check = owner_only_check("secrets-file", &path, true);
         assert_eq!(check.status, Outcome::Fail, "{check:?}");
+        assert!(
+            check.detail.contains("readable only by its owner"),
+            "{check:?}"
+        );
+        assert!(!check.detail.contains("fix it with"), "{check:?}");
         assert!(check.fix.unwrap().starts_with("chmod 600 "));
     }
 
@@ -696,7 +707,7 @@ mod tests {
         let checks = terminal_checks(&facts);
         assert_eq!(
             checks[0].detail,
-            "colour on on stdout, off on stderr (see `hekma --help` for --color)"
+            "stdout coloured, stderr plain (--color, NO_COLOR and CLICOLOR_FORCE decide)"
         );
         assert_eq!(checks[1].detail, "UTF-8 (LANG=en_US.UTF-8)");
         assert_eq!(checks[2].detail, "120 columns (the terminal)");

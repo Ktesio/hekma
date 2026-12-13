@@ -203,7 +203,7 @@ absent when they do not apply; a remedy's `reason` is there only when
   "schema_version": 1,
   "ok": false,
   "checks": [
-    {"id": "secrets-file", "status": "fail", "detail": "<state>/secrets.toml must be readable only by its owner (mode 0o644 grants group/other access); fix it with: chmod 600 '<state>/secrets.toml'", "fix": "chmod 600 '<state>/secrets.toml'"},
+    {"id": "secrets-file", "status": "fail", "detail": "<state>/secrets.toml must be readable only by its owner (mode 0o644 grants group/other access)", "fix": "chmod 600 '<state>/secrets.toml'"},
     {"id": "handoff", "status": "skip", "detail": "host-only: no host is running, and doctor never starts one"}
   ]
 }

@@ -202,14 +202,18 @@ fn kinds_pass(kinds: Option<&[String]>, kind: &str) -> bool {
 /// is the host-unavailable class (exit `1`).
 fn stream_refusal(err: CallError, since: Option<u64>) -> Box<dyn std::error::Error> {
     match err {
+        // The host's own wording for the two cursor refusals is the export
+        // journal's (it speaks of rotation either way), so these say it in
+        // the stream's terms.
         CallError::Coded { code, message } => match code.as_str() {
             "cursor-below-retention" => invalid(format!(
-                "--since {}: the outbox no longer holds the events after it ({message}); start \
-                 again without --since",
+                "--since {}: the outbox no longer holds the events after it (they have aged \
+                 out); start again without --since to follow from now",
                 since.unwrap_or_default()
             )),
             "cursor-past-tail" => invalid(format!(
-                "--since {}: no event has that position yet ({message})",
+                "--since {}: no event has that position yet (the newest event's seq is lower); \
+                 start again without --since to follow from now",
                 since.unwrap_or_default()
             )),
             "invalid-cursor" | "invalid-selector" | "invalid-kinds" => invalid(message),
@@ -287,7 +291,7 @@ impl Record {
         }
     }
 
-    /// `14:02:05Z  research-a  usage_update  in 1200 / out 300`, or a
+    /// `14:02:05Z  usage_update    research-a  in 1200 / out 300`, or a
     /// marker's `!` line.
     fn human(&self) -> String {
         let event = &self.event;
@@ -314,11 +318,14 @@ impl Record {
             ),
             kind => {
                 let detail = detail_of(kind, event);
+                // The kind before the subject: the kinds are few and short,
+                // so the time and kind columns line up while a subject (an
+                // agent's name or a whole run id) takes the width it needs.
                 let line = format!(
-                    "{}  {:<12}  {:<14}{}",
+                    "{}  {:<14}  {}{}",
                     paint(Role::Quiet, time_of(event), Stream::Stdout),
+                    if kind.is_empty() { "-" } else { kind },
                     subject_of(event),
-                    kind,
                     if detail.is_empty() {
                         String::new()
                     } else {
@@ -458,7 +465,7 @@ mod tests {
         assert_eq!(line["event"]["kind"], "usage_update");
         assert_eq!(
             plain(&record.human()),
-            "23:12:32Z  run_x         usage_update    in 1200 / out 300"
+            "23:12:32Z  usage_update    run_x  in 1200 / out 300"
         );
     }
 
@@ -494,7 +501,7 @@ mod tests {
         let line: Value = serde_json::from_str(&garbage.ndjson()).unwrap();
         assert_eq!(line["seq"], Value::Null);
         assert_eq!(line["event"], "not json");
-        assert_eq!(plain(&garbage.human()), "--:--:--Z  -");
+        assert_eq!(plain(&garbage.human()), "--:--:--Z  -               -");
     }
 
     #[test]
@@ -505,7 +512,7 @@ mod tests {
                 "kind": "transition", "instance": "docs-writer", "prior_state": "running",
                 "new_state": "paused", "at": "2026-12-12T13:52:10Z"
             })),
-            "13:52:10Z  docs-writer   transition      running → paused"
+            "13:52:10Z  transition      docs-writer  running → paused"
         );
         assert_eq!(
             human(serde_json::json!({
@@ -513,35 +520,35 @@ mod tests {
                 "dimension": "tokens", "scope": "per-run", "action": "warn",
                 "at": "2026-12-12T13:58:41Z"
             })),
-            "13:58:41Z  research-a    budget_breach   tokens per-run · warn"
+            "13:58:41Z  budget_breach   research-a  tokens per-run · warn"
         );
         assert_eq!(
             human(serde_json::json!({
                 "kind": "run", "run_id": "run_01", "change": "status-changed",
                 "prior_status": "active", "status": "held", "at": "2026-12-12T13:41:10Z"
             })),
-            "13:41:10Z  run_01        run             status-changed · active → held"
+            "13:41:10Z  run             run_01  status-changed · active → held"
         );
         assert_eq!(
             human(serde_json::json!({
                 "kind": "run", "run_id": "run_01", "change": "created", "status": "active",
                 "at": "2026-12-12T13:41:10Z"
             })),
-            "13:41:10Z  run_01        run             created · active"
+            "13:41:10Z  run             run_01  created · active"
         );
         assert_eq!(
             human(serde_json::json!({
                 "kind": "proxy_setting", "setting": "identity-headers", "value": "off",
                 "at": "2026-12-12T13:41:10Z"
             })),
-            "13:41:10Z  proxy         proxy_setting   identity-headers off"
+            "13:41:10Z  proxy_setting   proxy  identity-headers off"
         );
         assert_eq!(
             human(serde_json::json!({
                 "kind": "policy", "name": "fleet-prod", "change": "created",
                 "at": "2026-12-12T13:41:10Z"
             })),
-            "13:41:10Z  fleet-prod    policy          created"
+            "13:41:10Z  policy          fleet-prod  created"
         );
     }
 

@@ -189,12 +189,8 @@ fn print_summary(summary: &CallsSummary) {
             ]
         })
         .collect();
-    let title = format!(
-        "Calls by {} ({} group{})",
-        summary.by.as_str(),
-        summary.groups.len(),
-        if summary.groups.len() == 1 { "" } else { "s" }
-    );
+    // The table adds the row count, one row per group.
+    let title = format!("Calls by {}", summary.by.as_str());
     ui::print_table_up_to(&title, &columns, &rows, TABLE_MAX_WIDTH);
     let totals = &summary.totals;
     println!(
