@@ -445,6 +445,31 @@ fn every_limit_name_keeps_a_space_before_its_meter() {
 }
 
 #[test]
+fn an_empty_events_pane_wraps_its_words_to_the_pane() {
+    let model = live_board();
+    let lines = event_lines(&model, &[], false, &Theme::monochrome(), 30);
+    let text: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect();
+    assert!(text.len() > 1, "{text:#?}");
+    assert!(text.iter().all(|line| width_of(line) <= 30), "{text:#?}");
+    assert!(text.concat().contains("as they happen."), "{text:#?}");
+}
+
+#[test]
+fn a_status_word_before_more_words_is_not_padded() {
+    let theme = Theme::monochrome();
+    assert_eq!(status_word("held", &theme).content, "‖ held");
+    assert_eq!(status_spans("held", 9, &theme).content, "‖ held   ");
+}
+
+#[test]
 fn numbers_read_short() {
     assert_eq!(short_count(840), "840");
     assert_eq!(short_count(1_240), "1.2k");

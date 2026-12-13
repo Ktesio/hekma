@@ -729,11 +729,17 @@ fn header_line(wide: bool, theme: &Theme) -> Line<'static> {
 
 /// The status word with its mark (`‖ held`).
 fn status_spans(status: &str, width: usize, theme: &Theme) -> Span<'static> {
+    let word = status_word(status, theme);
+    Span::styled(cell(&word.content, width, theme), word.style)
+}
+
+/// A status's mark and word, unpadded, for a line that goes on after it.
+fn status_word(status: &str, theme: &Theme) -> Span<'static> {
     let text = match status_mark(status) {
         Some(mark) => format!("{} {status}", theme.mark(mark)),
         None => status.to_string(),
     };
-    Span::styled(cell(&text, width, theme), theme.role(status_role(status)))
+    Span::styled(text, theme.role(status_role(status)))
 }
 
 /// A meter's cells: the fill, the empty track, the tick, the overflow cell
@@ -1150,9 +1156,9 @@ fn run_card(
         ]),
         Line::from(vec![
             key("STATUS"),
-            status_spans(summary.record.status.as_str(), 9, theme),
+            status_word(summary.record.status.as_str(), theme),
             Span::raw(format!(
-                "{dot} last seen {}",
+                " {dot} last seen {}",
                 super::source::clock_of(&summary.record.updated_at)
             )),
         ]),
@@ -1262,7 +1268,7 @@ fn event_lines(
     events: &[&EventLine],
     subject: bool,
     theme: &Theme,
-    _width: u16,
+    width: u16,
 ) -> Vec<Line<'static>> {
     if events.is_empty() {
         let text = if model.source.is_live() {
@@ -1270,7 +1276,7 @@ fn event_lines(
         } else {
             "Live events need a Service Host, and none is running."
         };
-        return vec![Line::styled(text, theme.role(Role::Quiet))];
+        return wrap_lines(text, width, theme.role(Role::Quiet));
     }
     let mut lines = Vec::new();
     for event in events {
@@ -1391,8 +1397,8 @@ fn detail(p: &mut Painter, model: &Model) {
     };
     let record = &open.view.record;
     let row = model.detail_row();
-    let mut head = vec![status_spans(record.status.as_str(), 9, &theme)];
-    let mut words = format!("{dot} {}", record.control_depth.as_str());
+    let mut head = vec![status_word(record.status.as_str(), &theme)];
+    let mut words = format!(" {dot} {}", record.control_depth.as_str());
     if let Some(custody) = &open.view.custody {
         words.push_str(&format!(
             " {dot} custody {}",
