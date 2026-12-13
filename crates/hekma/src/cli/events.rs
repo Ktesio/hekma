@@ -35,7 +35,8 @@ use super::host_client::{segment, CallError, HostClient};
 use super::sse::{SseItem, SseReader};
 use crate::error::RunInvalid;
 use crate::ui;
-use crate::ui::palette::{paint, Role, Stream};
+use crate::ui::palette::Role;
+use crate::ui::Look;
 
 /// The NDJSON record's schema version (frozen: D12).
 pub(crate) const EVENTS_RECORD_SCHEMA_VERSION: u32 = 1;
@@ -300,7 +301,7 @@ impl Record {
         match self.kind() {
             "lagged" => format!(
                 "{} lagged: this stream fell behind and the host skipped {} event{}",
-                paint(Role::Warn, "!", Stream::Stdout),
+                paint(Role::Warn, "!"),
                 event["skipped"].as_u64().unwrap_or(0),
                 if event["skipped"].as_u64() == Some(1) {
                     ""
@@ -310,14 +311,10 @@ impl Record {
             ),
             "filter-error" => format!(
                 "{} filter-error: one event was dropped because its labels could not be read: {}",
-                paint(Role::Warn, "!", Stream::Stdout),
+                paint(Role::Warn, "!"),
                 self.detail()
             ),
-            "replay-error" => format!(
-                "{} replay-error: {}",
-                paint(Role::Bad, "✗", Stream::Stdout),
-                self.detail()
-            ),
+            "replay-error" => format!("{} replay-error: {}", paint(Role::Bad, "✗"), self.detail()),
             kind => {
                 let detail = detail_of(kind, event);
                 // The kind before the subject: the kinds are few and short,
@@ -325,7 +322,7 @@ impl Record {
                 // agent's name or a whole run id) takes the width it needs.
                 let line = format!(
                     "{}  {:<14}  {}{}",
-                    paint(Role::Quiet, time_of(event), Stream::Stdout),
+                    paint(Role::Quiet, time_of(event)),
                     if kind.is_empty() { "-" } else { kind },
                     subject_of(event),
                     if detail.is_empty() {
@@ -377,7 +374,7 @@ fn detail_of(kind: &str, event: &Value) -> String {
         "transition" => format!(
             "{} → {}",
             text("prior_state"),
-            ui::status_label(&text("new_state"))
+            ui::status::state_word(&text("new_state"))
         ),
         "budget_breach" => format!(
             "{} {} · {}",
@@ -397,13 +394,22 @@ fn detail_of(kind: &str, event: &Value) -> String {
             Some(prior) => format!(
                 "{} · {prior} → {}",
                 text("change"),
-                ui::status_label(&text("status"))
+                ui::status::state_word(&text("status"))
             ),
-            None => format!("{} · {}", text("change"), ui::status_label(&text("status"))),
+            None => format!(
+                "{} · {}",
+                text("change"),
+                ui::status::state_word(&text("status"))
+            ),
         },
         "proxy_setting" => format!("{} {}", text("setting"), text("value")),
         _ => text("change"),
     }
+}
+
+/// `text` in `role`'s colour on stdout (plain with colour off).
+fn paint(role: Role, text: impl std::fmt::Display) -> String {
+    Look::stdout().paint(role, text)
 }
 
 #[cfg(test)]

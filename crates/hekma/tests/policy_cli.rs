@@ -278,7 +278,7 @@ fn the_human_list_and_show_render_the_table_and_its_rates() {
     );
 
     // The default's Rate table, cached column included, round-trips; the
-    // human show names each model's rate under the Policy line.
+    // human show names each model's rate on its own card line.
     let run = hekma(&[
         "policy",
         "change",
@@ -304,7 +304,9 @@ fn the_human_list_and_show_render_the_table_and_its_rates() {
     assert!(run.success, "stderr: {}", run.stderr);
     assert!(
         run.stdout
-            .contains("rate for gpt-demo: $2.00 in / $8.00 out per 1M tokens (estimated)"),
+            .lines()
+            .any(|line| line.starts_with("RATE gpt-demo")
+                && line.ends_with("  $2.00 in / $8.00 out per 1M tokens (estimated)")),
         "{}",
         run.stdout
     );
@@ -312,8 +314,14 @@ fn the_human_list_and_show_render_the_table_and_its_rates() {
     // The named Policy's human show carries its limits, no rates section.
     let run = hekma(&["policy", "show", "nightly"]);
     assert!(run.success, "stderr: {}", run.stderr);
-    assert!(run.stdout.contains("tokens/run 2000000"), "{}", run.stdout);
-    assert!(!run.stdout.contains("rate for"), "{}", run.stdout);
+    assert!(
+        run.stdout
+            .lines()
+            .any(|line| line.starts_with("TOKENS PER RUN") && line.ends_with("  2000000")),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("RATE"), "{}", run.stdout);
 }
 
 #[test]

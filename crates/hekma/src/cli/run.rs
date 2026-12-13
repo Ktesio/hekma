@@ -157,39 +157,77 @@ pub fn keys(run_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// The human rendering of a Run's credentials.
+/// The human rendering of a Run's credentials (plan PR 2.5b): a card
+/// headed by the Run and its count, the note when there is one, then one
+/// grid row per credential.
 fn render_keys(
     run_id: &str,
     keys: &[hekma_engine::CredentialSummary],
     note: Option<&str>,
 ) -> String {
-    let mut out = format!("Run {run_id}: {} credential(s)\n", keys.len());
-    if let Some(note) = note {
-        out.push_str(note);
-        out.push('\n');
-    }
-    if keys.is_empty() {
-        return out;
-    }
-    out.push_str(&format!(
-        "{:<14}{:<10}{:<9}{:<5}{:<14}{:<26}{}\n",
-        "TOKEN ID", "CLASS", "STATE", "GEN", "ISSUED BY", "ISSUED", "CAUSE"
-    ));
-    for key in keys {
-        out.push_str(&format!(
-            "{:<14}{:<10}{:<9}{:<5}{:<14}{:<26}{}\n",
-            key.token_id,
-            key.class.as_str(),
-            key.state.as_str(),
-            key.launch_generation
-                .map(|g| g.to_string())
-                .unwrap_or_else(|| "—".to_string()),
-            key.issued_by.as_deref().unwrap_or("—"),
-            key.issued_at,
-            key.revoke_cause.as_deref().unwrap_or("—"),
-        ));
-    }
+    let look = ui::Look::stdout();
+    let mut out = keys_card(look, run_id, keys, note)
+        .render(look, ui::display_width())
+        .join("\n");
+    out.push('\n');
     out
+}
+
+/// The card [`render_keys`] prints.
+fn keys_card(
+    look: ui::Look,
+    run_id: &str,
+    keys: &[hekma_engine::CredentialSummary],
+    note: Option<&str>,
+) -> ui::card::Card {
+    let heading = format!(
+        "{}  {}",
+        ui::card::heading(look, &format!("Run {run_id}"), None),
+        look.paint(
+            ui::palette::Role::Quiet,
+            format!("{} credential(s)", keys.len())
+        )
+    );
+    let columns = [
+        ui::TableColumn::new("TOKEN ID", 1, 40),
+        ui::TableColumn::new("CLASS", 1, 20),
+        ui::TableColumn::new("STATE", 1, 20),
+        ui::TableColumn::new("GEN", 1, 10).right(),
+        ui::TableColumn::new("ISSUED BY", 1, 40),
+        ui::TableColumn::new("ISSUED", 1, 40),
+        ui::TableColumn::new("CAUSE", 1, 60),
+    ];
+    let dash = || ui::TableCell::plain("—");
+    let rows: Vec<Vec<ui::TableCell>> = keys
+        .iter()
+        .map(|key| {
+            vec![
+                ui::TableCell::plain(key.token_id.clone()),
+                ui::TableCell::plain(key.class.as_str()),
+                ui::TableCell::plain(key.state.as_str()),
+                key.launch_generation
+                    .map(|g| ui::TableCell::plain(g.to_string()))
+                    .unwrap_or_else(dash),
+                key.issued_by
+                    .clone()
+                    .map(ui::TableCell::plain)
+                    .unwrap_or_else(dash),
+                ui::TableCell::plain(key.issued_at.clone()),
+                key.revoke_cause
+                    .clone()
+                    .map(ui::TableCell::plain)
+                    .unwrap_or_else(dash),
+            ]
+        })
+        .collect();
+    let mut card = ui::card::Card::new(heading);
+    if let Some(note) = note {
+        card = card.lines(vec![note.to_string()]);
+    }
+    if !rows.is_empty() {
+        card = card.lines(ui::card::grid(look, &columns, &rows));
+    }
+    card
 }
 
 /// `hekma run revoke-keys <run-id> [--no-cascade]` — revoke a Run's
@@ -366,21 +404,24 @@ pub fn reconcile(mut args: ReconcileArgs) -> Result<(), Box<dyn std::error::Erro
         );
     } else {
         println!(
-            "✓ Run {} reconciled: {} in / {} out{} ({}, reference {})",
-            args.run_id,
-            args.input,
-            args.output,
-            cost_micros
-                .map(|micros| format!(
-                    ", {}",
-                    hekma_engine::render_dollars(
-                        hekma_engine::Micros(micros),
-                        hekma_engine::EstimateLabel::Reconciled
-                    )
-                ))
-                .unwrap_or_default(),
-            args.source,
-            reference
+            "{}",
+            ui::success_text(format!(
+                "Run {} reconciled: {} in / {} out{} ({}, reference {})",
+                args.run_id,
+                args.input,
+                args.output,
+                cost_micros
+                    .map(|micros| format!(
+                        ", {}",
+                        hekma_engine::render_dollars(
+                            hekma_engine::Micros(micros),
+                            hekma_engine::EstimateLabel::Reconciled
+                        )
+                    ))
+                    .unwrap_or_default(),
+                args.source,
+                reference
+            ))
         );
         println!("  Show the drift with: hekma run show {}", args.run_id);
     }
@@ -423,7 +464,7 @@ fn automatic_reference(args: &ReconcileArgs, cost_micros: Option<i64>) -> String
 }
 
 /// The RECONCILED line of `hekma run show` (story 19-5).
-pub(crate) fn render_reconciled(view: &hekma_engine::ReconciledView) -> String {
+fn reconciled_value(view: &hekma_engine::ReconciledView) -> String {
     let figures = &view.current.figures;
     let signed = |value: i64| {
         if value > 0 {
@@ -454,7 +495,7 @@ pub(crate) fn render_reconciled(view: &hekma_engine::ReconciledView) -> String {
         ));
     }
     format!(
-        "  RECONCILED   {} tokens ({} in / {} out){cost} — {}, {}; drift {drift}{}\n",
+        "{} tokens ({} in / {} out){cost} — {}, {}; drift {drift}{}",
         figures.input_tokens + figures.output_tokens,
         figures.input_tokens,
         figures.output_tokens,
@@ -597,34 +638,51 @@ pub fn retention(
     Ok(())
 }
 
+/// The human rendering of the retention settings (plan PR 2.5b): one card.
 fn render_retention_text(view: &hekma_engine::RetentionView) -> String {
+    let look = ui::Look::stdout();
+    let mut out = retention_card(look, view)
+        .render(look, ui::display_width())
+        .join("\n");
+    out.push('\n');
+    out
+}
+
+/// The card [`render_retention_text`] prints.
+fn retention_card(look: ui::Look, view: &hekma_engine::RetentionView) -> ui::card::Card {
     let settings = &view.settings;
-    let mut out = format!(
-        "ended Runs        kept in full for {} day(s), then reduced to their totals, labels and \
-         end cause\nper-call records  kept for {} day(s), then their file is deleted whole\n",
-        settings.run_retention_days, settings.calls_retention_days
-    );
-    match &view.compaction.last_pass_at {
-        Some(at) => out.push_str(&format!(
-            "compaction        last pass {at}; {} Run(s) compacted and {} file(s) deleted so \
-             far\n",
-            view.compaction.runs_compacted, view.compaction.segments_dropped
-        )),
+    let compaction = &view.compaction;
+    let pass = match &compaction.last_pass_at {
+        Some(at) => format!(
+            "last pass {at}; {} Run(s) compacted and {} file(s) deleted so far",
+            compaction.runs_compacted, compaction.segments_dropped
+        ),
         // A pass cut short (a shutdown) counts its Runs batch by batch but
         // never notes its end: show the count, never "no pass yet".
-        None if view.compaction.runs_compacted > 0 || view.compaction.segments_dropped > 0 => out
-            .push_str(&format!(
-                "compaction        no pass has finished yet; {} Run(s) compacted and {} file(s) \
-                 deleted so far (a pass was cut short; the Service Host runs one when it \
-                 starts, then daily)\n",
-                view.compaction.runs_compacted, view.compaction.segments_dropped
-            )),
-        None => out.push_str(
-            "compaction        no pass yet (the Service Host runs one when it starts, then \
-             daily)\n",
+        None if compaction.runs_compacted > 0 || compaction.segments_dropped > 0 => format!(
+            "no pass has finished yet; {} Run(s) compacted and {} file(s) deleted so far (a \
+             pass was cut short; the Service Host runs one when it starts, then daily)",
+            compaction.runs_compacted, compaction.segments_dropped
         ),
-    }
-    out
+        None => "no pass yet (the Service Host runs one when it starts, then daily)".to_string(),
+    };
+    ui::card::Card::new(ui::card::heading(look, "Retention", None)).fields(vec![
+        (
+            "ENDED RUNS".to_string(),
+            format!(
+                "kept in full for {} day(s), then reduced to their totals, labels and end cause",
+                settings.run_retention_days
+            ),
+        ),
+        (
+            "PER-CALL RECORDS".to_string(),
+            format!(
+                "kept for {} day(s), then their file is deleted whole",
+                settings.calls_retention_days
+            ),
+        ),
+        ("COMPACTION".to_string(), pass),
+    ])
 }
 
 /// The `--json` document for the sweep settings.
@@ -705,7 +763,18 @@ fn window_text(secs: u64) -> String {
     )
 }
 
+/// The human rendering of the sweep settings (plan PR 2.5b): one card.
 fn render_sweep_text(settings: &hekma_engine::LeaseSettings) -> String {
+    let look = ui::Look::stdout();
+    let mut out = sweep_card(look, settings)
+        .render(look, ui::display_width())
+        .join("\n");
+    out.push('\n');
+    out
+}
+
+/// The card [`render_sweep_text`] prints.
+fn sweep_card(look: ui::Look, settings: &hekma_engine::LeaseSettings) -> ui::card::Card {
     let scope = match settings.sweep_scope {
         hekma_engine::SweepScope::Wire => {
             "wire (wire Runs only; Runs opened with `hekma run open` are not swept)"
@@ -714,20 +783,37 @@ fn render_sweep_text(settings: &hekma_engine::LeaseSettings) -> String {
             "wire-and-children (wire Runs, and opened Runs that hold no Lease)"
         }
     };
-    let mut out = format!(
-        "idle window     {}: a Run with no Lease and no traffic for this long is marked silent\n\
-         silent window   {}: a Run silent for this long ends (cause silent-window)\n\
-         scope           {scope}\n\
-         sweep interval  {} s (the Service Host checks this often)\n",
-        window_text(settings.wire_inactivity_secs),
-        window_text(settings.silent_window_secs),
-        settings.sweep_interval_secs,
-    );
-    match &settings.updated_at {
-        Some(at) => out.push_str(&format!("last changed    {at}\n")),
-        None => out.push_str("last changed    never (these are the defaults)\n"),
-    }
-    out
+    ui::card::Card::new(ui::card::heading(look, "Sweep", None)).fields(vec![
+        (
+            "IDLE WINDOW".to_string(),
+            format!(
+                "{}: a Run with no Lease and no traffic for this long is marked silent",
+                window_text(settings.wire_inactivity_secs)
+            ),
+        ),
+        (
+            "SILENT WINDOW".to_string(),
+            format!(
+                "{}: a Run silent for this long ends (cause silent-window)",
+                window_text(settings.silent_window_secs)
+            ),
+        ),
+        ("SCOPE".to_string(), scope.to_string()),
+        (
+            "SWEEP INTERVAL".to_string(),
+            format!(
+                "{} s (the Service Host checks this often)",
+                settings.sweep_interval_secs
+            ),
+        ),
+        (
+            "LAST CHANGED".to_string(),
+            settings
+                .updated_at
+                .clone()
+                .unwrap_or_else(|| "never (these are the defaults)".to_string()),
+        ),
+    ])
 }
 
 /// The Run in a routed write's answer (`{"run": …}`), or the refusal mapped
@@ -954,21 +1040,34 @@ fn render(view: &RunView, json: bool, verb: &str) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// The human rendering: a headline, then one field per line.
+/// The human rendering (plan PR 2.5a): one label/value card. `run show`
+/// heads it with the Run and its state mark (`▸ Run run_X  ● running`); a
+/// verb heads it with its `✓` line (`✓ Run run_X opened`) and keeps the
+/// STATUS field.
 fn render_text(view: &RunView, verb: &str) -> String {
-    let record = &view.record;
-    let mut out = String::new();
-    let headline = if verb.is_empty() {
-        format!("Run {}", record.run_id)
-    } else {
-        format!("Run {} {verb}", record.run_id)
-    };
-    out.push_str(&ui::success_text(headline));
+    let look = ui::Look::stdout();
+    let mut out = run_card(look, view, verb)
+        .render(look, ui::display_width())
+        .join("\n");
     out.push('\n');
-    let dash = "—".to_string();
-    let mut row = |label: &str, value: String| {
-        out.push_str(&format!("  {label:<12} {value}\n"));
+    out
+}
+
+/// The card [`render_text`] prints.
+fn run_card(look: ui::Look, view: &RunView, verb: &str) -> ui::card::Card {
+    let record = &view.record;
+    let heading = if verb.is_empty() {
+        ui::card::heading(
+            look,
+            &format!("Run {}", record.run_id),
+            Some(record.status.as_str()),
+        )
+    } else {
+        ui::success_text_on(look, format!("Run {} {verb}", record.run_id))
     };
+    let dash = || "—".to_string();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut row = |label: &str, value: String| fields.push((label.to_string(), value));
     row(
         "CONTROL",
         record.control_depth.display_with_wire(record.wire_path),
@@ -980,7 +1079,12 @@ fn render_text(view: &RunView, verb: &str) -> String {
     if let Some(bypass) = &view.bypass {
         row("BYPASS", crate::cli::ps::bypass_cell(bypass));
     }
-    row("STATUS", record.status.as_str().to_string());
+    if !verb.is_empty() {
+        row(
+            "STATUS",
+            ui::status::status_text(look, record.status.as_str()),
+        );
+    }
     // Story 23-2: the Lease (announced or heartbeated Runs) and the last
     // sign of life, when the Run has them.
     if let Some(lease) = &view.lease_expires_at {
@@ -997,14 +1101,18 @@ fn render_text(view: &RunView, verb: &str) -> String {
     row(
         "ANOMALIES",
         if record.anomalies.is_empty() {
-            dash.clone()
+            dash()
         } else {
-            record
+            let names = record
                 .anomalies
                 .iter()
                 .map(|a| a.as_str())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", ");
+            look.paint(
+                ui::palette::Role::Bad,
+                format!("{} {names}", look.glyphs.mark(ui::marks::Mark::Anomaly)),
+            )
         },
     );
     row(
@@ -1013,12 +1121,9 @@ fn render_text(view: &RunView, verb: &str) -> String {
             .parent_run_id
             .as_ref()
             .map(ToString::to_string)
-            .unwrap_or_else(|| dash.clone()),
+            .unwrap_or_else(dash),
     );
-    row(
-        "INSTANCE",
-        record.instance.clone().unwrap_or_else(|| dash.clone()),
-    );
+    row("INSTANCE", record.instance.clone().unwrap_or_else(dash));
     row("LABELS", crate::cli::label::render_labels(&view.labels));
     row("LIMITS", render_limits(&view.limits));
     row("USAGE", usage_cell(view));
@@ -1028,9 +1133,20 @@ fn render_text(view: &RunView, verb: &str) -> String {
     }
     // Story 19-5: the confirmed figure beside the estimated one.
     if let Some(reconciled) = &view.reconciled {
-        out.push_str(&render_reconciled(reconciled));
+        row("RECONCILED", reconciled_value(reconciled));
     }
-    out
+    let dim_dash = |value: String| {
+        if value == "—" {
+            look.paint(ui::palette::Role::Quiet, look.glyphs.dash())
+        } else {
+            value
+        }
+    };
+    let fields = fields
+        .into_iter()
+        .map(|(label, value)| (label, dim_dash(value)))
+        .collect();
+    ui::card::Card::new(heading).fields(fields)
 }
 
 /// The USAGE row: the subtree tokens, then the derived dollars. A Run that
@@ -1073,6 +1189,24 @@ fn render_limits(limits: &RunLimits) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The card `run show` prints, in plain Unicode at 132 columns, with
+    /// each label's padding folded to two spaces so a pin reads
+    /// `LABEL  value` whatever the card's label width.
+    fn render_text(view: &RunView, verb: &str) -> String {
+        let look = ui::testing::plain();
+        run_card(look, view, verb)
+            .render(look, 132)
+            .iter()
+            .map(|line| match line.split_once("  ") {
+                Some((label, value)) if !label.is_empty() => {
+                    format!("{label}  {}", value.trim_start())
+                }
+                _ => line.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     fn compacted(cost_micros: Option<i64>, pricing_known: bool) -> hekma_engine::CompactedRun {
         hekma_engine::CompactedRun {
@@ -1255,10 +1389,10 @@ mod tests {
         view.silent_ends_at = Some("2026-12-01T11:00:00Z".to_string());
         let text = render_text(&view, "");
         assert!(
-            text.contains("ENDS         2026-12-01T11:00:00Z unless it shows activity first"),
+            text.contains("ENDS  2026-12-01T11:00:00Z unless it shows activity first"),
             "{text}"
         );
-        assert!(text.contains("ANOMALIES    going-silent"), "{text}");
+        assert!(text.contains("ANOMALIES  ▴ going-silent"), "{text}");
     }
 
     #[test]
@@ -1274,14 +1408,91 @@ mod tests {
             sweep_interval_secs: 5,
             updated_at: Some("2026-12-01T09:00:00Z".to_string()),
         };
-        let text = render_sweep_text(&settings);
-        assert!(text.contains("scope           wire-and-children (wire Runs, and opened Runs"));
+        let look = ui::testing::plain();
+        let text = sweep_card(look, &settings).render(look, 132).join("\n");
+        assert!(text.starts_with("▸ Sweep"), "{text}");
         assert!(
-            text.contains("last changed    2026-12-01T09:00:00Z"),
+            text.contains("SCOPE           wire-and-children (wire Runs, and opened Runs"),
+            "{text}"
+        );
+        assert!(
+            text.contains("LAST CHANGED    2026-12-01T09:00:00Z"),
             "{text}"
         );
         settings.updated_at = None;
-        assert!(render_sweep_text(&settings).contains("never (these are the defaults)"));
+        assert!(sweep_card(look, &settings)
+            .render(look, 132)
+            .join("\n")
+            .contains("LAST CHANGED    never (these are the defaults)"));
+    }
+
+    #[test]
+    fn the_keys_card_heads_the_count_and_grids_each_credential() {
+        let look = ui::testing::plain();
+        let none = keys_card(look, "run_A", &[], Some("no key yet"))
+            .render(look, 132)
+            .join("\n");
+        assert_eq!(none, "▸ Run run_A  0 credential(s)\n\nno key yet");
+        let key = hekma_engine::CredentialSummary {
+            token_id: "tok_1".to_string(),
+            class: hekma_engine::TokenClass::RunKey,
+            state: hekma_engine::TokenState::Active,
+            launch_generation: Some(2),
+            issued_by: None,
+            issued_at: "2026-12-01T09:00:00Z".to_string(),
+            revoked_at: None,
+            revoke_cause: None,
+        };
+        let text = keys_card(look, "run_A", &[key], None)
+            .render(look, 132)
+            .join("\n");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "▸ Run run_A  1 credential(s)");
+        assert!(lines[2].starts_with("TOKEN ID  CLASS"), "{text}");
+        assert!(lines[3].starts_with("tok_1"), "{text}");
+        assert!(
+            lines[3].contains("run-key") || lines[3].contains("active"),
+            "{text}"
+        );
+        assert!(lines[3].contains("2026-12-01T09:00:00Z"), "{text}");
+    }
+
+    #[test]
+    fn the_retention_card_counts_a_pass_cut_short() {
+        let look = ui::testing::plain();
+        let mut view = hekma_engine::RetentionView::default();
+        view.settings.run_retention_days = 7;
+        view.settings.calls_retention_days = 30;
+        let text = retention_card(look, &view).render(look, 132).join("\n");
+        assert!(text.starts_with("▸ Retention"), "{text}");
+        assert!(
+            text.contains("ENDED RUNS        kept in full for 7 day(s)"),
+            "{text}"
+        );
+        assert!(text.contains("COMPACTION        no pass yet"), "{text}");
+        view.compaction.runs_compacted = 3;
+        let text = retention_card(look, &view).render(look, 132).join("\n");
+        assert!(
+            text.contains("no pass has finished yet; 3 Run(s)"),
+            "{text}"
+        );
+        view.compaction.last_pass_at = Some("2026-12-01T09:00:00Z".to_string());
+        let text = retention_card(look, &view).render(look, 132).join("\n");
+        assert!(
+            text.contains("last pass 2026-12-01T09:00:00Z; 3 Run(s) compacted"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_verb_heads_the_run_card_with_its_check_line_and_keeps_status() {
+        let look = ui::testing::plain();
+        let text = run_card(look, &sample_view(), "opened")
+            .render(look, 132)
+            .join("\n");
+        assert!(text.starts_with("✓ Run run_"), "{text}");
+        assert!(text.lines().next().unwrap().ends_with(" opened"), "{text}");
+        assert!(text.contains("STATUS"), "{text}");
     }
 
     #[test]
@@ -1299,11 +1510,11 @@ mod tests {
         };
         let text = render_text(&view, "opened");
         assert!(
-            text.contains("ANOMALIES    breach, depth-fallback"),
+            text.contains("ANOMALIES  ▴ breach, depth-fallback"),
             "{text}"
         );
         assert!(
-            text.contains("LIMITS       500 tokens per run, $1.50 per run (warn)"),
+            text.contains("LIMITS  500 tokens per run, $1.50 per run (warn)"),
             "{text}"
         );
         // A dollar cap alone still names the action, its figure rendered by
@@ -1320,7 +1531,7 @@ mod tests {
         );
         // No anomaly is the dash.
         let calm = render_text(&sample_view(), "");
-        assert!(calm.contains("ANOMALIES    —"), "{calm}");
+        assert!(calm.contains("ANOMALIES  —"), "{calm}");
     }
 
     #[test]
@@ -1370,12 +1581,14 @@ mod tests {
             serde_json::from_value(doc).unwrap()
         };
         let text = render_text(&view(true), "");
+        assert!(text.contains("LEASE  until 2026-11-13T00:01:00Z"), "{text}");
+        assert!(text.contains("LAST SEEN  2026-11-13T00:00:00Z"), "{text}");
+        assert!(text.starts_with("▸ Run run_"), "{text}");
+        assert!(text.lines().next().unwrap().ends_with("silent"), "{text}");
         assert!(
-            text.contains("LEASE        until 2026-11-13T00:01:00Z"),
-            "{text}"
+            !text.contains("STATUS"),
+            "show carries the state in its heading: {text}"
         );
-        assert!(text.contains("LAST SEEN    2026-11-13T00:00:00Z"), "{text}");
-        assert!(text.contains("STATUS       silent"), "{text}");
         let text = render_text(&view(false), "");
         assert!(
             !text.contains("LEASE") && !text.contains("LAST SEEN"),
@@ -1389,17 +1602,14 @@ mod tests {
         // `$0.00 (estimated)` that reads as a measured zero.
         let mut view = sample_view();
         let text = render_text(&view, "");
-        assert!(
-            text.contains("USAGE        0 tokens (0 in / 0 out), —"),
-            "{text}"
-        );
+        assert!(text.contains("USAGE  0 tokens (0 in / 0 out), —"), "{text}");
         assert!(!text.contains("$0.00"), "{text}");
         // Tokens with no price still show their count and the dash.
         view.usage.input_tokens = 120;
         view.usage.output_tokens = 30;
         let text = render_text(&view, "");
         assert!(
-            text.contains("USAGE        150 tokens (120 in / 30 out), —"),
+            text.contains("USAGE  150 tokens (120 in / 30 out), —"),
             "{text}"
         );
         // A priced Run keeps its labelled figure.
@@ -1437,7 +1647,7 @@ mod tests {
         });
         let text = render_text(&view, "");
         assert!(
-            text.contains("USAGE        0 tokens (0 in / 0 out), $0.00 (estimated)"),
+            text.contains("USAGE  0 tokens (0 in / 0 out), $0.00 (estimated)"),
             "{text}"
         );
     }
@@ -1447,7 +1657,7 @@ mod tests {
         let view = sample_view();
         assert!(view.labels.is_empty());
         let text = render_text(&view, "");
-        assert!(text.contains("LABELS       —"), "{text}");
+        assert!(text.contains("LABELS  —"), "{text}");
     }
 
     #[test]
@@ -1471,10 +1681,10 @@ mod tests {
         let view: RunView = serde_json::from_value(doc).unwrap();
         let text = render_text(&view, "");
         assert!(
-            text.contains("BYPASS       active · reached api.x.com"),
+            text.contains("BYPASS  active · reached api.x.com"),
             "{text}"
         );
-        assert!(text.contains("ANOMALIES    bypass"), "{text}");
+        assert!(text.contains("ANOMALIES  ▴ bypass"), "{text}");
     }
 
     fn reconcile_args(source: &str, note: Option<&str>) -> ReconcileArgs {

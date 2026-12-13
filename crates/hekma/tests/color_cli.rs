@@ -36,7 +36,9 @@ fn hekma(args: &[&str], state_dir: &Path, env: &[(&str, &str)]) -> KtRun {
         .args(args)
         .env("KTESIO_NO_UPDATE_CHECK", "1")
         .env("KTESIO_STATE_DIR", state_dir)
-        .env("COLUMNS", "120");
+        .env("COLUMNS", "120")
+        // The Unicode marks whatever the runner's locale.
+        .env("HEKMA_ASCII", "0");
     for name in COLOUR_VARS {
         command.env_remove(name);
     }
@@ -81,9 +83,9 @@ fn clicolor_force_colours_a_pipe_and_the_flag_overrides_every_variable() {
 
     let forced = hekma(&list, &state, &[("CLICOLOR_FORCE", "1")]);
     assert!(coloured(&forced.stdout), "CLICOLOR_FORCE colours a pipe");
-    // `registered` is dim, SGR 2.
+    // `registered` is dim, SGR 2, mark and word together.
     assert!(
-        forced.stdout.contains("\u{1b}[2mregistered\u{1b}[0m"),
+        forced.stdout.contains("\u{1b}[2m○ registered\u{1b}[0m"),
         "{:?}",
         forced.stdout
     );
@@ -254,7 +256,7 @@ fn the_palette_is_sixteen_colours_unless_hekma_theme_asks_for_brand() {
         ansi.stdout
     );
     assert!(
-        ansi.stdout.contains("\u{1b}[2mName\u{1b}[0m"),
+        ansi.stdout.contains("\u{1b}[2mNAME\u{1b}[0m"),
         "{:?}",
         ansi.stdout
     );

@@ -26,7 +26,8 @@ use serde_json::Value;
 use super::agent::state_root;
 use super::host_client::HostClient;
 use crate::ui;
-use crate::ui::palette::{paint, Role, Stream};
+use crate::ui::palette::Role;
+use crate::ui::Look;
 use crate::update_check::{self, CachedUpdate};
 
 /// The `--json` document's schema version (D12).
@@ -300,11 +301,7 @@ fn update_status(cached: CachedUpdate) -> UpdateStatus {
 fn row(label: &str, text: impl std::fmt::Display) -> String {
     format!(
         "{}{text}",
-        paint(
-            Role::Quiet,
-            format!("{label:<LABEL_WIDTH$}"),
-            Stream::Stdout
-        )
+        paint(Role::Quiet, format!("{label:<LABEL_WIDTH$}"))
     )
 }
 
@@ -314,11 +311,11 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 
 /// The human screen.
 pub(crate) fn render(document: &StatusDocument) -> Vec<String> {
-    let quiet = |text: &str| paint(Role::Quiet, text, Stream::Stdout);
+    let quiet = |text: &str| paint(Role::Quiet, text);
     let mut lines = Vec::new();
     let host = &document.host;
     let host_text = if host.running {
-        let mut parts = vec![ui::status_label("running")];
+        let mut parts = vec![ui::status::state_word("running")];
         if let Some(pid) = host.pid {
             parts.push(format!("pid {pid}"));
         }
@@ -335,7 +332,7 @@ pub(crate) fn render(document: &StatusDocument) -> Vec<String> {
         if host.version_skew {
             text.push_str(&format!(
                 " · {} this command is hekma {}",
-                paint(Role::Warn, "!", Stream::Stdout),
+                paint(Role::Warn, "!"),
                 env!("CARGO_PKG_VERSION")
             ));
         }
@@ -344,7 +341,7 @@ pub(crate) fn render(document: &StatusDocument) -> Vec<String> {
         format!(
             "{} · control.json names pid {}, which does not answer (stale; the next command \
              that needs a host replaces it)",
-            ui::status_label("stopped"),
+            ui::status::state_word("stopped"),
             host.pid
                 .map_or_else(|| "?".to_string(), |pid| pid.to_string())
         )
@@ -370,7 +367,7 @@ pub(crate) fn render(document: &StatusDocument) -> Vec<String> {
             format!(
                 "{} the state database is at schema v{} and this build reads v{}; the next \
                  host start migrates it",
-                paint(Role::Warn, "!", Stream::Stdout),
+                paint(Role::Warn, "!"),
                 document.state.found.unwrap_or_default(),
                 document.state.current.unwrap_or_default()
             ),
@@ -379,7 +376,7 @@ pub(crate) fn render(document: &StatusDocument) -> Vec<String> {
             "STATE",
             format!(
                 "{} unreadable: {}",
-                paint(Role::Bad, "✗", Stream::Stdout),
+                paint(Role::Bad, "✗"),
                 document.state.detail.as_deref().unwrap_or("")
             ),
         )),
@@ -395,7 +392,7 @@ pub(crate) fn render(document: &StatusDocument) -> Vec<String> {
         Some(fleet) => {
             let mut parts = vec![plural(fleet.agents, "agent", "agents")];
             for (state, count) in &fleet.states {
-                parts.push(format!("{count} {}", ui::status_label(state)));
+                parts.push(format!("{count} {}", ui::status::state_word(state)));
             }
             parts.join(" · ")
         }
@@ -432,7 +429,7 @@ pub(crate) fn render(document: &StatusDocument) -> Vec<String> {
         ),
         "available" => format!(
             "{} hekma {} is available (this is {}) · update with: hekma self-update",
-            paint(Role::Warn, "!", Stream::Stdout),
+            paint(Role::Warn, "!"),
             update.latest.as_deref().unwrap_or(""),
             update.current
         ),
@@ -440,6 +437,11 @@ pub(crate) fn render(document: &StatusDocument) -> Vec<String> {
     };
     lines.push(row("UPDATE", update_text));
     lines
+}
+
+/// `text` in `role`'s colour on stdout (plain with colour off).
+fn paint(role: Role, text: impl std::fmt::Display) -> String {
+    Look::stdout().paint(role, text)
 }
 
 #[cfg(test)]

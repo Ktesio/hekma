@@ -22,7 +22,8 @@ use super::agent::open_read_only_engine;
 use crate::cli::run::{looks_like_run_id, run_error_class};
 use crate::error::RunNotFound;
 use crate::ui;
-use crate::ui::palette::{paint, Role, Stream};
+use crate::ui::palette::Role;
+use crate::ui::Look;
 
 /// The `--json` document's schema version (D12).
 pub(crate) const WHY_SCHEMA_VERSION: u32 = 1;
@@ -84,11 +85,7 @@ pub fn run(target: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
 fn row(label: &str, text: impl std::fmt::Display) -> String {
     format!(
         "{}{text}",
-        paint(
-            Role::Quiet,
-            format!("{label:<LABEL_WIDTH$}"),
-            Stream::Stdout
-        )
+        paint(Role::Quiet, format!("{label:<LABEL_WIDTH$}"))
     )
 }
 
@@ -100,14 +97,10 @@ fn narrate(explanation: &Explanation) -> Vec<String> {
     let mut headline = format!(
         "{} is {}",
         ui::skill_name(&explanation.target),
-        ui::status_label(&explanation.state)
+        ui::status::state_word(&explanation.state)
     );
     if let (ExplainSubject::Agent, Some(run_id)) = (explanation.subject, &explanation.run_id) {
-        headline.push_str(&paint(
-            Role::Quiet,
-            format!(" · its open Run {run_id}"),
-            Stream::Stdout,
-        ));
+        headline.push_str(&paint(Role::Quiet, format!(" · its open Run {run_id}")));
     }
     lines.push(headline);
     lines.push(String::new());
@@ -121,11 +114,7 @@ fn narrate(explanation: &Explanation) -> Vec<String> {
         let label = if index == 0 { "WHY" } else { "" };
         let mut text = format!("{}: {}", cause.kind, cause.detail);
         if let Some(since) = &cause.since {
-            text.push_str(&paint(
-                Role::Quiet,
-                format!(" · since {since}"),
-                Stream::Stdout,
-            ));
+            text.push_str(&paint(Role::Quiet, format!(" · since {since}")));
         }
         lines.push(row(label, text));
         if let Some(key) = &cause.config_key {
@@ -152,10 +141,7 @@ fn narrate(explanation: &Explanation) -> Vec<String> {
         if remedy.available {
             lines.push(row(
                 next_label,
-                format!(
-                    "{action}{}",
-                    paint(Role::Handle, &remedy.command, Stream::Stdout)
-                ),
+                format!("{action}{}", paint(Role::Handle, &remedy.command)),
             ));
             next_label = "";
         } else {
@@ -166,16 +152,17 @@ fn narrate(explanation: &Explanation) -> Vec<String> {
                 .unwrap_or_default();
             lines.push(row(
                 not_now_label,
-                paint(
-                    Role::Quiet,
-                    format!("{action}{}{reason}", remedy.command),
-                    Stream::Stdout,
-                ),
+                paint(Role::Quiet, format!("{action}{}{reason}", remedy.command)),
             ));
             not_now_label = "";
         }
     }
     lines
+}
+
+/// `text` in `role`'s colour on stdout (plain with colour off).
+fn paint(role: Role, text: impl std::fmt::Display) -> String {
+    Look::stdout().paint(role, text)
 }
 
 #[cfg(test)]

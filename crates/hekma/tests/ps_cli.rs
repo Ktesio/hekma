@@ -274,7 +274,11 @@ fn ps_all_lists_the_recent_clean_end_not_the_old_one() {
     // recent clean end; the 20-day-old end stays outside the window (the
     // counts and the row title prove which rows rendered: the ended owner
     // rows carry the instance name, the ids ride --json).
-    assert!(ps.stdout.contains("(5 rows)"), "{}", ps.stdout);
+    assert!(
+        ps.stdout.contains("Runs  5 listed · 1 healthy open Run"),
+        "{}",
+        ps.stdout
+    );
     assert!(
         ps.stdout.contains("calm"),
         "the healthy owner lists: {}",
@@ -585,20 +589,33 @@ fn ps_tables_fit_the_pinned_widths() {
                 "COLUMNS={width}: {line}"
             );
         }
-        // Where the table fits (80/132), every header renders whole (a
-        // column's cap is never below its header); at the 40-column floor
-        // the shrink pass may clip headers — the rows still render and fit.
-        if width != "40" {
-            assert!(
-                ps.stdout.contains("CONTROL"),
+        // Above the 60-column floor the table drops whole columns, never
+        // cuts a header, and names what it dropped on stderr; below the
+        // floor each Run prints as a card instead — the rows still render
+        // and fit.
+        match width {
+            "132" => assert!(
+                ps.stdout.contains("CONTROL") && ps.stdout.contains("STATUS"),
                 "COLUMNS={width}: {}",
                 ps.stdout
-            );
-            assert!(
-                ps.stdout.contains("STATUS"),
+            ),
+            "80" => {
+                assert!(
+                    ps.stdout.contains("STATUS"),
+                    "COLUMNS={width}: {}",
+                    ps.stdout
+                );
+                assert!(
+                    ps.stderr.contains("hidden at this width:") && ps.stderr.contains("control"),
+                    "COLUMNS={width}: {}",
+                    ps.stderr
+                );
+            }
+            _ => assert!(
+                ps.stdout.contains("  STATUS"),
                 "COLUMNS={width}: {}",
                 ps.stdout
-            );
+            ),
         }
         assert!(ps.stdout.contains("demo"), "COLUMNS={width}: {}", ps.stdout);
     }

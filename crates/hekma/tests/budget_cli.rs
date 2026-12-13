@@ -246,12 +246,17 @@ fn a_run_limit_says_it_is_run_scoped_and_a_fresh_run_carries_none_unix() {
     // The Run-level limit outranks the configuration in the read.
     let run = hekma(&["budget", "show", &owner]);
     assert!(run.success, "{}", run.stderr);
+    let row = run
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("tokens cumulative"))
+        .unwrap_or_else(|| panic!("a tokens cumulative row: {}", run.stdout));
     assert!(
-        run.stdout.contains("tokens cumulative  1000000 (run)"),
+        row.contains("/ 1000000") && row.ends_with("run"),
         "{}",
         run.stdout
     );
-    assert!(run.stdout.contains("set on this Run"), "{}", run.stdout);
+    assert!(run.stdout.contains("SET ON THIS RUN"), "{}", run.stdout);
     // A child's cumulative ceiling is refused; a Selector set reaches both.
     let run = hekma(&[
         "run",
@@ -350,7 +355,9 @@ fn a_run_limit_says_it_is_run_scoped_and_a_fresh_run_carries_none_unix() {
     assert_eq!(item["resolution"]["tokens"]["cumulative"], 7_000_000);
     let run = hekma(&["budget", "show", "budgeted"]);
     assert!(
-        run.stdout.contains("set on this Run    no Run-level limit"),
+        run.stdout
+            .lines()
+            .any(|line| line.starts_with("SET ON THIS RUN") && line.ends_with("no Run-level limit")),
         "{}",
         run.stdout
     );

@@ -2,7 +2,7 @@
 //!
 //! Colour means a state, or something you can type, and nothing else (D1,
 //! `dec-fvdj5v`). Every coloured piece of human output names a [`Role`] and
-//! goes through [`paint`] (or [`paint_bold`] for the one subject a line has),
+//! goes through `ui::Look::paint` (or `paint_bold` for the one subject a line has),
 //! so a role's shade is decided here and nowhere else:
 //!
 //! | Role | Means | `ansi` (default) | `brand` |
@@ -65,7 +65,7 @@ pub(crate) enum Stream {
 impl Stream {
     /// The unstyled base for this stream: `console` reads its colour switch
     /// when the text is formatted.
-    fn base(self) -> Style {
+    pub(crate) fn base(self) -> Style {
         match self {
             Self::Stdout => Style::new(),
             Self::Stderr => Style::new().for_stderr(),
@@ -217,19 +217,9 @@ fn rejected_theme_text(value: &str) -> String {
     format!("HEKMA_THEME={value:?} is not a theme (ansi or brand); using ansi")
 }
 
-/// `text` in `role`'s colour, for `stream`. The text never changes: with
-/// colour off it is exactly `text`, and `Text` adds no escape at all.
-pub(crate) fn paint(role: Role, text: impl Display, stream: Stream) -> String {
-    paint_on(palette(), role, text, stream.base())
-}
-
-/// [`paint`] in bold, for the one subject a line has (the `✓`, `!` or `✗`
-/// of a message line, a name in a table).
-pub(crate) fn paint_bold(role: Role, text: impl Display, stream: Stream) -> String {
-    paint_on(palette(), role, text, stream.base().bold())
-}
-
-/// [`paint`] in `palette` on `base`. `base` carries the stream and any
+/// `text` in `role`'s colour in `palette`, on `base`. The text never
+/// changes: with colour off it is exactly `text`, and `Text` adds no escape
+/// at all. `base` carries the stream and any
 /// weight; a test passes `Style::new().force_styling(true)` or `(false)`
 /// instead of flipping colour for the whole process, which `cargo test`'s
 /// parallel threads would see.
@@ -422,15 +412,12 @@ mod tests {
                 );
             }
         }
-        // The process-wide entry points follow the runner's decision; their
-        // words never change.
+        // The stream bases follow the runner's decision; the words never
+        // change.
         for role in ROLES {
             for stream in [Stream::Stdout, Stream::Stderr] {
-                assert_eq!(console::strip_ansi_codes(&paint(role, "w", stream)), "w");
-                assert_eq!(
-                    console::strip_ansi_codes(&paint_bold(role, "w", stream)),
-                    "w"
-                );
+                let painted = paint_on(Palette::Ansi, role, "w", stream.base());
+                assert_eq!(console::strip_ansi_codes(&painted), "w");
             }
         }
     }

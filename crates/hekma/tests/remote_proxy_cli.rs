@@ -114,7 +114,7 @@ fn binding_show_prints_the_remote_address_a_wide_host_records() {
     let run = run_hekma_agent(&["binding", "show", "openai"], &ctx.project_dir, state_dir);
     assert!(
         run.stdout
-            .contains("from other machines https://proxy.example:8400/openai"),
+            .contains("FROM OTHER MACHINES  https://proxy.example:8400/openai"),
         "{}",
         run.stdout
     );

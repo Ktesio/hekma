@@ -282,20 +282,24 @@ Details:
   model calls skip the metering proxy); the RUN column shows the agent's
   name on process-owning rows and the run id on child Runs. ANOMALIES shows
   the breach Anomaly with each latched Breach Action (breach[block]) beside
-  the others; LABELS marks caller labels. USAGE is the Run's subtree tokens
-  and derived dollars (an estimate); HEADROOM is what remains against the
-  Run's resolved ceilings, naming the Policy that set them and, on
-  process-owning rows, the cumulative token headroom. Both dollar figures
-  are estimates and appear only where a Rate prices them.
+  the others; LABELS marks caller labels. BUDGET is a meter of the Run's
+  tightest resolved limit (amber from 80%, red from 100%, past the tick when
+  over), with what is left of it. USAGE is the Run's subtree tokens and
+  derived dollars (an estimate); HEADROOM is what remains against the Run's
+  resolved ceilings, naming the Policy that set them and, on process-owning
+  rows, the cumulative token headroom. Every dollar figure is an estimate
+  and appears only where a Rate prices them.
 
   --selector key=value[,key=value...] filters by label (bound or caller
   alike) in either view. --limit N pages (default 50, at most 1000; 0 means
   the maximum); when another page exists the footer prints the exact
   --cursor value that continues the listing. The table follows the
-  terminal width; --json carries every figure whole. A read-only read: no
-  host is started and nothing is written. Exit codes: 2 an invalid
-  selector, cursor or limit; 1 a store failure; 0 otherwise — an empty
-  listing included.
+  terminal width: when it is too narrow, whole columns drop, lowest priority
+  first, and a stderr note names them (--wide shows every column); below 60
+  columns each Run prints as a card. --json carries every figure whole.
+  A read-only read: no host is started and nothing is written. Exit codes:
+  2 an invalid selector, cursor or limit; 1 a store failure; 0 otherwise —
+  an empty listing included.
 
 Examples:
   hekma ps
@@ -596,6 +600,9 @@ enum Commands {
         /// Print the listing as one JSON document
         #[arg(long)]
         json: bool,
+        /// Show every column, whatever the terminal's width
+        #[arg(long)]
+        wide: bool,
     },
     /// Internal: the Shim that owns one supervised process. Started by the
     /// Service Host, never by hand; its arguments and protocol (shim-rpc
@@ -1595,10 +1602,14 @@ enum AgentCommands {
         json: bool,
     },
     /// List every Agent Instance in the Fleet
+    #[command(after_help = cli::agent::METERING_HELP)]
     List {
         /// Emit the Fleet as a machine-readable JSON document
         #[arg(long)]
         json: bool,
+        /// Show every column, whatever the terminal's width
+        #[arg(long)]
+        wide: bool,
     },
     /// Show an Agent Instance's effective per-OS Capability Declaration
     Show {
@@ -1853,7 +1864,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 since: None,
                 json,
             } => cli::agent::usage(name.as_deref(), json),
-            AgentCommands::List { json } => cli::agent::list(json),
+            AgentCommands::List { json, wide } => cli::agent::list(json, wide),
             AgentCommands::Show { name, json } => cli::agent::show(&name, json),
             AgentCommands::Config { command } => match command {
                 ConfigCommands::Set { name, key, value } => {
@@ -2253,12 +2264,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             limit,
             cursor,
             json,
+            wide,
         }) => cli::ps::run(cli::ps::PsArgs {
             selector,
             all,
             limit,
             cursor,
             json,
+            wide,
         }),
         Some(Commands::Label { command }) => {
             let (verb, args, selector, dry_run, yes, json) = match command {

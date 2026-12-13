@@ -58,6 +58,10 @@ rusqlite = { workspace = true }
 # from the boundary gate (`cargo tree -e normal,build`), so the shipping `kt`
 # graph still never depends on it (same rationale as the engine's dev-dep).
 hekma-conformance = { path = "../hekma-conformance" }
+# Test-only (D5, NFR-8): snapshot tests of the line-mode renderers (`ui`),
+# with `filters` so a snapshot shows escape codes as readable tokens.
+# Dev-only, so the shipping graph never depends on it.
+insta = { version = "1", features = ["filters"] }
 
 [lints]
 workspace = true

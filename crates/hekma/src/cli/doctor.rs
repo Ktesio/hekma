@@ -20,7 +20,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::host_client::HostClient;
-use crate::ui::palette::{paint, Role, Stream};
+use crate::ui::palette::Role;
+use crate::ui::Look;
 
 /// The `--json` document's schema version (D12).
 pub(crate) const DOCTOR_SCHEMA_VERSION: u32 = 1;
@@ -45,10 +46,10 @@ pub(crate) enum Outcome {
 impl Outcome {
     fn mark(self) -> String {
         match self {
-            Outcome::Ok => paint(Role::Ok, "✓", Stream::Stdout),
-            Outcome::Warn => paint(Role::Warn, "!", Stream::Stdout),
-            Outcome::Fail => paint(Role::Bad, "✗", Stream::Stdout),
-            Outcome::Skip => paint(Role::Quiet, "-", Stream::Stdout),
+            Outcome::Ok => paint(Role::Ok, "✓"),
+            Outcome::Warn => paint(Role::Warn, "!"),
+            Outcome::Fail => paint(Role::Bad, "✗"),
+            Outcome::Skip => paint(Role::Quiet, "-"),
         }
     }
 }
@@ -542,7 +543,7 @@ pub(crate) fn render(document: &DoctorDocument) -> Vec<String> {
             lines.push(format!(
                 "  {:<width$}  {}",
                 "",
-                paint(Role::Quiet, format!("fix: {fix}"), Stream::Stdout)
+                paint(Role::Quiet, format!("fix: {fix}"))
             ));
         }
     }
@@ -564,9 +565,13 @@ pub(crate) fn render(document: &DoctorDocument) -> Vec<String> {
             count(Outcome::Fail),
             count(Outcome::Skip)
         ),
-        Stream::Stdout,
     ));
     lines
+}
+
+/// `text` in `role`'s colour on stdout (plain with colour off).
+fn paint(role: Role, text: impl std::fmt::Display) -> String {
+    Look::stdout().paint(role, text)
 }
 
 #[cfg(test)]

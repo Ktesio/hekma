@@ -542,7 +542,7 @@ fn show_renders_effective_capabilities() {
     let show = run_hekma_agent(&["agent", "show", "demo"], &ctx.project_dir, state_dir);
     assert!(show.success, "show should exit 0; stderr={}", show.stderr);
     assert!(
-        show.stdout.contains("Capabilities for demo"),
+        show.stdout.contains("CAPABILITIES ("),
         "stdout={}",
         show.stdout
     );
@@ -1783,7 +1783,7 @@ fn start_readiness_timeout_exits_nonzero_and_names_the_probe() {
     let show = run_hekma_agent(&["agent", "show", "sleepy"], &ctx.project_dir, state_dir);
     let shown = format!("{}{}", show.stdout, show.stderr);
     assert!(
-        shown.contains("readiness probe log-contains") && shown.contains("Failed cause"),
+        shown.contains("readiness probe log-contains") && shown.contains("FAILED CAUSE"),
         "show must surface the readiness-timeout cause: out={} err={}",
         show.stdout,
         show.stderr
@@ -1930,9 +1930,13 @@ fn unresponsive_liveness_failure_across_commands_and_show_names_the_check() {
     // rides the persisted cause's detail (P8) — so the failed-cause fold
     // carries the not-restarting conclusion too.
     let show = run_hekma_agent(&["agent", "show", "fading"], &ctx.project_dir, state_dir);
-    let shown = format!("{}{}", show.stdout, show.stderr);
+    // The card wraps a long cause onto indented lines: read it as one text.
+    let shown = format!("{}{}", show.stdout, show.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        shown.contains("Failed cause")
+        shown.contains("FAILED CAUSE")
             && shown.contains("liveness check heartbeat-file")
             && shown.contains("hb.marker")
             && shown.contains("failing for")
@@ -3167,10 +3171,10 @@ fn list_surfaces_the_restart_count_column() {
 
     let list = run_hekma_agent(&["agent", "list"], &ctx.project_dir, state_dir);
     assert!(list.success, "list should exit 0; stderr={}", list.stderr);
-    // The Restarts column header + the seeded count 3 are rendered (stdout).
+    // The RESTARTS column header + the seeded count 3 are rendered (stdout).
     assert!(
-        list.stdout.contains("Restarts"),
-        "list must have a Restarts column; stdout={}",
+        list.stdout.contains("RESTARTS"),
+        "list must have a RESTARTS column; stdout={}",
         list.stdout
     );
     assert!(
@@ -3204,10 +3208,10 @@ fn show_surfaces_restart_count_policy_and_failed_cause() {
 
     let show = run_hekma_agent(&["agent", "show", "svc"], &ctx.project_dir, state_dir);
     assert!(show.success, "show should exit 0; stderr={}", show.stderr);
-    // Runtime status block: state + policy + count.
+    // The card's runtime fields: state + policy + count.
     assert!(
-        show.stdout.contains("Runtime status"),
-        "show must render runtime status; stdout={}",
+        show.stdout.contains("✗ failed") && show.stdout.contains("RESTARTS"),
+        "show must render the state and the restarts; stdout={}",
         show.stdout
     );
     assert!(
@@ -3430,10 +3434,11 @@ fn list_json_emits_a_parseable_document_with_budget_seed_and_real_usage() {
     assert!(entry["usage"].get("cost").is_none(), "{entry}");
     assert!(entry.get("agent_home").is_some());
 
-    // The metering note rides on stderr (never stdout), so stdout stays valid JSON.
+    // Nothing follows the document on stderr (plan PR 2.6): the metering
+    // boundary is `agent list --help` and docs text now.
     assert!(
-        run.stderr.contains("Usage Ledger"),
-        "the metering note must be on stderr; stderr={}",
+        !run.stderr.contains("Usage Ledger") && !run.stderr.contains("dollars are off"),
+        "no metering note after --json; stderr={}",
         run.stderr
     );
     assert!(
@@ -3493,16 +3498,26 @@ fn human_list_shows_the_budget_column_and_real_usage_columns() {
     // The columns are present (headers): a Budget column (story 3-3 renamed it from
     // "Budget (tokens)" to "Budget (tok, est. $)") + Usage (real). The header may
     // truncate on a narrow terminal, so match a stable prefix.
-    assert!(run.stdout.contains("Budget"), "stdout={}", run.stdout);
-    assert!(run.stdout.contains("Usage"), "stdout={}", run.stdout);
+    assert!(run.stdout.contains("BUDGET"), "stdout={}", run.stdout);
+    assert!(run.stdout.contains("USAGE"), "stdout={}", run.stdout);
     // An un-budgeted instance's budget cell renders the honest `—` absence.
     assert!(
         run.stdout.contains('—'),
         "the un-budgeted cell must render the em dash; stdout={}",
         run.stdout
     );
-    // The metering note is on stderr (AD-12), never stdout.
-    assert!(run.stderr.contains("Usage Ledger"), "stderr={}", run.stderr);
+    // With no Rate, one short note says dollars are off (stderr, AD-12); the
+    // long metering note is gone (plan PR 2.6).
+    assert!(
+        run.stderr.contains("dollars are off"),
+        "stderr={}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("Usage Ledger"),
+        "stderr={}",
+        run.stderr
+    );
 
     // AI-45 (story 11-4): at a width where the headers render in full, the Usage
     // header carries the SAME estimate qualifier ("est. $") the Budget header
@@ -3516,12 +3531,12 @@ fn human_list_shows_the_budget_column_and_real_usage_columns() {
     );
     assert!(wide.success, "list should exit 0; stderr={}", wide.stderr);
     assert!(
-        wide.stdout.contains("Usage (tok, est. $)"),
+        wide.stdout.contains("USAGE (tok, est. $)"),
         "the Usage header must carry the estimate qualifier; stdout=\n{}",
         wide.stdout
     );
     assert!(
-        wide.stdout.contains("Budget (tok, est. $)"),
+        wide.stdout.contains("BUDGET (tok, est. $)"),
         "the Budget header must carry the estimate qualifier; stdout=\n{}",
         wide.stdout
     );
@@ -3580,13 +3595,17 @@ fn show_json_surfaces_the_same_entry_shape_with_budget_seed_and_real_usage() {
         serde_json::json!(0)
     );
     assert_eq!(entry["metering_source"], serde_json::json!("self-reported"));
-    // stdout is pure JSON; the note is on stderr.
+    // stdout is pure JSON, and no metering note follows it (plan PR 2.6).
     assert!(
         !run.stdout.contains("Usage Ledger"),
         "stdout={}",
         run.stdout
     );
-    assert!(run.stderr.contains("Usage Ledger"), "stderr={}", run.stderr);
+    assert!(
+        !run.stderr.contains("Usage Ledger"),
+        "stderr={}",
+        run.stderr
+    );
 }
 
 #[test]
@@ -3606,14 +3625,10 @@ fn human_show_surfaces_the_budget_row_and_real_usage_rows() {
 
     let run = run_hekma_agent(&["agent", "show", "alpha"], &ctx.project_dir, state_dir);
     assert!(run.success, "show should exit 0; stderr={}", run.stderr);
-    assert!(run.stdout.contains("Budget"), "stdout={}", run.stdout);
-    assert!(run.stdout.contains("Usage"), "stdout={}", run.stdout);
-    // The Metering source row + the self-reported value are surfaced (AC-C).
-    assert!(
-        run.stdout.contains("Metering source"),
-        "stdout={}",
-        run.stdout
-    );
+    assert!(run.stdout.contains("BUDGET"), "stdout={}", run.stdout);
+    assert!(run.stdout.contains("USAGE"), "stdout={}", run.stdout);
+    // The METERING row + the self-reported value are surfaced (AC-C).
+    assert!(run.stdout.contains("METERING"), "stdout={}", run.stdout);
     assert!(
         run.stdout.contains("self-reported"),
         "stdout={}",
@@ -3621,7 +3636,12 @@ fn human_show_surfaces_the_budget_row_and_real_usage_rows() {
     );
     // The un-budgeted budget row renders the honest `—` absence.
     assert!(run.stdout.contains('—'), "stdout={}", run.stdout);
-    assert!(run.stderr.contains("Usage Ledger"), "stderr={}", run.stderr);
+    // The COST row says dollars are off; no metering note follows (PR 2.6).
+    assert!(
+        !run.stderr.contains("Usage Ledger"),
+        "stderr={}",
+        run.stderr
+    );
 }
 
 // ---- Story 6-3: the UJ-1 governance journey through documented hekma commands ----
@@ -3739,8 +3759,8 @@ fn uj1_governance_journey_through_documented_cli_commands() {
         udoc["usage"]["estimate_label"],
         serde_json::json!("estimated")
     );
-    // The metering note rides on stderr (stdout stays a pure document).
-    assert!(uj.stderr.contains("Usage Ledger"), "stderr={}", uj.stderr);
+    // No metering note follows the document (plan PR 2.6).
+    assert!(!uj.stderr.contains("Usage Ledger"), "stderr={}", uj.stderr);
 
     // (5) The no-Rate twin: dollars only with a Rate. A second hermes
     // instance with NO cost.rate.* renders the honest inert cost cell —
@@ -4376,63 +4396,48 @@ fn list_budget_dollar_label_lives_in_the_header_not_the_truncatable_cell() {
     assert!(human.success, "list should exit 0; stderr={}", human.stderr);
 
     // (1) The estimate qualifier lives in the HEADER ("est. $") — the stable home of
-    // the dollar label on this truncatable surface (FR-23). BOTH money-bearing
-    // headers carry it now: Budget (story 3-3) and Usage (AI-45, story 11-4).
+    // the dollar label on this surface (FR-23). BOTH money-bearing headers carry it:
+    // BUDGET (story 3-3) and USAGE (AI-45, story 11-4). A header is never cut, and
+    // a column is shown whole or not at all (plan PR 2.4a).
     assert!(
-        human.stdout.contains("Budget (tok, est. $)")
-            && human.stdout.contains("Usage (tok, est. $)"),
-        "the Budget + Usage headers must carry the estimate qualifier 'est. $'; stdout=\n{}",
+        human.stdout.contains("BUDGET (tok, est. $)")
+            && human.stdout.contains("USAGE (tok, est. $)"),
+        "the BUDGET + USAGE headers must carry the estimate qualifier 'est. $'; stdout=\n{}",
         human.stdout
     );
-    // (2) The header is NOT the stale "Budget (tokens)" mislabel — the column now
-    // also renders an ESTIMATED dollar Cost Cap, so "(tokens)" would misdescribe it.
+    // (2) The header is NOT the stale "Budget (tokens)" mislabel.
     assert!(
-        !human.stdout.contains("Budget (tokens)"),
+        !human.stdout.to_lowercase().contains("budget (tokens)"),
         "the header must not be the stale 'Budget (tokens)' mislabel; stdout=\n{}",
         human.stdout
     );
-    // (3) The Budget cell renders BARE dollar figures whose only trailing
-    // parenthetical is the Breach Action — NEVER an inline `(estimated)`
-    // (which truncation could mangle into `(esti…` glued to a dollar). The exact
-    // `cum $5.00/$5.00 (warn)` cell is proof: the `$` cap + remaining are bare, the
-    // estimate label is not in the cell at all, so no mangled label can appear here.
-    // (`warn` is the resolved default since Policies landed; this instance sets no
-    // Breach Action.)
+    // (3) The BUDGET cell is the meter of the tightest limit (the $5.00 cap, at
+    // zero use) and what is left of it as a BARE dollar — never an inline
+    // `(estimated)`, which the header carries instead (plan PR 2.3b).
+    let row = human
+        .stdout
+        .lines()
+        .find(|line| line.contains("priced"))
+        .unwrap_or_else(|| panic!("the priced row renders; stdout=\n{}", human.stdout));
     assert!(
-        human.stdout.contains("cum $5.00/$5.00 (warn)"),
-        "the Budget cell must render bare dollars + only the breach action (no inline \
-         estimate label to truncate); stdout=\n{}",
-        human.stdout
+        row.contains("░░░░░░░░░░│    0%  $5.00 left"),
+        "the BUDGET cell must be the meter and the bare dollars left; row: {row}"
     );
-    // (3b) The Usage CELL is the AI-45 twin (story 11-4): the Rate'd dollar
-    // renders BARE — `in 0 / out 0 · $0.00` — with NO inline `(estimated)` (a
-    // regression to the inline form would truncate to a mangled `(es…` glued
-    // to a dollar in this narrow column, the exact FR-23 hazard). Asserted on
-    // the rendered row because the unit test pins the helper, not the call site.
+    // (3b) The USAGE cell is the AI-45 twin (story 11-4): the Rate'd dollar renders
+    // BARE — `in 0 / out 0 · $0.00` — with NO inline `(estimated)`.
     assert!(
-        human.stdout.contains("in 0 / out 0 · $0.00"),
-        "the Usage cell must render the bare Rate'd dollar; stdout=\n{}",
-        human.stdout
+        row.contains("in 0 / out 0 · $0.00"),
+        "the USAGE cell must render the bare Rate'd dollar; row: {row}"
     );
-    {
-        let usage_row_line = human
-            .stdout
-            .lines()
-            .find(|l| l.contains("in 0 / out 0 · $0.00"))
-            .expect("the usage row exists");
-        assert!(
-            !usage_row_line.contains("(estimated)") && !usage_row_line.contains("(es"),
-            "the Usage row must carry NO inline estimate label fragment: {usage_row_line}"
-        );
-    }
-
-    // (4) Belt-and-suspenders: the estimate qualifier is ALSO carried by the
-    // always-present, never-truncated stderr metering note ("labeled estimates"),
-    // which covers every rendered dollar on the surface regardless of terminal width.
     assert!(
-        human.stderr.contains("labeled estimates"),
-        "the stderr metering note must state dollar figures are labeled estimates; \
-         stderr=\n{}",
+        !row.contains("(estimated)") && !row.contains("(es"),
+        "the row must carry NO inline estimate label fragment: {row}"
+    );
+    // (4) With a Rate configured the headers already say the dollars are
+    // estimates, so no note follows the table (plan PR 2.6).
+    assert!(
+        !human.stderr.contains("dollars are off") && !human.stderr.contains("Usage Ledger"),
+        "no metering note when a Rate is configured; stderr=\n{}",
         human.stderr
     );
 }
@@ -4490,8 +4495,8 @@ fn show_of_a_rated_instance_surfaces_a_labeled_cost_row() {
     let show = run_hekma_agent(&["agent", "show", "priced"], &ctx.project_dir, state_dir);
     assert!(show.success, "show should exit 0; stderr={}", show.stderr);
     assert!(
-        show.stdout.contains("Cost (estimated)"),
-        "show must render a Cost row; stdout={}",
+        show.stdout.contains("COST"),
+        "show must render a COST row; stdout={}",
         show.stdout
     );
     assert!(
@@ -4499,23 +4504,29 @@ fn show_of_a_rated_instance_surfaces_a_labeled_cost_row() {
         "the Cost row must show a labeled dollar figure; stdout={}",
         show.stdout
     );
-    // The `show` Value column is WIDE (flexible: the whole cell renders wherever the
-    // table has room for its row, as it does here), so its Budget row labels the
-    // dollar Cost Cap INLINE (DollarLabel::Inline) — the full `remaining/cap (estimated)`
-    // pair. At zero usage the remaining equals the $5.00 cap, so the pair is
-    // `$5.00/$5.00 (estimated)`. This is the un-truncated companion to the `list`
-    // truncation test, where the same label instead lives in the column header.
+    // The card's limits block (plan PR 2.5a) shows the dollar Cost Cap as USED /
+    // LIMIT with its meter and what is LEFT, under the `BUDGET (est. $)` header
+    // that carries the estimate qualifier for every figure in the block. At zero
+    // usage the used is $0.00 and the left equals the $5.00 cap.
     assert!(
-        show.stdout.contains("$5.00/$5.00 (estimated)"),
-        "the `show` Budget row must render the inline-labeled dollar cap pair; \
-         stdout={}",
+        show.stdout.contains("BUDGET (est. $)"),
+        "the limits block header must carry the estimate qualifier; stdout={}",
         show.stdout
+    );
+    let cap_row = show
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("dollars cumulative"))
+        .unwrap_or_else(|| panic!("the dollar cap row renders; stdout={}", show.stdout));
+    assert!(
+        cap_row.contains("$0.00 / $5.00") && cap_row.trim_end().ends_with("$5.00"),
+        "the dollar cap row shows used / limit and what is left: {cap_row}"
     );
 }
 
 #[test]
 fn show_and_config_get_render_whole_headers_and_grow_value_cells_with_the_terminal() {
-    // The unit tests in `crates/hekma/src/ui.rs` pin the layout rules (the header
+    // The unit tests in `crates/hekma/src/ui/table/tests.rs` pin the layout rules (the header
     // floor, capped-before-flexible growth); this test pins the call sites:
     // `show`'s "Support (current OS)" header renders whole (its cap is 20, the
     // header's width), and the `show` + `config get` Value columns are flexible —
@@ -4556,16 +4567,41 @@ fn show_and_config_get_render_whole_headers_and_grow_value_cells_with_the_termin
     );
     assert!(show.success, "show should exit 0; stderr={}", show.stderr);
     assert!(
-        show.stdout.contains("Support (current OS)"),
-        "the Capabilities header must render whole; stdout=\n{}",
+        show.stdout.contains("CAPABILITIES ("),
+        "the capabilities line renders; stdout=\n{}",
         show.stdout
     );
-    // (`warn` is the resolved default since Policies landed.)
-    assert!(
+    // Each limit is a whole row of the card's limits grid, under its
+    // `est. $` header; nothing is cut. (`warn` is the resolved default since
+    // Policies landed.)
+    let row = |name: &str| {
         show.stdout
-            .contains("cum 150000/150000 tok, cum $5.00/$5.00 (estimated) (warn)"),
-        "the Budget cell must render whole, its inline estimate label intact; \
-         stdout=\n{}",
+            .lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_else(|| panic!("a {name} row; stdout=\n{}", show.stdout))
+            .to_string()
+    };
+    assert!(show.stdout.contains("BUDGET (est. $)"), "{}", show.stdout);
+    let tokens = row("tokens cumulative");
+    assert!(
+        tokens.contains("0 / 150000") && tokens.trim_end().ends_with("150000"),
+        "the token row renders whole; stdout=\n{}",
+        show.stdout
+    );
+    let dollars = row("dollars cumulative");
+    assert!(
+        dollars.contains("$0.00 / $5.00") && dollars.trim_end().ends_with("$5.00"),
+        "the dollar row renders whole; stdout=\n{}",
+        show.stdout
+    );
+    assert!(
+        row("ON BREACH").trim_end().ends_with("warn"),
+        "{}",
+        show.stdout
+    );
+    assert!(
+        !show.stdout.contains('…'),
+        "nothing is cut; stdout=\n{}",
         show.stdout
     );
 
@@ -4641,8 +4677,8 @@ fn show_of_a_no_rate_instance_says_dollar_features_are_inert() {
         "a no-Rate instance must NOT fabricate a $0.00 cost; stdout={}",
         show.stdout
     );
-    // Token features still work: the Usage row is present.
-    assert!(show.stdout.contains("Usage"), "stdout={}", show.stdout);
+    // Token features still work: the USAGE row is present.
+    assert!(show.stdout.contains("USAGE"), "stdout={}", show.stdout);
 }
 
 // ---- Story 3-5: the Fleet-wide total (footer + `list --json` totals) ----
@@ -6252,14 +6288,25 @@ fn budget_config_keys_set_and_surface_in_list_json() {
     // Tokens only — no dollar cap/headroom.
     assert!(budget.get("cost_cap").is_none(), "no dollars: {budget}");
 
-    // The human table shows the token budget cell (not `—`). The cell may truncate
-    // on a narrow terminal, so match a stable prefix; the exact values are asserted
-    // on --json above. `show` uses a wider Value column, so assert the full cell
-    // there for the action + remaining.
+    // The human card draws the token limit's row (not `—`): used / limit, the
+    // meter and what is left, then the Breach Action. The exact values are
+    // asserted on --json above.
     let show = run_hekma_agent(&["agent", "show", "demo"], &ctx.project_dir, state_dir);
+    let row = show
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("tokens cumulative"))
+        .unwrap_or_else(|| panic!("a tokens cumulative row; stdout=\n{}", show.stdout));
     assert!(
-        show.stdout.contains("cum 5000/5000") && show.stdout.contains("stop"),
-        "human show must render the full token budget cell; stdout=\n{}",
+        row.contains("0 / 5000") && row.contains("0%") && row.trim_end().ends_with("5000"),
+        "human show must render the token limit row; stdout=\n{}",
+        show.stdout
+    );
+    assert!(
+        show.stdout
+            .lines()
+            .any(|line| line.starts_with("ON BREACH") && line.trim_end().ends_with("stop")),
+        "human show must name the Breach Action; stdout=\n{}",
         show.stdout
     );
 }
@@ -6292,7 +6339,7 @@ fn an_unbudgeted_instance_shows_the_honest_absent_budget() {
     // dollar Cost Cap.)
     let human = run_hekma_agent(&["agent", "show", "bare"], &ctx.project_dir, state_dir);
     assert!(
-        human.stdout.contains("Budget") && human.stdout.contains('—'),
+        human.stdout.contains("BUDGET") && human.stdout.contains('—'),
         "human show must render the honest absent budget; stdout=\n{}",
         human.stdout
     );
@@ -9236,8 +9283,8 @@ fn list_and_show_surface_the_supervision_indicator() {
         listed.stderr
     );
     assert!(
-        listed.stdout.contains("Supervision"),
-        "the list table carries the Supervision column: {}",
+        listed.stdout.contains("SUPERVISION"),
+        "the list table carries the SUPERVISION column: {}",
         listed.stdout
     );
     let shown = run_hekma_agent(&["agent", "show", "detachy"], &ctx.project_dir, state_dir);
@@ -9248,7 +9295,7 @@ fn list_and_show_surface_the_supervision_indicator() {
     let supervision_row = shown
         .stdout
         .lines()
-        .find(|line| line.contains("Supervision"))
+        .find(|line| line.starts_with("SUPERVISION"))
         .unwrap_or_else(|| {
             panic!(
                 "the show table carries the Supervision row: {}",
@@ -9258,7 +9305,7 @@ fn list_and_show_surface_the_supervision_indicator() {
     let cells: Vec<&str> = supervision_row.split_whitespace().collect();
     assert_eq!(
         cells,
-        vec!["Supervision", "—"],
+        vec!["SUPERVISION", "—"],
         "the registered row's Supervision cell is EXACTLY the honest absence: {supervision_row}"
     );
     let doc: serde_json::Value = serde_json::from_str(
@@ -9372,7 +9419,7 @@ fn list_and_show_surface_the_supervision_indicator() {
     let supervision_row = shown
         .stdout
         .lines()
-        .find(|line| line.contains("Supervision"))
+        .find(|line| line.starts_with("SUPERVISION"))
         .unwrap_or_else(|| {
             panic!(
                 "the show table carries the Supervision row: {}",
@@ -9383,7 +9430,7 @@ fn list_and_show_surface_the_supervision_indicator() {
     let session_cell = if windows { "—" } else { "session" };
     assert_eq!(
         cells,
-        vec!["Supervision", session_cell],
+        vec!["SUPERVISION", session_cell],
         "the session-bound row's Supervision cell is exactly '{session_cell}': {supervision_row}"
     );
     // (c) `show --json`: the additive field carries the wire value (Windows:
@@ -9447,7 +9494,7 @@ fn list_and_show_surface_the_supervision_indicator() {
     );
     let shown = run_hekma_agent(&["agent", "show", "detachy"], &ctx.project_dir, state_dir);
     assert!(
-        shown.stdout.contains("Supervision") && shown.stdout.contains("detached"),
+        shown.stdout.contains("SUPERVISION") && shown.stdout.contains("detached"),
         "the show row names detached: {}",
         shown.stdout
     );

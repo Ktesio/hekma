@@ -16,7 +16,8 @@ use hekma_engine::UsagePeriod;
 use super::agent::open_read_only_engine;
 use crate::cli::run::run_error_class;
 use crate::error::RunInvalid;
-use crate::ui::palette::{paint, Role, Stream};
+use crate::ui::palette::Role;
+use crate::ui::Look;
 
 /// The `--json` document's schema version (its own family: the Fleet usage
 /// documents are version 2).
@@ -102,11 +103,7 @@ fn invalid(message: String) -> Box<dyn std::error::Error> {
 fn row(label: &str, text: impl std::fmt::Display) -> String {
     format!(
         "{}{text}",
-        paint(
-            Role::Quiet,
-            format!("{label:<LABEL_WIDTH$}"),
-            Stream::Stdout
-        )
+        paint(Role::Quiet, format!("{label:<LABEL_WIDTH$}"))
     )
 }
 
@@ -118,7 +115,7 @@ fn render(period: &UsagePeriod, since: &str) -> Vec<String> {
         period.from
     )];
     if since.trim() != period.from {
-        lines[0].push_str(&paint(Role::Quiet, format!(" ({since})"), Stream::Stdout));
+        lines[0].push_str(&paint(Role::Quiet, format!(" ({since})")));
     }
     lines.push(String::new());
     lines.push(row(
@@ -152,6 +149,11 @@ fn render(period: &UsagePeriod, since: &str) -> Vec<String> {
     }
     lines.push(row("COST", cost));
     lines
+}
+
+/// `text` in `role`'s colour on stdout (plain with colour off).
+fn paint(role: Role, text: impl std::fmt::Display) -> String {
+    Look::stdout().paint(role, text)
 }
 
 #[cfg(test)]

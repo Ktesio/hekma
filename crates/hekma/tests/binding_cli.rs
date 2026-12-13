@@ -157,7 +157,9 @@ fn create_show_set_and_delete_route_through_the_host_with_typed_refusals() {
     );
     let run = run_hekma_agent(&["binding", "show", "openai"], &ctx.project_dir, state_dir);
     assert!(
-        run.stdout.contains(&format!("client base URL {base}")),
+        run.stdout
+            .lines()
+            .any(|line| line.starts_with("CLIENT BASE URL") && line.ends_with(base)),
         "{}",
         run.stdout
     );
@@ -262,7 +264,9 @@ fn create_show_set_and_delete_route_through_the_host_with_typed_refusals() {
     let run = run_hekma_agent(&["binding", "show", "openai"], &ctx.project_dir, state_dir);
     assert!(
         run.stdout
-            .contains("route backup -> https://example.com/v1"),
+            .lines()
+            .any(|line| line.starts_with("ROUTE backup")
+                && line.ends_with("  https://example.com/v1")),
         "{}",
         run.stdout
     );
@@ -511,7 +515,9 @@ fn every_verb_has_a_json_document() {
     let run = run_hekma_agent(&["binding", "show", "gw"], &ctx.project_dir, state_dir);
     assert!(
         run.stdout
-            .contains("route backup -> https://b.example.com (custodied key secret:B)"),
+            .lines()
+            .any(|line| line.starts_with("ROUTE backup")
+                && line.ends_with("  https://b.example.com (custodied key secret:B)")),
         "{}",
         run.stdout
     );

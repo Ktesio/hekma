@@ -1,0 +1,9 @@
+---
+source: crates/hekma/src/ui/table/tests.rs
+expression: "testing::render(&table, 120, false, Glyphs::Unicode)"
+---
+▸ Fleet  2 agents · 1 running · 1 registered
+
+NAME   KIND       STATE         SUPERVISION  RESTARTS  BUDGET (tok, est. $)             USAGE (tok, est. $)
+echo1  echo-loop  ● running     session             0  ░░░░░░░░░░│    0%  1000 left +3  in 0 / out 0 · $0.00
+demo   mock       ○ registered  —                  12  —                                in 0 / out 0

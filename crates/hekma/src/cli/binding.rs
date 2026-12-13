@@ -16,6 +16,7 @@ use super::agent::{open_read_only_engine, route, RoutedError};
 use super::host_client::CallError;
 use crate::cli::run::map_run_code;
 use crate::error::RunInvalid;
+use crate::ui;
 
 /// The `--json` document's schema version (the binding family).
 const BINDING_DOCUMENT_SCHEMA_VERSION: u32 = 1;
@@ -104,8 +105,15 @@ pub fn create(args: CreateArgs) -> Result<(), Box<dyn std::error::Error>> {
     if args.json {
         print_document("binding", &binding);
     } else {
+        // A write that happened leads with the `✓` (plan PR 2.5b).
+        println!(
+            "{}",
+            ui::success_text(format!(
+                "created binding `{}`",
+                binding["name"].as_str().unwrap_or_default()
+            ))
+        );
         print_summary(&binding, None);
-        println!("created");
     }
     Ok(())
 }
@@ -181,29 +189,107 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string_pretty(&document).unwrap());
         return Ok(());
     }
-    print_summary(&value, base.as_deref());
-    if let Some(remote) = &remote {
-        println!("  from other machines {remote} (with its proxy-access credential)");
-    }
-    for route in &binding.routes {
-        println!(
-            "  route {} -> {}{}",
-            route.name,
-            route.upstream,
-            route
-                .custodied_key
-                .as_ref()
-                .map(|key| format!(" (custodied key {key})"))
-                .unwrap_or_default()
-        );
-    }
-    if base.is_none() {
-        println!(
-            "  no metering proxy port is recorded for this state directory yet — start the \
-             Service Host (`hekma serve`) and the client base URL appears here"
-        );
-    }
+    let routes: Vec<(String, String)> = binding
+        .routes
+        .iter()
+        .map(|route| {
+            (
+                route.name.clone(),
+                format!(
+                    "{}{}",
+                    route.upstream,
+                    route
+                        .custodied_key
+                        .as_ref()
+                        .map(|key| format!(" (custodied key {key})"))
+                        .unwrap_or_default()
+                ),
+            )
+        })
+        .collect();
+    binding_card(
+        ui::Look::stdout(),
+        &value,
+        base.as_deref(),
+        remote.as_deref(),
+        &routes,
+    )
+    .print();
     Ok(())
+}
+
+/// `hekma binding show` (plan PR 2.5b): one card — where the binding
+/// forwards, its labels, the client base URL (or how to get one), the
+/// address for other machines and each named route.
+fn binding_card(
+    look: ui::Look,
+    binding: &Value,
+    base_url: Option<&str>,
+    remote: Option<&str>,
+    routes: &[(String, String)],
+) -> ui::card::Card {
+    let text = |key: &str| binding[key].as_str().unwrap_or_default().to_string();
+    let labels = labels_text(binding);
+    let mut fields = vec![
+        ("PREFIX".to_string(), text("prefix")),
+        ("UPSTREAM".to_string(), text("upstream")),
+        (
+            "LABELS".to_string(),
+            if labels.is_empty() {
+                look.paint(ui::palette::Role::Quiet, look.glyphs.dash())
+            } else {
+                labels.join(", ")
+            },
+        ),
+    ];
+    // Story 21-8: a binding's own identity-header override, when it has one.
+    if let Some(on) = binding["identity_headers"].as_bool() {
+        fields.push((
+            "IDENTITY HEADERS".to_string(),
+            if on { "on" } else { "off" }.to_string(),
+        ));
+    }
+    fields.push((
+        "CLIENT BASE URL".to_string(),
+        match base_url {
+            Some(url) => url.to_string(),
+            None => "no metering proxy port is recorded for this state directory yet — start \
+                     the Service Host (`hekma serve`) and the client base URL appears here"
+                .to_string(),
+        },
+    ));
+    if let Some(remote) = remote {
+        fields.push((
+            "FROM OTHER MACHINES".to_string(),
+            format!("{remote} (with its proxy-access credential)"),
+        ));
+    }
+    for (name, target) in routes {
+        fields.push((format!("ROUTE {name}"), target.clone()));
+    }
+    ui::card::Card::new(ui::card::heading(
+        look,
+        &format!("Binding {}", text("name")),
+        None,
+    ))
+    .fields(fields)
+}
+
+/// A binding's labels as `key=value` pairs.
+fn labels_text(binding: &Value) -> Vec<String> {
+    binding["labels"]
+        .as_array()
+        .map(|labels| {
+            labels
+                .iter()
+                .map(|pair| {
+                    let key = pair[0].as_str().unwrap_or_default();
+                    let value = pair[1].as_str().unwrap_or_default();
+                    format!("{key}={value}")
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 pub fn set(args: SetArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -403,19 +489,7 @@ fn print_summary(binding: &Value, base_url: Option<&str>) {
     let name = binding["name"].as_str().unwrap_or_default();
     let prefix = binding["prefix"].as_str().unwrap_or_default();
     let upstream = binding["upstream"].as_str().unwrap_or_default();
-    let labels = binding["labels"]
-        .as_array()
-        .map(|labels| {
-            labels
-                .iter()
-                .map(|pair| {
-                    let key = pair[0].as_str().unwrap_or_default();
-                    let value = pair[1].as_str().unwrap_or_default();
-                    format!("{key}={value}")
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let labels = labels_text(binding);
     let labels = if labels.is_empty() {
         String::new()
     } else {
@@ -439,4 +513,59 @@ fn print_document(key: &str, value: &Value) {
         key: value,
     });
     println!("{}", serde_json::to_string_pretty(&document).unwrap());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_binding_card_names_its_url_its_routes_or_how_to_get_a_url() {
+        let look = crate::ui::testing::plain();
+        let binding = json!({
+            "name": "openai",
+            "prefix": "/openai",
+            "upstream": "https://api.example.com/v1",
+            "labels": [["team", "core"]],
+            "identity_headers": false,
+        });
+        let routes = [(
+            "backup".to_string(),
+            "https://b.example.com (custodied key secret:B)".to_string(),
+        )];
+        let text = binding_card(
+            look,
+            &binding,
+            Some("http://127.0.0.1:4693/openai"),
+            Some("https://proxy.example:8400/openai"),
+            &routes,
+        )
+        .render(look, 132)
+        .join("\n");
+        assert!(text.starts_with("▸ Binding openai"), "{text}");
+        assert!(text.contains("LABELS               team=core"), "{text}");
+        assert!(text.contains("IDENTITY HEADERS     off"), "{text}");
+        assert!(
+            text.contains("CLIENT BASE URL      http://127.0.0.1:4693/openai"),
+            "{text}"
+        );
+        assert!(
+            text.contains("FROM OTHER MACHINES  https://proxy.example:8400/openai (with"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ROUTE backup         https://b.example.com (custodied key secret:B)"),
+            "{text}"
+        );
+        let bare = json!({"name": "x", "prefix": "/x", "upstream": "https://x"});
+        let text = binding_card(look, &bare, None, None, &[])
+            .render(look, 132)
+            .join("\n");
+        assert!(text.contains("LABELS           —"), "{text}");
+        assert!(
+            text.contains("CLIENT BASE URL  no metering proxy port is recorded"),
+            "{text}"
+        );
+        assert!(!text.contains("IDENTITY HEADERS"), "{text}");
+    }
 }
