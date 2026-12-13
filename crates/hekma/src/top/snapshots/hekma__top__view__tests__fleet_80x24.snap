@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────────────────────────── ● live · 14:02:07Z ─┐
+│  1 Runs  [2 FLEET]  3 Policies   4 Calls   5 Host      5 listed · 3 need you │
+├─ FLEET · Agent Instances ────────────────────────────────────────────────────┤
+│ NAME             KIND         STATE        RESTARTS BUDGET (tightest) LEFT   │
+│ docs-writer      opencode     ‖ paused     0        — no limit        —      │
+│ pay-triage       hermes       ● running    0        — no limit        —      │
+│ claims-b         mock         ■ stopped    0        — no limit        —      │
+│ reviewer         claude-code  ○ registered 0        — no limit        —      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · 1–5 tabs · ? help · q quit                                       │
+└──────────────────────────────────────────────────────────────────────────────┘

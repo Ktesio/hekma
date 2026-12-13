@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│  1 Runs   2 Fleet   3 Policies  [4 CALLS]  5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ CALLS · problems · 1 ───────────────────────────────────────────────────────────────────────────────────────────────┤
+│ TIME      RUN          MODEL            STATUS OUTCOME              IN/OUT tok                                       │
+│ 14:01:58  …H9DNQFHXN9  claude-sonnet-5  529    upstream-error       1.2k/140                                         │
+├─ CALLS · newest first ───────────────────────────────────────────────────────────────────────────────────────────────┤
+│ TIME      RUN          MODEL            STATUS OUTCOME              IN/OUT tok                                       │
+│ 14:01:58  …H9DNQFHXN9  claude-sonnet-5  200    completed            1.2k/140                                         │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · 1–5 tabs · ? help · q quit                                                                               │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

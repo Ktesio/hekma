@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: text
+---
+┌─ hekma top › pay-triage ────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ ● active · supervised · hermes                                                                   last seen 14:02:01Z │
+│ run_01M9NG78Z7HVPA9WH9DNQFHXN9                                                                              esc back │
+├─ BUDGET ─────────────────────────────────────────────────────────────────────┬─ USAGE ───────────────────────────────┤
+│ tokens per run   █████░░░░░│   56%  112M of 200M  88.0M left                 │ in         98.0M tok                  │
+│ on breach        warn · from Policy fleet-prod                               │ out        14.0M tok                  │
+│ burn             ≈ 840 tok/s, 60 s average                                   │ cached     —                          │
+│ at this rate     ≈ 28 h to the per-run token limit                           │ children   2 open                     │
+├─ EVENTS · this Run · newest first ───────────────────────────────────────────┴───────────────────────────────────────┤
+│ 14:02:03  usage_update   in 800 / out 90                                                                             │
+│ 13:20:04  transition     starting → running                                                                          │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ esc back · ? help · q quit                                                                                           │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

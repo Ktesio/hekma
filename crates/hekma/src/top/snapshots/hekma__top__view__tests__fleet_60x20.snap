@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────── ● live · 14:02:07Z ─┐
+│  1 Runs  [2 FLEET]  3 Policies   4 Calls   5 Host        │
+├─ FLEET · Agent Instances ────────────────────────────────┤
+│ NAME             KIND         STATE        RESTARTS BUDG │
+│ docs-writer      opencode     ‖ paused     0        — no │
+│ pay-triage       hermes       ● running    0        — no │
+│ claims-b         mock         ■ stopped    0        — no │
+│ reviewer         claude-code  ○ registered 0        — no │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · 1–5 tabs · ? help · q quit                   │
+└──────────────────────────────────────────────────────────┘

@@ -265,6 +265,35 @@ impl HostClient {
         Err(decode_failure(status, serde_json::from_str(&text).ok()))
     }
 
+    /// A `GET` whose answer the caller reads whole, refusals included: the
+    /// status and the JSON body, when there is one. Only a transport failure
+    /// is an error. (`hekma top` reads a `410 run-compacted` answer's kept
+    /// summary this way; [`HostClient::call`] would keep only its message.)
+    // Read by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn get_document(&self, path: &str) -> Result<(u16, Option<Value>), CallError> {
+        let response = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|err| self.transport_error(err))?;
+        let status = response.status().as_u16();
+        let text = response
+            .into_body()
+            .read_to_string()
+            .map_err(|err| self.transport_error(err))?;
+        Ok((status, serde_json::from_str(&text).ok()))
+    }
+
+    /// Decode a non-2xx answer [`HostClient::get_document`] returned, as
+    /// [`HostClient::call`] would have.
+    // Read by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn refusal(status: u16, body: Option<Value>) -> CallError {
+        decode_failure(status, body)
+    }
+
     /// One stderr note when the host is from another hekma build (it is used
     /// as-is).
     pub(crate) fn note_version_skew(&self) {
@@ -738,6 +767,30 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_document_read_keeps_the_refusal_body_whole() {
+        let host = fake_host(|method, path| match (method, path) {
+            ("GET", "/v0/version") => Some((200, r#"{"api":"hekma-control-api"}"#)),
+            ("GET", "/v0/runs/run_x") => Some((
+                410,
+                r#"{"error":{"code":"run-compacted","message":"m"},"compacted_run":{"run_id":"run_x"}}"#,
+            )),
+            _ => Some((200, "")),
+        });
+        let root = discovery_at(host, env!("CARGO_PKG_VERSION"));
+        let client = HostClient::find(root.path()).expect("a live host");
+        let (status, body) = client.get_document("/v0/runs/run_x").unwrap();
+        assert_eq!(status, 410);
+        let body = body.unwrap();
+        assert_eq!(body["compacted_run"]["run_id"], "run_x");
+        match HostClient::refusal(status, Some(body)) {
+            CallError::Coded { code, .. } => assert_eq!(code, "run-compacted"),
+            other => panic!("{other:?}"),
+        }
+        let (status, body) = client.get_document("/v0/empty").unwrap();
+        assert_eq!((status, body), (200, None));
     }
 
     #[test]

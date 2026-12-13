@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────────────────────────── ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host     85 listed · 3 need you │
+├─ YOUR FLEET · all open Runs · attention first ────────────── selector: none ─┤
+│   RUN             CONTROL     STATUS    ANOMALIES       BUDGET (tightest)    │
+│ ▸ …00099970       wire        ● active  —               ████░░░░░░│   45%    │
+│   …00099960       wire        ● active  —               ████░░░░░░│   45%    │
+│   …00099991       wire        ● active  —               ████░░░░░░│   40%    │
+│   …00099981       wire        ● active  —               ████░░░░░░│   40%    │
+│   …00099971       wire        ● active  —               ████░░░░░░│   40%    │
+│   …00099961       wire        ● active  —               ████░░░░░░│   40%    │
+│   …00099992       wire        ● active  —               ███░░░░░░░│   35%    │
+│   …00099982       wire        ● active  —               ███░░░░░░░│   35%    │
+│   …00099972       wire        ● active  —               ███░░░░░░░│   35%    │
+│   …00099962       wire        ● active  —               ███░░░░░░░│   35%    │
+│   …00099993       wire        ● active  —               ███░░░░░░░│   30%    │
+│   …00099983       wire        ● active  —               ███░░░░░░░│   30%    │
+│   …00099973       wire        ● active  —               ███░░░░░░░│   30%    │
+│   …00099963       wire        ● active  —               ███░░░░░░░│   30%    │
+├─ rows 7–20 of 45 · 25 more ↓ · more load as you scroll ──────────────────────┤
+│ …00099970 · 90.0M of 200M tokens per run · 110M left · — tok/s               │
+│ run_01M9NH00000000000000099970 · wire                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · s sort · x exceptions · ? help · q quit  │
+└──────────────────────────────────────────────────────────────────────────────┘

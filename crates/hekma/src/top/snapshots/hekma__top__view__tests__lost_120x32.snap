@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ────────────────────────────────────────────────────────────────── ! host lost 14:02:07Z · data 12 s old ─┐
+│ ! The Service Host stopped answering at 14:02:07Z. Rows show the last data.                                          │
+│   Trying again in 4 s (attempt 3): connection refused.                                                    ctrl-r now │
+├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first ────────────────────────────────────────────────────── selector: none ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ …5YY37YCD       —          announced   ● active  breach[warn]    ██████████│█ 104%      ≈ 1.2k over 8.0M           │
+│   docs-writer     opencode   supervised  ‖ held    —               ███░░░░░░░│   38%           — 124M                │
+│   …710NP5MW       —          wire        ? silent  —               — no limit                  — —                   │
+│   pay-triage      hermes     supervised  ● active  —               █████░░░░░│   56%       ≈ 840 88.0M               │
+│   claims-b        mock       supervised  ■ ended   —               — no limit                  — —                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+├─ …5YY37YCD ─────────────────────────────────────────────────┬─ EVENTS · all Runs · newest first ─────────────────────┤
+│ RUN        run_01M9NGAVZGGNTH8H105YY37YCD                   │ 14:02:05  usage_update   …5YY37YCD                     │
+│ CONTROL    announced                                        │                          in 1200 / out 140             │
+│ STATUS     ● active · last seen 14:02:05Z                   │ 14:02:03  usage_update   pay-triage                    │
+│ ANOMALY    ▴ breach[warn], still running                    │                          in 800 / out 90               │
+│ ON BREACH  warn (from Policy fleet-prod)                    │ 13:58:41  budget_breach  …5YY37YCD                     │
+│                                                             │                          tokens per run · warn         │
+│ tokens per run   ██████████│█ 104%  over 8.0M               │ 13:52:10  transition     docs-writer                   │
+│ burn             ≈ 1.2k tok/s, 60 s average                 │                          running → paused              │
+│                                                             │ 13:20:04  transition     pay-triage                    │
+│                                                             │                          starting → running            │
+│                                                             │                                                        │
+├─ rows 1–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · Z clear ended · ctrl-r retry · ? help · q  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

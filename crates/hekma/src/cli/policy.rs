@@ -226,7 +226,7 @@ fn render_micros(micros: u64) -> String {
     render_dollars_bare(Micros(i64::try_from(micros).unwrap_or(i64::MAX)))
 }
 
-fn limits_summary(limits: &PolicyLimits) -> String {
+pub(crate) fn limits_summary(limits: &PolicyLimits) -> String {
     let mut parts = Vec::new();
     if let Some(tokens) = limits.tokens_per_run {
         parts.push(format!("tokens/run {tokens}"));

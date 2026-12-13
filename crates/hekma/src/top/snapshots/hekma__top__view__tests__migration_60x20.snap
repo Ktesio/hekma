@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ─────────── ! state not readable · read-only ─┐
+│ ! the state database is at schema v41 and this build     │
+│   reads v42; a Service Host migrates it (hekma serve, or │
+│   any agent command), and top never starts one           │
+├──────────────────────────────────────────────────────────┤
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host        │
+├─ attention first ─────────────────────── selector: none ─┤
+│                                                          │
+│ Nothing to show until the state directory can be read (a │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ ↑↓ · enter · / · ? help · q quit                         │
+└──────────────────────────────────────────────────────────┘

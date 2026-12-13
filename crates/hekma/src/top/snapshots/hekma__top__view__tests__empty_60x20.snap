@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────── ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host        │
+├─ attention first ───────────────────── 0 need you · all ─┤
+│                                                          │
+│   No Agent Instances registered yet. Register one with:  │
+│     hekma agent register <name> --kind <kind>            │
+│                                                          │
+│   Runs opened by anything else show up here as they star │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ ↑↓ · enter · / · ? help · q quit                         │
+└──────────────────────────────────────────────────────────┘

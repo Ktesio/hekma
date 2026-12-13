@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top › pay-triage ────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ ● active · supervised · hermes                                                                   last seen 14:02:01Z │
+│ run_01M9NG78Z7HVPA9WH9DNQFHXN9                                                                              esc back │
+├─ BUDGET ─────────────────────────────────────────────────────────────────────┬─ USAGE ───────────────────────────────┤
+│ tokens per run   █████░░░░░│   56%  112M of 200M  88.0M left                 │ in         98.0M tok                  │
+│ on breach        warn · from Policy fleet-prod                               │ out        14.0M tok                  │
+│ burn             ≈ 840 tok/s, 60 s average                                   │ cached     —                          │
+│ at this rate     ≈ 28 h to the per-run token limit                           │ children   2 open                     │
+├─ LOG · read from this machine's disk ────────────────────────────────────────┼─ EVENTS · this Run ───────────────────┤
+│ 14:00:20  out   PAY-2294 routed to billing                                   │ 14:02:03  usage_update   in 800 / out │
+│ 14:00:22  out   PAY-2295 routed to billing                                   │ 13:20:04  transition     starting → r │
+│ 14:00:24  out   PAY-2296 routed to billing                                   │                                       │
+│ 14:00:26  out   PAY-2297 routed to billing                                   │                                       │
+│ 14:00:28  out   PAY-2298 routed to billing                                   │                                       │
+│ 14:00:30  out   PAY-2299 routed to billing                                   │                                       │
+│ 14:00:32  out   PAY-2300 routed to billing                                   │                                       │
+│ 14:00:34  out   PAY-2301 routed to billing                                   │                                       │
+│ 14:00:36  out   PAY-2302 routed to billing                                   │                                       │
+│ 14:00:38  out   PAY-2303 routed to billing                                   │                                       │
+│ 14:00:40  out   PAY-2304 routed to billing                                   │                                       │
+│ 14:00:42  out   PAY-2305 routed to billing                                   │                                       │
+│ 14:00:44  out   PAY-2306 routed to billing                                   │                                       │
+│ 14:00:46  out   PAY-2307 routed to billing                                   │                                       │
+│ 14:00:48  out   PAY-2308 routed to billing                                   │                                       │
+│ 14:00:50  out   PAY-2309 routed to billing                                   │                                       │
+│ 14:00:52  out   PAY-2310 routed to billing                                   │                                       │
+│ 14:00:54  out   PAY-2311 routed to billing                                   │                                       │
+│ 14:00:56  out   PAY-2312 routed to billing                                   │                                       │
+│ 14:00:58  out   PAY-2313 routed to billing                                   │                                       │
+├──────────────────────────────────────────────────────────────────────────────┴───────────────────────────────────────┤
+│ esc back · ? help · q quit                                                                                           │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

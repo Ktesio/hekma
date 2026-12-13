@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│  1 Runs  [2 FLEET]  3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ FLEET · Agent Instances ────────────────────────────────────────────────────────────────────────────────────────────┤
+│ NAME             KIND         STATE        RESTARTS BUDGET (tightest) LEFT                 METERING                  │
+│ docs-writer      opencode     ‖ paused     0        — no limit        —                    self-reported             │
+│ pay-triage       hermes       ● running    0        — no limit        —                    self-reported             │
+│ claims-b         mock         ■ stopped    0        — no limit        —                    self-reported             │
+│ reviewer         claude-code  ○ registered 0        — no limit        —                    self-reported             │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · 1–5 tabs · ? help · q quit                                                                               │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

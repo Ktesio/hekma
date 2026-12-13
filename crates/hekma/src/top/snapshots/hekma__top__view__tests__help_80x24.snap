@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────────────────────────── ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host      5 listed · 3 need you │
+├─ Y┌─ KEYS ───────────────────────────────────────────── ? or esc closes ─┐e ─┤
+│   │ MOVE                                                                 │   │
+│ ▸ │ ↑ ↓  j k        move                  1–5     switch tab             │   │
+│   │ PgUp PgDn  g G  page, first, last     enter   open the Run           │   │
+│   │ esc             back, cancel          ctrl-c  quit                   │   │
+│   │                                                                      │   │
+│   │ FIND                                  VIEW                           │   │
+│   │ /   Selector, as --selector           s   sort: attention, %, tok/s, │   │
+│   │ f   find by name or id                    newest, name               │   │
+│   │                                       x   exceptions only / all open │   │
+│   │                                       Z   clear ended Runs           │   │
+│   │                                                                      │   │
+│   │ This view reads; it changes nothing. hekma agent, hekma hold and     │   │
+│   │ hekma budget act on agents and Runs.                                 │   │
+│   │                                                                      │   │
+│   │ m   mouse on/off (off keeps the terminal's own select and copy)      │   │
+├─ r│ ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit          │───┤
+│ …5│                                                                      │ve │
+│ ▴ └──────────────────────────────────────────────────────────────────────┘   │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · s sort · x exceptions · ? help · q quit  │
+└──────────────────────────────────────────────────────────────────────────────┘

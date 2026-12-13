@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first ────────────────────────────────────────────────────── selector: none ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ …5YY37YCD       —          announced   ● active  breach[warn]    ██████████│█ 104%      ≈ 1.2k over 8.0M           │
+│   docs-writer     opencode   supervised  ‖ held    —               ███░░░░░░░│   38%           — 124M                │
+│   …710NP5MW       —   ┌─ KEYS ───────────────────────────────────────────── ? or esc closes ─┐ — —                   │
+│   pay-triage      herm│ MOVE                                                                 │40 88.0M               │
+│   claims-b        mock│ ↑ ↓  j k        move                  1–5     switch tab             │ — —                   │
+│                       │ PgUp PgDn  g G  page, first, last     enter   open the Run           │                       │
+│                       │ esc             back, cancel          ctrl-c  quit                   │                       │
+│                       │                                                                      │                       │
+│                       │ FIND                                  VIEW                           │                       │
+│                       │ /   Selector, as --selector           s   sort: attention, %, tok/s, │                       │
+│                       │ f   find by name or id                    newest, name               │                       │
+├─ …5YY37YCD ───────────│                                       x   exceptions only / all open │t ─────────────────────┤
+│ RUN        run_01M9NGA│                                       Z   clear ended Runs           │CD                     │
+│ CONTROL    announced  │                                                                      │ / out 140             │
+│ STATUS     ● active · │ This view reads; it changes nothing. hekma agent, hekma hold and     │age                    │
+│ ANOMALY    ▴ breach[wa│ hekma budget act on agents and Runs.                                 │/ out 90               │
+│ ON BREACH  warn (from │                                                                      │CD                     │
+│                       │ m   mouse on/off (off keeps the terminal's own select and copy)      │per run · warn         │
+│ tokens per run   █████│ ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit          │iter                   │
+│ burn             ≈ 1.2│                                                                      │ → paused              │
+│                       └──────────────────────────────────────────────────────────────────────┘age                    │
+│                                                             │                          starting → running            │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 1–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · Z clear ended · ? help · q quit            │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

@@ -202,6 +202,42 @@ fn theme() -> &'static (Palette, Option<String>) {
     THEME.get_or_init(|| Palette::from_lookup(|name| std::env::var_os(name)))
 }
 
+/// A role's colour for a renderer that draws cells rather than escape
+/// codes (`hekma top`): one of the terminal's 16 colours by its index, an
+/// xterm-256 index, or a truecolour shade. `None` for `Quiet` (drawn dim)
+/// and `Text` (the terminal's own colour).
+#[cfg(feature = "top")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CellInk {
+    /// One of the 16 ANSI colours (`1` red, `2` green, `3` yellow, `6`
+    /// cyan).
+    Ansi(u8),
+    /// An xterm-256 index.
+    Xterm(u8),
+    /// A truecolour shade.
+    Rgb(u8, u8, u8),
+}
+
+#[cfg(feature = "top")]
+impl Palette {
+    /// `role`'s colour as a [`CellInk`]: the same shade [`paint_on`] draws.
+    pub(crate) fn cell_ink(self, role: Role) -> Option<CellInk> {
+        Some(match self.ink(role)? {
+            Ink::Named(color, _) => CellInk::Ansi(match color {
+                console::Color::Red => 1,
+                console::Color::Green => 2,
+                console::Color::Yellow => 3,
+                _ => 6,
+            }),
+            Ink::Shade(shade) if self == Self::BrandTruecolor => {
+                let (r, g, b) = shade.rgb;
+                CellInk::Rgb(r, g, b)
+            }
+            Ink::Shade(shade) => CellInk::Xterm(shade.xterm),
+        })
+    }
+}
+
 /// The palette this process paints with.
 pub(crate) fn palette() -> Palette {
     theme().0
@@ -230,6 +266,25 @@ pub(crate) fn paint_on(palette: Palette, role: Role, text: impl Display, base: S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "top")]
+    #[test]
+    fn cell_inks_are_the_shades_paint_draws() {
+        assert_eq!(Palette::Ansi.cell_ink(Role::Ok), Some(CellInk::Ansi(2)));
+        assert_eq!(Palette::Ansi.cell_ink(Role::Warn), Some(CellInk::Ansi(3)));
+        assert_eq!(Palette::Ansi.cell_ink(Role::Bad), Some(CellInk::Ansi(1)));
+        assert_eq!(Palette::Ansi.cell_ink(Role::Handle), Some(CellInk::Ansi(6)));
+        assert_eq!(Palette::Ansi.cell_ink(Role::Quiet), None);
+        assert_eq!(Palette::Ansi.cell_ink(Role::Text), None);
+        assert_eq!(
+            Palette::Brand256.cell_ink(Role::Ok),
+            Some(CellInk::Xterm(84))
+        );
+        assert_eq!(
+            Palette::BrandTruecolor.cell_ink(Role::Bad),
+            Some(CellInk::Rgb(0xff, 0x4d, 0x5e))
+        );
+    }
 
     const ROLES: [Role; 6] = [
         Role::Ok,

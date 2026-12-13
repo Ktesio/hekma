@@ -309,6 +309,17 @@ pub struct RunInvalid {
     pub message: String,
 }
 
+/// `hekma top` needs a terminal on both stdin and stdout, and refuses to
+/// draw under `CI` (exit `2`, the usage class). The message names the
+/// line-mode reads that work anywhere: `hekma ps --json` and
+/// `hekma events`.
+#[derive(Error, Diagnostic, Debug)]
+#[error("{}", message)]
+#[diagnostic(code(hekma::top::not_a_terminal))]
+pub struct TopNeedsTerminal {
+    pub message: String,
+}
+
 /// Story 21-2: the Run's (or its parent's) state forbids the request — no
 /// open Run on the instance, an ended parent, a process-owning Run closed
 /// (exit `4`, the invalid-state class).

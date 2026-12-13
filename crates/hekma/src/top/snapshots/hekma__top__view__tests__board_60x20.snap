@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────── ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host        │
+├─ attention first ───────────────────── 3 need you · all ─┤
+│ ▸ …5YY37YCD             ● active  ▴ breach[warn]         │
+│   announced             ██████████│█ 104%  over 8.0M     │
+│   docs-writer           ‖ held                           │
+│   supervised            ███░░░░░░░│   38%  124M left     │
+│   …710NP5MW             ? silent                         │
+│   wire                  — no limit                       │
+│   pay-triage            ● active                         │
+│   supervised            █████░░░░░│   56%  88.0M left    │
+│   claims-b              ■ ended                          │
+│   supervised            — no limit                       │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├─ rows 1–5 of 5 ──────────────────────────────────────────┤
+│ ↑↓ · enter · / · ? help · q quit                         │
+└──────────────────────────────────────────────────────────┘

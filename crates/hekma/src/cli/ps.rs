@@ -347,7 +347,7 @@ fn run_cell(item: &hekma_engine::RunSummary) -> String {
 /// A wire Run's rendered identity, when it has one: the unattributed Run,
 /// a binding's Run, a split Run or a hint child (story 23-1). Instanceless
 /// Runs without an identity fall back to their id.
-fn identity_cell(item: &hekma_engine::RunSummary) -> Option<String> {
+pub(crate) fn identity_cell(item: &hekma_engine::RunSummary) -> Option<String> {
     if item.record.instance.is_some() {
         return None;
     }
@@ -366,7 +366,7 @@ fn identity_cell(item: &hekma_engine::RunSummary) -> Option<String> {
 
 /// The ANOMALIES cell: `breach[block]` — the breach Anomaly with each
 /// latched action — beside every other Anomaly, or the honest `—`.
-fn anomalies_cell(item: &hekma_engine::RunSummary) -> String {
+pub(crate) fn anomalies_cell(item: &hekma_engine::RunSummary) -> String {
     if item.record.anomalies.is_empty() {
         return "—".to_string();
     }

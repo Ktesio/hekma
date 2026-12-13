@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top › …5YY37YCD ───────────── ● live · 14:02:07Z ─┐
+│ run_01M9NGAVZGGNTH8H105YY37YCD                           │
+├──────────────────────────────────────────────────────────┤
+│ ! No Run has this id any more. esc goes back to the boar │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ esc back · ? help · q quit                               │
+└──────────────────────────────────────────────────────────┘

@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                           85 listed · 3 need you · 81 healthy open │
+├─ YOUR FLEET · all open Runs · attention first ────────────────────────────────────────────────────── selector: none ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ …00099970       —          wire        ● active  —               ████░░░░░░│   45%           — 110M                │
+│   …00099960       —          wire        ● active  —               ████░░░░░░│   45%           — 110M                │
+│   …00099991       —          wire        ● active  —               ████░░░░░░│   40%           — 120M                │
+│   …00099981       —          wire        ● active  —               ████░░░░░░│   40%           — 120M                │
+│   …00099971       —          wire        ● active  —               ████░░░░░░│   40%           — 120M                │
+│   …00099961       —          wire        ● active  —               ████░░░░░░│   40%           — 120M                │
+│   …00099992       —          wire        ● active  —               ███░░░░░░░│   35%           — 130M                │
+│   …00099982       —          wire        ● active  —               ███░░░░░░░│   35%           — 130M                │
+│   …00099972       —          wire        ● active  —               ███░░░░░░░│   35%           — 130M                │
+│   …00099962       —          wire        ● active  —               ███░░░░░░░│   35%           — 130M                │
+│   …00099993       —          wire        ● active  —               ███░░░░░░░│   30%           — 140M                │
+├─ …00099970 ─────────────────────────────────────────────────┬─ EVENTS · all Runs · newest first ─────────────────────┤
+│ RUN        run_01M9NH00000000000000099970                   │ 14:02:05  usage_update   …5YY37YCD                     │
+│ CONTROL    wire                                             │                          in 1200 / out 140             │
+│ STATUS     ● active · last seen 14:02:05Z                   │ 14:02:03  usage_update   pay-triage                    │
+│ ON BREACH  warn (from Policy fleet-prod)                    │                          in 800 / out 90               │
+│                                                             │ 13:58:41  budget_breach  …5YY37YCD                     │
+│ tokens per run   ████░░░░░░│   45%  110M left               │                          tokens per run · warn         │
+│ burn             — tok/s                                    │ 13:52:10  transition     docs-writer                   │
+│                                                             │                          running → paused              │
+│                                                             │ 13:20:04  transition     pay-triage                    │
+│                                                             │                          starting → running            │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 7–17 of 45 · 28 more ↓ · more load as you scroll ─────┴────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · Z clear ended · ? help · q quit            │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

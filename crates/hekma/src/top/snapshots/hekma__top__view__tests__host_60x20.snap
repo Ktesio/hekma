@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────── ● live · 14:02:07Z ─┐
+│  1 Runs   2 Fleet   3 Policies   4 Calls  [5 HOST]       │
+├─ SERVICE HOST ───────────────────────────────────────────┤
+│ pid            4812                                      │
+│ version        0.13.0                                    │
+│ handoff        detach                                    │
+│ handoff check  verified                                  │
+│ shim           true                                      │
+│ recovery       nothing to reconcile at start             │
+│ proxy          http://127.0.0.1:59608 · identity headers │
+│ event streams  1 open · they keep this auto-started host │
+│ features       include-rate, include-latched, events-kin │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · 1–5 tabs · ? help · q quit                   │
+└──────────────────────────────────────────────────────────┘

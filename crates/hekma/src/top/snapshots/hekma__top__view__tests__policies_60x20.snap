@@ -1,0 +1,24 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(&model, &theme, width, height)"
+---
+┌─ hekma top ───────────────────────── ● live · 14:02:07Z ─┐
+│  1 Runs   2 Fleet  [3 POLICIES]  4 Calls   5 Host        │
+├─ POLICIES ───────────────────────────────────────────────┤
+│ NAME             SELECTOR                 LIMITS         │
+│ fleet-prod       env=prod                 tokens/run 200 │
+│ default          every Run                no limits      │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · 1–5 tabs · ? help · q quit                   │
+└──────────────────────────────────────────────────────────┘
