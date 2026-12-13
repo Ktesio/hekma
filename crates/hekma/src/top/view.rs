@@ -1158,7 +1158,7 @@ fn run_card(
             key("STATUS"),
             status_word(summary.record.status.as_str(), theme),
             Span::raw(format!(
-                " {dot} last seen {}",
+                " {dot} changed {}",
                 super::source::clock_of(&summary.record.updated_at)
             )),
         ]),

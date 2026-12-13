@@ -20,7 +20,7 @@ expression: "frame(&model, &theme, width, height)"
 ├─ …00099970 ─────────────────────────────────────────────────┬─ EVENTS · all Runs · newest first ─────────────────────┤
 │ RUN        run_01M9NH00000000000000099970                   │ 14:02:05  usage_update   …5YY37YCD                     │
 │ CONTROL    wire                                             │                          in 1200 / out 140             │
-│ STATUS     ● active · last seen 14:02:05Z                   │ 14:02:03  usage_update   pay-triage                    │
+│ STATUS     ● active · changed 14:02:05Z                     │ 14:02:03  usage_update   pay-triage                    │
 │ ON BREACH  warn (from Policy fleet-prod)                    │                          in 800 / out 90               │
 │                                                             │ 13:58:41  budget_breach  …5YY37YCD                     │
 │ tokens per run     ████░░░░░░│   45%  110M left             │                          tokens per run · warn         │

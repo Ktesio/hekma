@@ -22,7 +22,7 @@ expression: "frame(&model, &theme, width, height)"
 ├─ …5YY37YCD ─────────────────────────────────────────────────┬─ EVENTS · all Runs · newest first ─────────────────────┤
 │ RUN        run_01M9NGAVZGGNTH8H105YY37YCD                   │ Live events need a Service Host, and none is running.  │
 │ CONTROL    announced                                        │                                                        │
-│ STATUS     ● active · last seen 14:02:05Z                   │                                                        │
+│ STATUS     ● active · changed 14:02:05Z                     │                                                        │
 │ ANOMALY    ▴ breach[warn], still running                    │                                                        │
 │ ON BREACH  warn (from Policy fleet-prod)                    │                                                        │
 │                                                             │                                                        │

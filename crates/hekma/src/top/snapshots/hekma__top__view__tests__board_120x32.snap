@@ -20,7 +20,7 @@ expression: "frame(&model, &theme, width, height)"
 ├─ …5YY37YCD ─────────────────────────────────────────────────┬─ EVENTS · all Runs · newest first ─────────────────────┤
 │ RUN        run_01M9NGAVZGGNTH8H105YY37YCD                   │ 14:02:05  usage_update   …5YY37YCD                     │
 │ CONTROL    announced                                        │                          in 1200 / out 140             │
-│ STATUS     ● active · last seen 14:02:05Z                   │ 14:02:03  usage_update   pay-triage                    │
+│ STATUS     ● active · changed 14:02:05Z                     │ 14:02:03  usage_update   pay-triage                    │
 │ ANOMALY    ▴ breach[warn], still running                    │                          in 800 / out 90               │
 │ ON BREACH  warn (from Policy fleet-prod)                    │ 13:58:41  budget_breach  …5YY37YCD                     │
 │                                                             │                          tokens per run · warn         │
