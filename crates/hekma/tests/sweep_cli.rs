@@ -41,11 +41,11 @@ fn the_read_starts_nothing_and_shows_the_defaults() {
     let run = hekma(&["run", "sweep"]);
     assert!(run.success, "{}", both(&run));
     for line in [
-        "idle window     900 s (15 minutes)",
-        "silent window   3600 s (1 hour)",
-        "scope           wire (wire Runs only",
-        "sweep interval  5 s",
-        "last changed    never (these are the defaults)",
+        "IDLE WINDOW     900 s (15 minutes)",
+        "SILENT WINDOW   3600 s (1 hour)",
+        "SCOPE           wire (wire Runs only",
+        "SWEEP INTERVAL  5 s",
+        "LAST CHANGED    never (these are the defaults)",
     ] {
         assert!(run.stdout.contains(line), "{line}: {}", run.stdout);
     }
@@ -92,8 +92,8 @@ fn a_change_goes_through_the_host_says_when_it_applies_and_the_engine_refuses_a_
     ]);
     assert!(run.success, "{}", both(&run));
     assert!(
-        run.stdout.contains("idle window     1800 s (30 minutes)")
-            && run.stdout.contains("scope           wire-and-children")
+        run.stdout.contains("IDLE WINDOW     1800 s (30 minutes)")
+            && run.stdout.contains("SCOPE           wire-and-children")
             && run
                 .stdout
                 .contains("applies at the next sweep tick (within 5 seconds)"),
@@ -155,8 +155,8 @@ fn a_silent_run_shows_its_going_silent_flag_and_when_it_ends() {
     let run = hekma(&["run", "show", "run_QUIET"]);
     assert!(run.success, "{}", both(&run));
     assert!(
-        run.stdout
-            .contains("ENDS         2026-12-01T11:00:00Z unless it shows activity first"),
+        run.stdout.lines().any(|line| line.starts_with("ENDS")
+            && line.ends_with("  2026-12-01T11:00:00Z unless it shows activity first")),
         "{}",
         run.stdout
     );

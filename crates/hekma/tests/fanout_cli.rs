@@ -523,7 +523,7 @@ fn one_run_targets_plan_refuse_and_answer_as_json_unix() {
     let run = hekma(&["budget", "show", "--selector", "team=solo"]);
     assert!(
         run.stdout
-            .contains("latched            tokens per-run (warn)"),
+            .contains("LATCHED          tokens per-run (warn)"),
         "{}",
         run.stdout
     );

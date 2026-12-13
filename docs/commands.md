@@ -119,14 +119,17 @@ List every Agent Instance in the Fleet.
 
 ```bash
 hekma agent list
+hekma agent list --wide
 hekma agent list --json
 ```
 
-The human table shows name, kind, state, the supervision indicator, restart count, the token budget (ceilings + remaining + Breach Action, or `—` when un-budgeted), the real usage totals (cumulative tokens plus — when a Rate is configured — the derived dollar cost), and the Agent Home, followed by a Fleet-wide totals footer. The **Supervision** column is a compact marker: `detached` (the process survives engine exits — a `--detach` spawn whose record is live), `session` (the process lives as long as the engine holding it — the local Service Host for a CLI start), or the honest `—` when no live spawn record exists — a stopped or never-started instance never implies supervised.
+The human table opens with a count title (`▸ Fleet  3 agents · 1 running · 2 registered`) and lists the agents attention first: failed, then paused, running, starting or stopping, stopped and registered, by name within each. Its columns are NAME, KIND, STATE (with its [mark](output.md#marks)), SUPERVISION, RESTARTS, BUDGET (the [meter](output.md#budget-meter) of the tightest limit set, what is left of it and `+N` for the other limits; the Breach Action in brackets when only an action is set; `—` when un-budgeted) and USAGE (cumulative tokens plus, when a Rate is configured, the derived dollar cost), followed by a Fleet-wide totals footer. When the terminal is too narrow for all of them, whole columns drop, least important first (SUPERVISION, then KIND, RESTARTS, USAGE and BUDGET), and a stderr note names them; NAME and STATE always show. `--wide` shows every column at full width and adds AGENT HOME. Below 60 columns each agent prints as a card. See [Tables](output.md#tables).
 
-Both money-bearing columns are headed `Budget (tok, est. $)` and `Usage (tok, est. $)`: the `est. $` estimate qualifier lives in the HEADER because those cells are narrow and truncate — a truncated cell can never strip the label off a real dollar figure, so the cells render their dollar figures bare.
+When no Rate is configured anywhere, one note on stderr says dollars are off; the full metering note lives in `hekma agent list --help`. The **Supervision** column is a compact marker: `detached` (the process survives engine exits — a `--detach` spawn whose record is live), `session` (the process lives as long as the engine holding it — the local Service Host for a CLI start), or the honest `—` when no live spawn record exists — a stopped or never-started instance never implies supervised.
 
-The active Metering Source is deliberately **not** a human-`list` column — the compact table is the ratified 80-column design, and a Metering column there overflows the default width and truncates cells. Read the Metering Source from `hekma agent show` (the detail row), `hekma agent list --json` (the `metering_source` field), or `hekma agent usage`. `hekma agent list` stays the supervised-instance projection; the Run-grain listing is [`hekma ps`](#hekma-ps---selector-sel---all---limit-n---cursor-c---json), and the two sit beside each other unchanged.
+Both money-bearing columns are headed `BUDGET (tok, est. $)` and `USAGE (tok, est. $)`: the `est. $` estimate qualifier lives in the HEADER, so the cells render their dollar figures bare and every dollar figure on screen sits under its label.
+
+The active Metering Source is **not** a human-`list` column. The table drops whole low-priority columns to fit the width and offers `--wide` for all of them (plan ruling D3, which supersedes the earlier fixed 80-column design); the Metering Source stays a per-agent detail. Read it from `hekma agent show` (the METERING line), `hekma agent list --json` (the `metering_source` field), or `hekma agent usage`. `hekma agent list` stays the supervised-instance projection; the Run-grain listing is [`hekma ps`](#hekma-ps---selector-sel---all---limit-n---cursor-c---json), and the two sit beside each other unchanged.
 
 `--json` emits a versioned document (`schema_version`, `instances`, `totals`); dollar figures appear only when a Rate is configured (integer micro-dollars in JSON, labeled estimates). Token totals always equal the Usage Ledger exactly — see `hekma agent usage` below.
 
@@ -139,7 +142,7 @@ hekma agent show demo
 hekma agent show demo --json
 ```
 
-The runtime status includes the Lifecycle State, Restart Policy, restart count, the token budget and dollar Cost Cap, real usage token totals (cumulative and current-run), the derived dollar cost when a Rate exists, the active Metering Source, the supervision indicator (the same `detached`/`session`/`—` marker the `list` table carries), and — for a failed instance — the failed cause. `--json` emits the same `FleetEntry` shape a `list` row uses, wrapped with the Fleet `schema_version`.
+The human view is one [card](output.md#cards): a `▸ <name>  ● <state>` heading, then KIND, SUPERVISION, RESTARTS (with the Restart Policy), METERING, AGENT HOME and, for a failed instance, FAILED CAUSE; the limits grid (one row per limit set: used and limit, a [meter](output.md#budget-meter), what is left), ON BREACH and, when Policies set the limits, LIMITS FROM; then USAGE, COST and the CAPABILITIES for this OS. The runtime status includes the Lifecycle State, Restart Policy, restart count, the token budget and dollar Cost Cap, real usage token totals (cumulative and current-run), the derived dollar cost when a Rate exists, the active Metering Source, the supervision indicator (the same `detached`/`session`/`—` marker the `list` table carries), and — for a failed instance — the failed cause. `--json` emits the same `FleetEntry` shape a `list` row uses, wrapped with the Fleet `schema_version`.
 
 Four fields are **additive and conditional** on the `--json` document (absent when their condition does not hold, never fabricated): `acp_context_usage` — `acp`-specific, present only while a live ACP connection has reported the session context window (`used`/`size` plus its optional self-reported cost), a context-grain figure that is never part of the billing `usage` object (a known defect: the CLI's `show` and `list` read with their own engine, which holds no live connection, so for an agent the Service Host supervises they omit it and `usage_gap` says no context usage was reported; the Service Host's `GET /v0/instances/{name}` carries both); `usage_gap` — `acp`-specific, present only for an `acp` instance whose Usage Ledger holds no billing-grade usage at all, carrying the tiers attempted (`observed`/`sentinel`), whether context usage was reported, and a one-line `notice` naming all three; and `supervision` — present exactly when a live spawn record exists, carrying `detached` or `session` (a stopped or never-started instance omits the field rather than implying supervised). The fourth, `recorded_state`, appears only when the shown `state` differs from the stored one: reads write nothing, so when `list` or `show` finds a `running` or `paused` instance whose process is gone (the agent and its host were killed, or the machine went down), it shows the instance as `failed`, with a `failed_cause` naming the pid, omits `supervision`, and keeps the stored state in `recorded_state`. A stderr note says the same. The next `hekma` write starts the host, which records the change.
 
@@ -603,6 +606,8 @@ hekma run retention --calls 90 --json
 | `--calls <days>` | Keep per-call records for this many days (1 to 3650; default 7), then delete their file whole |
 | `--json` | Print `{"schema_version": 1, "settings": {"run_retention_days", "calls_retention_days", "updated_at"}, "compaction": {"last_pass_at", "runs_compacted", "segments_dropped"}}` |
 
+The human view is one [card](output.md#cards): ENDED RUNS, PER-CALL RECORDS and COMPACTION (the last pass and what it compacted).
+
 The Run window is also `hekma ps`'s window: an ended Run is listed while it
 is inside it. A compacted Run keeps its run id, usage totals, labels, its
 reconciliation submissions, end cause, depth and timestamps (see [Runs](runs.md#retention)); a Run with an
@@ -631,6 +636,8 @@ hekma run sweep --scope wire-and-children --idle-secs 1800 --json
 | `--idle-secs <seconds>` | Mark a Run `silent` after this many seconds without traffic (default 900, 15 minutes) |
 | `--silent-secs <seconds>` | End a Run that stayed `silent` this long, cause `silent-window` (default 3600, 60 minutes) |
 | `--json` | Print `{"schema_version": 1, "wire_inactivity_secs", "silent_window_secs", "sweep_scope", "sweep_interval_secs", "updated_at"}` (`updated_at` is absent until a setting is first changed) |
+
+The human view is one [card](output.md#cards): IDLE WINDOW, SILENT WINDOW, SCOPE, SWEEP INTERVAL and LAST CHANGED.
 
 Each window must be between the sweep interval (5 seconds) and 30 days; the
 scope is `wire` or `wire-and-children`. A change is stored in the state
@@ -686,6 +693,7 @@ hekma ps --all --limit 100 --json
 | `--all` | List every Run inside the ended-Run window, not just the exceptions |
 | `--limit <n>` | Page size: default 50, at most 1000; `0` means the maximum; above the cap it clamps with a note |
 | `--cursor <c>` | Continue after a previous page (the footer prints the exact command: the same `--all`, `--selector` and `--limit`, plus the cursor) |
+| `--wide` | Show every column at full width, whatever the terminal |
 | `--json` | Print `{"schema_version": 1, "view", "selector", "items", "next_cursor", "counts"}` — one document |
 
 The default view is **exception-first**: a Run is listed when it carries an
@@ -694,19 +702,28 @@ unless changed) or a `held`,
 `silent` or `stale` status; healthy open Runs are counted in the footer,
 not listed, and `--all` adds every Run inside the window. Rows are ordered
 by run id, newest first, and the cursor pages without duplicates. The
-columns: **RUN** (the agent's name on process-owning rows, the run id on
+table opens with a count title (`▸ Runs  3 listed · 1 healthy open Run`);
+the count line also stays on stderr. The
+columns, most important first: **RUN** (the agent's name on process-owning rows, the run id on
 child Runs), **CONTROL** (the depth; `supervised (no wire)` for an agent
 whose model calls skip the metering proxy; on a process-owning row it adds
 the Run's [key custody](run-keys.md#key-custody-preview--not-yet-supported),
 `· custody on` or `· custody off (<reason>)`), **STATUS** (a held Run with
 parked calls shows how many and how long the oldest has waited, whole, as
 `held (3 calls, oldest 12s)`), **ANOMALIES**
-(the `breach` Anomaly with each latched Breach Action — `breach[block]`),
-**LABELS** (a caller label is suffixed `(caller)`), **Usage** (the Run's
-subtree tokens and derived dollars — an estimate; a dollar figure appears
-only where a Rate prices one) and **Headroom** (what remains against the
-Run's resolved ceilings, naming the Policy that set them, plus the
-cumulative token headroom on process-owning rows). `--json` carries every
+(the `▴` mark and the Anomalies, with each latched Breach Action — `breach[block]`),
+**BUDGET** (the [meter](output.md#budget-meter) of the tightest resolved
+limit against the Run's real totals, what is left and `+N` for the other
+limits), **HEADROOM** (what remains against the Run's resolved ceilings,
+naming the Policy that set them, plus the cumulative token headroom on
+process-owning rows), **LABELS** (a caller label is suffixed `(caller)`)
+and **USAGE** (the Run's subtree tokens and derived dollars — an estimate;
+a dollar figure appears only where a Rate prices one). RUN and STATUS
+always show; when the terminal is too narrow the others drop whole (USAGE
+first, then LABELS, HEADROOM, CONTROL, BUDGET and ANOMALIES) and a stderr
+note names them (`--wide` shows them
+all). Below 60 columns each Run prints as a card. See
+[Tables](output.md#tables). `--json` carries every
 figure whole, each row's labels with source and origin (`config`, `label-verb`, or `binding` for a label an endpoint binding carries), its latches as
 `latched: [{dimension, scope, action}]`, its resolved limits' sources and
 the effective Breach Action, and the `kept_on_pause` marker where the
@@ -794,6 +811,8 @@ hekma budget set run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --dollars-per-run 3.00 --breach-
 hekma budget set --selector team=core --clear tokens-per-run,breach-action --yes
 ```
 
+`show` prints one [card](output.md#cards) per Run: a `▸ Run <id>  ● <status>` heading, AGENT and CONTROL; the limits grid (one row per limit this Run meters: used and limit, a [meter](output.md#budget-meter), what is left and the SOURCE of the ceiling); then ON BREACH with its source, USED (what the Run and its agent used), NOT METERED (a limit that is set but that this Run does not meter, with its ceiling and source: a dollar cap with no Rate to price it, or an agent-level limit on a child Run, which the agent's own Run meters), NO LIMIT (the limits left unset), LATCHED, SET ON THIS RUN and, when the Caller set any, SET BY THE CALLER.
+
 | Flag (`set`) | Meaning |
 |---|---|
 | `--tokens-per-run <n>` | A per-run token ceiling on the Run |
@@ -839,6 +858,8 @@ hekma policy delete nightly-research
 | `--dry-run` | Report what the write would match (and how many matched Runs fall back to `warn` at their depth) and each Run it would breach at once, one `Run <id> (agent <name>) would breach at once: tokens per-run at 300 (ceiling 100, warn)` line each; write nothing. In `--json`, `breaches` lists them as `{"run_id", "instance", "fired": [{"dimension", "scope", "action", "limit", "observed"}]}` (`limit` and `observed` in tokens, or micro-dollars for `dollars`). The Control API's Policy `dry_run` has no `breaches` |
 | `--yes` | On `create`, `change` and `delete`: do not ask before a write that breaches a Run at once (the warning still goes to stderr) |
 | `--json` | The versioned documents `show`/`list`/the write answers render |
+
+`show` prints one [card](output.md#cards): SELECTOR, one line per limit the Policy sets (TOKENS PER RUN, DOLLARS PER RUN (est.), ON BREACH, SCENT-CHECK, RATE, …) and one RATE line per priced model. A write that happened leads with `✓` (`✓ created Policy \`nightly-research\`: 2 open Run(s) matched, …`); a dry run does not.
 
 Every change applies at once to every matched open Run: a ceiling lowered to
 or below a Run's usage breaches it now, and raising one re-arms the breach so
@@ -906,7 +927,8 @@ hekma binding credential list openai [--json]
   - The prefix is `/` plus segments of letters, digits and `._~-`, at most 128 characters, unique, and never under `/_hekma`. `/` alone catches every call no other binding matches.
   - The upstream is `http://` or `https://`, with no user info, query or fragment.
   - The custodied key is stored as a `secret:NAME` reference only, and it is live: under [key custody](run-keys.md#key-custody-preview--not-yet-supported) Hekma holds the value and puts it on the calls that present a credential Hekma issued for the binding. A binding with one needs an `https` upstream on the key's pinned origins, or creating it is refused.
-- `show` prints the **client base URL**: the proxy's address plus the prefix, for example `http://127.0.0.1:8400/openai`. Point the client's base URL there. Before any host has served the state directory, no port is recorded yet, and `show` says so.
+- `create` prints a `✓ created binding <name>` line, then the binding's summary line.
+- `show` prints one [card](output.md#cards): PREFIX, UPSTREAM, LABELS, the binding's own IDENTITY HEADERS setting when it has one, the **CLIENT BASE URL** (the proxy's address plus the prefix, for example `http://127.0.0.1:8400/openai`; point the client's base URL there), FROM OTHER MACHINES when a host is bound beyond loopback, and one ROUTE line per reroute route. Before any host has served the state directory, no port is recorded yet, and the CLIENT BASE URL line says so.
 - `set` changes the prefix, the upstream, the labels (`--label` replaces the whole set; `--clear-labels` removes them) or the custodied-key reference (`--clear-custodied-key` removes it). A prefix or upstream change keeps the binding's Runs. A label change updates its open Runs.
 - `set --identity-headers on|off|inherit` decides whether this binding's calls carry `x-hekma-run-id` and `x-hekma-labels`, whatever the proxy setting is; `inherit` follows the proxy setting again. It applies to the next call. `show` names a binding's own setting. See [`hekma proxy`](#hekma-proxy-show--set-identity-headers-onoff).
 - `delete` ends the binding's Run, its split Runs and the Runs announced beneath it with cause `binding-removed`, and every Run beneath them (`parent-ended`). Further calls on its prefix get `404 hekma_no_route`.
@@ -924,7 +946,7 @@ hekma proxy show [--json]
 hekma proxy set identity-headers off [--json]
 ```
 
-- `show` reads the state directory read-only and starts nothing. It prints the proxy's address (a running host's own, such as `http://[::1]:4693` for an `[::1]` bind; otherwise the recorded port on `127.0.0.1`) and `identity-headers on|off`. When a running host was started with a flag that overrides the stored setting, it says so.
+- `show` reads the state directory read-only and starts nothing. It prints one [card](output.md#cards): ADDRESS (a running host's own, such as `http://[::1]:4693` for an `[::1]` bind; otherwise the recorded port on `127.0.0.1`) and IDENTITY HEADERS `on|off`. When a running host was started with a flag that overrides the stored setting, it says so.
 - `set identity-headers on|off` goes through the local Service Host, like every write. The setting is stored in the state directory, so an auto-started host reads it too, and under a host started without a serve flag it applies to the very next forwarded call, with no restart. Under a host started with `--identity-headers` or `--no-identity-headers` the flag keeps winning until that host stops, and the stored change applies from the next start without it (the command's first line and a note on stderr say so). It is one `proxy_setting` event.
 - `set --json` prints the same document as `show --json` (`schema_version`, `url`, `port`, `identity_headers`, `stored_identity_headers`, `forced_by_flag`). `url` is worked out the same way as `show`'s address, so an `[::1]` bind reads `http://[::1]:<port>` in both. While no proxy is running, `url` and `port` are the recorded port on `127.0.0.1`, as `show` prints it, and `null` only when none was ever recorded.
 - A binding's own setting (`hekma binding set <name> --identity-headers`) wins over this one, and `hekma serve --identity-headers` or `--no-identity-headers` overrides it for one run.
@@ -1074,7 +1096,7 @@ These codes are a **v1 compatibility surface**, governed by the same deprecation
 
 ### State colours
 
-On a colour terminal, the state words in `hekma agent list`, `hekma agent show` (the State row and the capability levels), the capability levels `hekma agent register` prints, and `hekma ps` take the colour of what they mean, by default in the terminal's own 16 colours so its theme picks the shades (`HEKMA_THEME=brand` draws them in the site's shades instead; see [Palette](output.md#palette)): `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting`, `stopping` and anything else stay plain. A cell is read by its first word, so `held (3 calls, oldest 12s)` is yellow as a whole. Only the colour is added: the words never change, so piped output prints exactly what it did before, and `--json` is unchanged.
+Each state word carries a [mark](output.md#marks) (`● running`, `✗ failed`, with ASCII twins), on any terminal. On a colour terminal, the state words in `hekma agent list`, `hekma agent show` (the heading and the capability levels), `hekma run show`, the capability levels `hekma agent register` prints, and `hekma ps` take the colour of what they mean, mark included, by default in the terminal's own 16 colours so its theme picks the shades (`HEKMA_THEME=brand` draws them in the site's shades instead; see [Palette](output.md#palette)): `running`, `active` and `guaranteed` are green; `paused`, `held`, `silent`, `stale` and `best-effort` are yellow; `failed` is red; `registered`, `stopped`, `ended` and `unsupported` are dim; `starting`, `stopping` and anything else stay plain. A cell is read by its first word, so `held (3 calls, oldest 12s)` is yellow as a whole. Only the colour is added: the words never change, and `--json` is unchanged.
 
 ### Colour: `--color <auto|always|never>`
 
@@ -1088,7 +1110,7 @@ These environment variables control `hekma`'s own behavior. They are never injec
 |----------|---------|
 | `HEKMA_STATE_DIR` | Overrides the state directory location. Precedence: explicit CLI path (where supported) → `HEKMA_STATE_DIR` → the platform data dir. A relative path is refused with a diagnostic. The legacy name `KTESIO_STATE_DIR` still works; if both are set they must name the same directory, or the command is refused. |
 | `HEKMA_NO_UPDATE_CHECK` | Set to `1` to disable the GitHub Release update check. The check is also skipped automatically when `CI=true`. The legacy name `KTESIO_NO_UPDATE_CHECK` still works; either one disables the check. |
-| `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM`, `HEKMA_THEME`, `COLORTERM`, `COLUMNS` | Colour, its shades and table width. See [Output and colour](output.md#environment-variables). |
+| `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM`, `HEKMA_THEME`, `COLORTERM`, `HEKMA_ASCII`, `LC_ALL`/`LC_CTYPE`/`LANG`, `COLUMNS` | Colour, its shades, the state marks or their ASCII twins, and the width tables and cards lay out to. See [Output and colour](output.md#environment-variables). |
 
 Some commands read more variables, documented with the command: `HEKMA_LOGS_BACKLOG_LINES` with `hekma agent logs`, and `HEKMA_HANDOFF` and `HEKMA_SHIM` with `hekma serve`.
 

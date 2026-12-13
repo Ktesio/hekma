@@ -100,10 +100,16 @@ fn a_reconciliation_routes_through_the_host_and_shows_beside_the_estimate() {
     let shown = hekma(&["run", "show", run]);
     assert!(shown.success, "{}", both(&shown));
     assert!(shown.stdout.contains("(estimated)"), "{}", shown.stdout);
+    // The card wraps a long value onto indented lines: read it as one text.
+    let flat = shown
+        .stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        shown.stdout.contains("RECONCILED")
-            && shown.stdout.contains("provider, inv-1")
-            && shown.stdout.contains("drift +100 in / -50 out, +$0.01"),
+        flat.contains("RECONCILED")
+            && flat.contains("provider, inv-1")
+            && flat.contains("drift +100 in / -50 out, +$0.01"),
         "{}",
         shown.stdout
     );

@@ -84,11 +84,10 @@ fn the_read_starts_nothing_and_an_invalid_window_is_a_usage_error() {
     // whether that pass committed before the setup engine above closed is
     // a race (a loaded CI runner usually loses it). Either fresh state is
     // right: no pass yet, or a pass that compacted nothing.
+    // The card wraps a long value onto indented lines: read it as one text.
+    let flat = run.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        run.stdout.contains("no pass yet")
-            || run
-                .stdout
-                .contains("0 Run(s) compacted and 0 file(s) deleted"),
+        flat.contains("no pass yet") || flat.contains("0 Run(s) compacted and 0 file(s) deleted"),
         "{}",
         run.stdout
     );
@@ -430,10 +429,11 @@ fn a_first_pass_cut_short_still_shows_the_runs_it_compacted() {
 
     let run = hekma(&["run", "retention"]);
     assert!(run.success, "{}", both(&run));
-    let line = run
-        .stdout
-        .lines()
-        .find(|line| line.starts_with("compaction"))
+    // The COMPACTION field, its wrapped lines joined.
+    let flat = run.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = flat
+        .split_once("COMPACTION ")
+        .map(|(_, rest)| rest)
         .unwrap_or_else(|| panic!("no compaction line: {}", run.stdout));
     assert!(line.contains("no pass has finished yet"), "{line}");
     assert!(line.contains("3 Run(s) compacted"), "{line}");

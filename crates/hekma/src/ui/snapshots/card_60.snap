@@ -1,0 +1,14 @@
+---
+source: crates/hekma/src/ui/card.rs
+expression: "card().render(plain(), 60).join(\"\\n\")"
+---
+▸ echo1  ● running
+
+KIND            echo-loop
+SUPERVISION     session
+
+BUDGET (est. $)  LEFT
+tokens per run   1000
+
+USAGE (est. $)  cumulative in 153990 / out 14410; this run:
+                in 153990 / out 14410 / cached 512

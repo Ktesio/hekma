@@ -759,124 +759,185 @@ fn source_text(source: &LimitSource) -> String {
     }
 }
 
-/// One rendered limit row: its label, ceiling, source, usage and headroom.
-type Row<'a> = (
-    &'a str,
-    Option<String>,
-    &'a LimitSource,
-    String,
-    Option<String>,
-);
-
-/// One Run's budget block.
+/// One Run's budget card (plan PR 2.5a): the Run and its state, the
+/// limits block (use, meter, what is left and where each ceiling came from,
+/// then the Breach Action), what the Run used where no limit is set, the
+/// latched limits and the Run's and the Caller's own layers.
 fn render_view(view: &RunLimitsView) -> String {
+    let look = ui::Look::stdout();
+    let mut out = budget_card(look, view)
+        .render(look, ui::display_width())
+        .join("\n");
+    out.push('\n');
+    out
+}
+
+/// The card [`render_view`] prints.
+fn budget_card(look: ui::Look, view: &RunLimitsView) -> ui::card::Card {
+    use hekma_engine::{BreachDimension, BreachScope, ScopeUsage};
+
     let run = &view.run;
     let resolution: &PolicyResolution = &view.resolution;
-    let mut out = format!(
-        "Run {} (agent {}, {}, {})\n",
-        run.run_id,
-        run.instance.as_deref().unwrap_or("—"),
-        run.control_depth.display_with_wire(run.wire_path),
-        run.status.as_str()
+    let sources = &resolution.sources;
+    let heading = ui::card::heading(
+        look,
+        &format!("Run {}", run.run_id),
+        Some(run.status.as_str()),
     );
-    let budget = view.budget.as_ref();
-    let tokens_used = view
-        .usage
-        .input_tokens
-        .saturating_add(view.usage.output_tokens);
-    let cumulative_used = view
-        .cumulative_usage
-        .map(|usage| usage.input_tokens.saturating_add(usage.output_tokens));
-    let rows: [Row<'_>; 4] = [
+    let dash = || look.paint(ui::palette::Role::Quiet, look.glyphs.dash());
+    let about = vec![
         (
-            "tokens per-run",
-            resolution.tokens.per_run.map(|v| v.to_string()),
-            &resolution.sources.tokens_per_run,
-            tokens_used.to_string(),
-            budget
-                .and_then(|b| b.per_run_remaining)
-                .map(|v| v.to_string()),
+            "AGENT".to_string(),
+            run.instance.clone().unwrap_or_else(dash),
         ),
         (
-            "tokens cumulative",
-            resolution.tokens.cumulative.map(|v| v.to_string()),
-            &resolution.sources.tokens_cumulative,
-            cumulative_used
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "—".into()),
-            budget
-                .and_then(|b| b.cumulative_remaining)
-                .map(|v| v.to_string()),
-        ),
-        (
-            "dollars per-run",
-            resolution.dollars.per_run.map(render_dollars_bare),
-            &resolution.sources.dollars_per_run,
-            render_dollars_bare(view.usage.cost_micros),
-            budget
-                .and_then(|b| b.per_run_dollars_remaining)
-                .map(render_dollars_bare),
-        ),
-        (
-            "dollars cumulative",
-            resolution.dollars.cumulative.map(render_dollars_bare),
-            &resolution.sources.dollars_cumulative,
-            view.cumulative_usage
-                .map(|usage| render_dollars_bare(usage.cost_micros))
-                .unwrap_or_else(|| "—".into()),
-            budget
-                .and_then(|b| b.cumulative_dollars_remaining)
-                .map(render_dollars_bare),
+            "CONTROL".to_string(),
+            run.control_depth.display_with_wire(run.wire_path),
         ),
     ];
-    for (label, ceiling, source, used, headroom) in rows {
-        match ceiling {
-            Some(ceiling) => out.push_str(&format!(
-                "  {label:<18} {ceiling} ({})  used {used}  headroom {}\n",
-                source_text(source),
-                headroom.unwrap_or_else(|| "—".into())
+    let usage = ScopeUsage::of_run(&view.usage, view.cumulative_usage.as_ref());
+    let uses = view
+        .budget
+        .as_ref()
+        .map(|budget| budget.limit_uses_with(&usage))
+        .unwrap_or_default();
+    let source_of = |dimension: BreachDimension, scope: BreachScope| {
+        let source = match (dimension, scope) {
+            (BreachDimension::Tokens, BreachScope::PerRun) => &sources.tokens_per_run,
+            (BreachDimension::Tokens, BreachScope::Cumulative) => &sources.tokens_cumulative,
+            (BreachDimension::Dollars, BreachScope::PerRun) => &sources.dollars_per_run,
+            (BreachDimension::Dollars, BreachScope::Cumulative) => &sources.dollars_cumulative,
+        };
+        source_text(source)
+    };
+    let rows: Vec<super::limits::LimitRow> = uses
+        .iter()
+        .map(|limit| super::limits::LimitRow {
+            limit: *limit,
+            source: Some(source_of(limit.dimension, limit.scope)),
+        })
+        .collect();
+    let (columns, cells) = super::limits::limits_table(look, &rows);
+    // What the Run used, per scope: the block above shows it against each
+    // set limit; this line keeps it visible where no limit is set.
+    let tokens = |usage: &hekma_engine::RunUsage| {
+        format!(
+            "{} tokens, {}",
+            usage.input_tokens.saturating_add(usage.output_tokens),
+            render_dollars_bare(usage.cost_micros)
+        )
+    };
+    let used = format!(
+        "this Run {} {} cumulative {}",
+        tokens(&view.usage),
+        look.glyphs.dot(),
+        view.cumulative_usage
+            .as_ref()
+            .map(tokens)
+            .unwrap_or_else(dash)
+    );
+    let mut layers = vec![
+        (
+            "ON BREACH".to_string(),
+            super::limits::on_breach_text(
+                resolution.effective_action.as_str(),
+                Some(&source_text(&sources.breach_action)),
+            ),
+        ),
+        ("USED (est. $)".to_string(), used),
+    ];
+    // Each limit the grid does not draw is either unset (no layer resolves
+    // a ceiling) or set but not metered on this Run: a dollar cap with no
+    // Rate to price it, or an agent-level limit on a child Run, which the
+    // agent's own Run meters. Never call a resolved ceiling "no limit".
+    let resolved = |dimension: BreachDimension, scope: BreachScope| match (dimension, scope) {
+        (BreachDimension::Tokens, BreachScope::PerRun) => {
+            resolution.tokens.per_run.map(|v| v.to_string())
+        }
+        (BreachDimension::Tokens, BreachScope::Cumulative) => {
+            resolution.tokens.cumulative.map(|v| v.to_string())
+        }
+        (BreachDimension::Dollars, BreachScope::PerRun) => {
+            resolution.dollars.per_run.map(render_dollars_bare)
+        }
+        (BreachDimension::Dollars, BreachScope::Cumulative) => {
+            resolution.dollars.cumulative.map(render_dollars_bare)
+        }
+    };
+    let (mut unset, mut not_metered) = (Vec::new(), Vec::new());
+    for (dimension, scope) in [
+        (BreachDimension::Tokens, BreachScope::PerRun),
+        (BreachDimension::Tokens, BreachScope::Cumulative),
+        (BreachDimension::Dollars, BreachScope::PerRun),
+        (BreachDimension::Dollars, BreachScope::Cumulative),
+    ] {
+        if uses
+            .iter()
+            .any(|limit| limit.dimension == dimension && limit.scope == scope)
+        {
+            continue;
+        }
+        let label = super::limits::limit_label(dimension, scope);
+        match resolved(dimension, scope) {
+            Some(ceiling) => not_metered.push(format!(
+                "{label} {ceiling} ({})",
+                source_of(dimension, scope)
             )),
-            None => out.push_str(&format!("  {label:<18} —  used {used}\n")),
+            None => unset.push(label),
         }
     }
-    out.push_str(&format!(
-        "  {:<18} {} ({})\n",
-        "breach action",
-        resolution.effective_action.as_str(),
-        source_text(&resolution.sources.breach_action)
-    ));
-    if view.latched.is_empty() {
-        out.push_str(&format!("  {:<18} none\n", "latched"));
-    } else {
-        let latched: Vec<String> = view
-            .latched
-            .iter()
-            .map(|latched| {
-                format!(
-                    "{} ({})",
-                    key_text(&latched.reason),
-                    latched.action.as_str()
-                )
-            })
-            .collect();
-        out.push_str(&format!("  {:<18} {}\n", "latched", latched.join(", ")));
+    let separator = format!(" {} ", look.glyphs.dot());
+    if !not_metered.is_empty() {
+        layers.push(("NOT METERED".to_string(), not_metered.join(&separator)));
     }
-    out.push_str(&format!(
-        "  {:<18} {}\n",
-        "set on this Run",
-        limits_text(&view.limits)
+    if !unset.is_empty() {
+        layers.push(("NO LIMIT".to_string(), unset.join(&separator)));
+    }
+    layers.push((
+        "LATCHED".to_string(),
+        if view.latched.is_empty() {
+            "none".to_string()
+        } else {
+            view.latched
+                .iter()
+                .map(|latched| {
+                    format!(
+                        "{} ({})",
+                        key_text(&latched.reason),
+                        latched.action.as_str()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
     ));
+    layers.push(("SET ON THIS RUN".to_string(), limits_text(&view.limits)));
     if view.caller_limits.is_any_set() {
-        out.push_str(&format!(
-            "  {:<18} {} (applies only where tighter)\n",
-            "set by the Caller",
-            limits_text(&view.caller_limits)
+        layers.push((
+            "SET BY THE CALLER".to_string(),
+            format!(
+                "{} (applies only where tighter)",
+                limits_text(&view.caller_limits)
+            ),
         ));
     }
-    for note in &view.notes {
-        out.push_str(&format!("  note: {note}\n"));
-    }
-    out
+    let notes = view
+        .notes
+        .iter()
+        .map(|note| {
+            format!(
+                "{} note: {note}",
+                look.paint(ui::palette::Role::Quiet, look.glyphs.bullet())
+            )
+        })
+        .collect();
+    let card = ui::card::Card::new(heading).fields(about);
+    let card = if cells.is_empty() {
+        card
+    } else {
+        card.grid(columns, cells)
+    };
+    card.fields(layers).lines(notes)
 }
 
 #[cfg(test)]
@@ -1150,27 +1211,30 @@ mod tests {
             notes: vec!["the dollar cap has no price".to_string()],
         };
         let rendered = render_view(&view);
-        // No cumulative usage: both cumulative rows show an em dash as used.
+        // No limit armed: every limit is named as unset, and the cumulative
+        // use with no instance total is the dash.
+        let unset = line_of(&rendered, "NO LIMIT");
         assert!(
-            rendered.contains("  tokens cumulative  —  used —"),
+            unset.contains("tokens cumulative") && unset.contains("dollars cumulative"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("  dollars cumulative —  used —"),
+            line_of(&rendered, "USED (est. $)").ends_with("cumulative —"),
+            "{rendered}"
+        );
+        // The Breach Action and its source still show.
+        assert!(
+            line_of(&rendered, "ON BREACH").contains("pause (from"),
             "{rendered}"
         );
         // A set Caller layer names itself and where it applies.
-        assert!(rendered.contains("set by the Caller"), "{rendered}");
+        let caller_line = line_of(&rendered, "SET BY THE CALLER");
         assert!(
-            rendered.contains("(applies only where tighter)"),
+            caller_line.contains("(applies only where tighter)"),
             "{rendered}"
         );
         // …and its line carries the CALLER's own limits, never the Run's
         // (the Run here sets none).
-        let caller_line = rendered
-            .lines()
-            .find(|line| line.contains("set by the Caller"))
-            .expect("a set Caller layer prints its line");
         assert!(
             caller_line.contains("tokens per-run 7000000"),
             "the Caller line carries the Caller's limit"
@@ -1179,9 +1243,13 @@ mod tests {
             !caller_line.contains("no Run-level limit"),
             "the Caller line never shows the Run's own limits"
         );
+        assert!(
+            line_of(&rendered, "SET ON THIS RUN").contains("no Run-level limit"),
+            "{rendered}"
+        );
         // The read's notes ride along as note lines.
         assert!(
-            rendered.contains("  note: the dollar cap has no price"),
+            rendered.contains("• note: the dollar cap has no price"),
             "{rendered}"
         );
         // No Caller layer: no Caller line at all — printing one would read
@@ -1191,9 +1259,66 @@ mod tests {
             ..view.clone()
         });
         assert!(
-            !rendered.contains("set by the Caller"),
+            !rendered.contains("SET BY THE CALLER"),
             "an unset Caller layer prints no line"
         );
+        // A dollar cap that resolves but has no Rate to price it is not
+        // armed (the view carries no budget), yet it is set: it reads as not
+        // metered, never as "no limit".
+        let mut unpriced = view.clone();
+        unpriced.resolution.dollars.per_run = Some(Micros(3_000_000));
+        unpriced.resolution.sources.dollars_per_run = LimitSource::Run;
+        let rendered = render_view(&unpriced);
+        let not_metered = line_of(&rendered, "NOT METERED");
+        assert!(
+            not_metered.contains("dollars per run $3.00 ("),
+            "{rendered}"
+        );
+        assert!(
+            !line_of(&rendered, "NO LIMIT").contains("dollars per run"),
+            "{rendered}"
+        );
+        assert!(!render_view(&view).contains("NOT METERED"));
+        // An armed limit draws its row: use, meter, left and source.
+        let rendered = render_view(&RunLimitsView {
+            usage: hekma_engine::RunUsage {
+                input_tokens: 400,
+                output_tokens: 100,
+                ..Default::default()
+            },
+            budget: Some(hekma_engine::BudgetView {
+                per_run_limit: Some(1000),
+                per_run_remaining: Some(500),
+                cumulative_limit: None,
+                cumulative_remaining: None,
+                per_run_cost_cap: None,
+                per_run_dollars_remaining: None,
+                cumulative_cost_cap: None,
+                cumulative_dollars_remaining: None,
+                estimate_label: None,
+                breach_action: BreachAction::Pause,
+                policies: Vec::new(),
+            }),
+            ..view.clone()
+        });
+        let row = line_of(&rendered, "tokens per run");
+        assert!(row.contains("500 / 1000"), "{rendered}");
+        assert!(row.contains("█████░░░░░│   50%"), "{rendered}");
+        assert!(!line_of(&rendered, "NO LIMIT").contains("tokens per run"));
+    }
+
+    /// The line of `rendered` that starts with `label`.
+    fn line_of<'a>(rendered: &'a str, label: &str) -> &'a str {
+        rendered
+            .lines()
+            .find(|line| line.starts_with(label))
+            .unwrap_or_else(|| panic!("no {label} line: {rendered}"))
+    }
+
+    /// The card `budget show` prints, plain Unicode at 132 columns.
+    fn render_view(view: &RunLimitsView) -> String {
+        let look = ui::testing::plain();
+        budget_card(look, view).render(look, 132).join("\n")
     }
 
     #[test]

@@ -1177,7 +1177,7 @@ fn served_exit_75_request_lands_failed_and_show_names_the_declared_class() {
     );
     let shown = format!("{}{}", show.stdout, show.stderr);
     assert!(
-        shown.contains("Failed cause")
+        shown.contains("FAILED CAUSE")
             && shown.contains("exit code 75")
             && shown.contains("restart_requested"),
         "show must name the declared class + code: out={} err={}",
@@ -1297,7 +1297,7 @@ fn served_clean_exit_lands_stopped_and_show_reports_it() {
         show.stderr
     );
     assert!(
-        !shown.contains("Failed cause"),
+        !shown.contains("FAILED CAUSE"),
         "a clean exit never carries a failed cause: out={} err={}",
         show.stdout,
         show.stderr
@@ -1345,7 +1345,7 @@ fn a_serve_flag_overrides_the_stored_identity_header_setting_and_says_so() {
     assert!(
         shown
             .stdout
-            .contains("identity-headers on (forced by a serve flag; the stored setting is off)"),
+            .contains("IDENTITY HEADERS  on (forced by a serve flag; the stored setting is off)"),
         "{}",
         shown.stdout
     );

@@ -28,6 +28,7 @@ use super::breach_confirm::{self, FiredRun};
 use super::host_client::{segment, CallError};
 use crate::cli::run::{map_run_code, run_error_class};
 use crate::error::RunInvalid;
+use crate::ui;
 
 /// The `--json` document's schema version (the policy family).
 const POLICY_DOCUMENT_SCHEMA_VERSION: u32 = 1;
@@ -314,15 +315,77 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    println!("{}", policy_line(&policy));
-    for (model, rate) in &policy.rates {
-        println!(
-            "  rate for {model}: {} in / {} out per 1M tokens (estimated)",
-            render_micros(rate.input_micros_per_1m),
-            render_micros(rate.output_micros_per_1m)
-        );
-    }
+    policy_card(ui::Look::stdout(), &policy).print();
     Ok(())
+}
+
+/// A Rate as `$2.00 in / $8.00 out per 1M tokens (estimated)`.
+fn rate_text(input_micros_per_1m: u64, output_micros_per_1m: u64) -> String {
+    format!(
+        "{} in / {} out per 1M tokens (estimated)",
+        render_micros(input_micros_per_1m),
+        render_micros(output_micros_per_1m)
+    )
+}
+
+/// `hekma policy show` (plan PR 2.5b): one card, a line per set limit.
+fn policy_card(look: ui::Look, policy: &PolicyRecord) -> ui::card::Card {
+    let limits = &policy.limits;
+    let mut fields = vec![(
+        "SELECTOR".to_string(),
+        policy
+            .selector
+            .as_ref()
+            .map(|selector| selector.to_string())
+            .unwrap_or_else(|| "(every Run)".to_string()),
+    )];
+    let mut field = |label: &str, value: Option<String>| {
+        if let Some(value) = value {
+            fields.push((label.to_string(), value));
+        }
+    };
+    field(
+        "TOKENS PER RUN",
+        limits.tokens_per_run.map(|tokens| tokens.to_string()),
+    );
+    field(
+        "TOKENS CUMULATIVE",
+        limits.tokens_cumulative.map(|tokens| tokens.to_string()),
+    );
+    field(
+        "DOLLARS PER RUN (est.)",
+        limits.dollars_per_run_micros.map(render_micros),
+    );
+    field(
+        "DOLLARS CUMULATIVE (est.)",
+        limits.dollars_cumulative_micros.map(render_micros),
+    );
+    field("ON BREACH", limits.breach_action.map(action_str));
+    field(
+        "SCENT-CHECK",
+        limits.scent_check.map(|mode| mode.as_str().to_string()),
+    );
+    field(
+        "RATE",
+        limits
+            .rate
+            .map(|rate| rate_text(rate.input_micros_per_1m, rate.output_micros_per_1m)),
+    );
+    for (model, rate) in &policy.rates {
+        fields.push((
+            format!("RATE {model}"),
+            rate_text(rate.input_micros_per_1m, rate.output_micros_per_1m),
+        ));
+    }
+    if fields.len() == 1 {
+        fields.push(("LIMITS".to_string(), "no limits".to_string()));
+    }
+    ui::card::Card::new(ui::card::heading(
+        look,
+        &format!("Policy {}", policy.name),
+        None,
+    ))
+    .fields(fields)
 }
 
 /// Print a write's outcome. A dry run also names the open Runs the write
@@ -351,15 +414,21 @@ fn print_outcome(
         println!("{}", serde_json::to_string_pretty(&document)?);
         return Ok(());
     }
-    let lead = if dry_run {
-        format!("would {verb} Policy `{name}`")
-    } else {
-        format!("{verb}d Policy `{name}`")
+    let line = |lead: String| {
+        format!(
+            "{lead}: {} open Run(s) matched, {} fall back to `warn` at their Control Depth",
+            outcome.matched, outcome.fallbacks
+        )
     };
-    println!(
-        "{lead}: {} open Run(s) matched, {} fall back to `warn` at their Control Depth",
-        outcome.matched, outcome.fallbacks
-    );
+    if dry_run {
+        println!("{}", line(format!("would {verb} Policy `{name}`")));
+    } else {
+        // A write that happened leads with the `✓` (plan PR 2.5b).
+        println!(
+            "{}",
+            ui::success_text(line(format!("{verb}d Policy `{name}`")))
+        );
+    }
     for breach in breaches {
         let who = match &breach.instance {
             Some(agent) => format!("Run {} (agent {agent})", breach.run_id.as_str()),
@@ -667,6 +736,39 @@ mod tests {
             yes: false,
             json: false,
         }
+    }
+
+    #[test]
+    fn the_policy_card_names_each_set_limit_and_each_model_rate() {
+        let look = crate::ui::testing::plain();
+        let mut policy = PolicyRecord::default_policy();
+        policy.limits.tokens_per_run = Some(2_000_000);
+        let text = policy_card(look, &policy).render(look, 132).join("\n");
+        assert!(text.starts_with("▸ Policy default"), "{text}");
+        assert!(text.contains("SELECTOR        (every Run)"), "{text}");
+        assert!(text.contains("TOKENS PER RUN  2000000"), "{text}");
+        assert!(text.contains("ON BREACH       warn"), "{text}");
+        assert!(!text.contains("RATE"), "{text}");
+        let bare = PolicyRecord {
+            limits: PolicyLimits::default(),
+            ..policy.clone()
+        };
+        let text = policy_card(look, &bare).render(look, 132).join("\n");
+        assert!(text.contains("LIMITS    no limits"), "{text}");
+        let mut priced = policy;
+        priced.rates.insert(
+            "gpt-demo".to_string(),
+            serde_json::from_value(json!({
+                "input_micros_per_1m": 2_000_000,
+                "output_micros_per_1m": 8_000_000
+            }))
+            .unwrap(),
+        );
+        let text = policy_card(look, &priced).render(look, 132).join("\n");
+        assert!(
+            text.contains("RATE gpt-demo   $2.00 in / $8.00 out per 1M tokens (estimated)"),
+            "{text}"
+        );
     }
 
     #[test]

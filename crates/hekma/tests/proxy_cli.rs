@@ -42,8 +42,16 @@ fn show_reads_without_starting_a_host_and_set_stores_the_switch_through_one() {
     // A read starts nothing: on by default, no address recorded yet.
     let run = hekma(&["proxy", "show"]);
     assert!(run.success, "{}", both(&run));
-    assert!(run.stdout.contains("identity-headers on"), "{}", run.stdout);
-    assert!(run.stdout.contains("no address recorded"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("IDENTITY HEADERS  on"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("ADDRESS           no address recorded"),
+        "{}",
+        run.stdout
+    );
     assert!(host_pid(state_dir).is_none(), "a read started a host");
     let shown = json(&hekma(&["proxy", "show", "--json"]));
     assert_eq!(shown["identity_headers"], true);
@@ -61,12 +69,12 @@ fn show_reads_without_starting_a_host_and_set_stores_the_switch_through_one() {
     );
     let run = hekma(&["proxy", "show"]);
     assert!(
-        run.stdout.contains("identity-headers off"),
+        run.stdout.contains("IDENTITY HEADERS  off"),
         "{}",
         run.stdout
     );
     assert!(
-        run.stdout.contains("metering proxy http://127.0.0.1:"),
+        run.stdout.contains("ADDRESS           http://127.0.0.1:"),
         "{}",
         run.stdout
     );

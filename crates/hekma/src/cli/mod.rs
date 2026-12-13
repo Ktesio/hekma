@@ -8,6 +8,7 @@ pub mod hold;
 pub(crate) mod host_client;
 pub mod label;
 pub mod lifecycle;
+pub(crate) mod limits;
 pub mod policy;
 pub mod proxy;
 pub mod ps;

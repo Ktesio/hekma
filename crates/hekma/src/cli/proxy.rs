@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use super::agent::{open_read_only_engine, route, state_root, RoutedError};
 use super::host_client::{CallError, HostClient};
 use crate::cli::run::map_run_code;
+use crate::ui;
 
 /// The `--json` document's schema version (the proxy family).
 const PROXY_DOCUMENT_SCHEMA_VERSION: u32 = 1;
@@ -79,22 +80,43 @@ pub fn show(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string_pretty(&document).unwrap());
         return Ok(());
     }
-    match &url {
-        Some(url) => println!("metering proxy {url}"),
-        None => println!(
-            "metering proxy: no address recorded yet (the first `hekma serve` records one)"
-        ),
-    }
-    if forced {
-        println!(
-            "identity-headers {} (forced by a serve flag; the stored setting is {})",
+    proxy_card(
+        ui::Look::stdout(),
+        url.as_deref(),
+        effective,
+        stored,
+        forced,
+    )
+    .print();
+    Ok(())
+}
+
+/// `hekma proxy show` (plan PR 2.5b): one card — the address and the
+/// identity-header setting in force.
+fn proxy_card(
+    look: ui::Look,
+    url: Option<&str>,
+    effective: bool,
+    stored: bool,
+    forced: bool,
+) -> ui::card::Card {
+    let address = match url {
+        Some(url) => url.to_string(),
+        None => "no address recorded yet (the first `hekma serve` records one)".to_string(),
+    };
+    let headers = if forced {
+        format!(
+            "{} (forced by a serve flag; the stored setting is {})",
             word(effective),
             word(stored)
-        );
+        )
     } else {
-        println!("identity-headers {}", word(effective));
-    }
-    Ok(())
+        word(effective).to_string()
+    };
+    ui::card::Card::new(ui::card::heading(look, "Metering proxy", None)).fields(vec![
+        ("ADDRESS".to_string(), address),
+        ("IDENTITY HEADERS".to_string(), headers),
+    ])
 }
 
 /// `hekma proxy set identity-headers <on|off> [--json]`.
@@ -189,6 +211,27 @@ fn forced_note(on: bool, answer: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_proxy_card_names_the_address_and_a_forced_setting() {
+        let look = crate::ui::testing::plain();
+        let text = proxy_card(look, Some("http://127.0.0.1:4693"), true, false, true)
+            .render(look, 132)
+            .join("\n");
+        assert_eq!(
+            text,
+            "▸ Metering proxy\n\nADDRESS           http://127.0.0.1:4693\n\
+             IDENTITY HEADERS  on (forced by a serve flag; the stored setting is off)"
+        );
+        let text = proxy_card(look, None, false, false, false)
+            .render(look, 132)
+            .join("\n");
+        assert!(
+            text.contains("ADDRESS           no address recorded yet"),
+            "{text}"
+        );
+        assert!(text.ends_with("IDENTITY HEADERS  off"), "{text}");
+    }
 
     #[test]
     fn set_says_when_the_stored_change_applies() {
