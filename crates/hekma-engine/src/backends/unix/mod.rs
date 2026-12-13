@@ -1105,6 +1105,10 @@ fn confirm_death(handle: &mut UnixProcess, timeout: Duration) -> Result<(), Back
 /// real file; this function only supplies the mode-bit READ (the OS-specific part).
 /// The caller (the file resolver) has already confirmed the file exists; a stat
 /// failure surfaces as [`SecretError::FileUnreadable`].
+/// Whether [`check_secrets_file_permissions`] inspects a file's mode here
+/// (since 0.13.0): on Unix it does.
+pub const OWNER_ONLY_FILES_CHECKED: bool = true;
+
 pub fn check_secrets_file_permissions(path: &std::path::Path) -> Result<(), SecretError> {
     use std::os::unix::fs::PermissionsExt;
     let metadata = std::fs::metadata(path).map_err(|e| SecretError::FileUnreadable {

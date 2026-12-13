@@ -1255,6 +1255,11 @@ fn confirm_death(handle: &mut WindowsProcess, timeout: Duration) -> Result<(), B
 /// Windows. A future ACL-checking resolver can strengthen this behind the same
 /// port without a schema/API change. The `_path` is accepted for signature
 /// symmetry with the Unix backend.
+/// Whether [`check_secrets_file_permissions`] inspects a file's access
+/// here (since 0.13.0): on Windows it does not (the profile's default
+/// per-user access control applies), so a caller must not report a pass.
+pub const OWNER_ONLY_FILES_CHECKED: bool = false;
+
 pub fn check_secrets_file_permissions(_path: &std::path::Path) -> Result<(), SecretError> {
     // Portable skip (option B): Windows relies on default per-user profile ACLs.
     // Never a false pass framed as a Unix-grade check; never a hard failure.

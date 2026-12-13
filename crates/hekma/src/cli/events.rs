@@ -1,0 +1,585 @@
+//! `hekma events [--selector S] [--kinds K,…] [--since SEQ] [--json]` (plan
+//! 3.2): a plain live tail of the running Service Host's `GET /v0/events`
+//! stream, one line per event, or NDJSON with `--json`.
+//!
+//! * **Never starts a host.** It finds the state root's host through
+//!   `control.json` ([`HostClient::find`]); with none running it exits `1`
+//!   (the host-unavailable class) and says how to start one.
+//! * **`--since <seq>`** resumes after that outbox position (sent as
+//!   `Last-Event-ID`): the host replays what came after it, then goes live.
+//!   A position the outbox no longer holds (`409 cursor-below-retention`) or
+//!   one past its tail (`409 cursor-past-tail`) exits `2`, as an invalid
+//!   cursor does on `hekma ps`.
+//! * **NDJSON** (`--json`): one `{"schema_version":1,"seq":N,"event":{…}}`
+//!   line per frame, `event` being the engine's own kind-tagged JSON exactly
+//!   as the host sent it. The host's own markers ride the same records with
+//!   `"seq": null`: `{"kind":"lagged","skipped":N}` (this stream fell behind
+//!   and the host skipped N events), `{"kind":"filter-error","detail":…}`
+//!   (a Selector read failed and one event was dropped) and
+//!   `{"kind":"replay-error","detail":…}` (the `--since` replay could not
+//!   continue; the command then exits `2`).
+//! * **The end.** When the host shuts down it closes the stream, and the
+//!   command exits `0` after a stderr note. An open stream keeps an
+//!   auto-started host alive for at most 8 hours (since 0.13.0).
+//! * **`--kinds`** asks the host to filter (`?kinds=`, since 0.13.0). An
+//!   older host does not list `events-kinds` in its features and would send
+//!   every kind, so the command filters what it prints itself and says so.
+
+use std::io::{BufReader, Write};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::agent::state_root;
+use super::host_client::{segment, CallError, HostClient};
+use super::sse::{SseItem, SseReader};
+use crate::error::RunInvalid;
+use crate::ui;
+use crate::ui::palette::{paint, Role, Stream};
+
+/// The NDJSON record's schema version (frozen: D12).
+pub(crate) const EVENTS_RECORD_SCHEMA_VERSION: u32 = 1;
+
+/// The host's own frame kinds: a gap, a dropped event, a failed replay.
+const MARKER_KINDS: [&str; 3] = ["lagged", "filter-error", "replay-error"];
+
+/// The flags of `hekma events`.
+#[derive(Clone, Debug, Default)]
+pub struct EventsArgs {
+    pub selector: Option<String>,
+    pub kinds: Option<String>,
+    pub since: Option<u64>,
+    pub json: bool,
+}
+
+/// `hekma events`.
+pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
+    // The flags are checked before the host is looked for (the read
+    // discipline: a bad flag is refused first).
+    let selector = args
+        .selector
+        .as_deref()
+        .map(|raw| {
+            raw.parse::<hekma_engine::Selector>()
+                .map(|selector| selector.to_string())
+                .map_err(|err| invalid(format!("--selector: {err}")))
+        })
+        .transpose()?;
+    let kinds = args.kinds.as_deref().map(parse_kinds).transpose()?;
+    let root = state_root()?;
+    let host = HostClient::find(&root).ok_or_else(|| {
+        CallError::host_diagnostic(
+            format!(
+                "no Service Host serves the state root {}; `hekma events` never starts one. \
+                 Start one with: hekma serve (an agent command also starts one)",
+                root.display()
+            ),
+            false,
+        )
+    })?;
+    host.note_version_skew();
+    let host_filters_kinds = kinds.is_none() || host_has_feature(&host, "events-kinds");
+    if !host_filters_kinds {
+        ui::note(format!(
+            "the Service Host (hekma {}) does not filter by kind, so every event is read and \
+             only the --kinds ones are printed",
+            host.hekma_version()
+        ));
+    }
+    let path = stream_path(selector.as_deref(), kinds.as_deref(), host_filters_kinds);
+    let body = host
+        .open_stream(&path, args.since)
+        .map_err(|err| stream_refusal(err, args.since))?;
+    let mut reader = SseReader::new(BufReader::new(body));
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    loop {
+        let item = match reader.next_item() {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            // A reset or a dropped connection: the host went away.
+            Err(err) => {
+                ui::note(format!("the event stream broke off: {err}"));
+                return Ok(());
+            }
+        };
+        let SseItem::Frame(frame) = item else {
+            continue;
+        };
+        let record = Record::parse(frame.id.as_deref(), &frame.data);
+        if !record.is_marker() && !kinds_pass(kinds.as_deref(), record.kind()) {
+            continue;
+        }
+        let line = if args.json {
+            record.ndjson()
+        } else {
+            record.human()
+        };
+        if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+            // The reader went away (a closed pipe): nothing more to say.
+            return Ok(());
+        }
+        if record.kind() == "replay-error" {
+            return Err(invalid(format!(
+                "the replay after --since {} could not continue: {}; the outbox no longer \
+                 holds those events. Start again without --since, or read the durable record \
+                 with GET /v0/export",
+                args.since.unwrap_or_default(),
+                record.detail()
+            )));
+        }
+    }
+    ui::note("the Service Host closed the event stream (it has stopped)");
+    Ok(())
+}
+
+/// `--kinds a,b`: each word one of the engine's event kinds.
+fn parse_kinds(raw: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut kinds = Vec::new();
+    for word in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+    {
+        if !hekma_engine::ENGINE_EVENT_KINDS.contains(&word) {
+            return Err(invalid(format!(
+                "--kinds: `{word}` is not an event kind; use any of {}",
+                hekma_engine::ENGINE_EVENT_KINDS.join(", ")
+            )));
+        }
+        if !kinds.iter().any(|kind| kind == word) {
+            kinds.push(word.to_string());
+        }
+    }
+    if kinds.is_empty() {
+        return Err(invalid(format!(
+            "--kinds: name at least one event kind ({})",
+            hekma_engine::ENGINE_EVENT_KINDS.join(", ")
+        )));
+    }
+    Ok(kinds)
+}
+
+/// Whether `GET /v0/version`'s `features` lists `feature` (an older host has
+/// no list, so none).
+pub(crate) fn host_has_feature(host: &HostClient, feature: &str) -> bool {
+    host.call("GET", "/v0/version", None)
+        .ok()
+        .flatten()
+        .is_some_and(|version| features_list(&version, feature))
+}
+
+/// Whether a version document's `features` lists `feature`.
+fn features_list(version: &Value, feature: &str) -> bool {
+    version["features"]
+        .as_array()
+        .is_some_and(|features| features.iter().any(|f| f.as_str() == Some(feature)))
+}
+
+/// The stream's path with its query.
+fn stream_path(selector: Option<&str>, kinds: Option<&[String]>, send_kinds: bool) -> String {
+    let mut query = Vec::new();
+    if let Some(selector) = selector {
+        query.push(format!("selector={}", segment(selector)));
+    }
+    if let (Some(kinds), true) = (kinds, send_kinds) {
+        query.push(format!("kinds={}", segment(&kinds.join(","))));
+    }
+    if query.is_empty() {
+        "/v0/events".to_string()
+    } else {
+        format!("/v0/events?{}", query.join("&"))
+    }
+}
+
+/// Whether the kinds filter passes `kind` (always, without one).
+fn kinds_pass(kinds: Option<&[String]>, kind: &str) -> bool {
+    kinds.is_none_or(|kinds| kinds.iter().any(|k| k == kind))
+}
+
+/// A refused stream's diagnostic: a cursor the outbox cannot resume from,
+/// or a filter the host refuses, is a usage error (exit `2`); anything else
+/// is the host-unavailable class (exit `1`).
+fn stream_refusal(err: CallError, since: Option<u64>) -> Box<dyn std::error::Error> {
+    match err {
+        CallError::Coded { code, message } => match code.as_str() {
+            "cursor-below-retention" => invalid(format!(
+                "--since {}: the outbox no longer holds the events after it ({message}); start \
+                 again without --since",
+                since.unwrap_or_default()
+            )),
+            "cursor-past-tail" => invalid(format!(
+                "--since {}: no event has that position yet ({message})",
+                since.unwrap_or_default()
+            )),
+            "invalid-cursor" | "invalid-selector" | "invalid-kinds" => invalid(message),
+            _ => CallError::host_diagnostic(message, true),
+        },
+        CallError::Refused(message) => CallError::host_diagnostic(message, true),
+        CallError::Unavailable(message) | CallError::NotSent(message) => {
+            CallError::host_diagnostic(message, false)
+        }
+        other => CallError::host_diagnostic(format!("{other:?}"), true),
+    }
+}
+
+fn invalid(message: String) -> Box<dyn std::error::Error> {
+    RunInvalid { message }.into()
+}
+
+/// One frame, read.
+struct Record {
+    /// The outbox position (`None` on the host's markers).
+    seq: Option<u64>,
+    /// The frame's JSON (a non-JSON frame is carried as a string).
+    event: Value,
+    /// The frame's data as sent, when it is one line of JSON (the NDJSON
+    /// record carries it verbatim).
+    verbatim: Option<String>,
+}
+
+/// The NDJSON record, built when the frame cannot be carried verbatim.
+#[derive(Serialize)]
+struct NdjsonRecord<'a> {
+    schema_version: u32,
+    seq: Option<u64>,
+    event: &'a Value,
+}
+
+impl Record {
+    fn parse(id: Option<&str>, data: &str) -> Self {
+        let parsed = serde_json::from_str::<Value>(data);
+        let verbatim = (parsed.is_ok() && !data.contains('\n')).then(|| data.to_string());
+        Self {
+            seq: id.and_then(|id| id.trim().parse().ok()),
+            event: parsed.unwrap_or_else(|_| Value::String(data.to_string())),
+            verbatim,
+        }
+    }
+
+    fn kind(&self) -> &str {
+        self.event["kind"].as_str().unwrap_or("")
+    }
+
+    fn is_marker(&self) -> bool {
+        MARKER_KINDS.contains(&self.kind())
+    }
+
+    fn detail(&self) -> String {
+        self.event["detail"].as_str().unwrap_or("").to_string()
+    }
+
+    /// `{"schema_version":1,"seq":N|null,"event":{…}}`.
+    fn ndjson(&self) -> String {
+        let seq = self
+            .seq
+            .map_or_else(|| "null".to_string(), |seq| seq.to_string());
+        match &self.verbatim {
+            Some(data) => format!(
+                "{{\"schema_version\":{EVENTS_RECORD_SCHEMA_VERSION},\"seq\":{seq},\"event\":{data}}}"
+            ),
+            None => serde_json::to_string(&NdjsonRecord {
+                schema_version: EVENTS_RECORD_SCHEMA_VERSION,
+                seq: self.seq,
+                event: &self.event,
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// `14:02:05Z  research-a  usage_update  in 1200 / out 300`, or a
+    /// marker's `!` line.
+    fn human(&self) -> String {
+        let event = &self.event;
+        match self.kind() {
+            "lagged" => format!(
+                "{} lagged: this stream fell behind and the host skipped {} event{}",
+                paint(Role::Warn, "!", Stream::Stdout),
+                event["skipped"].as_u64().unwrap_or(0),
+                if event["skipped"].as_u64() == Some(1) {
+                    ""
+                } else {
+                    "s"
+                }
+            ),
+            "filter-error" => format!(
+                "{} filter-error: one event was dropped because its labels could not be read: {}",
+                paint(Role::Warn, "!", Stream::Stdout),
+                self.detail()
+            ),
+            "replay-error" => format!(
+                "{} replay-error: {}",
+                paint(Role::Bad, "✗", Stream::Stdout),
+                self.detail()
+            ),
+            kind => {
+                let detail = detail_of(kind, event);
+                let line = format!(
+                    "{}  {:<12}  {:<14}{}",
+                    paint(Role::Quiet, time_of(event), Stream::Stdout),
+                    subject_of(event),
+                    kind,
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {detail}")
+                    }
+                );
+                line.trim_end().to_string()
+            }
+        }
+    }
+}
+
+/// The event's time of day, in UTC (`14:02:05Z`), or `--:--:--Z`.
+fn time_of(event: &Value) -> String {
+    let at = event["at"]
+        .as_str()
+        .or_else(|| event["occurred_at"].as_str())
+        .or_else(|| event["event"]["occurred_at"].as_str())
+        .unwrap_or("");
+    match at.get(11..19) {
+        Some(time) if at.as_bytes().get(10) == Some(&b'T') => format!("{time}Z"),
+        _ => "--:--:--Z".to_string(),
+    }
+}
+
+/// What the event is about: its agent, else its Run, else what it names
+/// (the metering proxy, for a proxy setting).
+fn subject_of(event: &Value) -> String {
+    if event["kind"] == "proxy_setting" {
+        return "proxy".to_string();
+    }
+    for key in ["instance", "run_id", "name", "binding"] {
+        if let Some(subject) = event[key].as_str() {
+            return subject.to_string();
+        }
+    }
+    event["event"]["run_id"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// The few words that say what happened, by kind.
+fn detail_of(kind: &str, event: &Value) -> String {
+    let text = |key: &str| event[key].as_str().unwrap_or("").to_string();
+    match kind {
+        "transition" => format!(
+            "{} → {}",
+            text("prior_state"),
+            ui::status_label(&text("new_state"))
+        ),
+        "budget_breach" => format!(
+            "{} {} · {}",
+            text("dimension"),
+            text("scope"),
+            text("action")
+        ),
+        "usage_update" => {
+            let usage = &event["event"];
+            format!(
+                "in {} / out {}",
+                usage["input_tokens"].as_u64().unwrap_or(0),
+                usage["output_tokens"].as_u64().unwrap_or(0)
+            )
+        }
+        "run" => match event["prior_status"].as_str() {
+            Some(prior) => format!(
+                "{} · {prior} → {}",
+                text("change"),
+                ui::status_label(&text("status"))
+            ),
+            None => format!("{} · {}", text("change"), ui::status_label(&text("status"))),
+        },
+        "proxy_setting" => format!("{} {}", text("setting"), text("value")),
+        _ => text("change"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(text: &str) -> String {
+        console::strip_ansi_codes(text).into_owned()
+    }
+
+    #[test]
+    fn kinds_parse_against_the_engine_vocabulary_without_repeats() {
+        assert_eq!(
+            parse_kinds("run, transition,run").unwrap(),
+            vec!["run".to_string(), "transition".to_string()]
+        );
+        let err = parse_kinds("run,nope").unwrap_err();
+        assert!(
+            err.to_string().contains("`nope` is not an event kind"),
+            "{err}"
+        );
+        assert_eq!(
+            crate::exit_code::classify(err.as_ref()),
+            crate::exit_code::ExitCode::Usage
+        );
+        assert!(parse_kinds(" , ").is_err());
+    }
+
+    #[test]
+    fn the_stream_path_carries_the_filters_it_is_given() {
+        assert_eq!(stream_path(None, None, true), "/v0/events");
+        let kinds = vec!["run".to_string(), "transition".to_string()];
+        assert_eq!(
+            stream_path(Some("env=prod"), Some(&kinds), true),
+            "/v0/events?selector=env%3Dprod&kinds=run%2Ctransition"
+        );
+        // An older host gets no kinds (it would ignore them anyway).
+        assert_eq!(stream_path(None, Some(&kinds), false), "/v0/events");
+        assert!(kinds_pass(Some(&kinds), "run"));
+        assert!(!kinds_pass(Some(&kinds), "usage_update"));
+        assert!(kinds_pass(None, "usage_update"));
+    }
+
+    #[test]
+    fn features_are_read_from_the_version_document() {
+        let version = serde_json::json!({"features": ["events-kinds", "sse-holds-host"]});
+        assert!(features_list(&version, "events-kinds"));
+        assert!(!features_list(&version, "runs-resolve"));
+        assert!(!features_list(&serde_json::json!({}), "events-kinds"));
+    }
+
+    #[test]
+    fn an_event_is_carried_verbatim_with_its_seq() {
+        let data = r#"{"kind":"usage_update","schema_version":1,"event":{"run_id":"run_x","input_tokens":1200,"output_tokens":300,"occurred_at":"2026-12-12T23:12:32.453261Z"}}"#;
+        let record = Record::parse(Some("8"), data);
+        assert_eq!(
+            record.ndjson(),
+            format!(r#"{{"schema_version":1,"seq":8,"event":{data}}}"#)
+        );
+        let line: Value = serde_json::from_str(&record.ndjson()).unwrap();
+        assert_eq!(line["event"]["kind"], "usage_update");
+        assert_eq!(
+            plain(&record.human()),
+            "23:12:32Z  run_x         usage_update    in 1200 / out 300"
+        );
+    }
+
+    #[test]
+    fn markers_are_records_with_a_null_seq() {
+        let lagged = Record::parse(None, r#"{"kind":"lagged","skipped":3}"#);
+        assert!(lagged.is_marker());
+        assert_eq!(
+            lagged.ndjson(),
+            r#"{"schema_version":1,"seq":null,"event":{"kind":"lagged","skipped":3}}"#
+        );
+        assert_eq!(
+            plain(&lagged.human()),
+            "! lagged: this stream fell behind and the host skipped 3 events"
+        );
+        let one = Record::parse(None, r#"{"kind":"lagged","skipped":1}"#);
+        assert!(plain(&one.human()).ends_with("skipped 1 event"));
+        let filter = Record::parse(None, r#"{"kind":"filter-error","detail":"db busy"}"#);
+        assert!(filter.is_marker());
+        assert!(plain(&filter.human()).ends_with("could not be read: db busy"));
+        let replay = Record::parse(None, r#"{"kind":"replay-error","detail":"floor moved"}"#);
+        assert_eq!(replay.detail(), "floor moved");
+        assert_eq!(plain(&replay.human()), "✗ replay-error: floor moved");
+    }
+
+    #[test]
+    fn a_frame_that_is_not_one_line_of_json_is_still_one_record() {
+        let multi = Record::parse(Some("2"), "{\"kind\":\"run\",\n\"run_id\":\"r\"}");
+        let line: Value = serde_json::from_str(&multi.ndjson()).unwrap();
+        assert_eq!(line["seq"], 2);
+        assert_eq!(line["event"]["run_id"], "r");
+        let garbage = Record::parse(Some("nope"), "not json");
+        let line: Value = serde_json::from_str(&garbage.ndjson()).unwrap();
+        assert_eq!(line["seq"], Value::Null);
+        assert_eq!(line["event"], "not json");
+        assert_eq!(plain(&garbage.human()), "--:--:--Z  -");
+    }
+
+    #[test]
+    fn each_kind_says_what_happened() {
+        let human = |json: Value| plain(&Record::parse(Some("1"), &json.to_string()).human());
+        assert_eq!(
+            human(serde_json::json!({
+                "kind": "transition", "instance": "docs-writer", "prior_state": "running",
+                "new_state": "paused", "at": "2026-12-12T13:52:10Z"
+            })),
+            "13:52:10Z  docs-writer   transition      running → paused"
+        );
+        assert_eq!(
+            human(serde_json::json!({
+                "kind": "budget_breach", "run_id": "run_r", "instance": "research-a",
+                "dimension": "tokens", "scope": "per-run", "action": "warn",
+                "at": "2026-12-12T13:58:41Z"
+            })),
+            "13:58:41Z  research-a    budget_breach   tokens per-run · warn"
+        );
+        assert_eq!(
+            human(serde_json::json!({
+                "kind": "run", "run_id": "run_01", "change": "status-changed",
+                "prior_status": "active", "status": "held", "at": "2026-12-12T13:41:10Z"
+            })),
+            "13:41:10Z  run_01        run             status-changed · active → held"
+        );
+        assert_eq!(
+            human(serde_json::json!({
+                "kind": "run", "run_id": "run_01", "change": "created", "status": "active",
+                "at": "2026-12-12T13:41:10Z"
+            })),
+            "13:41:10Z  run_01        run             created · active"
+        );
+        assert_eq!(
+            human(serde_json::json!({
+                "kind": "proxy_setting", "setting": "identity-headers", "value": "off",
+                "at": "2026-12-12T13:41:10Z"
+            })),
+            "13:41:10Z  proxy         proxy_setting   identity-headers off"
+        );
+        assert_eq!(
+            human(serde_json::json!({
+                "kind": "policy", "name": "fleet-prod", "change": "created",
+                "at": "2026-12-12T13:41:10Z"
+            })),
+            "13:41:10Z  fleet-prod    policy          created"
+        );
+    }
+
+    #[test]
+    fn a_refused_stream_maps_onto_the_exit_classes() {
+        use crate::exit_code::{classify, ExitCode};
+        let coded = |code: &str| CallError::Coded {
+            code: code.to_string(),
+            message: "m".to_string(),
+        };
+        let below = stream_refusal(coded("cursor-below-retention"), Some(3));
+        assert_eq!(classify(below.as_ref()), ExitCode::Usage);
+        assert!(below
+            .to_string()
+            .contains("--since 3: the outbox no longer holds"));
+        let past = stream_refusal(coded("cursor-past-tail"), Some(99));
+        assert_eq!(classify(past.as_ref()), ExitCode::Usage);
+        assert!(past.to_string().contains("no event has that position yet"));
+        for code in ["invalid-cursor", "invalid-selector", "invalid-kinds"] {
+            assert_eq!(
+                classify(stream_refusal(coded(code), None).as_ref()),
+                ExitCode::Usage
+            );
+        }
+        assert_eq!(
+            classify(stream_refusal(coded("internal"), None).as_ref()),
+            ExitCode::General
+        );
+        for err in [
+            CallError::Refused("r".into()),
+            CallError::Unavailable("u".into()),
+            CallError::NotSent("n".into()),
+            CallError::Engine(hekma_engine::EngineError::NotFound { name: "w".into() }),
+        ] {
+            assert_eq!(
+                classify(stream_refusal(err, None).as_ref()),
+                ExitCode::General
+            );
+        }
+    }
+}

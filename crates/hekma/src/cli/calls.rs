@@ -1,5 +1,6 @@
 //! `hekma calls` — the metering proxy's per-call records: `list` pages
-//! them newest first with filters, `show` prints one by its id.
+//! them newest first with filters, `show` prints one by its id, `summary`
+//! sums them by model, Run, binding or day (since 0.13.0).
 //!
 //! A read-only open, like `hekma ps`: no host is started, nothing is
 //! created, nothing is written. Results go to stdout (a table, or the
@@ -11,8 +12,10 @@
 //! (a note, not an error).
 
 use hekma_engine::{
-    CallError, CallListing, CallRecord, CallView, CallsQuery, CALLS_DEFAULT_LIMIT, CALLS_MAX_LIMIT,
+    CallError, CallListing, CallRecord, CallView, CallsGroup, CallsQuery, CallsSummary,
+    CallsSummaryBy, CallsSummaryQuery, CALLS_DEFAULT_LIMIT, CALLS_MAX_LIMIT,
 };
+use serde::Serialize;
 
 use super::agent::open_read_only_engine;
 use crate::error::RunInvalid;
@@ -40,7 +43,10 @@ pub struct ListArgs {
 }
 
 /// `hekma calls list [filters] [--problems] [--limit N] [--cursor C] [--json]`.
-pub fn list(args: ListArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub fn list(mut args: ListArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(run) = &args.run {
+        args.run = Some(super::run_ref::run_id_arg(run)?);
+    }
     let limit = args.limit.unwrap_or(CALLS_DEFAULT_LIMIT as u64);
     if limit > CALLS_MAX_LIMIT as u64 {
         ui::note(format!(
@@ -83,6 +89,173 @@ pub fn list(args: ListArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     footer(&listing, &args);
     Ok(())
+}
+
+/// The flags of `hekma calls summary`.
+#[derive(Clone, Debug, Default)]
+pub struct SummaryArgs {
+    /// `model` (the default), `run`, `binding` or `day`.
+    pub by: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub run: Option<String>,
+    pub binding: Option<String>,
+    pub json: bool,
+}
+
+/// The `--json` document: the summary under the Control API's schema
+/// version, the same document `GET /v0/calls/summary` answers.
+#[derive(Serialize)]
+struct SummaryDocument<'a> {
+    schema_version: u32,
+    #[serde(flatten)]
+    summary: &'a CallsSummary,
+}
+
+/// The summary document's schema version (the Control API's).
+const SUMMARY_SCHEMA_VERSION: u32 = 1;
+
+/// `hekma calls summary [--by model|run|binding|day] [--from T] [--to T]
+/// [--run R] [--binding B] [--json]`: the engine's sums, read-only.
+pub fn summary(args: SummaryArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let by = match args.by.as_deref() {
+        None => CallsSummaryBy::Model,
+        Some(raw) => CallsSummaryBy::from_wire(raw).ok_or_else(|| RunInvalid {
+            message: format!("--by `{raw}` is not one of model, run, binding, day"),
+        })?,
+    };
+    let run = args
+        .run
+        .as_deref()
+        .map(super::run_ref::run_id_arg)
+        .transpose()?;
+    let query = CallsSummaryQuery::new(by)
+        .window(args.from.clone(), args.to.clone())
+        .filtered(run, args.binding.clone());
+    let engine = open_read_only_engine()?;
+    let summary = engine
+        .blocking()
+        .calls_summary(query)
+        .map_err(|err| call_error_class(&err))?;
+    if args.json {
+        let document = SummaryDocument {
+            schema_version: SUMMARY_SCHEMA_VERSION,
+            summary: &summary,
+        };
+        println!("{}", serde_json::to_string_pretty(&document)?);
+    } else if summary.groups.is_empty() {
+        ui::note(if summary.scan_limited {
+            "no calls in the part of the history searched"
+        } else {
+            "no calls match"
+        });
+    } else {
+        print_summary(&summary);
+    }
+    summary_footer(&summary);
+    Ok(())
+}
+
+/// The summary's group column header.
+fn group_header(by: CallsSummaryBy) -> &'static str {
+    match by {
+        CallsSummaryBy::Model => "MODEL",
+        CallsSummaryBy::Run => "RUN",
+        CallsSummaryBy::Binding => "BINDING",
+        CallsSummaryBy::Day => "DAY",
+        _ => "GROUP",
+    }
+}
+
+/// The summary table, then its totals line.
+fn print_summary(summary: &CallsSummary) {
+    let columns = [
+        ui::TableColumn::new(group_header(summary.by), 5, 30).keep_whole(),
+        ui::TableColumn::new("CALLS", 5, 10),
+        ui::TableColumn::new("PROBLEMS", 8, 10),
+        ui::TableColumn::new("TOKENS in/out", 6, 24),
+        ui::TableColumn::flexible("COST", 6),
+    ];
+    let rows: Vec<Vec<ui::TableCell>> = summary
+        .groups
+        .iter()
+        .map(|group| {
+            vec![
+                ui::TableCell::plain(group.key.clone().unwrap_or_else(|| "-".to_string())),
+                ui::TableCell::plain(group.calls.to_string()),
+                ui::TableCell::plain(group.problems.to_string()),
+                ui::TableCell::plain(group_tokens(group)),
+                ui::TableCell::plain(group_cost(group)),
+            ]
+        })
+        .collect();
+    let title = format!(
+        "Calls by {} ({} group{})",
+        summary.by.as_str(),
+        summary.groups.len(),
+        if summary.groups.len() == 1 { "" } else { "s" }
+    );
+    ui::print_table_up_to(&title, &columns, &rows, TABLE_MAX_WIDTH);
+    let totals = &summary.totals;
+    println!(
+        "Total: {} call{} · {} problem{} · tokens {} · {}",
+        totals.calls,
+        if totals.calls == 1 { "" } else { "s" },
+        totals.problems,
+        if totals.problems == 1 { "" } else { "s" },
+        group_tokens(totals),
+        group_cost(totals)
+    );
+}
+
+/// `in/out` of a group's known counts, with how many calls had none.
+fn group_tokens(group: &CallsGroup) -> String {
+    let mut cell = format!("{}/{}", group.tokens.input, group.tokens.output);
+    if group.unknown_token_calls > 0 {
+        cell.push_str(&format!(" (+{} ?)", group.unknown_token_calls));
+    }
+    cell
+}
+
+/// A group's estimated cost through the one currency module, with how many
+/// calls had no Rate; `—` when none was priced (never a made-up `$0.00`).
+fn group_cost(group: &CallsGroup) -> String {
+    let mut cell = match &group.cost {
+        Some(cost) => hekma_engine::render_dollars(cost.micros, cost.estimate_label),
+        None => "—".to_string(),
+    };
+    if group.unpriced_calls > 0 {
+        cell.push_str(&format!(" ({} unpriced)", group.unpriced_calls));
+    }
+    cell
+}
+
+/// The summary's notes on stderr: a scan that stopped, unreadable files.
+fn summary_footer(summary: &CallsSummary) {
+    if summary.scan_limited {
+        ui::note(format!(
+            "the summary stopped at {} records: the sums cover the newest ones only; narrow \
+             it with --from and --to",
+            hekma_engine::CALLS_SUMMARY_SCAN_BUDGET
+        ));
+    }
+    if !summary.skipped_files.is_empty() {
+        ui::note(format!(
+            "{} calls file{} could not be read, so {} calls are missing from the sums: {}",
+            summary.skipped_files.len(),
+            if summary.skipped_files.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+            if summary.skipped_files.len() == 1 {
+                "its"
+            } else {
+                "their"
+            },
+            summary.skipped_files.join(", ")
+        ));
+    }
 }
 
 /// The note an empty page prints. A page the scan budget stopped found

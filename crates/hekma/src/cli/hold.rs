@@ -185,7 +185,8 @@ fn body(verb: HoldVerb, args: &HoldArgs) -> Result<Value, Box<dyn std::error::Er
 
 /// `hekma hold|release|reroute|reject <RUN_ID|--selector SEL>`.
 pub fn run(verb: HoldVerb, args: HoldArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let target = Target::parse(args.target.as_deref(), args.selector.as_deref())?;
+    let target =
+        Target::parse(args.target.as_deref(), args.selector.as_deref())?.resolve_suffix()?;
     let flags = FanoutFlags {
         dry_run: args.dry_run,
         yes: args.yes,
