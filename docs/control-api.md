@@ -23,7 +23,7 @@ OS-chosen port, plain HTTP — and records it in `<state-dir>/control.json`:
   "pid": 4242,
   "addr": "127.0.0.1:53113",
   "token": "<64 hex digits>",
-  "hekma_version": "0.12.0",
+  "hekma_version": "0.13.0",
   "autostarted": false,
   "metering_proxy_url": "http://127.0.0.1:8400"
 }
@@ -1024,7 +1024,7 @@ changelog, to know what it is talking to:
   "version": "v0",
   "stability": "unstable",
   "schema_version": 1,
-  "host_version": "0.1.0",
+  "host_version": "0.2.0",
   "engine": {
     "event": 1,
     "fleet": 2,
@@ -1033,7 +1033,17 @@ changelog, to know what it is talking to:
     "log": 1,
     "run": 1
   },
-  "log_capture": "full"
+  "log_capture": "full",
+  "features": [
+    "include-verbs",
+    "include-rate",
+    "include-latched",
+    "run-dry-run",
+    "calls-summary",
+    "runs-resolve",
+    "events-kinds",
+    "sse-holds-host"
+  ]
 }
 ```
 
@@ -1042,7 +1052,8 @@ talking to; the `engine` object carries only the engine's payload-family
 versions. `log_capture` names the engine's capture posture (`full`,
 `metadata`, or `off`) — the self-description that tells you what
 `output.log` holds and which capture surfaces serve, without a failed
-round-trip.
+round-trip. `features` (since 0.13.0) lists the
+[live-view additions](#live-view-additions-since-0130) this host serves.
 
 ## Errors
 
