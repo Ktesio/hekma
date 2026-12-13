@@ -318,12 +318,39 @@ pub(crate) type SetCheck<'a> =
 /// The no-op [`SetAct::decorate`].
 pub(crate) fn as_answered(_: &mut ActResult) {}
 
+/// One row of the plan table shown before acting on a set: what the CLI
+/// prints on stderr and what `hekma top`'s confirm dialog lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanRow {
+    /// The Run's id.
+    pub run_id: String,
+    /// Its Control Depth (with `+wire` when it has a wire path).
+    pub control: String,
+    /// Its Run Status.
+    pub status: String,
+    /// Its agent, or `—`.
+    pub agent: String,
+}
+
+/// The plan table's rows, in the set's order (pure).
+pub(crate) fn plan_rows(runs: &[RunRecord]) -> Vec<PlanRow> {
+    runs.iter()
+        .map(|run| PlanRow {
+            run_id: run.run_id.as_str().to_string(),
+            control: run.control_depth.display_with_wire(run.wire_path),
+            status: run.status.as_str().to_string(),
+            agent: run.instance.as_deref().unwrap_or("—").to_string(),
+        })
+        .collect()
+}
+
 /// The listing shown before acting on a set (stderr).
 pub(crate) fn listing(runs: &[RunRecord]) -> String {
-    let mut out = format!("The Selector matches {} Runs:\n", runs.len());
-    let width = runs
+    let rows = plan_rows(runs);
+    let mut out = format!("The Selector matches {} Runs:\n", rows.len());
+    let width = rows
         .iter()
-        .map(|run| run.run_id.as_str().len())
+        .map(|row| row.run_id.len())
         .max()
         .unwrap_or(6)
         .max(6);
@@ -331,13 +358,10 @@ pub(crate) fn listing(runs: &[RunRecord]) -> String {
         "  {:<width$}  {:<20}  {:<7}  AGENT\n",
         "RUN ID", "CONTROL", "STATUS"
     ));
-    for run in runs {
+    for row in &rows {
         out.push_str(&format!(
             "  {:<width$}  {:<20}  {:<7}  {}\n",
-            run.run_id.as_str(),
-            run.control_depth.display_with_wire(run.wire_path),
-            run.status.as_str(),
-            run.instance.as_deref().unwrap_or("—"),
+            row.run_id, row.control, row.status, row.agent,
         ));
     }
     out
@@ -491,8 +515,7 @@ pub(crate) fn run_selector(
     )? {
         return declined(words, flags, runs.len());
     }
-    let mut body = act.body.clone();
-    body["set_token"] = json!(token);
+    let body = act_body(&act.body, &token);
     let wait = set_wait(runs.len(), act.per_run);
     let answer = route_bounded(act.method, act.path, Some(body), wait)
         .map_err(RoutedError::into_diagnostic)?;
@@ -500,39 +523,71 @@ pub(crate) fn run_selector(
     let mut results = Vec::with_capacity(rows.len());
     let mut first: Option<Refusal> = None;
     let mut failures = 0usize;
-    for row in rows {
-        let run_id = row["run_id"].as_str().unwrap_or_default().to_string();
-        let outcome = row["outcome"].as_str().unwrap_or_default().to_string();
-        if outcome == "refused" {
-            let refusal = Refusal::from_error_object(&row["error"]);
-            failures += 1;
-            if !flags.json {
-                eprintln!(
-                    "{}",
-                    ui::error_text(format!(
-                        "Run {run_id} not {}: {}",
-                        words.past, refusal.message
-                    ))
-                );
-            }
-            results.push(ActResult::refused(run_id, &refusal));
-            first.get_or_insert(refusal);
-            continue;
-        }
-        let mut result = ActResult::ok(run_id, outcome);
-        if let Value::Object(fields) = row {
-            for (key, value) in fields {
-                if !matches!(key.as_str(), "run_id" | "outcome" | "error") {
-                    result.fields.insert(key, value);
+    for row in set_rows(rows) {
+        match row {
+            SetRow::Refused { run_id, refusal } => {
+                failures += 1;
+                if !flags.json {
+                    eprintln!(
+                        "{}",
+                        ui::error_text(format!(
+                            "Run {run_id} not {}: {}",
+                            words.past, refusal.message
+                        ))
+                    );
                 }
+                results.push(ActResult::refused(run_id, &refusal));
+                first.get_or_insert(refusal);
+            }
+            SetRow::Done(mut result) => {
+                (act.decorate)(&mut result);
+                results.push(result);
             }
         }
-        (act.decorate)(&mut result);
-        results.push(result);
     }
     let matched = results.len();
     let failure = first.map(|refusal| summary(refusal, failures, matched, words, false));
     finish(words, flags, matched, results, failure, act.render)
+}
+
+/// A set act's body: the verb's own fields and the set token (pure).
+pub(crate) fn act_body(fields: &Value, token: &str) -> Value {
+    let mut body = fields.clone();
+    body["set_token"] = json!(token);
+    body
+}
+
+/// One Run's row of a set act's answer.
+pub(crate) enum SetRow {
+    /// It acted: the row with the verb's own fields.
+    Done(ActResult),
+    /// It was refused: why, decoded back to its exit class.
+    Refused { run_id: String, refusal: Refusal },
+}
+
+/// A set act's rows read into results (pure): a refused row carries its
+/// refusal; a done row keeps every field the host sent beside `run_id` and
+/// `outcome`.
+pub(crate) fn set_rows(rows: Vec<Value>) -> Vec<SetRow> {
+    rows.into_iter()
+        .map(|row| {
+            let run_id = row["run_id"].as_str().unwrap_or_default().to_string();
+            let outcome = row["outcome"].as_str().unwrap_or_default().to_string();
+            if outcome == "refused" {
+                let refusal = Refusal::from_error_object(&row["error"]);
+                return SetRow::Refused { run_id, refusal };
+            }
+            let mut result = ActResult::ok(run_id, outcome);
+            if let Value::Object(fields) = row {
+                for (key, value) in fields {
+                    if !matches!(key.as_str(), "run_id" | "outcome" | "error") {
+                        result.fields.insert(key, value);
+                    }
+                }
+            }
+            SetRow::Done(result)
+        })
+        .collect()
 }
 
 /// A set act's per-Run rows. A success answer without a `results` array
@@ -557,27 +612,45 @@ fn result_rows(
         })
 }
 
+/// The route that mints a set: `POST /v0/runs/select`.
+pub(crate) const SELECT_PATH: &str = "/v0/runs/select";
+
+/// The select call's body for `selector` (pure).
+pub(crate) fn select_body(selector: &Selector) -> Value {
+    json!({ "selector": selector.to_string() })
+}
+
+/// What `POST /v0/runs/select` minted: the single-use set token and the
+/// exact Runs it stands for (what is shown, confirmed and acted on).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub token: String,
+    pub runs: Vec<RunRecord>,
+}
+
+/// A select answer read (pure): `None` when it carries no token or no Runs.
+pub(crate) fn selection_of(document: &Value) -> Option<Selection> {
+    let token = document["token"].as_str().map(str::to_string)?;
+    // Each Run is its listing row (`RunSummary`); the record is what the
+    // confirmation lists and the act addresses.
+    let runs = serde_json::from_value::<Vec<hekma_engine::RunSummary>>(document["runs"].clone())
+        .ok()?
+        .into_iter()
+        .map(|run| run.record)
+        .collect();
+    Some(Selection { token, runs })
+}
+
 /// Mint a set on the local Service Host: the token and the exact Runs.
 pub(crate) fn select_on_host(
     selector: &Selector,
 ) -> Result<(String, Vec<RunRecord>), Box<dyn std::error::Error>> {
-    let answer = route(
-        "POST",
-        "/v0/runs/select",
-        Some(json!({ "selector": selector.to_string() })),
-    )
-    .map_err(|err| Refusal::from_routed(err).diagnostic)?;
+    let answer = route("POST", SELECT_PATH, Some(select_body(selector)))
+        .map_err(|err| Refusal::from_routed(err).diagnostic)?;
     let document = answer.value.unwrap_or(Value::Null);
-    let token = document["token"].as_str().map(str::to_string);
-    // Each Run is its listing row (`RunSummary`); the record is what the
-    // confirmation lists and the act addresses.
-    let runs: Option<Vec<RunRecord>> =
-        serde_json::from_value::<Vec<hekma_engine::RunSummary>>(document["runs"].clone())
-            .ok()
-            .map(|runs| runs.into_iter().map(|run| run.record).collect());
-    match (token, runs) {
-        (Some(token), Some(runs)) => Ok((token, runs)),
-        _ => Err(crate::error::AgentIo {
+    match selection_of(&document) {
+        Some(selection) => Ok((selection.token, selection.runs)),
+        None => Err(crate::error::AgentIo {
             message: format!(
                 "the local Service Host (pid {}) answered the selection without a set token \
                  or its Runs; nothing was changed",

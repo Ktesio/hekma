@@ -369,10 +369,12 @@ fn typing_find_and_selector_and_a_notice() {
 }
 
 #[test]
-fn no_frame_advertises_an_action_key() {
-    // C5 is read-only: no footer or help line offers pause, hold, stop,
-    // budget, labels or the like.
-    let mut model = live_board();
+fn a_read_only_frame_advertises_no_action_key() {
+    // --read-only: no footer, help or detail line offers pause, hold,
+    // stop, budget, labels or the like.
+    let mut model = Model::new(true, false, None);
+    feed(&mut model, Feed::Source(fixtures::live()));
+    feed(&mut model, Feed::Snapshot(Box::new(fixtures::snapshot())));
     let theme = Theme::monochrome();
     let mut frames = vec![
         frame(&model, &theme, 120, 32),
@@ -382,21 +384,26 @@ fn no_frame_advertises_an_action_key() {
     frames.push(frame(&model, &theme, 120, 32));
     act(&mut model, Action::Help);
     act(&mut model, Action::Open);
-    feed(
-        &mut model,
-        Feed::Detail(Box::new(fixtures::detail(0, false))),
-    );
+    let mut detail = fixtures::detail(0, false);
+    if let crate::top::data::DetailData::Open(open) = &mut detail.data {
+        open.verbs = Some(verbs());
+    }
+    feed(&mut model, Feed::Detail(Box::new(detail)));
     frames.push(frame(&model, &theme, 120, 32));
     for text in frames {
         for offer in [
             "p pause",
             "h hold",
-            "S stop",
+            "t stop",
             "b budget",
             "e labels",
             "space mark",
-            "C close",
+            "c  close",
             "d drain",
+            "p  pause",
+            "t  stop",
+            "keys here",
+            "? keys, actions",
         ] {
             assert!(!text.contains(offer), "{offer} in\n{text}");
         }
@@ -518,4 +525,488 @@ fn too_small_says_so_and_points_at_ps() {
     assert!(text.contains("terminal too small (60×12 needed)"), "{text}");
     let text = frame(&model, &Theme::monochrome(), 100, 11);
     assert!(text.contains("use hekma ps"), "{text}");
+}
+
+// ---- actions (C6) ------------------------------------------------------
+
+use crate::top::action::{ActionFeed, ActionRequest, Plan, Refused, RunPlan, RunResult, Verb};
+
+const PAY_TRIAGE: &str = "run_01M9NG78Z7HVPA9WH9DNQFHXN9";
+
+/// The host's verbs for the detail's `keys here` lines.
+fn verbs() -> hekma_engine::RunVerbs {
+    serde_json::from_value(serde_json::json!({
+        "pause": {"available": true},
+        "resume": {"available": false, "code": "verb-unavailable", "reason": "not paused"},
+        "hold": {"available": true},
+        "release": {"available": false, "code": "verb-unavailable", "reason": "not held"},
+        "drain": {"available": true},
+        "stop": {"available": true},
+        "reject": {"available": true},
+        "close": {"available": false, "code": "owns-process", "reason": "owns a process"},
+        "reroute": {"available": true},
+    }))
+    .unwrap()
+}
+
+/// Snapshot `model` at the table and card sizes (dialogs are the same
+/// box at every size, cut to the screen).
+fn two_sizes(name: &str, model: &Model) {
+    for (width, height) in [(120, 32), (80, 24)] {
+        insta::assert_snapshot!(
+            format!("{name}_{width}x{height}"),
+            frame(model, &Theme::monochrome(), width, height)
+        );
+    }
+}
+
+fn select(model: &mut Model, run_id: &str) {
+    act(model, Action::First);
+    for _ in 0..10 {
+        if model.selected.as_deref() == Some(run_id) {
+            return;
+        }
+        act(model, Action::Down);
+    }
+    panic!("{run_id} not on the board");
+}
+
+fn planned(requests: &[Request]) -> crate::top::action::Action {
+    for request in requests {
+        if let Request::Action(action) = request {
+            if let ActionRequest::Plan { action, .. } = action.as_ref() {
+                return action.clone();
+            }
+        }
+    }
+    panic!("no plan request in {requests:?}");
+}
+
+fn verb_plan(
+    run_id: &str,
+    verb: &str,
+    from: &str,
+    to: &str,
+    affected: &[&str],
+) -> hekma_engine::VerbPlan {
+    serde_json::from_value(serde_json::json!({
+        "run_id": run_id,
+        "verb": verb,
+        "would": verb,
+        "acts_on": "process",
+        "agent": "pay-triage",
+        "from": from,
+        "to": to,
+        "reasons": [],
+        "affected_runs": affected,
+    }))
+    .unwrap()
+}
+
+/// Pin the in-flight clock, so the frames do not move with the wall
+/// clock.
+fn pin_clock(model: &mut Model) {
+    for inflight in &mut model.inflight {
+        inflight.since = "14:02:09Z".into();
+    }
+}
+
+fn action_feed(model: &mut Model, feed: ActionFeed) {
+    let _ = model.update(Msg::Feed(Feed::Action(Box::new(feed))));
+}
+
+/// pay-triage's stop dialog with the host's plan.
+fn stop_confirm() -> Model {
+    let mut model = live_board();
+    select(&mut model, PAY_TRIAGE);
+    let action = planned(&act(&mut model, Action::Verb(Verb::Stop)));
+    let crate::top::action::Target::Runs(runs) = &action.target else {
+        panic!()
+    };
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan: Plan::Runs(vec![RunPlan {
+                run: runs[0].clone(),
+                plan: Ok(verb_plan(
+                    PAY_TRIAGE,
+                    "stop",
+                    "active",
+                    "ended",
+                    &[
+                        PAY_TRIAGE,
+                        "run_01M9NG78CHILD000000000001",
+                        "run_01M9NG78CHILD000000000002",
+                    ],
+                )),
+            }]),
+        },
+    );
+    model
+}
+
+#[test]
+fn dialog_stop_confirm() {
+    two_sizes("dialog_stop", &stop_confirm());
+}
+
+#[test]
+fn dialog_enter_does_not_confirm() {
+    let mut model = stop_confirm();
+    act(&mut model, Action::Submit);
+    two_sizes("dialog_enter_hint", &model);
+}
+
+#[test]
+fn dialog_planning_and_start_host() {
+    let mut model = live_board();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Pause));
+    two_sizes("dialog_planning", &model);
+    let mut model = Model::new(false, false, None).with_state_dir("<state>");
+    feed(
+        &mut model,
+        Feed::Source(SourceState::ReadOnly { problem: None }),
+    );
+    feed(&mut model, Feed::Snapshot(Box::new(fixtures::snapshot())));
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Pause));
+    two_sizes("dialog_start_host", &model);
+}
+
+#[test]
+fn dialog_changed_plan() {
+    let mut model = stop_confirm();
+    let Some(crate::top::model::Dialog::Confirm { action, plan, .. }) = model.dialog.clone() else {
+        panic!()
+    };
+    act(&mut model, Action::Yes);
+    action_feed(
+        &mut model,
+        ActionFeed::Replanned {
+            id: action.id,
+            plan,
+            why: "the Run changed since this plan was shown".into(),
+        },
+    );
+    two_sizes("dialog_changed", &model);
+}
+
+#[test]
+fn dialog_marked_runs() {
+    let mut model = live_board();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Mark);
+    select(&mut model, "run_01M9NG5S1DOCSWRITER0000001");
+    act(&mut model, Action::Mark);
+    two_sizes("marks_board", &model);
+    let action = planned(&act(&mut model, Action::Verb(Verb::Pause)));
+    let crate::top::action::Target::Runs(runs) = &action.target else {
+        panic!()
+    };
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan: Plan::Runs(vec![
+                RunPlan {
+                    run: runs[0].clone(),
+                    plan: Ok(verb_plan(
+                        PAY_TRIAGE,
+                        "pause",
+                        "active",
+                        "held",
+                        &[PAY_TRIAGE],
+                    )),
+                },
+                RunPlan {
+                    run: runs[1].clone(),
+                    plan: Err(Refused::new(
+                        "verb-unavailable",
+                        "docs-writer is held, not running",
+                    )),
+                },
+            ]),
+        },
+    );
+    two_sizes("dialog_marked", &model);
+}
+
+#[test]
+fn dialog_selector_set_and_too_many() {
+    let mut model = Model::new(false, false, Some("team=pay".into()));
+    feed(&mut model, Feed::Source(fixtures::live()));
+    feed(&mut model, Feed::Snapshot(Box::new(fixtures::snapshot())));
+    act(&mut model, Action::WholeSelector);
+    two_sizes("selector_armed", &model);
+    let action = planned(&act(&mut model, Action::Verb(Verb::Drain)));
+    let row = |id: &str, agent: &str| crate::cli::fanout::PlanRow {
+        run_id: id.into(),
+        control: "supervised".into(),
+        status: "active".into(),
+        agent: agent.into(),
+    };
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan: Plan::Set {
+                token: "set_x".into(),
+                rows: vec![
+                    row(PAY_TRIAGE, "pay-triage"),
+                    row("run_01M9NG79PAYB0000000000001", "pay-b"),
+                ],
+                minted: std::time::Instant::now(),
+            },
+        },
+    );
+    two_sizes("dialog_set", &model);
+    act(&mut model, Action::No);
+    let action = planned(&act(&mut model, Action::Verb(Verb::Stop)));
+    action_feed(
+        &mut model,
+        ActionFeed::Failed {
+            id: action.id,
+            refused: Refused::new(
+                "too-many-runs",
+                "the Selector matches 1204 Runs; a set holds at most 1000",
+            ),
+        },
+    );
+    two_sizes("dialog_too_many", &model);
+}
+
+fn outcome(fired: bool) -> hekma_engine::RunLimitsOutcome {
+    use hekma_engine::{BreachAction, LimitSource, RunLimits};
+    hekma_engine::RunLimitsOutcome {
+        run_id: hekma_engine::RunId::from_wire(PAY_TRIAGE),
+        direction: hekma_engine::LimitsDirection::Lowered,
+        prior_limits: RunLimits::default(),
+        limits: RunLimits {
+            token_per_run: Some(100_000_000),
+            ..RunLimits::default()
+        },
+        resolution: hekma_engine::PolicyResolution {
+            tokens: hekma_engine::TokenBudget::none(),
+            dollars: hekma_engine::CostCap::none(),
+            action: BreachAction::Pause,
+            effective_action: BreachAction::Pause,
+            scent_check: hekma_engine::ScentCheckMode::Off,
+            rate: None,
+            sources: hekma_engine::LimitSources {
+                tokens_per_run: LimitSource::Run,
+                tokens_cumulative: LimitSource::Unset,
+                dollars_per_run: LimitSource::Unset,
+                dollars_cumulative: LimitSource::Unset,
+                breach_action: LimitSource::Default,
+                scent_check: LimitSource::Default,
+                rate: LimitSource::Unset,
+            },
+            fallback: None,
+            unpriced: None,
+            fail_closed: None,
+        },
+        fired: if fired {
+            vec![hekma_engine::GovernanceDecision {
+                dimension: hekma_engine::BreachDimension::Tokens,
+                scope: hekma_engine::BreachScope::PerRun,
+                action: BreachAction::Pause,
+                limit: 100_000_000,
+                observed: 112_000_000,
+            }]
+        } else {
+            Vec::new()
+        },
+        re_armed: Vec::new(),
+        fence_cleared: Vec::new(),
+        notes: Vec::new(),
+        dry_run: true,
+        run_scoped: true,
+    }
+}
+
+#[test]
+fn dialog_budget_editor_and_its_breach() {
+    let mut model = live_board();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Budget));
+    two_sizes("budget_editor", &model);
+    for c in "100000000".chars() {
+        act(&mut model, Action::Type(c));
+    }
+    two_sizes("budget_breach", &model);
+    let action = planned(&act(&mut model, Action::Submit));
+    let crate::top::action::Target::Runs(runs) = &action.target else {
+        panic!()
+    };
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan: Plan::Budget {
+                run: runs[0].clone(),
+                outcome: Box::new(Ok(outcome(true))),
+            },
+        },
+    );
+    two_sizes("budget_confirm", &model);
+}
+
+#[test]
+fn dialog_budget_refuses_a_shorthand() {
+    let mut model = live_board();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Budget));
+    for c in "150M".chars() {
+        act(&mut model, Action::Type(c));
+    }
+    act(&mut model, Action::Submit);
+    two_sizes("budget_error", &model);
+}
+
+#[test]
+fn dialog_labels_and_reroute() {
+    let mut model = live_board();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Labels));
+    for c in "env=prod -team".chars() {
+        act(&mut model, Action::Type(c));
+    }
+    two_sizes("labels_box", &model);
+    act(&mut model, Action::Back);
+    act(&mut model, Action::Verb(Verb::Labels));
+    for c in "oops".chars() {
+        act(&mut model, Action::Type(c));
+    }
+    act(&mut model, Action::Submit);
+    two_sizes("labels_error", &model);
+    act(&mut model, Action::Back);
+    act(&mut model, Action::Verb(Verb::Reroute));
+    for c in "openai/cheap".chars() {
+        act(&mut model, Action::Type(c));
+    }
+    two_sizes("reroute_box", &model);
+}
+
+#[test]
+fn undo_lines_and_the_in_flight_queue() {
+    let mut model = stop_confirm();
+    act(&mut model, Action::Yes);
+    pin_clock(&mut model);
+    two_sizes("inflight_one", &model);
+    // A resume acts at once and leaves its undo line.
+    select(&mut model, "run_01M9NG5S1DOCSWRITER0000001");
+    let resume = planned(&act(&mut model, Action::Verb(Verb::Resume)));
+    action_feed(
+        &mut model,
+        ActionFeed::Done {
+            id: resume.id,
+            results: vec![RunResult {
+                run_id: "run_01M9NG5S1DOCSWRITER0000001".into(),
+                result: Ok("resumed".into()),
+            }],
+            notes: Vec::new(),
+            undo: None,
+        },
+    );
+    two_sizes("undo_resume", &model);
+    // A label edit's undo.
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Labels));
+    for c in "env=prod".chars() {
+        act(&mut model, Action::Type(c));
+    }
+    let labels = planned(&act(&mut model, Action::Submit));
+    action_feed(
+        &mut model,
+        ActionFeed::Done {
+            id: labels.id,
+            results: vec![RunResult {
+                run_id: PAY_TRIAGE.into(),
+                result: Ok("labels set".into()),
+            }],
+            notes: Vec::new(),
+            undo: Some("env=staging".into()),
+        },
+    );
+    two_sizes("undo_labels", &model);
+    // q with the stop still in flight asks.
+    act(&mut model, Action::Quit);
+    two_sizes("dialog_quit", &model);
+}
+
+#[test]
+fn the_remote_header() {
+    let mut model = Model::new(false, false, None).with_remote("https://fleet.example:7420");
+    feed(
+        &mut model,
+        Feed::Source(SourceState::Live {
+            addr: "https://fleet.example:7420".into(),
+            version: "0.13.0".into(),
+            streaming: true,
+        }),
+    );
+    feed(&mut model, Feed::Snapshot(Box::new(fixtures::snapshot())));
+    two_sizes("remote", &model);
+    // The log pane says why it is empty.
+    act(&mut model, Action::Open);
+    let mut detail = fixtures::detail(0, true);
+    if let crate::top::data::DetailData::Open(open) = &mut detail.data {
+        open.log = Some(crate::top::data::LogPane::Unreadable(
+            crate::top::source::REMOTE_LOG.to_string(),
+        ));
+    }
+    feed(&mut model, Feed::Detail(Box::new(detail)));
+    two_sizes("remote_detail", &model);
+}
+
+#[test]
+fn the_detail_says_which_keys_work_here() {
+    let mut model = live_board();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Open);
+    let mut detail = fixtures::detail(2, false);
+    if let crate::top::data::DetailData::Open(open) = &mut detail.data {
+        open.verbs = Some(verbs());
+    }
+    feed(&mut model, Feed::Detail(Box::new(detail)));
+    two_sizes("detail_verbs", &model);
+}
+
+#[test]
+fn the_help_lists_the_actions_unless_read_only() {
+    let mut model = Model::new(true, false, None);
+    feed(&mut model, Feed::Source(fixtures::live()));
+    feed(&mut model, Feed::Snapshot(Box::new(fixtures::snapshot())));
+    act(&mut model, Action::Help);
+    two_sizes("help_read_only", &model);
+}
+
+/// Quitting with a marked-Runs action in flight says that the Runs not yet
+/// sent are not acted on (they go one request at a time).
+#[test]
+fn quitting_with_marked_runs_in_flight_says_the_rest_are_not_sent() {
+    use crate::top::action::{Action as Act, Payload, RunRef, Target, Verb};
+    use crate::top::model::{Dialog, InFlight};
+    let mut model = live_board();
+    let run = |id: &str| RunRef {
+        run_id: id.into(),
+        name: id.into(),
+        agent: None,
+    };
+    model.inflight.push(InFlight {
+        action: Act {
+            id: 1,
+            verb: Verb::Hold,
+            target: Target::Runs(vec![run("run_a"), run("run_b")]),
+            payload: Payload::Plain,
+        },
+        since: "14:02:09Z".into(),
+    });
+    model.dialog = Some(Dialog::Quit);
+    let text = frame(&model, &Theme::monochrome(), 120, 32);
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("one at a time"), "{text}");
+    assert!(flat.contains("not acted on"), "{text}");
 }

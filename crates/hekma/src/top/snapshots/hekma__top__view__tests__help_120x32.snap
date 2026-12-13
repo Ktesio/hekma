@@ -5,32 +5,32 @@ expression: "frame(&model, &theme, width, height)"
 ┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
 │ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
 ├─ YOUR FLEET · all open Runs · attention first ────────────────────────────────────────────────────── selector: none ─┤
-│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
-│ ▸ …5YY37YCD       —          announced   ● active  breach[warn]    ██████████│█ 104%      ≈ 1.2k over 8.0M           │
-│   docs-writer     opencode   supervised  ‖ held    —               ███░░░░░░░│   38%           — 124M                │
-│   …710NP5MW       —   ┌─ KEYS ───────────────────────────────────────────── ? or esc closes ─┐ — —                   │
-│   pay-triage      herm│ MOVE                                                                 │40 88.0M               │
-│   claims-b        mock│ ↑ ↓  j k        move                  1–5     switch tab             │ — —                   │
-│                       │ PgUp PgDn  g G  page, first, last     enter   open the Run           │                       │
-│                       │ esc             back, cancel          ctrl-c  quit                   │                       │
+│   RUN             KIND┌─ KEYS ───────────────────────────────────────────── ? or esc closes ─┐ s LEFT                │
+│ ▸ …5YY37YCD       —   │ MOVE                                  VIEW                           │2k over 8.0M           │
+│   docs-writer     open│ ↑ ↓  j k        move                  s   sort: attention, %, tok/s, │ — 124M                │
+│   …710NP5MW       —   │ PgUp PgDn  g G  page, first, last         newest, name               │ — —                   │
+│   pay-triage      herm│ enter           open the Run          x   exceptions only / all open │40 88.0M               │
+│   claims-b        mock│ esc             back, cancel          Z   clear ended Runs           │ — —                   │
+│                       │ 1–5             switch tab            m   mouse on/off               │                       │
 │                       │                                                                      │                       │
-│                       │ FIND                                  VIEW                           │                       │
-│                       │ /   Selector, as --selector           s   sort: attention, %, tok/s, │                       │
-│                       │ f   find by name or id                    newest, name               │                       │
-├─ …5YY37YCD ───────────│                                       x   exceptions only / all open │t ─────────────────────┤
-│ RUN        run_01M9NGA│                                       Z   clear ended Runs           │CD                     │
-│ CONTROL    announced  │                                                                      │ / out 140             │
-│ STATUS     ● active · │ This view reads; it changes nothing. hekma agent, hekma hold and     │age                    │
-│ ANOMALY    ▴ breach[wa│ hekma budget act on agents and Runs.                                 │/ out 90               │
-│ ON BREACH  warn (from │                                                                      │CD                     │
-│                       │ m   mouse on/off (off keeps the terminal's own select and copy)      │per run · warn         │
-│ tokens per run     ███│ ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit          │iter                   │
-│ burn               ≈ 1│                                                                      │ → paused              │
-│                       └──────────────────────────────────────────────────────────────────────┘age                    │
-│                                                             │                          starting → running            │
-│                                                             │                                                        │
-│                                                             │                                                        │
-│                                                             │                                                        │
+│                       │ FIND                                                                 │                       │
+│                       │ /   Selector, as --selector           f   find by name, id or the    │                       │
+│                       │                                           end of an id               │                       │
+│                       │                                                                      │                       │
+├─ …5YY37YCD ───────────│ ACT (ask first: only y confirms, enter never does)                   │t ─────────────────────┤
+│ RUN        run_01M9NGA│ p  pause         d  drain           w  reject its calls              │CD                     │
+│ CONTROL    announced  │ t  stop (- + window)                c  close (no process)            │ / out 140             │
+│ STATUS     ● active · │ h  hold its calls                   v  reroute its calls             │age                    │
+│ ANOMALY    ▴ breach[wa│ b  budget, this Run only                                             │/ out 90               │
+│ ON BREACH  warn (from │ ACT AT ONCE (leave an undo line)                                     │CD                     │
+│                       │ r  resume        u  release         e  labels                        │per run · warn         │
+│ tokens per run     ███│                                                                      │iter                   │
+│ burn               ≈ 1│ space  mark Runs for the next action   esc clears the marks          │ → paused              │
+│                       │ *      the next action takes every Run the Selector matches          │age                    │
+│                       │ Capitals never act. Quitting does not cancel what the host is doing. │g → running            │
+│                       │                                                                      │                       │
+│                       │ ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit          │                       │
+│                       └──────────────────────────────────────────────────────────────────────┘                       │
 ├─ rows 1–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
-│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · Z clear ended · ? help · q quit            │
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · space mark · ? keys, actions · q quit      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ───────────────────────────────────────────── ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host      5 listed · 3 need you │
+├─ YOUR FLEET · all open Runs · attention first · order held ──────────────────┤
+│   RUN             CONTROL     STATUS    ANOMALIES       BUDGET (tightest)    │
+│ ▸*docs-writer     supervised  ‖ held    —               ███░░░░░░░│   38%    │
+│   …710NP5MW       wire        ? silent  —               — no limit           │
+│ ┌─ PAUSE 2 marked Runs? ───────────────────────────────────────────────────┐ │
+│ │ pay-triage: pauses agent pay-triage: 1 Run (active → held)               │ │
+│ │ docs-writer: not here (verb-unavailable): docs-writer is held, not       │ │
+│ │   running                                                                │ │
+│ │                                                                          │ │
+│ │ Reaches 1 Run in all.                                                    │ │
+│ │                                                                          │ │
+│ │ same as hekma agent pause <run>, once for each of the 2 Runs             │ │
+│ │                                                                          │ │
+│ │ [y/N]  y pause it · n or esc keep it running                             │ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+│                                                                              │
+├─ rows 2–5 of 5 ──────────────────────────────────────────────────────────────┤
+│ docs-writer · 76.0M of 200M tokens per run · 124M left · — tok/s             │
+│ run_01M9NG5S1DOCSWRITER0000001 · supervised                                  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 2 marked · p r h u d t w c act on them (asks first) · space unmarks · esc cl │
+└──────────────────────────────────────────────────────────────────────────────┘

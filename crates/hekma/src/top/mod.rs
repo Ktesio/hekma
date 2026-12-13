@@ -1,21 +1,30 @@
-//! `hekma top`: a live, read-only terminal view of the Fleet (D2: a module
-//! of the CLI behind the default-on `top` cargo feature).
+//! `hekma top`: a live terminal view of the Fleet, with actions that ask
+//! first (D2: a module of the CLI behind the default-on `top` cargo
+//! feature).
 //!
 //! * [`data`]: what is shown, as plain data, and the messages between the
 //!   threads.
 //! * [`source`]: the data thread. With no Service Host it reads the state
 //!   directory read-only every 2 s; with one it reads the Control API and
-//!   follows `GET /v0/events`. It never starts a host.
+//!   follows `GET /v0/events`. It never starts a host. With `--host` it
+//!   reads a remote host's Control API over HTTPS instead.
+//! * [`action`]: the verbs, the rule that says which ask first (D4), and
+//!   the words of their dialogs. Pure.
+//! * [`worker`]: one thread per action in flight: plan, re-check on `y`,
+//!   act.
 //! * [`model`]: the screen's state, changed only by keys and data.
 //! * [`view`]: the drawing, a pure function of the model and the size.
 //! * [`input`]: keys and mouse to actions.
 //! * [`term`]: raw mode and the alternate screen, restored on exit and on
 //!   panic.
 //!
-//! `top` changes nothing: it has no action keys in this release (C6 adds
-//! them). It is exempt from `--json`, `--dry-run` and `--yes` (D6): an
-//! interactive view has no document to print and nothing to confirm.
+//! Its actions (C6) ask first, with the host's dry-run plan, unless they
+//! only undo a parking (resume, release) or edit labels; `--read-only`
+//! turns every action key off and never starts a host. `top` is exempt
+//! from `--json`, `--dry-run` and `--yes` (D6): an interactive view has no
+//! document to print, and its own dialogs are its confirmation.
 
+mod action;
 pub(crate) mod data;
 #[cfg(test)]
 mod fixtures;
@@ -25,6 +34,7 @@ mod source;
 mod term;
 mod theme;
 mod view;
+mod worker;
 
 use std::error::Error;
 use std::io::IsTerminal;
@@ -35,11 +45,13 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{self, Event};
 
 use self::data::{Feed, Request};
-use self::input::{Action, Mode, Pointer};
-use self::model::{Model, Msg, Typing};
+use self::input::{Action, Pointer};
+use self::model::{Model, Msg};
 use self::source::{Feeder, Inbox};
 use self::theme::Theme;
 use self::view::Geometry;
+use self::worker::Connector;
+use crate::cli::host_client::RemoteHost;
 use crate::error::{RunInvalid, TopNeedsTerminal};
 
 /// The healthy Runs' page size when `--limit` is not given.
@@ -55,12 +67,22 @@ pub struct TopArgs {
     pub selector: Option<String>,
     /// The healthy Runs' page size (exceptions are always read in full).
     pub limit: Option<u64>,
-    /// Hide the agent log pane (agents print secrets), for a wall screen
-    /// or a screen share.
+    /// Only read: every action key is off, no host is ever started, and
+    /// the agent log pane is hidden (agents print secrets), for a wall
+    /// screen or a screen share.
     pub read_only: bool,
     /// Capture the mouse: click selects, the wheel scrolls, a double-click
     /// opens.
     pub mouse: bool,
+    /// `--host`: a remote Service Host's URL (https, or http on loopback).
+    pub host: Option<String>,
+    /// `--bearer-secret`: the secret holding the remote host's bearer
+    /// token, resolved as `serve` does (the environment, then
+    /// `secrets.toml`).
+    pub bearer_secret: Option<String>,
+    /// `--ca-cert`: a PEM file of extra roots to trust for the remote host,
+    /// tried after the built-in web roots.
+    pub ca_cert: Option<PathBuf>,
 }
 
 /// Run `hekma top` until `q` or `ctrl-c`.
@@ -72,38 +94,115 @@ pub fn run(args: TopArgs) -> Result<(), Box<dyn Error>> {
         ci(),
     )?;
     let root = crate::cli::agent::state_root()?;
+    let remote = remote_host(&args, &root)?;
     let limit = page_size(args.limit);
     let theme = Theme::from_env();
     let (feed_tx, feed_rx) = mpsc::channel();
     let (inbox_tx, inbox_rx) = mpsc::channel();
+    let connector = match &remote {
+        Some(spec) => Connector::Remote(spec.clone()),
+        None => Connector::Local(root.clone()),
+    };
+    let mut model = Model::new(args.read_only, args.mouse, selector.clone());
+    model = match &remote {
+        Some(spec) => model.with_remote(spec.url.clone()),
+        None => model.with_state_dir(root.display().to_string()),
+    };
     spawn_feeder(
         root,
         args.read_only,
         limit,
-        selector.clone(),
-        feed_tx,
+        selector,
+        remote,
+        feed_tx.clone(),
         inbox_rx,
         inbox_tx.clone(),
     )?;
+    let dispatch = Dispatch {
+        inbox: inbox_tx,
+        feed: feed_tx,
+        connector,
+    };
     let mut screen = term::Screen::open(args.mouse)?;
-    let mut model = Model::new(args.read_only, args.mouse, selector);
-    let result = event_loop(&mut screen, &mut model, &theme, &feed_rx, &inbox_tx);
+    let result = event_loop(&mut screen, &mut model, &theme, &feed_rx, &dispatch);
     drop(screen);
     // The data thread notices the closed channel at its next wait and
     // stops; the stream thread ends with the process.
     result
 }
 
+/// The remote host `--host` names, with its token and extra roots, or
+/// `None` for the state root's own host.
+fn remote_host(
+    args: &TopArgs,
+    root: &std::path::Path,
+) -> Result<Option<RemoteHost>, Box<dyn Error>> {
+    let usage = |message: String| -> Box<dyn Error> {
+        Box::new(RunInvalid {
+            message,
+            ..Default::default()
+        })
+    };
+    let Some(raw) = args.host.as_deref() else {
+        if args.bearer_secret.is_some() || args.ca_cert.is_some() {
+            return Err(usage(
+                "--bearer-secret and --ca-cert go with --host <https://…>; without it top reads \
+                 this state directory's own host"
+                    .to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    let url = crate::cli::host_client::remote_url(raw).map_err(usage)?;
+    let Some(name) = args.bearer_secret.as_deref() else {
+        return Err(usage(
+            "--host needs --bearer-secret <NAME>: the secret holding the host's bearer token \
+             (resolved from the environment, then secrets.toml)"
+                .to_string(),
+        ));
+    };
+    let secrets = hekma_engine::paths::EnginePaths::new(Some(root.to_path_buf()))
+        .map_err(|err| usage(err.to_string()))?
+        .secrets_file();
+    let token = hekma_engine::ports::CompositeSecretResolver::env_then_file(secrets)
+        .require(name)
+        .map_err(|err| usage(format!("--bearer-secret {name}: {err}")))?;
+    let ca_certs = match &args.ca_cert {
+        None => Vec::new(),
+        Some(file) => {
+            let pem = std::fs::read(file)
+                .map_err(|err| usage(format!("--ca-cert {}: {err}", file.display())))?;
+            crate::cli::host_client::ca_certs_of(&pem, &file.display().to_string())
+                .map_err(usage)?
+        }
+    };
+    Ok(Some(RemoteHost {
+        url,
+        token: std::sync::Arc::new(token),
+        ca_certs,
+    }))
+}
+
+/// Where the screen's requests go: reads to the data thread, actions to a
+/// thread of their own each.
+struct Dispatch {
+    inbox: Sender<Inbox>,
+    feed: Sender<Feed>,
+    connector: Connector,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_feeder(
     root: PathBuf,
     read_only: bool,
     limit: usize,
     selector: Option<String>,
+    remote: Option<RemoteHost>,
     out: Sender<Feed>,
     inbox: Receiver<Inbox>,
     inbox_tx: Sender<Inbox>,
 ) -> std::io::Result<()> {
-    let feeder = Feeder::new(root, read_only, limit, selector, out, inbox, inbox_tx);
+    let feeder = Feeder::new(root, read_only, limit, selector, out, inbox, inbox_tx).remote(remote);
     std::thread::Builder::new()
         .name("hekma-top-data".into())
         .spawn(move || feeder.run())
@@ -167,9 +266,16 @@ fn refuse_without_terminal(stdin: bool, stdout: bool, ci: bool) -> Result<(), To
     ))
 }
 
-fn send(inbox: &Sender<Inbox>, requests: Vec<Request>) {
+fn send(dispatch: &Dispatch, requests: Vec<Request>) {
     for request in requests {
-        let _ = inbox.send(Inbox::Request(request));
+        match request {
+            Request::Action(request) => {
+                worker::spawn(dispatch.connector.clone(), *request, dispatch.feed.clone())
+            }
+            request => {
+                let _ = dispatch.inbox.send(Inbox::Request(request));
+            }
+        }
     }
 }
 
@@ -178,7 +284,7 @@ fn event_loop(
     model: &mut Model,
     theme: &Theme,
     feed: &Receiver<Feed>,
-    inbox: &Sender<Inbox>,
+    inbox: &Dispatch,
 ) -> Result<(), Box<dyn Error>> {
     let mut dirty = true;
     let mut geometry = Geometry::default();
@@ -216,21 +322,14 @@ fn event_loop(
             continue;
         }
         let requests = match event::read()? {
-            Event::Key(key) => {
-                let mode = if model.typing == Typing::Nothing {
-                    Mode::Command
-                } else {
-                    Mode::Typing
-                };
-                match input::key(key, mode) {
-                    Some(Action::Redraw) => {
-                        screen.terminal().clear()?;
-                        Vec::new()
-                    }
-                    Some(action) => model.update(Msg::Action(action)),
-                    None => continue,
+            Event::Key(key) => match input::key(key, model.mode()) {
+                Some(Action::Redraw) => {
+                    screen.terminal().clear()?;
+                    Vec::new()
                 }
-            }
+                Some(action) => model.update(Msg::Action(action)),
+                None => continue,
+            },
             Event::Mouse(mouse) if model.mouse => match input::mouse(mouse) {
                 Some(Pointer::Wheel(action)) => model.update(Msg::Action(action)),
                 Some(Pointer::Click(row)) => {
@@ -280,17 +379,20 @@ pub mod headless {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
 
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
     use super::data::{Feed, Request, Tab};
     use super::model::{Model, Msg};
-    use super::source::Inbox;
     use super::theme::Theme;
+    use super::worker::Connector;
+    use super::Dispatch;
 
     /// A `top` without a terminal: its data thread reads `root`, and
     /// [`Headless::frame`] draws what it has so far.
     pub struct Headless {
         model: Model,
         feed: Receiver<Feed>,
-        inbox: Sender<Inbox>,
+        dispatch: Dispatch,
         size: (u16, u16),
     }
 
@@ -298,23 +400,44 @@ pub mod headless {
         /// Start reading `root` (no Selector, the default page size), drawn
         /// at `width` x `height`.
         pub fn start(root: PathBuf, width: u16, height: u16) -> std::io::Result<Self> {
-            let (feed_tx, feed) = mpsc::channel();
+            let (feed_tx, feed): (Sender<Feed>, Receiver<Feed>) = mpsc::channel();
             let (inbox, inbox_rx) = mpsc::channel();
             super::spawn_feeder(
-                root,
+                root.clone(),
                 false,
                 super::DEFAULT_LIMIT,
                 None,
-                feed_tx,
+                None,
+                feed_tx.clone(),
                 inbox_rx,
                 inbox.clone(),
             )?;
             Ok(Self {
-                model: Model::new(false, false, None),
+                model: Model::new(false, false, None).with_state_dir("<state>"),
                 feed,
-                inbox,
+                dispatch: Dispatch {
+                    inbox,
+                    feed: feed_tx,
+                    connector: Connector::Local(root),
+                },
                 size: (width, height),
             })
+        }
+
+        /// Press a key, as the terminal would send it (`'p'`, `'y'`, `'\n'`
+        /// for enter, `'\x1b'` for esc).
+        pub fn press(&mut self, key: char) {
+            self.frame();
+            let code = match key {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            let event = KeyEvent::new(code, KeyModifiers::NONE);
+            if let Some(action) = super::input::key(event, self.model.mode()) {
+                let requests = self.model.update(Msg::Action(action));
+                self.send(requests);
+            }
         }
 
         /// Show tab `n` (1 to 5).
@@ -327,7 +450,7 @@ pub mod headless {
         }
 
         fn send(&self, requests: Vec<Request>) {
-            super::send(&self.inbox, requests);
+            super::send(&self.dispatch, requests);
         }
 
         /// Take what the data thread sent so far and draw it as text, one
@@ -365,6 +488,99 @@ pub mod headless {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(host: Option<&str>, bearer: Option<&str>, ca: Option<PathBuf>) -> TopArgs {
+        TopArgs {
+            selector: None,
+            limit: None,
+            read_only: false,
+            mouse: false,
+            host: host.map(str::to_string),
+            bearer_secret: bearer.map(str::to_string),
+            ca_cert: ca,
+        }
+    }
+
+    fn usage_message(result: Result<Option<RemoteHost>, Box<dyn Error>>) -> String {
+        let err = result.expect_err("a usage error");
+        assert_eq!(
+            crate::exit_code::classify(err.as_ref()),
+            crate::exit_code::ExitCode::Usage
+        );
+        err.to_string()
+    }
+
+    #[test]
+    fn host_flags_are_checked_before_the_screen_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(remote_host(&args(None, None, None), root)
+            .unwrap()
+            .is_none());
+        let alone = usage_message(remote_host(&args(None, Some("T"), None), root));
+        assert!(alone.contains("go with --host"), "{alone}");
+        let clear = usage_message(remote_host(
+            &args(Some("http://fleet.example:7420"), Some("T"), None),
+            root,
+        ));
+        assert!(clear.contains("use https://"), "{clear}");
+        let no_bearer = usage_message(remote_host(
+            &args(Some("https://fleet.example:7420"), None, None),
+            root,
+        ));
+        assert!(no_bearer.contains("--bearer-secret <NAME>"), "{no_bearer}");
+        let unknown = usage_message(remote_host(
+            &args(
+                Some("https://fleet.example:7420"),
+                Some("HEKMA_TOP_TEST_NO_SUCH_SECRET_8C1F"),
+                None,
+            ),
+            root,
+        ));
+        assert!(
+            unknown.contains("--bearer-secret HEKMA_TOP_TEST_NO_SUCH_SECRET_8C1F"),
+            "{unknown}"
+        );
+        // A name the environment holds resolves; the CA file is read.
+        std::env::set_var("HEKMA_TOP_TEST_BEARER_8C1F", "secret-token");
+        let missing = usage_message(remote_host(
+            &args(
+                Some("https://fleet.example:7420/"),
+                Some("HEKMA_TOP_TEST_BEARER_8C1F"),
+                Some(root.join("absent.pem")),
+            ),
+            root,
+        ));
+        assert!(missing.contains("--ca-cert"), "{missing}");
+        let empty = root.join("empty.pem");
+        std::fs::write(&empty, "no certificate here").unwrap();
+        let none = usage_message(remote_host(
+            &args(
+                Some("https://fleet.example:7420"),
+                Some("HEKMA_TOP_TEST_BEARER_8C1F"),
+                Some(empty),
+            ),
+            root,
+        ));
+        assert!(none.contains("no PEM certificate"), "{none}");
+        let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../hekma-host/tests/fixtures/tls/ec-p256.crt");
+        let spec = remote_host(
+            &args(
+                Some("https://fleet.example:7420/"),
+                Some("HEKMA_TOP_TEST_BEARER_8C1F"),
+                Some(ca),
+            ),
+            root,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(spec.url, "https://fleet.example:7420");
+        assert_eq!(spec.token.expose_secret(), "secret-token");
+        assert_eq!(spec.ca_certs.len(), 1);
+        // The token never shows in a debug print.
+        assert!(!format!("{spec:?}").contains("secret-token"));
+    }
 
     #[test]
     fn top_refuses_without_a_terminal_and_under_ci() {

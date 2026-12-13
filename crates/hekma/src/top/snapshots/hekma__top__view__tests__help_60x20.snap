@@ -4,21 +4,21 @@ expression: "frame(&model, &theme, width, height)"
 ---
 ┌─ hekma top ───────────────────────── ● live · 14:02:07Z ─┐
 │┌─ KEYS ─────────────────────────────── ? or esc closes ─┐│
-├│ MOVE                                                   │┤
-││ ↑ ↓  j k        move                  1–5     switch … ││
-││ PgUp PgDn  g G  page, first, last     enter   open th… ││
-││ esc             back, cancel          ctrl-c  quit     ││
+├│ MOVE                                  VIEW             │┤
+││ ↑ ↓  j k        move                  s   sort: attent ││
+││ PgUp PgDn  g G  page, first, last         newest, name ││
+││ enter           open the Run          x   exceptions o ││
+││ esc             back, cancel          Z   clear ended  ││
+││ 1–5             switch tab            m   mouse on/off ││
 ││                                                        ││
-││ FIND                                  VIEW             ││
-││ /   Selector, as --selector           s   sort: atten… ││
-││ f   find by name or id                    newest, name ││
-││                                       x   exceptions … ││
-││                                       Z   clear ended… ││
+││ FIND                                                   ││
+││ /   Selector, as --selector           f   find by name ││
+││                                           end of an id ││
 ││                                                        ││
-││ This view reads; it changes nothing. hekma agent, hek… ││
-││ hekma budget act on agents and Runs.                   ││
-││                                                        ││
-││ m   mouse on/off (off keeps the terminal's own select… ││
-├│ ctrl-r  read and reconnect now    ctrl-l  redraw    q… │┤
+││ ACT (ask first: only y confirms, enter never does)     ││
+││ p  pause         d  drain           w  reject its call ││
+││ t  stop (- + window)                c  close (no proce ││
+││ h  hold its calls                   v  reroute its cal ││
+├│ b  budget, this Run only                               │┤
 │└────────────────────────────────────────────────────────┘│
 └──────────────────────────────────────────────────────────┘

@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ───────────────────────────────────────────── ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host      5 listed · 3 need you │
+├─ YOUR FLEET · all open Runs · attention first · order held ──────────────────┤
+│   RUN             CONTROL     STATUS    ANOMALIES       BUDGET (tightest)    │
+│ ┌─ BUDGET pay-triage · this Run only ──────────────────────────────────────┐ │
+│ │                       now                       new                      │ │
+│ │ ▸ tokens per run      112000000 of 200000000    150M_                    │ │
+│ │   tokens cumulative   —                                                  │ │
+│ │   dollars per run     —                                                  │ │
+│ │   dollars cumulative  —                                                  │ │
+│ │   breach action                                 < leave as it is >       │ │
+│ │                                                                          │ │
+│ │ ! tokens per run: `150M` is not a whole number of tokens (type           │ │
+│ │   150000000, not 150M)                                                   │ │
+│ │                                                                          │ │
+│ │ tokens: whole numbers (150000000) · dollars: 12.50 · blank leaves a      │ │
+│ │   limit · - clears this Run's own                                        │ │
+│ │ tab or ↑↓ next field · ←→ breach action · enter shows the host's plan    │ │
+├─│   (asks first) · esc cancels                                             │─┤
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+│ run_01M9NG78Z7HVPA9WH9DNQFHXN9 · supervised                                  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · s sort · x exceptions · ? help · q quit  │
+└──────────────────────────────────────────────────────────────────────────────┘

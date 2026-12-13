@@ -32,5 +32,5 @@ expression: "frame(&model, &theme, 120, 32)"
 │                                                             │                                                        │
 │                                                             │                                                        │
 ├─ rows 1–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
-│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · Z clear ended · ? help · q quit            │
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · space mark · ? keys, actions · q quit      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

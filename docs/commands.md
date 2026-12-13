@@ -901,32 +901,48 @@ holds (`cursor-below-retention`) or one past its tail (`cursor-past-tail`), or
 a replay that failed; `1` no host running, or a host that refused the stream
 for another reason; `0` when the host shuts down or the reader stops.
 
-## `hekma top [--selector <sel>] [--limit <n>] [--read-only] [--mouse]`
+## `hekma top [--selector <sel>] [--limit <n>] [--read-only] [--mouse] [--host <url> --bearer-secret <NAME> [--ca-cert <file>]]`
 
-A live, full-screen, read-only view: every open Run attention first, with its
-budget meter and 60-second burn rate, the live events, tabs for the Fleet,
-Policies, calls and the Service Host, and `enter` for one Run's budget, usage,
-events and agent log (read from this machine's disk; `--read-only` hides it).
-It never starts a host: with none running it reads the state directory every
-2 seconds, and it moves to a host when one starts. No key changes anything.
-The page is [hekma top](top.md).
+A live, full-screen view: every open Run attention first, with its budget
+meter and 60-second burn rate, the live events, tabs for the Fleet,
+Policies, calls and the Service Host, and `enter` for one Run's budget,
+usage, events and agent log (read from this machine's disk). With no host
+running it reads the state directory every 2 seconds, and it moves to a host
+when one starts.
+
+It acts too: `p` pause, `r` resume, `h` hold, `u` release, `d` drain, `t`
+stop, `w` reject, `c` close, `v` reroute, `b` budget (this Run only), `e`
+labels; `space` marks Runs and `*` takes every Run the Selector matches.
+Anything that ends, parks or breaches a Run, or reaches more than one, asks
+first with the host's dry-run plan, its blast radius and the matching CLI
+command; only `y` confirms, `enter` never does. Resume, release and a label
+edit act at once and leave an undo line. The plan is checked again on `y`.
+The first action with no host asks before it starts one. Quitting does not
+cancel an action the host is working on. The page is [hekma top](top.md).
 
 ```bash
 hekma top
 hekma top --selector env=prod
 hekma top --read-only
+hekma top --host https://fleet.example:7420 --bearer-secret FLEET_TOKEN
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--selector key=value[,key=value...]` | Only Runs carrying all these labels; `/` changes it while `top` runs |
 | `--limit <n>` | Healthy Runs read per page (default 200, at most 1000, `0` the most); the Runs that need you are always read in full |
-| `--read-only` | Hide the agent log pane (for a wall screen or a screen share) |
+| `--read-only` | Only read: every action key off, no host ever started, the agent log pane hidden (for a wall screen or a screen share) |
 | `--mouse` | Click selects, the wheel scrolls, a double-click opens; off by default so the terminal's own copy works (`m` toggles it) |
+| `--host <url>` | A remote Service Host to watch and act on: `https://…`, or `http://` on loopback. The agent log pane is not available remotely |
+| `--bearer-secret <NAME>` | With `--host`: the secret holding its bearer token, from the environment, then `secrets.toml` |
+| `--ca-cert <file>` | With `--host`: PEM certificates to trust (a private CA), tried after the built-in web roots |
 
-`top` is exempt from `--json`, `--dry-run` and `--yes`: it prints no document
-and confirms nothing. Exit codes: `2` without a terminal on stdin and stdout,
-under `CI` set to a true value, or with an invalid Selector; the message names
+`top` is exempt from `--json`, `--dry-run` and `--yes`: it prints no document,
+and its own dialogs are its confirmation. Exit codes: `2` without a terminal
+on stdin and stdout, under `CI` set to a true value, with an invalid
+Selector, or with `--host` that is not an https URL (or http on loopback),
+without `--bearer-secret`, or with a secret or `--ca-cert` that cannot be
+read; the message names
 `hekma ps --json` and `hekma events`, which give the same data in line mode.
 `0` on `q` or `ctrl-c`. The terminal is restored on exit and on a panic; after
 a `SIGTERM` or `SIGHUP` it may be left raw, and `reset` restores it. Release

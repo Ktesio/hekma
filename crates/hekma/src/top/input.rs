@@ -1,13 +1,19 @@
 //! Keys and mouse to actions (C4). Pure: a key event in, an action out.
 //!
-//! `top` is read-only in this release: there are no action keys yet, so no
-//! key pauses, stops, holds or edits anything. Lower case moves and views;
-//! the one capital, `Z`, only hides ended Runs from the board.
+//! **No key has a harmless meaning in one case and a destructive one in
+//! the other** (Appendix C #18). Every action key is a lower-case letter
+//! whose capital does nothing; the only capitals, `G` and `Z`, move and
+//! hide, and their lower cases (`g`, nothing) are harmless too. So caps
+//! lock never turns a view key into an action. No action key acts without
+//! asking unless it only undoes a parking (`r` resume, `u` release) or
+//! edits labels (`e`); everything else opens a dialog that only `y`
+//! confirms.
 
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 
+use super::action::Verb;
 use super::data::Tab;
 
 /// What a key asks for.
@@ -55,8 +61,26 @@ pub(crate) enum Action {
     Type(char),
     /// `backspace` while typing.
     Erase,
-    /// `enter` while typing.
+    /// `enter` while typing, or in a dialog (which it never confirms).
     Submit,
+    /// An action key: `p r h u d t w c v b e`.
+    Verb(Verb),
+    /// `space`: mark the selected Run, or unmark it.
+    Mark,
+    /// `*`: the next set verb acts on every Run the Selector matches.
+    WholeSelector,
+    /// `y` in a dialog: the only key that confirms.
+    Yes,
+    /// `n` in a dialog.
+    No,
+    /// `tab` in an editor: the next field.
+    NextField,
+    /// `shift-tab` in an editor: the field before.
+    PrevField,
+    /// `←` in an editor.
+    Left,
+    /// `→` in an editor.
+    Right,
 }
 
 /// Whether the keyboard is typing (find, Selector) or giving commands.
@@ -66,6 +90,12 @@ pub(crate) enum Mode {
     Command,
     /// Keys type text; `enter` submits, `esc` cancels.
     Typing,
+    /// A yes-or-no dialog: `y` confirms, `n` and `esc` cancel, `enter`
+    /// never confirms.
+    Dialog,
+    /// An editor dialog (budget, labels, route): keys type, `tab` and the
+    /// arrows move between fields, `enter` submits, `esc` cancels.
+    Editor,
 }
 
 /// The action for one key event, if it has one.
@@ -79,6 +109,32 @@ pub(crate) fn key(event: KeyEvent, mode: Mode) -> Option<Action> {
             KeyCode::Char('c') => Some(Action::Quit),
             KeyCode::Char('r') => Some(Action::Retry),
             KeyCode::Char('l') => Some(Action::Redraw),
+            _ => None,
+        };
+    }
+    if mode == Mode::Dialog {
+        return match event.code {
+            KeyCode::Char('y') => Some(Action::Yes),
+            KeyCode::Char('n') => Some(Action::No),
+            KeyCode::Char('q') => Some(Action::Quit),
+            KeyCode::Esc => Some(Action::Back),
+            KeyCode::Enter => Some(Action::Submit),
+            KeyCode::Char(c @ ('-' | '+')) => Some(Action::Type(c)),
+            _ => None,
+        };
+    }
+    if mode == Mode::Editor {
+        return match event.code {
+            KeyCode::Enter => Some(Action::Submit),
+            KeyCode::Esc => Some(Action::Back),
+            KeyCode::Backspace => Some(Action::Erase),
+            KeyCode::Tab => Some(Action::NextField),
+            KeyCode::BackTab => Some(Action::PrevField),
+            KeyCode::Up => Some(Action::Up),
+            KeyCode::Down => Some(Action::Down),
+            KeyCode::Left => Some(Action::Left),
+            KeyCode::Right => Some(Action::Right),
+            KeyCode::Char(c) => Some(Action::Type(c)),
             _ => None,
         };
     }
@@ -113,6 +169,9 @@ pub(crate) fn key(event: KeyEvent, mode: Mode) -> Option<Action> {
         KeyCode::Char('?') => Action::Help,
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Char('m') => Action::ToggleMouse,
+        KeyCode::Char(' ') => Action::Mark,
+        KeyCode::Char('*') => Action::WholeSelector,
+        KeyCode::Char(c) => Action::Verb(Verb::of_key(c)?),
         _ => return None,
     })
 }
@@ -179,20 +238,75 @@ mod tests {
         for (code, action) in cases {
             assert_eq!(key(press(code), Mode::Command), Some(action), "{code:?}");
         }
-        // No action keys in the read-only release: these do nothing.
-        for idle in ['p', 'h', 'S', 'X', 'C', 'b', 'd', 'r', 'z', 'X'] {
+        assert_eq!(
+            key(press(KeyCode::Char(' ')), Mode::Command),
+            Some(Action::Mark)
+        );
+        assert_eq!(
+            key(press(KeyCode::Char('*')), Mode::Command),
+            Some(Action::WholeSelector)
+        );
+        for verb in Verb::ALL {
             assert_eq!(
-                key(press(KeyCode::Char(idle)), Mode::Command),
-                None,
-                "{idle}"
+                key(press(KeyCode::Char(verb.key())), Mode::Command),
+                Some(Action::Verb(verb)),
+                "{verb:?}"
             );
         }
         assert_eq!(key(press(KeyCode::Tab), Mode::Command), None);
     }
 
+    /// Appendix C #18: no key is harmless in one case and destructive in
+    /// the other. Every action key's capital does nothing, and the only
+    /// capitals that do something (`G`, `Z`) are not actions, nor are
+    /// their lower cases.
+    #[test]
+    fn caps_lock_never_turns_a_key_into_an_action() {
+        for c in 'a'..='z' {
+            let lower = key(press(KeyCode::Char(c)), Mode::Command);
+            let upper = key(press(KeyCode::Char(c.to_ascii_uppercase())), Mode::Command);
+            let acts = |a: Option<Action>| matches!(a, Some(Action::Verb(_)));
+            if acts(lower) {
+                assert_eq!(upper, None, "{c}: an action key's capital must do nothing");
+            }
+            assert!(!acts(upper), "{c}: no capital is an action");
+        }
+    }
+
+    #[test]
+    fn a_dialog_confirms_only_on_y() {
+        let at = |code| key(press(code), Mode::Dialog);
+        assert_eq!(at(KeyCode::Char('y')), Some(Action::Yes));
+        assert_eq!(at(KeyCode::Char('Y')), None);
+        assert_eq!(at(KeyCode::Char('n')), Some(Action::No));
+        assert_eq!(at(KeyCode::Esc), Some(Action::Back));
+        // `enter` never confirms: it is its own action, which the model
+        // answers with a hint.
+        assert_eq!(at(KeyCode::Enter), Some(Action::Submit));
+        assert_eq!(at(KeyCode::Char('-')), Some(Action::Type('-')));
+        assert_eq!(at(KeyCode::Char('+')), Some(Action::Type('+')));
+        // An action key in a dialog does nothing (no second action stacks
+        // behind the first).
+        assert_eq!(at(KeyCode::Char('t')), None);
+        assert_eq!(at(KeyCode::Char(' ')), None);
+    }
+
+    #[test]
+    fn an_editor_types_and_moves_between_fields() {
+        let at = |code| key(press(code), Mode::Editor);
+        assert_eq!(at(KeyCode::Char('y')), Some(Action::Type('y')));
+        assert_eq!(at(KeyCode::Char('q')), Some(Action::Type('q')));
+        assert_eq!(at(KeyCode::Tab), Some(Action::NextField));
+        assert_eq!(at(KeyCode::BackTab), Some(Action::PrevField));
+        assert_eq!(at(KeyCode::Left), Some(Action::Left));
+        assert_eq!(at(KeyCode::Right), Some(Action::Right));
+        assert_eq!(at(KeyCode::Enter), Some(Action::Submit));
+        assert_eq!(at(KeyCode::Esc), Some(Action::Back));
+    }
+
     #[test]
     fn control_keys_work_in_every_mode() {
-        for mode in [Mode::Command, Mode::Typing] {
+        for mode in [Mode::Command, Mode::Typing, Mode::Dialog, Mode::Editor] {
             let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
             assert_eq!(key(ctrl('c'), mode), Some(Action::Quit));
             assert_eq!(key(ctrl('r'), mode), Some(Action::Retry));

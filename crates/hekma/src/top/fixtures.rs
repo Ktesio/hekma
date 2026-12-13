@@ -398,6 +398,7 @@ pub(crate) fn detail(index: usize, log: bool) -> Detail {
     Detail {
         run_id: row.run_id().to_string(),
         data: DetailData::Open(Box::new(OpenDetail {
+            verbs: None,
             view: run_view(&row.summary),
             rate: row.rate.clone(),
             latched_since: Some(latched_since),

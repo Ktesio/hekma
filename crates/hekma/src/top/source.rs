@@ -34,7 +34,7 @@ use super::data::{
     CallsView, Detail, DetailData, EventLine, Feed, HostView, LogPane, OpenDetail, RateSupport,
     Request, RunRow, Snapshot, SourceState, Tab, Want,
 };
-use crate::cli::host_client::{segment, CallError, HostClient};
+use crate::cli::host_client::{segment, CallError, HostClient, RemoteHost};
 use crate::cli::sse::{SseItem, Timed, TimedReader, SILENCE_LIMIT};
 
 /// How often the whole picture is read again.
@@ -68,6 +68,25 @@ const CALLS_PAGE: usize = 50;
 
 /// How many log lines the Run detail keeps.
 const LOG_LINES: usize = 200;
+
+/// What the log pane says for a remote host: the log is a file on the
+/// host's own disk, which a remote view cannot read.
+pub(crate) const REMOTE_LOG: &str = "the agent's log is a file on the host's own disk, and this \
+     view is remote (--host), so it is not shown here; on the host, hekma agent logs reads it";
+
+/// Why a remote host could not be read, in the client's own words.
+fn remote_failure(err: CallError) -> String {
+    match err {
+        CallError::Coded { message, .. }
+        | CallError::Refused(message)
+        | CallError::Unavailable(message)
+        | CallError::NotSent(message) => message,
+        CallError::Engine(err) => err.to_string(),
+        CallError::EngineParked(parked) => parked.0.to_string(),
+        CallError::Registry(err) => err.to_string(),
+        CallError::Config(err) => err.to_string(),
+    }
+}
 
 /// The event kinds the board follows.
 pub(crate) const TOP_KINDS: [&str; 4] = ["transition", "budget_breach", "usage_update", "run"];
@@ -119,6 +138,8 @@ pub(crate) struct Feeder {
     live_stream: Arc<AtomicU64>,
     /// The last generation handed out (never reused, across hosts too).
     last_stream: u64,
+    /// `--host`: the remote host to read, instead of the state root's own.
+    remote: Option<RemoteHost>,
 }
 
 impl Feeder {
@@ -148,17 +169,84 @@ impl Feeder {
             sent: None,
             live_stream: Arc::new(AtomicU64::new(0)),
             last_stream: 0,
+            remote: None,
         }
+    }
+
+    /// The same data thread reading the remote host `remote` (`--host`)
+    /// instead of the state root's own.
+    pub(crate) fn remote(mut self, remote: Option<RemoteHost>) -> Self {
+        self.remote = remote;
+        self
     }
 
     /// Read until the screen goes away.
     pub(crate) fn run(mut self) {
+        if self.remote.is_some() {
+            return self.run_remote();
+        }
         while !self.closed {
             match self.serve_state() {
                 Some(host) => self.serve_host(host),
                 None => return,
             }
         }
+    }
+
+    /// Read a remote host until the screen goes away, trying again with
+    /// backoff whenever it cannot be reached. There is no state directory
+    /// to fall back to.
+    fn run_remote(&mut self) {
+        let mut attempt = 0u32;
+        let since = clock_now();
+        while !self.closed {
+            let Some(spec) = self.remote.clone() else {
+                return;
+            };
+            // The host's own words for why not (a refused bearer says to
+            // check --bearer-secret; an unknown issuer names the trust), never
+            // a generic line in their place.
+            let reason = match HostClient::remote(&spec) {
+                Ok(host) => {
+                    attempt = 0;
+                    self.serve_host(host.passive().planning(READ_BOUND));
+                    continue;
+                }
+                Err(err) => remote_failure(err),
+            };
+            attempt += 1;
+            let wait = backoff(attempt);
+            self.source(SourceState::Lost {
+                since: since.clone(),
+                data_age_secs: 0,
+                attempt,
+                retry_in_secs: wait.as_secs(),
+                reason,
+            });
+            let deadline = Instant::now() + wait;
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                if self.wait_for_request(left) || self.closed {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The host to read now: the remote one, or the state root's own found
+    /// through `control.json` (never started).
+    fn locate(&self) -> Option<HostClient> {
+        match &self.remote {
+            Some(spec) => HostClient::remote(spec)
+                .ok()
+                .map(|host| host.passive().planning(READ_BOUND)),
+            None => find_host(&self.root),
+        }
+    }
+
+    /// Whether the local host's `control.json` went away (a remote host has
+    /// none, so it never goes away this way).
+    fn host_file_gone(&self) -> bool {
+        self.remote.is_none() && !hekma_host::control_file(&self.root).exists()
     }
 
     fn send(&mut self, feed: Feed) {
@@ -275,10 +363,10 @@ impl Feeder {
             // A host that stopped answering: try again when its wait is up.
             if let Some(state) = &mut lost {
                 if now >= state.retry_at {
-                    if !hekma_host::control_file(&self.root).exists() {
+                    if self.host_file_gone() {
                         return;
                     }
-                    match find_host(&self.root) {
+                    match self.locate() {
                         Some(found) => {
                             host = found;
                             session = Session::start(&host, self.want.selector.as_deref());
@@ -289,7 +377,7 @@ impl Feeder {
                         // A host that stays gone with its control.json
                         // left behind (it crashed): read the state
                         // directory again, still watching for a host.
-                        None if state.attempt >= GIVE_UP_AFTER => return,
+                        None if state.attempt >= GIVE_UP_AFTER && self.remote.is_none() => return,
                         None => {
                             state.attempt += 1;
                             state.retry_at = now + backoff(state.attempt);
@@ -337,7 +425,7 @@ impl Feeder {
                         // A new serve mints a new token: read control.json
                         // once and try again.
                         reauthed = true;
-                        match find_host(&self.root) {
+                        match self.locate() {
                             Some(found) => {
                                 host = found;
                                 session = Session::start(&host, self.want.selector.as_deref());
@@ -359,7 +447,7 @@ impl Feeder {
                         ));
                     }
                     Err(Pull::Gone(reason)) => {
-                        if !hekma_host::control_file(&self.root).exists() {
+                        if self.host_file_gone() {
                             return;
                         }
                         lost = Some(Lost::new(&session, &reason));
@@ -907,6 +995,9 @@ fn host_detail(
     if session.has("include-latched") {
         include.push("latched");
     }
+    if session.has("include-verbs") {
+        include.push("verbs");
+    }
     let query = if include.is_empty() {
         String::new()
     } else {
@@ -920,13 +1011,22 @@ fn host_detail(
         Ok((200, Some(document))) => {
             match serde_json::from_value::<RunView>(document["run"].clone()) {
                 Ok(view) => {
-                    let log = log_for(&view, read_only, || {
-                        if log_engine.is_none() {
-                            *log_engine = Engine::open_read_only(Some(root.to_path_buf())).ok();
-                        }
-                        log_engine.as_ref()
-                    });
+                    let log = if host.is_remote() {
+                        (!read_only && view.record.process_owner)
+                            .then(|| LogPane::Unreadable(REMOTE_LOG.to_string()))
+                    } else {
+                        log_for(&view, read_only, || {
+                            if log_engine.is_none() {
+                                *log_engine = Engine::open_read_only(Some(root.to_path_buf())).ok();
+                            }
+                            log_engine.as_ref()
+                        })
+                    };
                     DetailData::Open(Box::new(OpenDetail {
+                        verbs: serde_json::from_value::<hekma_engine::RunVerbs>(
+                            document["verbs"].clone(),
+                        )
+                        .ok(),
                         rate: serde_json::from_value::<RunRate>(document["rate"].clone()).ok(),
                         latched_since: serde_json::from_value::<Vec<LatchedSince>>(
                             document["latched_since"].clone(),
@@ -1109,6 +1209,7 @@ pub(crate) fn state_detail(engine: &Engine, root: &Path, run_id: &str, read_only
             let latched_since = facade.latched_since(run_id).ok();
             let log = log_for(&view, read_only, || Some(engine));
             DetailData::Open(Box::new(OpenDetail {
+                verbs: facade.run_verbs(run_id).ok(),
                 view,
                 rate,
                 latched_since,

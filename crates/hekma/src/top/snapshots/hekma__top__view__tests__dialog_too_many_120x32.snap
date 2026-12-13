@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first · order held ───────────────────────────────────── selector: team=pay ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ …5YY37YCD       —          announced   ● active  breach[warn]    ██████████│█ 104%      ≈ 1.2k over 8.0M           │
+│   docs-writer     opencode   supervised  ‖ held    —               ███░░░░░░░│   38%           — 124M                │
+│   …710NP5MW       —          wire        ? silent  —               — no limit                  — —                   │
+│   pay-triage      hermes     supervised  ● active  —               █████░░░░░│   56%       ≈ 840 88.0M               │
+│   claims-b        mock       supervised  ■ ended   —               — no limit                  — —                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                     ┌─ TOO MANY RUNS ──────────────────────────────────────────────────────────┐                     │
+│                     │ The Selector matches more than 1000 Runs, and a set is never cut. Narrow │                     │
+│                     │   it with / (more labels), or act from the CLI in parts. the Selector    │                     │
+├─ …5YY37YCD ─────────│   matches 1204 Runs; a set holds at most 1000                            │─────────────────────┤
+│ RUN        run_01M9N│                                                                          │as they happen.      │
+│ CONTROL    announced│ esc or enter closes                                                      │                     │
+│ STATUS     ● active └──────────────────────────────────────────────────────────────────────────┘                     │
+│ ANOMALY    ▴ breach[warn], still running                    │                                                        │
+│ ON BREACH  warn (from Policy fleet-prod)                    │                                                        │
+│                                                             │                                                        │
+│ tokens per run     ██████████│█ 104%  over 8.0M             │                                                        │
+│ burn               ≈ 1.2k tok/s, 60 s average               │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 1–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
+│ * every Run matching team=pay · p r h u d t w c v act on the host's whole set (asks first) · * or esc cancels        │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

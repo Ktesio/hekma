@@ -40,6 +40,9 @@ use crate::ui;
 /// a dead one refuses at once — this only bounds a wedged accept queue).
 const CONNECT_BOUND: Duration = Duration::from_secs(1);
 
+/// The connect bound for a remote host (a network, not a loopback).
+const REMOTE_CONNECT_BOUND: Duration = Duration::from_secs(5);
+
 /// The bound on the discovery probe (`GET /v0/version`).
 const PROBE_BOUND: Duration = Duration::from_secs(2);
 
@@ -110,7 +113,9 @@ impl CallError {
     }
 }
 
-/// A connected client for one state root's Service Host.
+/// A connected client for one state root's Service Host (or, for `hekma
+/// top --host`, a remote host's Control API).
+#[derive(Clone)]
 pub(crate) struct HostClient {
     base: String,
     token: String,
@@ -134,6 +139,135 @@ pub(crate) struct HostClient {
     /// Each `GET` carries [`hekma_host::PASSIVE_READ_HEADER`], so it does not
     /// keep an auto-started host from idling out (`hekma top`'s polling).
     passive: bool,
+    /// `hekma top --host`: the remote host's base URL (no state root, no
+    /// `control.json`, no pid of ours to name).
+    remote: Option<String>,
+    /// How each request reaches the host: plain HTTP to 127.0.0.1, or the
+    /// remote host's TLS trust ([`RemoteHost`]).
+    tls: Option<Box<ureq::tls::TlsConfig>>,
+}
+
+/// A remote Service Host for `hekma top --host` (D13): its Control API
+/// URL, the bearer, and the trust. HTTPS goes through `ureq`'s own rustls
+/// (the workspace's one rustls and one ring) and trusts the webpki roots
+/// plus the certificates of `--ca-cert`, never a platform verifier.
+#[derive(Clone)]
+pub(crate) struct RemoteHost {
+    /// `https://host:port` (or `http://` on a loopback address), without a
+    /// trailing slash.
+    pub(crate) url: String,
+    /// The bearer, resolved from `--bearer-secret` as `hekma serve` resolves
+    /// its own (the environment, then the state directory's `secrets.toml`).
+    pub(crate) token: std::sync::Arc<hekma_engine::SecretString>,
+    /// The certificates of `--ca-cert`, trusted beside the webpki roots.
+    pub(crate) ca_certs: Vec<ureq::tls::Certificate<'static>>,
+}
+
+impl std::fmt::Debug for RemoteHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteHost")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("ca_certs", &self.ca_certs.len())
+            .finish()
+    }
+}
+
+/// Why a `--host` URL is refused (exit 2), or the URL without its trailing
+/// slash. `https://` anywhere; `http://` only on a loopback address, so a
+/// bearer never crosses a network in the clear.
+#[cfg(feature = "top")]
+pub(crate) fn remote_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim().trim_end_matches('/');
+    // A `user@` part would hide the real host behind the loopback check
+    // (`http://localhost:80@fleet.example` is fleet.example, in the clear),
+    // and a bearer travels in its own header anyway: refused on any scheme.
+    if url.contains('@') {
+        return Err(format!(
+            "--host {url}: give the host without a user@ part (https://<host>:<port>); the \
+             bearer comes from --bearer-secret"
+        ));
+    }
+    let rest = if let Some(rest) = url.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        let host = authority_host(rest);
+        let loopback = host == "localhost"
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return Err(format!(
+                "--host {url}: use https:// (plain http:// is taken only on a loopback \
+                 address, so the bearer never crosses a network in the clear)"
+            ));
+        }
+        rest
+    } else {
+        return Err(format!(
+            "--host {url}: give the host's Control API as https://<host>:<port>"
+        ));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || rest.contains(['?', '#']) || rest.contains('/') {
+        return Err(format!(
+            "--host {url}: give only the scheme, the host and the port (https://<host>:<port>), \
+             no path"
+        ));
+    }
+    Ok(url.to_string())
+}
+
+/// The host part of `host:port` (an IPv6 literal keeps its brackets).
+#[cfg(feature = "top")]
+fn authority_host(authority: &str) -> &str {
+    let authority = authority.split('/').next().unwrap_or("");
+    if authority.starts_with('[') {
+        return authority.split_inclusive(']').next().unwrap_or(authority);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+/// The certificates of a `--ca-cert` PEM file (at least one), or why not.
+#[cfg(feature = "top")]
+pub(crate) fn ca_certs_of(
+    pem: &[u8],
+    file: &str,
+) -> Result<Vec<ureq::tls::Certificate<'static>>, String> {
+    let mut certs = Vec::new();
+    for item in ureq::tls::parse_pem(pem) {
+        match item {
+            Ok(ureq::tls::PemItem::Certificate(cert)) => certs.push(cert),
+            Ok(_) => {}
+            Err(err) => return Err(format!("--ca-cert {file}: {err}")),
+        }
+    }
+    if certs.is_empty() {
+        return Err(format!(
+            "--ca-cert {file}: the file holds no PEM certificate (-----BEGIN CERTIFICATE-----)"
+        ));
+    }
+    Ok(certs)
+}
+
+/// The trust a remote host is tried under: the webpki roots, then (with
+/// `--ca-cert`) the given certificates. `ureq`'s rustls takes one root
+/// store per agent, so the two are separate agents and the first that
+/// completes a verified handshake is used.
+fn remote_trusts(spec: &RemoteHost) -> Vec<ureq::tls::TlsConfig> {
+    let mut trusts = vec![ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .build()];
+    if !spec.ca_certs.is_empty() {
+        trusts.push(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::new_with_certs(&spec.ca_certs))
+                .build(),
+        );
+    }
+    trusts
 }
 
 /// The `ureq` agent every call uses: status codes are answers (never
@@ -141,14 +275,25 @@ pub(crate) struct HostClient {
 /// connections, a bounded connect, and no overall timeout — a `stop` with a
 /// long window legitimately holds its request for the whole ladder.
 fn agent(global: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    agent_with(global, None)
+}
+
+/// [`agent`] under a TLS trust (a remote host).
+fn agent_with(global: Option<Duration>, tls: Option<&ureq::tls::TlsConfig>) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .proxy(None)
         .max_idle_connections(0)
-        .timeout_connect(Some(CONNECT_BOUND))
-        .timeout_global(global)
-        .build()
-        .into()
+        .timeout_connect(Some(if tls.is_some() {
+            REMOTE_CONNECT_BOUND
+        } else {
+            CONNECT_BOUND
+        }))
+        .timeout_global(global);
+    if let Some(tls) = tls {
+        config = config.tls_config(tls.clone());
+    }
+    config.build().into()
 }
 
 /// Whether this build may auto-start a host (`<current exe> serve
@@ -162,9 +307,27 @@ fn may_autostart() -> bool {
 impl HostClient {
     /// Find the state root's Service Host, or start one and wait for it.
     pub(crate) fn connect(state_root: &Path) -> Result<Self, CallError> {
+        Self::connect_noting(state_root, true)
+    }
+
+    /// [`HostClient::connect`] for a full-screen view (`hekma top`): the
+    /// version-skew note is not written to stderr, where it would land on
+    /// the screen (the view names the host's build in its header).
+    // Used by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn connect_quiet(state_root: &Path) -> Result<Self, CallError> {
+        Self::connect_noting(state_root, false)
+    }
+
+    fn connect_noting(state_root: &Path, note: bool) -> Result<Self, CallError> {
+        let noted = |client: Self| {
+            if note {
+                client.note_version_skew();
+            }
+            client
+        };
         if let Some(client) = Self::discover(state_root) {
-            client.note_version_skew();
-            return Ok(client);
+            return Ok(noted(client));
         }
         let exe = std::env::current_exe().map_err(|err| {
             CallError::Unavailable(format!(
@@ -202,8 +365,7 @@ impl HostClient {
         let deadline = Instant::now() + AUTOSTART_WAIT;
         loop {
             if let Some(client) = Self::discover(state_root) {
-                client.note_version_skew();
-                return Ok(client);
+                return Ok(noted(client));
             }
             if Instant::now() >= deadline {
                 return Err(CallError::Unavailable(format!(
@@ -259,7 +421,7 @@ impl HostClient {
         // A stream is read for as long as it lasts, so it never takes a
         // bounded client's overall timeout ([`HostClient::bounded`]); its
         // reader bounds the silence instead (`sse::TimedReader`).
-        let mut request = agent(None)
+        let mut request = agent_with(None, self.tls.as_deref())
             .get(format!("{}{path}", self.base))
             .header("Authorization", format!("Bearer {}", self.token))
             .header("Accept", "text/event-stream");
@@ -363,14 +525,107 @@ impl HostClient {
             bound: None,
             planning: false,
             passive: false,
+            remote: None,
+            tls: None,
         })
+    }
+
+    /// A remote host's client (`hekma top --host`), checked with one
+    /// `GET /v0/version`: it must answer `200` as the Control API under the
+    /// bearer. The trust that completes the handshake is kept.
+    // Used by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn remote(spec: &RemoteHost) -> Result<Self, CallError> {
+        let token = spec.token.expose_secret().to_string();
+        let mut last = String::new();
+        for tls in remote_trusts(spec) {
+            let probe = agent_with(Some(PROBE_BOUND), Some(&tls));
+            let answered = probe
+                .get(format!("{}/v0/version", spec.url))
+                .header("Authorization", format!("Bearer {token}"))
+                .call();
+            let response = match answered {
+                Ok(response) => response,
+                Err(err) => {
+                    last = format!("{err}");
+                    continue;
+                }
+            };
+            let status = response.status().as_u16();
+            let body: Option<Value> = response.into_body().read_json().ok();
+            if status == 401 {
+                return Err(CallError::Coded {
+                    code: "unauthorized".to_string(),
+                    message: format!(
+                        "the Service Host at {} refused the bearer (401); check --bearer-secret",
+                        spec.url
+                    ),
+                });
+            }
+            let body = match body {
+                Some(body) if status == 200 && body["api"].as_str() == Some(API_ID) => body,
+                _ => {
+                    return Err(CallError::Unavailable(format!(
+                        "{} answered {status}, not as a hekma Control API",
+                        spec.url
+                    )))
+                }
+            };
+            // The hekma build is on `/v0/host` (`/v0/version` carries the
+            // host crate's own version); fall back to that when it is not.
+            let hekma_version = probe
+                .get(format!("{}/v0/host", spec.url))
+                .header("Authorization", format!("Bearer {token}"))
+                .call()
+                .ok()
+                .filter(|response| response.status().as_u16() == 200)
+                .and_then(|response| response.into_body().read_json::<Value>().ok())
+                .and_then(|host| host["hekma_version"].as_str().map(str::to_string))
+                .or_else(|| body["host_version"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "?".to_string());
+            return Ok(HostClient {
+                base: spec.url.clone(),
+                token,
+                agent: agent_with(None, Some(&tls)),
+                pid: 0,
+                hekma_version,
+                addr: spec.url.clone(),
+                autostarted: false,
+                state_root: PathBuf::new(),
+                bound: None,
+                planning: false,
+                passive: false,
+                remote: Some(spec.url.clone()),
+                tls: Some(Box::new(tls)),
+            });
+        }
+        Err(CallError::Unavailable(format!(
+            "the Service Host at {} could not be reached: {last}",
+            spec.url
+        )))
+    }
+
+    /// Whether this is a remote host's client (`hekma top --host`).
+    // Used by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// The host as a sentence's subject: `the local Service Host (pid 7)`,
+    /// or `the Service Host at https://…`.
+    pub(crate) fn describe(&self) -> String {
+        match &self.remote {
+            Some(url) => format!("the Service Host at {url}"),
+            None => format!("the local Service Host (pid {})", self.pid),
+        }
     }
 
     /// The same client with every call bounded by `bound` overall (story
     /// 21-6: a set act waits at most this long, then reports that it lost
     /// patience — never a hang).
     pub(crate) fn bounded(mut self, bound: Duration) -> Self {
-        self.agent = agent(Some(bound));
+        self.agent = agent_with(Some(bound), self.tls.as_deref());
         self.bound = Some(bound);
         self
     }
@@ -416,6 +671,31 @@ impl HostClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Option<Value>, CallError> {
+        self.call_noting(method, path, body, None)
+    }
+
+    /// [`HostClient::call`], with the engine's notes collected into `notes`
+    /// (one entry per line) instead of written to stderr: a full-screen view
+    /// (`hekma top`) says them on its own surface.
+    // Used by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn call_collecting(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        notes: &mut Vec<String>,
+    ) -> Result<Option<Value>, CallError> {
+        self.call_noting(method, path, body, Some(notes))
+    }
+
+    fn call_noting(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        notes: Option<&mut Vec<String>>,
+    ) -> Result<Option<Value>, CallError> {
         let url = format!("{}{path}", self.base);
         let auth = format!("Bearer {}", self.token);
         let sent = match (method, body) {
@@ -456,15 +736,27 @@ impl HostClient {
         // delivery note, an adoption or resume note) — written to THIS
         // command's stderr verbatim, before its own output, as the
         // in-process engine wrote them.
-        if let Some(notes) = response
+        if let Some(raised) = response
             .headers()
             .get(hekma_host::engine_notes::ENGINE_NOTES_HEADER)
             .and_then(|value| value.to_str().ok())
         {
-            use std::io::Write;
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(&hekma_host::engine_notes::decode(notes));
-            let _ = stderr.flush();
+            let decoded = hekma_host::engine_notes::decode(raised);
+            match notes {
+                Some(notes) => notes.extend(
+                    String::from_utf8_lossy(&decoded)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string),
+                ),
+                None => {
+                    use std::io::Write;
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = stderr.write_all(&decoded);
+                    let _ = stderr.flush();
+                }
+            }
         }
         let status = response.status().as_u16();
         let text = response
@@ -476,9 +768,8 @@ impl HostClient {
         } else {
             Some(serde_json::from_str::<Value>(&text).map_err(|err| {
                 CallError::Unavailable(format!(
-                    "the local Service Host (pid {}) answered {status} with a body that is not \
-                     JSON: {err}",
-                    self.pid
+                    "{} answered {status} with a body that is not JSON: {err}",
+                    self.describe()
                 ))
             })?)
         };
@@ -496,18 +787,20 @@ impl HostClient {
                 "the acts may still be committing — check the Runs with: hekma ps --all"
             };
             return CallError::Unavailable(format!(
-                "the local Service Host (pid {}) did not answer within {}s, so this command \
-                 stopped waiting; {after}",
-                self.pid,
+                "{} did not answer within {}s, so this command stopped waiting; {after}",
+                self.describe(),
                 bound.as_secs()
             ));
         }
         let not_sent = never_sent(&err);
-        let message = format!(
-            "the local Service Host (pid {}) stopped answering: {err}; see {}",
-            self.pid,
-            hekma_host::serve_log_file(&self.state_root).display()
-        );
+        let message = match &self.remote {
+            Some(url) => format!("the Service Host at {url} stopped answering: {err}"),
+            None => format!(
+                "the local Service Host (pid {}) stopped answering: {err}; see {}",
+                self.pid,
+                hekma_host::serve_log_file(&self.state_root).display()
+            ),
+        };
         if not_sent {
             CallError::NotSent(message)
         } else {
@@ -1072,5 +1365,65 @@ mod tests {
         assert!(unavailable
             .downcast_ref::<ServiceHostUnavailable>()
             .is_some());
+    }
+
+    #[cfg(feature = "top")]
+    #[test]
+    fn a_remote_url_is_https_or_loopback_http_with_no_path() {
+        assert_eq!(
+            remote_url("https://fleet.example:7420/").unwrap(),
+            "https://fleet.example:7420"
+        );
+        assert!(remote_url("http://127.0.0.1:7420").is_ok());
+        assert!(remote_url("http://localhost:7420").is_ok());
+        assert!(remote_url("http://[::1]:7420").is_ok());
+        let clear = remote_url("http://fleet.example:7420").unwrap_err();
+        assert!(clear.contains("use https://"), "{clear}");
+        assert!(remote_url("ftp://fleet.example").is_err());
+        assert!(remote_url("https://fleet.example/v0").is_err());
+        assert!(remote_url("https://").is_err());
+        // userinfo would hide the real host behind the loopback check.
+        let hidden = remote_url("http://localhost:80@fleet.example").unwrap_err();
+        assert!(hidden.contains("user@"), "{hidden}");
+        assert!(remote_url("https://user:pw@fleet.example:7420").is_err());
+    }
+
+    #[cfg(feature = "top")]
+    #[test]
+    fn a_ca_cert_file_must_hold_a_certificate() {
+        let err = ca_certs_of(b"not a pem", "ca.pem").unwrap_err();
+        assert!(err.contains("no PEM certificate"), "{err}");
+    }
+
+    #[cfg(feature = "top")]
+    #[test]
+    fn a_remote_host_is_checked_under_its_bearer() {
+        let spec = |addr: std::net::SocketAddr| RemoteHost {
+            url: format!("http://{addr}"),
+            token: std::sync::Arc::new(hekma_engine::SecretString::new("t")),
+            ca_certs: Vec::new(),
+        };
+        let refused = fake_host(|_, _| Some((401, r#"{"error":{"code":"unauthorized"}}"#)));
+        match HostClient::remote(&spec(refused)) {
+            Err(CallError::Coded { code, message }) => {
+                assert_eq!(code, "unauthorized");
+                assert!(message.contains("--bearer-secret"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a 401 is not a host"),
+        }
+        let foreign = fake_host(|_, _| Some((200, r#"{"api":"something-else"}"#)));
+        assert!(HostClient::remote(&spec(foreign)).is_err());
+        let host = fake_host(|_, path| match path {
+            "/v0/host" => Some((200, r#"{"hekma_version":"0.13.0"}"#)),
+            _ => Some((200, r#"{"api":"hekma-control-api","host_version":"0.1.0"}"#)),
+        });
+        let client = HostClient::remote(&spec(host)).unwrap();
+        assert!(client.is_remote());
+        // The hekma build, from /v0/host, not the host crate's version.
+        assert_eq!(client.hekma_version(), "0.13.0");
+        assert!(client.describe().starts_with("the Service Host at http://"));
+        // The token never shows in a debug print.
+        assert!(!format!("{:?}", spec(host)).contains("\"t\""));
     }
 }

@@ -342,21 +342,34 @@ Examples:
 #[cfg(feature = "top")]
 const TOP_AFTER_HELP: &str = "\
 Details:
-  A live, read-only view of the Fleet: every open Run, attention first (an
-  Anomaly, then held, silent and stale), with its budget meter and burn rate,
-  the live events, and tabs for the Fleet, Policies, calls and the Service
-  Host. enter opens a Run's budget, usage, events and its agent's log, read
-  from this machine's disk (--read-only hides the log). It changes nothing
-  and never starts a host: with none running it reads the state directory
-  every 2 s, and it moves to a host when one starts. It needs a terminal on
-  stdin and stdout and refuses under CI (exit 2); hekma ps --json and hekma
-  events give the same data in line mode. ? lists the keys; q or ctrl-c
-  quits. If the terminal is left raw after a kill, reset restores it.
+  A live view of the Fleet: every open Run, attention first (an Anomaly, then
+  held, silent and stale), with its budget meter and burn rate, the live
+  events, and tabs for the Fleet, Policies, calls and the Service Host. enter
+  opens a Run's budget, usage, events and its agent's log, read from this
+  machine's disk. With none running it reads the state directory every 2 s,
+  and it moves to a host when one starts.
+  Actions: p pause, r resume, h hold, u release, d drain, t stop, w reject,
+  c close, v reroute, b budget, e labels; space marks Runs, * takes every Run
+  the Selector matches. Anything that ends, parks or breaches a Run, or
+  touches more than one, asks first with the host's plan and the matching
+  CLI command; only y confirms (enter never does). resume, release and a
+  label edit act at once and leave an undo line. The first action with no
+  host asks before it starts one. Quitting does not cancel an action the
+  host is working on. --read-only turns every action key off, never starts a
+  host, and hides the log.
+  --host https://... watches a remote host, with its bearer token from
+  --bearer-secret NAME (the environment, then secrets.toml) and extra roots
+  from --ca-cert; the agent log is not available remotely.
+  It needs a terminal on stdin and stdout and refuses under CI (exit 2);
+  hekma ps --json and hekma events give the same data in line mode. ? lists
+  the keys; q or ctrl-c quits. If the terminal is left raw after a kill,
+  reset restores it.
 
 Examples:
   hekma top
   hekma top --selector env=prod
-  hekma top --read-only --limit 500";
+  hekma top --read-only --limit 500
+  hekma top --host https://fleet.example:7420 --bearer-secret FLEET_TOKEN";
 
 const WHY_AFTER_HELP: &str = "\
 Details:
@@ -592,13 +605,26 @@ enum Commands {
         /// read in full
         #[arg(long, value_name = "N")]
         limit: Option<u64>,
-        /// Hide the agent log pane, for a wall screen or a screen share
+        /// Only read: turn every action key off, never start a host, and
+        /// hide the agent log pane (for a wall screen or a screen share)
         #[arg(long)]
         read_only: bool,
         /// Capture the mouse: click selects, the wheel scrolls, a
         /// double-click opens (m toggles it)
         #[arg(long)]
         mouse: bool,
+        /// Watch a remote Service Host at this URL (https, or http on
+        /// loopback) instead of this state directory's own
+        #[arg(long, value_name = "URL")]
+        host: Option<String>,
+        /// With --host: the secret holding the host's bearer token, resolved
+        /// as serve resolves it (the environment, then secrets.toml)
+        #[arg(long, value_name = "NAME", requires = "host")]
+        bearer_secret: Option<String>,
+        /// With --host: a PEM file of roots to trust for the host, tried
+        /// after the built-in web roots (for a private CA)
+        #[arg(long, value_name = "FILE", requires = "host")]
+        ca_cert: Option<std::path::PathBuf>,
     },
     /// Say why an agent or Run is in its state, and what undoes it
     #[command(
@@ -2366,11 +2392,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             limit,
             read_only,
             mouse,
+            host,
+            bearer_secret,
+            ca_cert,
         }) => top::run(top::TopArgs {
             selector,
             limit,
             read_only,
             mouse,
+            host,
+            bearer_secret,
+            ca_cert,
         }),
         Some(Commands::Why { target, json }) => cli::why::run(&target, json),
         Some(Commands::Doctor { json }) => cli::doctor::run(json),

@@ -3,26 +3,26 @@ source: crates/hekma/src/top/view_tests.rs
 expression: "frame(&model, &theme, width, height)"
 ---
 ┌─ hekma top ───────────────────────────────────────────── ● live · 14:02:07Z ─┐
-│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host      5 listed · 3 need you │
-├─ Y┌─ KEYS ───────────────────────────────────────────── ? or esc closes ─┐e ─┤
-│   │ MOVE                                                                 │   │
-│ ▸ │ ↑ ↓  j k        move                  1–5     switch tab             │   │
-│   │ PgUp PgDn  g G  page, first, last     enter   open the Run           │   │
-│   │ esc             back, cancel          ctrl-c  quit                   │   │
+│ [1┌─ KEYS ───────────────────────────────────────────── ? or esc closes ─┐ou │
+├─ Y│ MOVE                                  VIEW                           │e ─┤
+│   │ ↑ ↓  j k        move                  s   sort: attention, %, tok/s, │   │
+│ ▸ │ PgUp PgDn  g G  page, first, last         newest, name               │   │
+│   │ enter           open the Run          x   exceptions only / all open │   │
+│   │ esc             back, cancel          Z   clear ended Runs           │   │
+│   │ 1–5             switch tab            m   mouse on/off               │   │
 │   │                                                                      │   │
-│   │ FIND                                  VIEW                           │   │
-│   │ /   Selector, as --selector           s   sort: attention, %, tok/s, │   │
-│   │ f   find by name or id                    newest, name               │   │
-│   │                                       x   exceptions only / all open │   │
-│   │                                       Z   clear ended Runs           │   │
+│   │ FIND                                                                 │   │
+│   │ /   Selector, as --selector           f   find by name, id or the    │   │
+│   │                                           end of an id               │   │
 │   │                                                                      │   │
-│   │ This view reads; it changes nothing. hekma agent, hekma hold and     │   │
-│   │ hekma budget act on agents and Runs.                                 │   │
-│   │                                                                      │   │
-│   │ m   mouse on/off (off keeps the terminal's own select and copy)      │   │
-├─ r│ ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit          │───┤
-│ …5│                                                                      │ve │
-│ ▴ └──────────────────────────────────────────────────────────────────────┘   │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ ↑↓ move · enter open · / selector · s sort · x exceptions · ? help · q quit  │
+│   │ ACT (ask first: only y confirms, enter never does)                   │   │
+│   │ p  pause         d  drain           w  reject its calls              │   │
+│   │ t  stop (- + window)                c  close (no process)            │   │
+│   │ h  hold its calls                   v  reroute its calls             │   │
+│   │ b  budget, this Run only                                             │   │
+├─ r│ ACT AT ONCE (leave an undo line)                                     │───┤
+│ …5│ r  resume        u  release         e  labels                        │ve │
+│ ▴ │                                                                      │   │
+├───│ space  mark Runs for the next action   esc clears the marks          │───┤
+│ ↑↓└──────────────────────────────────────────────────────────────────────┘t  │
 └──────────────────────────────────────────────────────────────────────────────┘

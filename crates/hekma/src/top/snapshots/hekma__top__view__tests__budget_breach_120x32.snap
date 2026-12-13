@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first · order held ───────────────────────────────────────── selector: none ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ pay-triage      hermes     supervised  ● active  —               █████░░░░░│   56%       ≈ 840 88.0M               │
+│   claims-b        mock       supervised  ■ ended   —               — no limit                  — —                   │
+│                     ┌─ BUDGET pay-triage · this Run only ──────────────────────────────────────┐                     │
+│                     │                       now                       new                      │                     │
+│                     │ ▸ tokens per run      112000000 of 200000000    100000000_               │                     │
+│                     │   tokens cumulative   —                                                  │                     │
+│                     │   dollars per run     —                                                  │                     │
+│                     │   dollars cumulative  —                                                  │                     │
+│                     │   breach action                                 < leave as it is >       │                     │
+│                     │                                                                          │                     │
+│                     │ ! This breaches at once:                                                 │                     │
+├─ pay-triage ────────│ tokens per run: 112000000 used, at or past the new 100000000             │─────────────────────┤
+│ RUN        run_01M9N│ A breach fires the Breach Action the moment you confirm: warn serves the │                     │
+│ CONTROL    supervise│   next call with a warning, pause parks it (the Run is paused), stop     │ out 140             │
+│ STATUS     ● active │   ends the Run, block refuses it with HTTP 402. The next screen shows    │e                    │
+│ ON BREACH  warn (fro│   which applies.                                                         │out 90               │
+│                     │                                                                          │                     │
+│ tokens per run     █│ tokens: whole numbers (150000000) · dollars: 12.50 · blank leaves a      │r run · warn         │
+│ burn               ≈│   limit · - clears this Run's own                                        │er                   │
+│                     │ tab or ↑↓ next field · ←→ breach action · enter shows the host's plan    │ paused              │
+│                     │   (asks first) · esc cancels                                             │e                    │
+│                     └──────────────────────────────────────────────────────────────────────────┘→ running            │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 4–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · space mark · ? keys, actions · q quit      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

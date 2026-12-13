@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top › pay-triage ──────────────────────────────── ● live · 14:02:07Z ─┐
+│ ● active · supervised · hermes                           last seen 14:02:01Z │
+│ run_01M9NG78Z7HVPA9WH9DNQFHXN9                                      esc back │
+│ keys here          p pause · h hold · d drain · t stop · w reject · v rerout │
+│ not here           r resume (verb-unavailable) · u release (verb-unavailable │
+├─ BUDGET ─────────────────────────────────────────────────────────────────────┤
+│ tokens per run     █████░░░░░│   56%  112M of 200M  88.0M left               │
+│ on breach          warn · from Policy fleet-prod                             │
+│ burn               ≈ 840 tok/s, 60 s average                                 │
+│ at this rate       ≈ 28 h to the per-run token limit                         │
+├─ EVENTS · this Run · newest first ───────────────────────────────────────────┤
+│ 14:02:03  usage_update   in 800 / out 90                                     │
+│ 13:20:04  transition     starting → running                                  │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ esc back · ? help · q quit                                                   │
+└──────────────────────────────────────────────────────────────────────────────┘

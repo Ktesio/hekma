@@ -6,11 +6,19 @@
 //! The selection is a Run id, never a row index: the board re-sorts as data
 //! arrives (attention first, a read every 2 s, a re-read when an event names
 //! a Run), and the row under the cursor stays the Run that was selected.
+//!
+//! Actions (C6) bind to the Run ids they were pressed on, never a row: the
+//! board's order freezes while a dialog or a mark is open, and the action
+//! carries its ids to the host whatever the board does next.
 
 use std::collections::{BTreeSet, VecDeque};
 
 use hekma_engine::{LimitUse, RunStatus, RunSummary, ScopeUsage};
 
+use super::action::{
+    parse_budget, parse_labels, step_window, Action as Act, ActionFeed, ActionRequest, Payload,
+    Plan, RunRef, Target, Verb, BREACH_CHOICES, BUDGET_FIELDS, DEFAULT_STOP_WINDOW,
+};
 use super::data::{Detail, EventLine, Feed, Request, RunRow, Snapshot, SourceState, Tab};
 use super::input::Action;
 
@@ -74,6 +82,82 @@ pub(crate) enum Typing {
     Selector,
 }
 
+/// A dialog over the screen. Each defaults to no: only `y` confirms, and
+/// `enter` never does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Dialog {
+    /// The first action with no host running: `This starts a Service Host
+    /// on <state dir>. Continue? [y/N]`.
+    StartHost { action: Act },
+    /// The host is asked for the action's plan.
+    Planning { action: Act },
+    /// The host's plan, its blast radius and the matching CLI command.
+    Confirm {
+        action: Act,
+        plan: Plan,
+        /// Why the plan was made again (the Runs changed, the set token
+        /// expired), when it was.
+        changed: Option<String>,
+        /// `enter` was pressed: say that only `y` confirms.
+        enter_hint: bool,
+    },
+    /// The budget editor.
+    Budget(BudgetEditor),
+    /// A line to type: a label edit (`e`) or a route (`v`).
+    Text {
+        verb: Verb,
+        run: RunRef,
+        text: String,
+        error: Option<String>,
+    },
+    /// Something could not be planned or done: why.
+    Failed { title: String, message: String },
+    /// `q` with actions still in flight.
+    Quit,
+}
+
+/// The budget editor's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BudgetEditor {
+    /// The Run, as bound.
+    pub(crate) run: RunRef,
+    /// What is typed into each limit field.
+    pub(crate) fields: [String; 4],
+    /// The breach action picked (an index into [`BREACH_CHOICES`]).
+    pub(crate) breach: usize,
+    /// The field with the cursor (`4` is the breach action).
+    pub(crate) focus: usize,
+    /// The Run's limits as the board read them.
+    pub(crate) uses: Vec<LimitUse>,
+    /// Why the typed values were refused, when they were.
+    pub(crate) error: Option<String>,
+}
+
+/// An action the host is working on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InFlight {
+    /// The action.
+    pub(crate) action: Act,
+    /// When it was sent (`14:02:07Z`).
+    pub(crate) since: String,
+}
+
+impl InFlight {
+    /// `stopping pay-triage since 14:02:07Z (up to 30 s)`.
+    pub(crate) fn words(&self) -> String {
+        let mut text = format!(
+            "{} {} since {}",
+            self.action.verb.gerund(),
+            self.action.target.words(),
+            self.since
+        );
+        if let Payload::Stop { window_secs } = self.action.payload {
+            text.push_str(&format!(" (up to {window_secs} s)"));
+        }
+        text
+    }
+}
+
 /// The whole screen's state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Model {
@@ -126,6 +210,27 @@ pub(crate) struct Model {
     more_requested: bool,
     /// `q` or `ctrl-c`.
     pub(crate) quit: bool,
+    /// The state directory a first action would start a host on (`None`
+    /// for a remote host, which is never started).
+    pub(crate) state_dir: Option<String>,
+    /// `--host`: the remote host's URL.
+    pub(crate) remote: Option<String>,
+    /// `space`: the marked Runs, in the order they were marked.
+    pub(crate) marks: Vec<RunRef>,
+    /// `*`: the next set verb acts on every Run the Selector matches (the
+    /// host's minted set), not on the selected or marked Runs.
+    pub(crate) whole_selector: bool,
+    /// The board's order while a dialog or a mark is open (it does not
+    /// re-sort under the cursor then).
+    frozen: Option<Vec<String>>,
+    /// The dialog on screen.
+    pub(crate) dialog: Option<Dialog>,
+    /// The actions the host is working on, oldest first.
+    pub(crate) inflight: Vec<InFlight>,
+    /// The last action's result and its undo, until the next key.
+    pub(crate) done: Option<String>,
+    /// The last action number handed out.
+    last_action: u64,
 }
 
 impl Model {
@@ -140,14 +245,30 @@ impl Model {
         }
     }
 
+    /// The model for a local state root: a first action asks before it
+    /// starts a host on `state_dir`.
+    pub(crate) fn with_state_dir(mut self, state_dir: impl Into<String>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
+    /// The model for a remote host (`--host`): never started, named in the
+    /// header.
+    pub(crate) fn with_remote(mut self, url: impl Into<String>) -> Self {
+        self.remote = Some(url.into());
+        self.state_dir = None;
+        self
+    }
+
     /// Apply one message; the requests say what the data thread should
     /// read now.
     pub(crate) fn update(&mut self, msg: Msg) -> Vec<Request> {
         match msg {
             Msg::Action(action) => self.act(action),
             Msg::Feed(feed) => {
-                self.take(feed);
-                self.page_in()
+                let mut requests = self.take(feed);
+                requests.extend(self.page_in());
+                requests
             }
             Msg::Page(page) => {
                 self.page = page.max(1);
@@ -166,8 +287,9 @@ impl Model {
 
     // ---- data --------------------------------------------------------
 
-    fn take(&mut self, feed: Feed) {
+    fn take(&mut self, feed: Feed) -> Vec<Request> {
         match feed {
+            Feed::Action(feed) => return self.take_action(*feed),
             Feed::Source(source) => self.source = source,
             Feed::Snapshot(snapshot) => {
                 self.snapshot = Some(*snapshot);
@@ -192,6 +314,7 @@ impl Model {
             }
             Feed::Notice(notice) => self.notice = Some(notice),
         }
+        Vec::new()
     }
 
     /// Keep the selection on the same Run after the rows changed: its new
@@ -243,6 +366,10 @@ impl Model {
 
     fn act(&mut self, action: Action) -> Vec<Request> {
         self.notice = None;
+        self.done = None;
+        if self.dialog.is_some() {
+            return self.dialog_key(action);
+        }
         if self.help {
             if matches!(action, Action::Help | Action::Back | Action::Quit) {
                 self.help = false;
@@ -256,8 +383,27 @@ impl Model {
             return self.type_key(action);
         }
         match action {
+            Action::Quit if !self.inflight.is_empty() => {
+                self.open_dialog(Dialog::Quit);
+                Vec::new()
+            }
             Action::Quit => {
                 self.quit = true;
+                Vec::new()
+            }
+            Action::Verb(verb) => self.verb_key(verb),
+            Action::Mark => {
+                self.mark();
+                Vec::new()
+            }
+            Action::WholeSelector => {
+                if self.selector.is_none() {
+                    self.notice = Some(
+                        "* acts on every Run a Selector matches: set one with / first".to_string(),
+                    );
+                } else {
+                    self.whole_selector = !self.whole_selector;
+                }
                 Vec::new()
             }
             Action::Help => {
@@ -277,6 +423,12 @@ impl Model {
                     self.detail = None;
                     self.detail_data = None;
                     return vec![Request::Detail(None)];
+                }
+                if !self.marks.is_empty() || self.whole_selector {
+                    self.marks.clear();
+                    self.whole_selector = false;
+                    self.unfreeze_if_idle();
+                    return Vec::new();
                 }
                 if !self.find.is_empty() {
                     self.find.clear();
@@ -319,7 +471,16 @@ impl Model {
                 self.mouse = !self.mouse;
                 Vec::new()
             }
-            Action::Redraw | Action::Type(_) | Action::Erase | Action::Submit => Vec::new(),
+            Action::Redraw
+            | Action::Type(_)
+            | Action::Erase
+            | Action::Submit
+            | Action::Yes
+            | Action::No
+            | Action::NextField
+            | Action::PrevField
+            | Action::Left
+            | Action::Right => Vec::new(),
         }
     }
 
@@ -358,7 +519,7 @@ impl Model {
                 if selector {
                     return self.apply_selector();
                 }
-                Vec::new()
+                self.resolve_find()
             }
             Action::Quit => {
                 self.quit = true;
@@ -460,6 +621,663 @@ impl Model {
         }
     }
 
+    // ---- actions -----------------------------------------------------
+
+    /// How the keyboard reads keys now.
+    pub(crate) fn mode(&self) -> super::input::Mode {
+        use super::input::Mode;
+        match &self.dialog {
+            Some(Dialog::Budget(_) | Dialog::Text { .. }) => Mode::Editor,
+            Some(_) => Mode::Dialog,
+            None if self.typing != Typing::Nothing => Mode::Typing,
+            None => Mode::Command,
+        }
+    }
+
+    /// Whether the board's order is frozen (a dialog or a mark is open).
+    pub(crate) fn frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+
+    fn freeze(&mut self) {
+        if self.frozen.is_none() {
+            self.frozen = Some(self.board_ids());
+        }
+    }
+
+    /// Let the board re-sort again once no dialog and no mark holds it.
+    fn unfreeze_if_idle(&mut self) {
+        if self.dialog.is_none() && self.marks.is_empty() && self.frozen.take().is_some() {
+            self.reselect();
+        }
+    }
+
+    fn open_dialog(&mut self, dialog: Dialog) {
+        self.freeze();
+        self.dialog = Some(dialog);
+    }
+
+    fn close_dialog(&mut self) {
+        self.dialog = None;
+        self.unfreeze_if_idle();
+    }
+
+    /// The Run a row is, as an action binds it.
+    fn run_ref(row: &RunRow) -> RunRef {
+        RunRef {
+            run_id: row.run_id().to_string(),
+            name: run_name(&row.summary),
+            agent: row
+                .summary
+                .record
+                .process_owner
+                .then(|| row.summary.record.instance.clone())
+                .flatten(),
+        }
+    }
+
+    /// The Run the cursor is on (or the open detail's), bound by id.
+    fn current_ref(&self) -> Option<RunRef> {
+        if let Some(id) = &self.detail {
+            return Some(match self.detail_row() {
+                Some(row) => Self::run_ref(row),
+                None => RunRef {
+                    run_id: id.clone(),
+                    name: id.clone(),
+                    agent: None,
+                },
+            });
+        }
+        self.selected_run().map(Self::run_ref)
+    }
+
+    /// `space`: mark the selected Run, or unmark it.
+    fn mark(&mut self) {
+        if self.tab != Tab::Runs || self.detail.is_some() {
+            return;
+        }
+        let Some(run) = self.selected_run().map(Self::run_ref) else {
+            return;
+        };
+        if let Some(at) = self.marks.iter().position(|m| m.run_id == run.run_id) {
+            self.marks.remove(at);
+            self.unfreeze_if_idle();
+        } else {
+            self.freeze();
+            self.marks.push(run);
+        }
+    }
+
+    /// Whether a Run is marked.
+    pub(crate) fn is_marked(&self, run_id: &str) -> bool {
+        self.marks.iter().any(|m| m.run_id == run_id)
+    }
+
+    /// What a verb acts on: the open detail's Run; else the whole Selector
+    /// (`*`), the marked Runs, or the selected Run. The budget and label
+    /// editors take the selected Run only.
+    fn target_for(&self, verb: Verb) -> Option<Target> {
+        if self.detail.is_some() || !verb.takes_a_set() {
+            return self.current_ref().map(|run| Target::Runs(vec![run]));
+        }
+        if self.whole_selector {
+            if let Some(selector) = &self.selector {
+                return Some(Target::Selector(selector.clone()));
+            }
+        }
+        if !self.marks.is_empty() {
+            return Some(Target::Runs(self.marks.clone()));
+        }
+        self.current_ref().map(|run| Target::Runs(vec![run]))
+    }
+
+    fn next_action(&mut self, verb: Verb, target: Target, payload: Payload) -> Act {
+        self.last_action += 1;
+        Act {
+            id: self.last_action,
+            verb,
+            target,
+            payload,
+        }
+    }
+
+    /// An action key.
+    fn verb_key(&mut self, verb: Verb) -> Vec<Request> {
+        if self.read_only {
+            self.notice = Some(
+                "actions are off: top was started with --read-only, so it only reads".to_string(),
+            );
+            return Vec::new();
+        }
+        if self.tab != Tab::Runs && self.detail.is_none() {
+            self.notice = Some(format!("{} acts on Runs: 1 shows the board", verb.key()));
+            return Vec::new();
+        }
+        let Some(target) = self.target_for(verb) else {
+            self.notice = Some("no Run is selected".to_string());
+            return Vec::new();
+        };
+        match verb {
+            Verb::Budget => {
+                let Target::Runs(runs) = &target else {
+                    return Vec::new();
+                };
+                let run = runs[0].clone();
+                let uses = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.runs.iter().find(|row| row.run_id() == run.run_id))
+                    .map(|row| limit_uses(&row.summary))
+                    .unwrap_or_default();
+                self.open_dialog(Dialog::Budget(BudgetEditor {
+                    run,
+                    fields: Default::default(),
+                    breach: 0,
+                    focus: 0,
+                    uses,
+                    error: None,
+                }));
+                Vec::new()
+            }
+            Verb::Labels | Verb::Reroute => {
+                let Target::Runs(runs) = &target else {
+                    self.notice = Some(
+                        "v reroutes the selected Run, not a whole Selector: press * to turn it \
+                         off first"
+                            .to_string(),
+                    );
+                    return Vec::new();
+                };
+                if verb == Verb::Reroute && runs.len() > 1 {
+                    self.notice =
+                        Some("v reroutes the selected Run; unmark the others first".to_string());
+                    return Vec::new();
+                }
+                self.open_dialog(Dialog::Text {
+                    verb,
+                    run: runs[0].clone(),
+                    text: String::new(),
+                    error: None,
+                });
+                Vec::new()
+            }
+            _ => {
+                let payload = match verb {
+                    Verb::Stop => Payload::Stop {
+                        window_secs: DEFAULT_STOP_WINDOW,
+                    },
+                    _ => Payload::Plain,
+                };
+                let action = self.next_action(verb, target, payload);
+                self.begin(action)
+            }
+        }
+    }
+
+    /// Start an action: ask the host for its plan, or first ask whether to
+    /// start a host.
+    fn begin(&mut self, action: Act) -> Vec<Request> {
+        match &self.source {
+            SourceState::Live { .. } => {
+                self.open_dialog(Dialog::Planning {
+                    action: action.clone(),
+                });
+                vec![Request::Action(Box::new(ActionRequest::Plan {
+                    action,
+                    start_host: false,
+                }))]
+            }
+            SourceState::ReadOnly { .. } if self.remote.is_none() => {
+                self.open_dialog(Dialog::StartHost { action });
+                Vec::new()
+            }
+            SourceState::Lost { .. } => {
+                self.close_dialog();
+                self.notice = Some(
+                    "the host is not answering, so actions are off until it does (ctrl-r tries \
+                     now)"
+                        .to_string(),
+                );
+                Vec::new()
+            }
+            _ => {
+                self.close_dialog();
+                self.notice =
+                    Some("top is still connecting to the host; try again in a moment".to_string());
+                Vec::new()
+            }
+        }
+    }
+
+    /// A key while a dialog is open.
+    fn dialog_key(&mut self, key: Action) -> Vec<Request> {
+        let Some(dialog) = self.dialog.clone() else {
+            return Vec::new();
+        };
+        match dialog {
+            Dialog::Quit => match key {
+                Action::Yes | Action::Quit => {
+                    self.quit = true;
+                    Vec::new()
+                }
+                Action::No | Action::Back => {
+                    self.close_dialog();
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+            Dialog::Failed { .. } => {
+                if matches!(
+                    key,
+                    Action::Yes | Action::No | Action::Back | Action::Submit | Action::Quit
+                ) {
+                    self.close_dialog();
+                }
+                Vec::new()
+            }
+            Dialog::Planning { action } => {
+                if matches!(key, Action::No | Action::Back | Action::Quit) {
+                    if action.verb.may_act_at_once() {
+                        // Resume, release and a label edit act on their
+                        // thread without coming back when the plan reaches
+                        // only this Run, so cancelling cannot stop them:
+                        // keep the action in flight, so its result (and
+                        // undo line) still shows, and say so.
+                        self.notice = Some(format!(
+                            "{} {} may already be done: it acts at once when it reaches only \
+                             this Run, so its result shows here when the host answers",
+                            action.verb.word(),
+                            action.target.words()
+                        ));
+                        self.inflight.push(InFlight {
+                            action,
+                            since: super::source::clock_now(),
+                        });
+                    }
+                    // Any other plan that arrives later finds no dialog and
+                    // is dropped; nothing was done.
+                    self.close_dialog();
+                }
+                Vec::new()
+            }
+            Dialog::StartHost { action } => match key {
+                Action::Yes => {
+                    self.dialog = Some(Dialog::Planning {
+                        action: action.clone(),
+                    });
+                    vec![Request::Action(Box::new(ActionRequest::Plan {
+                        action,
+                        start_host: true,
+                    }))]
+                }
+                Action::No | Action::Back | Action::Quit => {
+                    self.close_dialog();
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+            Dialog::Confirm {
+                mut action,
+                plan,
+                changed,
+                ..
+            } => match key {
+                Action::Yes if !plan.nothing_acts() => {
+                    self.inflight.push(InFlight {
+                        action: action.clone(),
+                        since: super::source::clock_now(),
+                    });
+                    self.close_dialog();
+                    vec![Request::Action(Box::new(ActionRequest::Act {
+                        action,
+                        shown: plan,
+                    }))]
+                }
+                Action::No | Action::Back | Action::Quit => {
+                    self.close_dialog();
+                    Vec::new()
+                }
+                Action::Submit => {
+                    self.dialog = Some(Dialog::Confirm {
+                        action,
+                        plan,
+                        changed,
+                        enter_hint: true,
+                    });
+                    Vec::new()
+                }
+                Action::Type(c @ ('-' | '+')) => {
+                    if let Payload::Stop { window_secs } = &mut action.payload {
+                        *window_secs = step_window(*window_secs, c == '+');
+                    }
+                    self.dialog = Some(Dialog::Confirm {
+                        action,
+                        plan,
+                        changed,
+                        enter_hint: false,
+                    });
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+            Dialog::Text {
+                verb,
+                run,
+                mut text,
+                ..
+            } => match key {
+                Action::Back => {
+                    self.close_dialog();
+                    Vec::new()
+                }
+                Action::Type(c) => {
+                    text.push(c);
+                    self.dialog = Some(Dialog::Text {
+                        verb,
+                        run,
+                        text,
+                        error: None,
+                    });
+                    Vec::new()
+                }
+                Action::Erase => {
+                    text.pop();
+                    self.dialog = Some(Dialog::Text {
+                        verb,
+                        run,
+                        text,
+                        error: None,
+                    });
+                    Vec::new()
+                }
+                Action::Submit => self.submit_text(verb, run, text),
+                _ => Vec::new(),
+            },
+            Dialog::Budget(editor) => self.budget_key(editor, key),
+        }
+    }
+
+    fn submit_text(&mut self, verb: Verb, run: RunRef, text: String) -> Vec<Request> {
+        let payload = if verb == Verb::Labels {
+            match parse_labels(&text) {
+                Ok((set, remove)) => Payload::Labels { set, remove },
+                Err(error) => {
+                    self.dialog = Some(Dialog::Text {
+                        verb,
+                        run,
+                        text,
+                        error: Some(error),
+                    });
+                    return Vec::new();
+                }
+            }
+        } else {
+            let route = text.trim();
+            if !route.is_empty() && !route.contains('/') {
+                self.dialog = Some(Dialog::Text {
+                    verb,
+                    run,
+                    error: Some(format!(
+                        "`{route}`: a route is <binding>/<route>; leave it empty to send the \
+                         calls back"
+                    )),
+                    text,
+                });
+                return Vec::new();
+            }
+            Payload::Reroute {
+                route: (!route.is_empty()).then(|| route.to_string()),
+            }
+        };
+        let action = self.next_action(verb, Target::Runs(vec![run]), payload);
+        self.begin(action)
+    }
+
+    fn budget_key(&mut self, mut editor: BudgetEditor, key: Action) -> Vec<Request> {
+        let last = BUDGET_FIELDS.len();
+        match key {
+            Action::Back => {
+                self.close_dialog();
+                return Vec::new();
+            }
+            Action::NextField | Action::Down => editor.focus = (editor.focus + 1) % (last + 1),
+            Action::PrevField | Action::Up => editor.focus = (editor.focus + last) % (last + 1),
+            Action::Left | Action::Right if editor.focus == last => {
+                let n = BREACH_CHOICES.len();
+                editor.breach = if key == Action::Right {
+                    (editor.breach + 1) % n
+                } else {
+                    (editor.breach + n - 1) % n
+                };
+            }
+            Action::Type(' ') if editor.focus == last => {
+                editor.breach = (editor.breach + 1) % BREACH_CHOICES.len();
+            }
+            Action::Type(c) if editor.focus < last => {
+                editor.fields[editor.focus].push(c);
+                editor.error = None;
+            }
+            Action::Erase if editor.focus < last => {
+                editor.fields[editor.focus].pop();
+                editor.error = None;
+            }
+            Action::Submit => {
+                return match parse_budget(&editor.fields, BREACH_CHOICES[editor.breach]) {
+                    Ok(change) => {
+                        let run = editor.run.clone();
+                        let action = self.next_action(
+                            Verb::Budget,
+                            Target::Runs(vec![run]),
+                            Payload::Budget { change },
+                        );
+                        self.begin(action)
+                    }
+                    Err(error) => {
+                        editor.error = Some(error);
+                        self.dialog = Some(Dialog::Budget(editor));
+                        Vec::new()
+                    }
+                };
+            }
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Budget(editor));
+        Vec::new()
+    }
+
+    /// The action an action thread's feed is about, from the dialog or the
+    /// in-flight list.
+    fn action_of(&self, id: u64) -> Option<Act> {
+        let from_dialog = match &self.dialog {
+            Some(Dialog::Planning { action } | Dialog::StartHost { action }) if action.id == id => {
+                Some(action.clone())
+            }
+            _ => None,
+        };
+        from_dialog.or_else(|| {
+            self.inflight
+                .iter()
+                .find(|f| f.action.id == id)
+                .map(|f| f.action.clone())
+        })
+    }
+
+    /// Whether the dialog on screen is waiting for action `id`.
+    fn dialog_waits_for(&self, id: u64) -> bool {
+        matches!(
+            &self.dialog,
+            Some(Dialog::Planning { action } | Dialog::StartHost { action }) if action.id == id
+        )
+    }
+
+    fn take_action(&mut self, feed: ActionFeed) -> Vec<Request> {
+        if let ActionFeed::Resolved { suffix, found } = feed {
+            return self.take_resolved(&suffix, found);
+        }
+        let Some(id) = feed.id() else {
+            return Vec::new();
+        };
+        let Some(action) = self.action_of(id) else {
+            // A plan for a dialog that was cancelled: nothing was done.
+            return Vec::new();
+        };
+        let waiting = self.dialog_waits_for(id);
+        self.inflight.retain(|f| f.action.id != id);
+        match feed {
+            ActionFeed::Planned { plan, .. } => {
+                if waiting {
+                    if plan.nothing_acts() {
+                        self.dialog = Some(Dialog::Failed {
+                            title: dialog_title(&action),
+                            message: refusal_text(&action, &plan),
+                        });
+                    } else {
+                        self.dialog = Some(Dialog::Confirm {
+                            action,
+                            plan,
+                            changed: None,
+                            enter_hint: false,
+                        });
+                    }
+                }
+            }
+            ActionFeed::Replanned { plan, why, .. } => {
+                if self.dialog.is_none() || waiting {
+                    self.open_dialog(Dialog::Confirm {
+                        action,
+                        plan,
+                        changed: Some(why),
+                        enter_hint: false,
+                    });
+                } else {
+                    self.notice = Some(format!(
+                        "{} {}: {why}; press {} again to see the new plan",
+                        action.verb.word(),
+                        action.target.words(),
+                        action.verb.key()
+                    ));
+                }
+            }
+            ActionFeed::Failed { refused, .. } => {
+                let message = if refused.code == "too-many-runs" {
+                    format!(
+                        "The Selector matches more than 1000 Runs, and a set is never cut. Narrow \
+                         it with / (more labels), or act from the CLI in parts. {}",
+                        refused.message
+                    )
+                } else {
+                    refused.message
+                };
+                if waiting || self.dialog.is_none() {
+                    self.open_dialog(Dialog::Failed {
+                        title: if refused.code == "too-many-runs" {
+                            "TOO MANY RUNS".to_string()
+                        } else {
+                            dialog_title(&action)
+                        },
+                        message,
+                    });
+                } else {
+                    self.notice = Some(message);
+                }
+            }
+            ActionFeed::Done {
+                results,
+                notes,
+                undo,
+                ..
+            } => {
+                if waiting {
+                    self.close_dialog();
+                }
+                let failed: Vec<_> = results
+                    .iter()
+                    .filter_map(|r| r.result.as_ref().err())
+                    .collect();
+                if let Some(first) = failed.first() {
+                    self.notice = Some(if results.len() == 1 {
+                        format!(
+                            "{} was not {}: {}",
+                            action.target.words(),
+                            action.verb.past(),
+                            first.message
+                        )
+                    } else {
+                        format!(
+                            "{} of {} Runs were not {}; the first refusal: {}",
+                            failed.len(),
+                            results.len(),
+                            action.verb.past(),
+                            first.message
+                        )
+                    });
+                } else {
+                    self.done = Some(done_line(&action, &results, &notes, undo.as_deref()));
+                    if !matches!(action.target, Target::Runs(ref runs) if runs.len() == 1) {
+                        self.marks.clear();
+                        self.whole_selector = false;
+                    }
+                }
+                self.unfreeze_if_idle();
+            }
+            ActionFeed::Resolved { .. } => {}
+        }
+        Vec::new()
+    }
+
+    /// The find box: the end of a Run id (6 or more letters and digits)
+    /// that no loaded row matches is looked up on the host (C2's resolver)
+    /// or in the state directory, and a single match opens.
+    fn resolve_find(&mut self) -> Vec<Request> {
+        let Some(suffix) = crate::cli::run_ref::suffix_shape(&self.find) else {
+            return Vec::new();
+        };
+        // A loaded row the find box already shows (by name or id) needs no
+        // lookup; only an id end nothing on the board matches does.
+        if !self.board().is_empty() {
+            return Vec::new();
+        }
+        vec![Request::Action(Box::new(ActionRequest::Resolve {
+            suffix: suffix.to_string(),
+        }))]
+    }
+
+    fn take_resolved(
+        &mut self,
+        suffix: &str,
+        found: Result<(Vec<String>, bool), String>,
+    ) -> Vec<Request> {
+        match found {
+            Ok((matches, _)) if matches.len() == 1 => {
+                let id = matches[0].clone();
+                self.find.clear();
+                self.reselect();
+                let mut requests = self.switch(Tab::Runs);
+                self.detail = Some(id.clone());
+                self.detail_data = None;
+                requests.push(Request::Detail(Some(id)));
+                requests
+            }
+            Ok((matches, truncated)) if !matches.is_empty() => {
+                let more = if truncated { ", …" } else { "" };
+                self.notice = Some(format!(
+                    "{suffix} is the end of {} Run ids ({}{more}); type more of the id",
+                    matches.len(),
+                    matches.join(", ")
+                ));
+                Vec::new()
+            }
+            Ok(_) => {
+                self.notice = Some(format!("no Run's id ends in {suffix}"));
+                Vec::new()
+            }
+            Err(why) => {
+                self.notice = Some(format!("{suffix} could not be looked up: {why}"));
+                Vec::new()
+            }
+        }
+    }
+
     // ---- the board ---------------------------------------------------
 
     /// The board's rows: cleared, `x` and `f` applied, in the active order.
@@ -480,6 +1298,17 @@ impl Model {
             })
             .collect();
         rows.sort_by(|a, b| order(self.sort, a, b));
+        if let Some(frozen) = &self.frozen {
+            // Frozen: the order the board had when the dialog or the first
+            // mark opened; Runs that arrived since go after it.
+            let at = |row: &RunRow| {
+                frozen
+                    .iter()
+                    .position(|id| id == row.run_id())
+                    .unwrap_or(usize::MAX)
+            };
+            rows.sort_by_key(|row| at(row));
+        }
         rows
     }
 
@@ -628,6 +1457,85 @@ fn order(sort: SortKey, a: &RunRow, b: &RunRow) -> std::cmp::Ordering {
             .cmp(&run_name(&b.summary))
             .then_with(newest),
     }
+}
+
+/// Every limit the engine names for a Run, against its real totals (the
+/// budget editor's NOW and USED columns).
+pub(crate) fn limit_uses(summary: &RunSummary) -> Vec<LimitUse> {
+    let Some(budget) = summary.budget.as_ref() else {
+        return Vec::new();
+    };
+    let usage = ScopeUsage::of_run(&summary.usage, summary.cumulative_usage.as_ref());
+    budget.view.limit_uses_with(&usage)
+}
+
+/// A dialog's title for an action (`STOP pay-triage?`).
+pub(crate) fn dialog_title(action: &Act) -> String {
+    format!(
+        "{} {}?",
+        action.verb.word().to_uppercase(),
+        action.target.words()
+    )
+}
+
+/// Why nothing in a plan would act: each Run's refusal.
+fn refusal_text(action: &Act, plan: &Plan) -> String {
+    match plan {
+        Plan::Runs(plans) => {
+            let reasons: Vec<String> = plans
+                .iter()
+                .filter_map(|run| run.plan.as_ref().err().map(|r| (run, r)))
+                .map(|(run, refused)| {
+                    format!("{} ({}): {}", run.run.name, refused.code, refused.message)
+                })
+                .collect();
+            format!(
+                "The host says {} is not available here, so nothing was done. {}",
+                action.verb.word(),
+                reasons.join("; ")
+            )
+        }
+        Plan::Set { .. } => format!(
+            "No open Run matches {}, so nothing was done.",
+            action.target.words()
+        ),
+        Plan::Budget { outcome, .. } => match outcome.as_ref() {
+            Err(refused) => format!(
+                "The host refused this change, so nothing was done ({}): {}",
+                refused.code, refused.message
+            ),
+            Ok(_) => String::new(),
+        },
+    }
+}
+
+/// The result line after an action, with its undo.
+fn done_line(
+    action: &Act,
+    results: &[super::action::RunResult],
+    notes: &[String],
+    undo: Option<&str>,
+) -> String {
+    let outcome = results
+        .first()
+        .and_then(|r| r.result.as_ref().ok())
+        .cloned()
+        .unwrap_or_else(|| action.verb.past().to_string());
+    let mut line = if results.len() == 1 {
+        format!("{} {outcome}", action.target.words())
+    } else {
+        format!("{} Runs {}", results.len(), action.verb.past())
+    };
+    if let Some(hint) = action.verb.undo_hint() {
+        line.push_str(&format!(" · {hint}"));
+    }
+    if let Some(undo) = undo {
+        line.push_str(&format!(" · undo: e then {undo}"));
+    }
+    if let Some(note) = notes.first() {
+        line.push_str(&format!(" · {note}"));
+    }
+    line
 }
 
 #[cfg(test)]
