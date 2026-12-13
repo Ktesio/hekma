@@ -2715,6 +2715,138 @@ mod tests {
         assert_eq!(text, "-h");
     }
 
+    /// `agent send` as [`parse_cli`] parses it: the send's name, text and
+    /// `--json`, or the clap error.
+    fn parse_send(args: &[&str]) -> Result<(String, String, bool), clap::Error> {
+        let argv: Vec<std::ffi::OsString> = std::iter::once("hekma")
+            .chain(args.iter().copied())
+            .map(Into::into)
+            .collect();
+        let cli = parse_cli(
+            &argv,
+            ColorChoice {
+                stdout: false,
+                stderr: false,
+            },
+        )?;
+        let Some(Commands::Agent {
+            command: AgentCommands::Send { name, json, text },
+        }) = cli.command
+        else {
+            panic!("expected Agent(Send) for {args:?}");
+        };
+        Ok((name, text, json))
+    }
+
+    #[test]
+    fn test_agent_send_help_straight_after_send_prints_the_help() {
+        for flag in ["--help", "-h"] {
+            let err = parse_send(&["agent", "send", flag]).expect_err("help, not a send");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{flag}");
+            let text = err.to_string();
+            assert!(text.contains("Usage: hekma agent send"), "{text}");
+            assert!(text.contains("--json"), "{text}");
+            assert_eq!(err.exit_code(), 0);
+        }
+        // The global colour flag may sit anywhere before it.
+        for args in [
+            &["--color", "never", "agent", "send", "--help"][..],
+            &["agent", "--color=never", "send", "-h"][..],
+        ] {
+            let err = parse_send(args).expect_err("help, not a send");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_send_help_args_rewrites_only_a_help_flag_straight_after_send() {
+        let os =
+            |args: &[&str]| -> Vec<std::ffi::OsString> { args.iter().map(Into::into).collect() };
+        assert_eq!(
+            send_help_args(&os(&["hekma", "agent", "send", "--help"])),
+            Some(os(&["hekma", "agent", "help", "send"]))
+        );
+        assert_eq!(
+            send_help_args(&os(&["hekma", "--color", "always", "agent", "send", "-h"])),
+            Some(os(&["hekma", "--color", "always", "agent", "help", "send"]))
+        );
+        // After the name, after `--`, under another verb or with a flag in
+        // between, nothing is rewritten.
+        for args in [
+            &["hekma", "agent", "send", "a", "--help"][..],
+            &["hekma", "agent", "send", "--", "--help"][..],
+            &["hekma", "agent", "logs", "--help"][..],
+            &["hekma", "agent", "send", "--json", "--help"][..],
+            &["hekma", "run", "agent", "send", "--help"][..],
+            &["hekma"][..],
+        ] {
+            assert_eq!(send_help_args(&os(args)), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_agent_send_keeps_flag_like_text_and_takes_flags_before_the_text() {
+        // An unknown flag after the name is text, and so is anything after `--`.
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--foo"]).unwrap(),
+            ("a".into(), "--foo".into(), false)
+        );
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--", "-x"]).unwrap(),
+            ("a".into(), "-x".into(), false)
+        );
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--", "--json"]).unwrap(),
+            ("a".into(), "--json".into(), false)
+        );
+        // `--help` after the name is still text (sending it, never help).
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--help"]).unwrap(),
+            ("a".into(), "--help".into(), false)
+        );
+        // Flags go before the text: `--json` before or after the name.
+        assert_eq!(
+            parse_send(&["agent", "send", "a", "--json", "hello"]).unwrap(),
+            ("a".into(), "hello".into(), true)
+        );
+        assert_eq!(
+            parse_send(&["agent", "send", "--json", "a", "hello"]).unwrap(),
+            ("a".into(), "hello".into(), true)
+        );
+        // Unquoted words after the text are a usage error, not more text.
+        let err = parse_send(&["agent", "send", "a", "hello", "world"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn test_agent_verb_json_and_logs_flags_parse() {
+        for args in [
+            &["hekma", "agent", "start", "a", "--json"][..],
+            &["hekma", "agent", "start", "a", "--follow"][..],
+            &["hekma", "agent", "start", "a", "-f", "--detach"][..],
+            &[
+                "hekma", "agent", "register", "a", "--kind", "mock", "--json",
+            ][..],
+            &["hekma", "agent", "remove", "a", "--json"][..],
+            &["hekma", "agent", "logs", "a", "--tail", "5"][..],
+            &[
+                "hekma", "agent", "logs", "a", "--stream", "engine", "--follow",
+            ][..],
+            &[
+                "hekma", "agent", "logs", "a", "--stream", "out", "--tail", "0",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["hekma", "agent", "start", "a", "--follow", "--json"][..],
+            &["hekma", "agent", "logs", "a", "--stream", "stdout"][..],
+            &["hekma", "agent", "logs", "a", "--tail", "-1"][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
     #[test]
     fn test_agent_logs_parse() {
         // `logs <name>` and `logs <name> --follow`/`-f` parse (story 4-2), plus

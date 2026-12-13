@@ -957,6 +957,10 @@ source = "self-reported"
         "{}",
         both(&dry)
     );
+    // A single Run's planned refusal is said once, on stdout: the exit code
+    // stays the refusal's, and no error block repeats it on stderr.
+    assert_eq!(dry.code, Some(4), "{}", both(&dry));
+    assert!(!dry.stderr.contains("error:"), "{}", dry.stderr);
     // Its own hold, though, is the Operator's to place and release; the
     // pause above still holds it, so a second release is refused again.
     let run = hekma(&["hold", &child]);

@@ -2368,6 +2368,10 @@ struct LogView {
     /// from the instance's recorded transitions (`None` until an engine line
     /// first needs it).
     breaches: Option<std::collections::HashSet<(String, String)>>,
+    /// Whether the recorded transitions were read again in the batch being
+    /// printed (at most once a batch, so a dump of many engine lines reads
+    /// them once, not once a line).
+    reread: bool,
 }
 
 impl LogView {
@@ -2377,6 +2381,7 @@ impl LogView {
             json,
             stream,
             breaches: None,
+            reread: false,
         }
     }
 
@@ -2396,27 +2401,36 @@ impl LogView {
     /// Whether `line` is the engine line a budget breach wrote: the same
     /// timestamp and text as a recorded `BudgetExceeded` transition's line
     /// (`TransitionEvent::engine_line_text`), never a reading of the words.
-    /// The recorded transitions are read again when an engine line is not
-    /// among the breaches known so far (a breach that happened since).
-    fn is_breach(&mut self, line: &LogLine, facade: &hekma_engine::Blocking<'_>) -> bool {
+    /// The recorded transitions (`read`) are read on the first engine line,
+    /// and again, once a batch, when an engine line is not among the
+    /// breaches known so far (a breach that happened since).
+    fn is_breach(
+        &mut self,
+        line: &LogLine,
+        read: impl FnOnce() -> Vec<hekma_engine::TransitionEvent>,
+    ) -> bool {
         if line.stream != hekma_engine::LogStream::Engine {
             return false;
         }
         let key = (line.at.clone(), line.text.clone());
-        if self
-            .breaches
-            .as_ref()
-            .is_some_and(|known| known.contains(&key))
-        {
-            return true;
+        if let Some(known) = &self.breaches {
+            if known.contains(&key) {
+                return true;
+            }
+            if self.reread {
+                return false;
+            }
         }
-        let read = facade
-            .transition_events(&self.name)
-            .map(|events| breach_lines(&events))
-            .unwrap_or_default();
-        let found = read.contains(&key);
-        self.breaches = Some(read);
-        found
+        self.reread = true;
+        let found = breach_lines(&read());
+        let breach = found.contains(&key);
+        self.breaches = Some(found);
+        breach
+    }
+
+    /// A new batch of lines: the transitions may be read again.
+    fn next_batch(&mut self) {
+        self.reread = false;
     }
 }
 
@@ -2556,7 +2570,7 @@ enum EmitOutcome {
 /// Emit a batch of [`LogLine`]s to stdout in the append order given (AC-G — never
 /// re-sorted), choosing the surface by `json` (story 4-3): `true` → one compact
 /// NDJSON object per line via [`log_line_json`]; `false` → the human
-/// `<at> [<stream>] <text>` form via [`human_log_line`]. Shared by the one-shot
+/// `<at>  <stream>  <text>` columns via [`human_log_line`]. Shared by the one-shot
 /// dump and every `--follow` poll/drain so both modes stay byte-consistent. An
 /// empty batch emits nothing (an empty log is zero stdout lines, not `[]`).
 ///
@@ -2579,6 +2593,8 @@ fn emit_log_lines(
     let look = ui::Look::stdout();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    view.next_batch();
+    let name = view.name.clone();
     for line in lines {
         if !view.keeps(line) {
             continue;
@@ -2586,7 +2602,8 @@ fn emit_log_lines(
         let rendered = if view.json {
             log_line_json(line)?
         } else {
-            let breach = view.is_breach(line, facade);
+            let breach =
+                view.is_breach(line, || facade.transition_events(&name).unwrap_or_default());
             human_log_line(look, line, breach)
         };
         if let Err(err) = writeln!(out, "{rendered}") {
@@ -7113,6 +7130,235 @@ mod tests {
         assert!(
             err.to_string().contains(&format!("hekma run show {owner}")),
             "{err}"
+        );
+    }
+
+    // --- C4: agent logs columns, --tail/--stream, breach marking ---------
+
+    fn plain_look() -> ui::Look {
+        ui::Look::forced(
+            false,
+            ui::palette::Palette::Ansi,
+            ui::marks::Glyphs::Unicode,
+        )
+    }
+
+    fn log_line(stream: hekma_engine::LogStream, text: &str, at: &str) -> LogLine {
+        LogLine::new("logsy", stream, text, at)
+    }
+
+    fn breach_event(at: &str) -> hekma_engine::TransitionEvent {
+        hekma_engine::TransitionEvent::new(
+            "logsy",
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            hekma_engine::TransitionCause::budget_exceeded(
+                hekma_engine::BreachScope::Cumulative,
+                100,
+                120,
+            ),
+            at,
+        )
+    }
+
+    #[test]
+    fn a_human_log_line_is_three_columns_with_the_stream_padded() {
+        use hekma_engine::LogStream;
+        let look = plain_look();
+        let at = "2026-12-13T10:00:00Z";
+        assert_eq!(
+            human_log_line(look, &log_line(LogStream::AgentOut, "hi", at), false),
+            format!("{at}  out     hi")
+        );
+        assert_eq!(
+            human_log_line(look, &log_line(LogStream::AgentErr, "oops", at), false),
+            format!("{at}  err     oops")
+        );
+        assert_eq!(
+            human_log_line(look, &log_line(LogStream::Engine, "engine: x", at), false),
+            format!("{at}  engine  engine: x")
+        );
+        // A breach line carries the anomaly mark (ASCII `!` without Unicode).
+        assert_eq!(
+            human_log_line(look, &log_line(LogStream::Engine, "breach", at), true),
+            format!("{at}  engine  ▴ breach")
+        );
+        let ascii = ui::Look::forced(false, ui::palette::Palette::Ansi, ui::marks::Glyphs::Ascii);
+        assert_eq!(
+            human_log_line(ascii, &log_line(LogStream::Engine, "breach", at), true),
+            format!("{at}  engine  ! breach")
+        );
+        // In colour the timestamp is dim and the breach bold red; the text
+        // itself is never changed.
+        let colour = ui::Look::forced(true, ui::palette::Palette::Ansi, ui::marks::Glyphs::Unicode);
+        let painted = human_log_line(colour, &log_line(LogStream::Engine, "breach", at), true);
+        assert!(painted.contains("\u{1b}["), "{painted:?}");
+        assert!(painted.contains("breach"), "{painted:?}");
+    }
+
+    #[test]
+    fn stream_and_tail_keep_the_last_lines_of_one_stream() {
+        use hekma_engine::LogStream;
+        let lines = vec![
+            log_line(LogStream::AgentOut, "o1", "t1"),
+            log_line(LogStream::Engine, "e1", "t2"),
+            log_line(LogStream::AgentOut, "o2", "t3"),
+            log_line(LogStream::AgentErr, "r1", "t4"),
+            log_line(LogStream::AgentOut, "o3", "t5"),
+        ];
+        let texts = |kept: Vec<LogLine>| kept.into_iter().map(|l| l.text).collect::<Vec<_>>();
+        let all = LogView::new("logsy", false, None);
+        assert_eq!(texts(all.last(lines.clone(), None)).len(), 5);
+        assert_eq!(texts(all.last(lines.clone(), Some(2))), ["r1", "o3"]);
+        assert_eq!(
+            texts(all.last(lines.clone(), Some(0))),
+            Vec::<String>::new()
+        );
+        assert_eq!(texts(all.last(lines.clone(), Some(99))).len(), 5);
+        let out = LogView::new("logsy", false, Some(LogStreamArg::Out));
+        assert_eq!(texts(out.last(lines.clone(), Some(2))), ["o2", "o3"]);
+        let err = LogView::new("logsy", false, Some(LogStreamArg::Err));
+        assert_eq!(texts(err.last(lines.clone(), None)), ["r1"]);
+        let engine = LogView::new("logsy", true, Some(LogStreamArg::Engine));
+        assert_eq!(texts(engine.last(lines, None)), ["e1"]);
+    }
+
+    #[test]
+    fn a_breach_line_is_found_from_the_recorded_transition_not_its_words() {
+        use hekma_engine::LogStream;
+        let event = breach_event("2026-12-13T10:00:05Z");
+        let text = event.engine_line_text();
+        let mut view = LogView::new("logsy", false, None);
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            vec![event.clone()]
+        };
+        // Agent output is never a breach and never reads the transitions,
+        // whatever it says.
+        assert!(!view.is_breach(&log_line(LogStream::AgentOut, &text, &event.at), read));
+        assert_eq!(reads.get(), 0);
+        // The engine line with the transition's timestamp and text is.
+        assert!(view.is_breach(&log_line(LogStream::Engine, &text, &event.at), read));
+        // The same words at another time are not.
+        view.next_batch();
+        assert!(!view.is_breach(
+            &log_line(LogStream::Engine, &text, "2026-12-13T10:00:06Z"),
+            read
+        ));
+        // Within one batch the transitions are read again at most once.
+        let before = reads.get();
+        view.next_batch();
+        assert!(!view.is_breach(&log_line(LogStream::Engine, "other", "t"), read));
+        assert!(!view.is_breach(&log_line(LogStream::Engine, "other 2", "t"), read));
+        assert_eq!(reads.get(), before + 1);
+        // A known breach is answered without a read.
+        assert!(view.is_breach(&log_line(LogStream::Engine, &text, &event.at), read));
+        assert_eq!(reads.get(), before + 1);
+    }
+
+    #[test]
+    fn breach_lines_keep_only_budget_breaches() {
+        let breach = breach_event("t1");
+        let other = hekma_engine::TransitionEvent::new(
+            "logsy",
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            hekma_engine::TransitionCause::command("pause"),
+            "t2",
+        );
+        let found = breach_lines(&[breach.clone(), other]);
+        assert_eq!(found.len(), 1);
+        assert!(found.contains(&(breach.at.clone(), breach.engine_line_text())));
+    }
+
+    #[test]
+    fn the_follow_exit_names_a_breach_and_the_command_that_undoes_it() {
+        let look = plain_look();
+        let event = breach_event("t1");
+        assert!(breach_of(None, LifecycleState::Paused).is_none());
+        // A breach into another state than the one now is not this exit.
+        assert!(breach_of(Some(&event), LifecycleState::Stopped).is_none());
+        let paused = breach_of(Some(&event), LifecycleState::Paused).expect("a breach");
+        assert_eq!(
+            breach_exit_lines(look, "logsy", &paused),
+            [
+                "! logsy is paused: breach of cumulative tokens. No further output until it is \
+                 resumed."
+                    .to_string(),
+                "  resume  hekma agent resume logsy".to_string(),
+            ]
+        );
+        let stopped = BreachExit {
+            state: LifecycleState::Stopped,
+            what: "per-run dollars".into(),
+        };
+        assert_eq!(
+            breach_exit_lines(look, "logsy", &stopped),
+            [
+                "! logsy is stopped: breach of per-run dollars. No further output will arrive."
+                    .to_string(),
+                "  start   hekma agent start logsy".to_string(),
+            ]
+        );
+        let command = hekma_engine::TransitionEvent::new(
+            "logsy",
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            hekma_engine::TransitionCause::command("pause"),
+            "t2",
+        );
+        assert!(breach_of(Some(&command), LifecycleState::Paused).is_none());
+    }
+
+    #[test]
+    fn log_stream_args_match_their_streams_only() {
+        use hekma_engine::LogStream;
+        for (arg, stream) in [
+            (LogStreamArg::Out, LogStream::AgentOut),
+            (LogStreamArg::Err, LogStream::AgentErr),
+            (LogStreamArg::Engine, LogStream::Engine),
+        ] {
+            for other in [LogStream::AgentOut, LogStream::AgentErr, LogStream::Engine] {
+                assert_eq!(arg.matches(other), other == stream, "{arg:?} {other:?}");
+            }
+        }
+        assert_eq!(
+            LogsArgs::follow(),
+            LogsArgs {
+                follow: true,
+                json: false,
+                tail: None,
+                stream: None
+            }
+        );
+    }
+
+    #[test]
+    fn verb_documents_are_versioned_with_their_keys_in_order() {
+        let remove = serde_json::to_value(RemoveDocument {
+            schema_version: VERB_DOCUMENT_SCHEMA_VERSION,
+            verb: "remove",
+            name: "a",
+            disposition: "retain",
+            host_pid: 7,
+        })
+        .unwrap();
+        assert_eq!(
+            remove,
+            json!({"schema_version": 1, "verb": "remove", "name": "a",
+                   "disposition": "retain", "host_pid": 7})
+        );
+        let send = serde_json::to_string(&SendDocument {
+            schema_version: VERB_DOCUMENT_SCHEMA_VERSION,
+            verb: "send",
+            name: "a",
+            host_pid: 7,
+        })
+        .unwrap();
+        assert_eq!(
+            send,
+            r#"{"schema_version":1,"verb":"send","name":"a","host_pid":7}"#
         );
     }
 }

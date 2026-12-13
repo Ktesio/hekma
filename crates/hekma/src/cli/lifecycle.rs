@@ -711,6 +711,63 @@ mod tests {
             .contains("Run r closed"));
     }
 
+    #[test]
+    fn a_set_row_names_the_state_before_and_after_and_what_else_happened() {
+        let running = |_: &str| true;
+        let stopped = |_: &str| false;
+        let before: HashMap<String, Option<String>> = [
+            ("a".to_string(), Some("running".to_string())),
+            ("b".to_string(), None),
+        ]
+        .into();
+        let acted = ActResult::ok("run_A", "paused")
+            .with("instance", json!({"name": "a", "state": "paused"}));
+        assert_eq!(
+            set_row(&running, &before, &acted),
+            (
+                "run_A".to_string(),
+                "a".to_string(),
+                Some("running".to_string()),
+                Some("paused".to_string()),
+                String::new()
+            )
+        );
+        // A state that could not be read before shows only the state after.
+        let unread = ActResult::ok("run_B", "stopped")
+            .with("instance", json!({"name": "b", "state": "stopped"}))
+            .with("completed", json!(false));
+        let row = set_row(&running, &before, &unread);
+        assert_eq!(row.2, None);
+        assert_eq!(row.4, " — the bounded wait timed out; stopped anyway");
+        // A Run with no process: its model calls, and whether it keeps running.
+        let calls = ActResult::ok("run_C", "paused")
+            .with("agent", json!("c"))
+            .with("acts_on", json!("calls"));
+        assert_eq!(
+            set_row(&running, &before, &calls).4,
+            "   its model calls; the process keeps running"
+        );
+        assert_eq!(set_row(&stopped, &before, &calls).4, "   its model calls");
+        let resumed = ActResult::ok("run_C", "resumed")
+            .with("agent", json!("c"))
+            .with("acts_on", json!("calls"))
+            .with("still_parked", json!("an Operator hold parks its calls"));
+        assert_eq!(
+            set_row(&running, &before, &resumed).4,
+            "   its model calls — but an Operator hold parks its calls"
+        );
+        // A committed verb whose read-back failed points at run show.
+        let lost = ActResult::ok("run_D", "stopped").with("agent", json!("d"));
+        assert_eq!(
+            set_row(&running, &before, &lost).4,
+            "   could not be read; check it with: hekma run show run_D"
+        );
+        let anonymous = ActResult::ok("run_E", "stopped");
+        let row = set_row(&running, &before, &anonymous);
+        assert_eq!(row.1, "—");
+        assert_eq!(row.4, "   check it with: hekma run show run_E");
+    }
+
     // Cites int-0fwpsp#ac1
     // Cites int-0fwpsp#ac3
     // Cites int-0fwpsp#ac5
