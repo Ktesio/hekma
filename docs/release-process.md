@@ -279,6 +279,21 @@ widen a gate or an allowlist to make a baseline pass.
   below; they move only at the next freeze). The coordinator executes the publishes and the
   tag only after both review passes on the release PR and green CI.
 
+- **Release v0.13.0 — steps 1–5 executed (2026-12-13),** by the coordinator under
+  the v0.13.0 go recorded above, after both review passes and green CI on the release
+  PR (#577, merged as c52d12b5). `hekma-adapter-api` and `hekma-adapters-hermes` stay
+  at 0.3.0 (no change since v0.12.0), so steps 1–2 publish nothing. Steps 3 and 3h,
+  each tarball reviewed and secret-scanned first, published (crates.io `created_at`,
+  UTC): `hekma-engine` 0.13.0 at 11:06:56, `hekma-host` 0.2.0 at 11:07:28. Step 4: the
+  fresh out-of-tree probe (`cargo add hekma-engine@0.13.0`, `cargo build`) resolved
+  the engine from crates.io and built green, and `cargo package -p hekma` verified
+  against the published engine 0.13.0 and host 0.2.0. Step 5 is the docs-flip PR that
+  carries this entry: embedding.md's Availability names the published line, and every
+  banner that shipped in v0.13.0 is retitled "Shipped in v0.13.0" (moving them now
+  would lose them: the tag workflow's release-docs PR replaces a `## v0.13.0` section
+  wholesale). Steps 6 (the tag,
+  on this PR's merge commit) and 7 (the Homebrew check) follow.
+
 - **Release go (v0.12.0 + engine 0.12.0, adapter-api 0.3.0, adapters-hermes 0.3.0,
   host 0.1.0):** GRANTED 2026-12-12 — Islam's explicit goal set for this release
   session reads "1. Merge all when green (554 to 557) and 2. Verify/evidence Github
