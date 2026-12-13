@@ -62,6 +62,7 @@ pub fn run(target: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
                         "no agent is named `{typed}` and no Run id ends in it. List the agents \
                          with `hekma agent list`, the Runs with `hekma ps --all`"
                     ),
+                    ..Default::default()
                 }
                 .into()
             }

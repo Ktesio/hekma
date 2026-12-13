@@ -36,6 +36,8 @@ Arguments and options:
 - `--kind <kind>` — a native builtin adapter by kind (e.g. `mock`, `hermes`, `acp`). Mutually exclusive with `--manifest`.
 - `--manifest <path>` — a manifest adapter loaded from a directory (or an `adapter.toml` file). Mutually exclusive with `--kind`.
 
+`--json` prints one versioned document instead of the human lines: `{"schema_version": 1, "verb": "register", "name", "instance", "host_pid"}`, where `instance` is the agent's `hekma agent list --json` row.
+
 Exactly one of `--kind` or `--manifest` is required. Registration validates the adapter's per-OS Capability Declaration and Metering Source **before** any state is written — an adapter with no capabilities or no viable metering source is rejected and nothing is created. On success it prints the engine-computed Agent Home path and the effective (current-OS) Capability Declaration.
 
 The native `mock` kind is a fixture with no launch command; it registers and configures but cannot be started. Use a manifest adapter to run a real process, or the native `hermes` builtin to launch the real Hermes gateway (`hermes gateway run --external-supervisor`) under the engine's supervision — with filesystem Memory Backing attached, the gateway receives `HERMES_HOME` pointing at the instance's managed memory dir.
@@ -230,16 +232,30 @@ were unpriced when only some were. `--json` prints `{"schema_version": 1,
 Exit codes: `2` no name, or a period that is zero, malformed or reaches back
 past 1970; `3` no agent has the name; `0` otherwise.
 
-## `hekma agent start <name> [--detach]`
+## `hekma agent start <name> [--detach] [--follow] [--json]`
 
 Start a registered Agent Instance.
 
 ```bash
 hekma agent start my-agent
 hekma agent start my-agent --detach
+hekma agent start my-agent --follow
+hekma agent start my-agent --json
 ```
 
-On success the instance transitions to `running` and the new state prints to stdout. A launch failure lands the instance in `failed` with a diagnostic on stderr. Before the process spawns, the start seam can emit one-line engine diagnostics on stderr (or the host sink): a report of every launch environment variable the config mapping **overwrote** (the config value wins), and a warn-only report of config keys whose `secret:` cleartext was delivered into a **flag** target (visible on the process argv) — neither ever rejects the start.
+On success the instance transitions to `running`, and stdout says so in one line that names the state it left, the state it is in now, how it is supervised and the host's pid:
+
+```text
+✓ my-agent started   ○ registered → ● running   session · host pid 4812
+running
+```
+
+The bare state word (`running`) on the last line stays for this release and goes in the next minor; a script should read `--json` instead. On a terminal, a dim `next: hekma agent logs my-agent --follow` line follows on stderr, and a start that takes longer than a second shows a waiting line on stderr until it returns (see [Output and colour](output.md#verb-lines)).
+
+- `--follow` (`-f`) — after the start, follow the agent's output as `hekma agent logs <name> --follow` does, until it stops or pauses. Not with `--json`.
+- `--json` — print one versioned document instead of the human lines, and no stderr notes except `--detach`'s warning: `{"schema_version": 1, "verb": "start", "name", "prior_state", "instance", "host_pid", "detached"}`. `prior_state` is the state before the start (`null` when it could not be read) and `instance` the agent's `hekma agent list --json` row after it.
+
+A launch failure lands the instance in `failed` with a diagnostic on stderr. Before the process spawns, the start seam can emit one-line engine diagnostics on stderr (or the host sink): a report of every launch environment variable the config mapping **overwrote** (the config value wins), and a warn-only report of config keys whose `secret:` cleartext was delivered into a **flag** target (visible on the process argv) — neither ever rejects the start.
 
 **The readiness gate.** When the instance's adapter declares a `[readiness]` section (see [the manifest docs](manifest.md#readiness--the-readiness-probe-added-at-contract-110)), the start WAITS — after spawning, after the startup watch, and after any ACP handshake — for that one probe to pass within its declared `timeout_ms`, on the engine's own poll cadence. A diagnostic on stderr names the probe as the wait begins, and a second names the pass (with the wait actually taken). `running` is committed only once the probe passes; a probe that never passes lands the instance `failed` (exit non-zero) with the probe description + the honest wait in the diagnostic, the lifecycle log (`readiness-timeout`), and `show`'s failed cause — and that failure is TERMINAL: the Restart Policy is not consulted. An agent that EXITS while the probe waits instead follows the ordinary crash path (Restart Policy consulted, `crashed` cause, restart scheduled on the engine cadence) — the restart is QUEUED for the next engine-cadence pass, so a short-lived command that exits before that pass runs does not execute it (the queue diagnostic says so when a plan is parked). Under `log capture = "off"` a `log-contains` probe is unsatisfiable and times out honestly.
 
@@ -261,6 +277,15 @@ hekma agent stop --selector team=core --dry-run
 ```
 
 `stop`, `pause`, `resume` and `drain` take an agent, a run id, or a Selector — see [Selectors on the lifecycle verbs](#selectors-on-the-lifecycle-verbs).
+
+On an agent, each of the four prints one line naming the state the agent left and the state it is in now; `stop` and `drain` add how long they waited:
+
+```text
+✓ my-agent stopped   ● running → ■ stopped   after 12 s
+stopped
+```
+
+As with `start`, the bare state word on the last line goes in the next minor. On a terminal, `stop` and `drain` show a waiting line on stderr once they have waited a second (`… stopping my-agent · 12 s`, or `12 s of 30 s` when `--timeout 30` sets the window), cleared when they return; `pause` adds a dim `next: hekma agent resume my-agent` line on stderr.
 
 - `--timeout <secs>` — the graceful-shutdown window before a forced kill (default 30). No child process survives. The Service Host serves windows of `1` to `86400` seconds: `--timeout 0` is served as a 1-second window (SIGTERM, then a forced kill after at most one second), and a stderr note says so; a value above `86400` is served as `86400`, with the same note.
 
@@ -315,17 +340,34 @@ Each row says what was acted on:
 | Owns no process and has no wire path, inside an agent that the same set resumes (it was held only by that agent's pause) | `Run <id> resumed (agent demo: running)` | `instance` |
 | Owns an agent's process, but the agent could not be read back after the verb | `Run <id> stopped (agent demo could not be read; check it with: hekma run show <id>)` | `agent` |
 
+These rows are what a single run id and a `--dry-run` print. A Selector that acts on Runs prints one summary line, then one row per Run with its columns aligned, and the state each agent left and the state it is in now:
+
+```text
+✓ Stopped 2 Runs matching team=core
+  run_01JZ6Q9G3S8V2X7K4M1N5P0R2T   coder    ● running → ■ stopped
+  run_01JZ6Q9G3S8V2X7K4M1N5P0R2V   capped   its model calls; the process keeps running
+```
+
+The row of a Run that owns no process ends with what was acted on, as in the table; a timed-out drain adds `— the bounded wait timed out; stopped anyway`, and calls a resume left parked add `— but` and the reason. A Run that was refused is not a row: its refusal is the command's error.
+
 A `resume` row ends at `its model calls)`: releasing calls says nothing about a process. For a Run inside an agent, `the process keeps running` is said only while that agent is `running` after the act, so it is left out when the agent was already paused or the same set paused or stopped it; the note on a single run id follows the same rule. With `--dry-run`, a Run with a wire path and no process reads `Run <id> would stop (its model calls)` and carries `acts_on` too.
 
 A set is acted on in one call carrying a set token, so exactly the listed Runs act; a Run that ended in between is its own `run-ended` refusal. Stops and drains on a set wait out their windows one after another; the command waits at most 10 seconds plus each Run's bound (capped at 10 minutes), then says it stopped waiting while the acts may still be committing. `start` and `send` take no Selector: a Selector matches open Runs, so there is nothing to start, and `send` carries text to one agent.
 
-## `hekma agent send <name> <text>`
+## `hekma agent send [--json] <name> <text>`
 
 Send text input to a running Agent Instance's native input channel (v1: the spawned child's OS stdin pipe).
 
 ```bash
 hekma agent send my-agent "hello there"
+hekma agent send my-agent --json "hello there"
+hekma agent send my-agent -- --json
+hekma agent send --help
 ```
+
+**Flags go before the text.** After the name, a word that looks like a flag but is not one of `send`'s own is sent as text (`hekma agent send my-agent --foo` sends `--foo`), and so is anything after `--`. `--json` and `--color` are flags wherever they come before the text, and `hekma agent send my-agent hello --json` reads `--json` as the flag too, because the text is already given; to send `--json` itself, write `hekma agent send my-agent -- --json`. `--help` (or `-h`) straight after `send` shows the help; after the name it is text, so `hekma agent send my-agent --help` sends `--help`.
+
+`--json` prints `{"schema_version": 1, "verb": "send", "name", "host_pid"}` instead of the confirmation line.
 
 A trailing newline is appended to `<text>` if it does not already end with one. A text that starts with a hyphen, such as `"-5 degrees"`, is sent as is. The one exception is the [global `--color` flag](#colour---color-autoalwaysnever): a text that is exactly `--color` or starts with `--color=` is read as the flag, so put `--` before it (`hekma agent send my-agent -- --color=red`). Unlike `pause`/`resume`, `send` is not a lifecycle transition: the instance's state is unchanged, and only a confirmation prints to stdout.
 
@@ -337,7 +379,7 @@ Stdin is piped only for adapters that declare interaction support (`guaranteed` 
 
 If an agent stops draining its input (a stuck/deadlocked process), `send`'s write is bounded — it fails with a distinct diagnostic naming the timeout rather than hanging, and the instance's interaction channel stays unavailable for the rest of that session until it is stopped and started again.
 
-## `hekma agent logs <name> [--follow] [--json]`
+## `hekma agent logs <name> [--follow] [--json] [--tail <N>] [--stream <out|err|engine>]`
 
 Read an Agent Instance's retained output, optionally following live output.
 
@@ -346,15 +388,35 @@ hekma agent logs my-agent
 hekma agent logs my-agent --follow
 hekma agent logs my-agent --json
 hekma agent logs my-agent --follow --json
+hekma agent logs my-agent --tail 20
+hekma agent logs my-agent --stream err --follow
 ```
 
-Every currently-retained line is printed to stdout as `<at> [<stream>] <text>`, in the order it was captured (append order — never re-sorted by timestamp, since same-second lines are common). `<stream>` is one of `agent-out`, `agent-err`, or `engine`: the spawned process's stdout and stderr are captured separately (so you can tell them apart), and a best-effort `engine` line is added at each lifecycle transition (start, stop, pause, resume, crash, restart), mirroring the same facts the structured transition log already records.
+Every currently-retained line is printed to stdout in three columns, `<at>  <stream>  <text>`, in the order it was captured (append order — never re-sorted by timestamp, since same-second lines are common):
+
+```text
+2026-12-13T03:12:43Z  err     cache miss on returns.csv, fetching again
+2026-12-13T03:12:46Z  out     drafted section 2 of 3
+2026-12-13T03:12:47Z  engine  ▴ engine: running -> paused (breach: cumulative tokens)
+```
+
+`<stream>` is `out`, `err` or `engine` (in `--json`, `agent-out`, `agent-err` or `engine`), padded to six columns. On a colour terminal the timestamp is dim, `err` is the warn colour and `engine` the handle colour. The engine line a budget breach wrote is marked `▴` (`!` in ASCII) in bold red: the mark comes from the agent's recorded transitions (the line with the breach transition's timestamp and text), never from reading the words, so agent output that says the same thing is never marked. The streams: the spawned process's stdout and stderr are captured separately (so you can tell them apart), and a best-effort `engine` line is added at each lifecycle transition (start, stop, pause, resume, crash, restart), mirroring the same facts the structured transition log already records.
 
 Log capture is **unconditional and capability-independent** — unlike `send`, it does not depend on the adapter's declared `interaction` support. Reading an instance's output always works, even for an adapter that declares `interaction: unsupported`; only writing to a process (`send`) is gated on that capability.
 
 The captured output is bounded: each generation caps at 10MB, with the current generation plus its 2 most recent rotated predecessors retained (10MB × 3 total, fixed and non-configurable). `hekma agent logs` never errors due to rotation — a read that spans a rotation boundary returns whatever is currently retained, not a claim of the instance's entire lifetime history.
 
-`--follow` (`-f`) prints the retained lines first, then keeps polling for new output and printing it as it arrives — exiting cleanly with a note once the instance stops, pauses, crashes to `failed`, or otherwise leaves `running` (never hanging). This works identically whether or not the current `hekma` process is the one that originally started the instance: reading only needs the instance's log file, not a live process handle, so `hekma agent logs --follow` also works against an instance recovered by crash adoption in a different `hekma agent start` session.
+- `--stream <out|err|engine>` — print only that stream's lines, in the dump and while following (and in `--json`).
+- `--tail <N>` — print only the last `N` retained lines (of that stream, with `--stream`); `--tail 0` prints none. With `--follow`, every new line still prints.
+
+`--follow` (`-f`) prints the retained lines first, then keeps polling for new output and printing it as it arrives — exiting cleanly with a note once the instance stops, pauses, crashes to `failed`, or otherwise leaves `running` (never hanging). When a budget breach paused or stopped it, the note says so and names the command that undoes it, on stderr:
+
+```text
+! my-agent is paused: breach of cumulative tokens. No further output until it is resumed.
+  resume  hekma agent resume my-agent
+```
+
+`hekma agent start <name> --follow` starts the agent and follows it the same way. This works identically whether or not the current `hekma` process is the one that originally started the instance: reading only needs the instance's log file, not a live process handle, so `hekma agent logs --follow` also works against an instance recovered by crash adoption in a different `hekma agent start` session.
 
 `--json` emits **newline-delimited JSON (NDJSON)**: one complete, self-contained log-line object per stdout line, each carrying its own `schema_version`. This is deliberately not a single wrapping document — `--follow` is an unbounded stream that a wrapper could never close — so the shape is identical for the one-shot and `--follow` forms, and a reader can process each line as it arrives:
 
@@ -368,7 +430,7 @@ While following, `--follow` also watches the **raw `agent.log`** when no Service
 
 That raw fallback is **primed with a bounded backlog**: at follow start, the last `N` complete raw lines (default **200**, tunable via the `HEKMA_LOGS_BACKLOG_LINES` environment variable) stream too — so output the agent wrote between commands, before the follow began, is not silently invisible. If the gap exceeds the window, only its last `N` lines stream and the qualifier names how many earlier complete lines were skipped; a partial trailing line is never primed (it streams once it completes); a value that is not a positive integer falls back to the default with a stderr note naming the bad value; and when an engine tailer is live, nothing extra streams and nothing extra is noted. The one-shot `logs` remains attributed-capture-only.
 
-## `hekma agent remove <name> [--delete | --retain] [--force]`
+## `hekma agent remove <name> [--delete | --retain] [--force] [--json]`
 
 Remove an Agent Instance from the Fleet.
 
@@ -383,6 +445,8 @@ hekma agent remove my-agent --force
 - `--force` — remove even if the instance is running. Required for a running instance.
 
 `--delete` and `--retain` are mutually exclusive; when neither is given, the safe default is to retain.
+
+`--json` prints `{"schema_version": 1, "verb": "remove", "name", "disposition", "host_pid"}` instead of the confirmation line; `disposition` is `retain` or `delete`.
 
 ## `hekma agent memory attach <name> --kind <kind>`
 
@@ -1284,6 +1348,8 @@ elif [ $code -ne 0 ]; then
   exit 1
 fi
 ```
+
+A failure also prints an error block on stderr that ends with the error's stable code and the exit code, `code: hekma::agent::not_found · exit 3`; the codes are listed under [Errors](output.md#errors). A `--dry-run` on one Run that would be refused says so once, on stdout (`Run <id> would refuse (<code>): …`), and still exits with the refusal's code.
 
 Every command that writes machine-readable output to stdout keeps that output pure, so `hekma agent logs my-agent --json | head -5` is safe: a consumer that stops reading ends the command cleanly with `0` rather than an I/O failure.
 

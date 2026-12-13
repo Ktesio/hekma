@@ -96,7 +96,10 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 # Cross-platform data-dir resolution; keeps engine path code cfg-free (OS-cfg gate).
 directories = "6"
 console = "0.16"
-miette = { version = "7", features = ["fancy"] }
+# miette for its `Diagnostic` trait and codes only: the CLI draws its error
+# block by hand (`ui::diag`), so the `fancy` renderer and its dependencies
+# stay out of the tree.
+miette = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # TOML deserializer for the manifest-adapter schema (adapter.toml). Owned by

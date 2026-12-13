@@ -122,6 +122,7 @@ pub fn summary(args: SummaryArgs) -> Result<(), Box<dyn std::error::Error>> {
         None => CallsSummaryBy::Model,
         Some(raw) => CallsSummaryBy::from_wire(raw).ok_or_else(|| RunInvalid {
             message: format!("--by `{raw}` is not one of model, run, binding, day"),
+            ..Default::default()
         })?,
     };
     let run = args
@@ -275,6 +276,7 @@ pub fn show(call_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>>
             message: format!(
                 "{call_id} is not a call id this engine records (call_ plus 26 characters)"
             ),
+            ..Default::default()
         }
         .into());
     }
@@ -303,6 +305,7 @@ fn call_error_class(err: &CallError) -> Box<dyn std::error::Error> {
         | CallError::InvalidTime { .. }
         | CallError::InvalidFilter { .. } => RunInvalid {
             message: err.to_string(),
+            ..Default::default()
         }
         .into(),
         CallError::NotFound { .. } => {

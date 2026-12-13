@@ -97,7 +97,11 @@ fn bad_period(raw: &str) -> Box<dyn std::error::Error> {
 }
 
 fn invalid(message: String) -> Box<dyn std::error::Error> {
-    RunInvalid { message }.into()
+    RunInvalid {
+        message,
+        ..Default::default()
+    }
+    .into()
 }
 
 fn row(label: &str, text: impl std::fmt::Display) -> String {

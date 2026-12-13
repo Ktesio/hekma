@@ -219,6 +219,7 @@ impl AdapterArg {
             (None, Some(m)) => Ok(AdapterArg::Manifest(m)),
             (None, None) => Err(AgentInvalidName {
                 message: "one of --kind <kind> or --manifest <path> is required".to_string(),
+                ..Default::default()
             }
             .into()),
         }
@@ -244,7 +245,11 @@ impl AdapterArg {
 /// Agent Home path plus the effective (current-OS) Capability Declaration to
 /// stdout. On an adapter/validation failure, nothing is written and a miette
 /// diagnostic naming the problem goes to stderr.
-pub fn register(name: &str, adapter: &AdapterArg) -> Result<(), Box<dyn std::error::Error>> {
+pub fn register(
+    name: &str,
+    adapter: &AdapterArg,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // A relative `--manifest` resolves against THIS command's working
     // directory (the host's would be an invisible dependency): the CLI makes
     // it absolute first, and maps the absolute path back to the typed one in
@@ -281,6 +286,15 @@ pub fn register(name: &str, adapter: &AdapterArg) -> Result<(), Box<dyn std::err
             .fleet_entry(name)
             .map_err(map_error)?,
     };
+    if json {
+        return print_verb_document(&RegisterDocument {
+            schema_version: VERB_DOCUMENT_SCHEMA_VERSION,
+            verb: "register",
+            name: entry.name.as_str(),
+            instance: &entry,
+            host_pid: routed.host_pid,
+        });
+    }
     ui::success(format!(
         "Registered Agent Instance {} ({})",
         ui::skill_name(entry.name.as_str()),
@@ -323,6 +337,7 @@ fn absolute_manifest(path: &str) -> Result<PathBuf, Box<dyn std::error::Error>> 
         message: format!(
             "Could not read the current directory to resolve the manifest path '{path}': {err}."
         ),
+        ..Default::default()
     })?;
     Ok(cwd.join(raw))
 }
@@ -588,6 +603,7 @@ fn validate_instance_name(name: &str) -> Result<(), Box<dyn std::error::Error>> 
 fn serialize_error(what: &str, err: serde_json::Error) -> Box<dyn std::error::Error> {
     AgentIo {
         message: format!("Failed to serialize the {what}: {err}"),
+        ..Default::default()
     }
     .into()
 }
@@ -859,6 +875,7 @@ pub fn remove(
     name: &str,
     disposition: DispositionArg,
     force: bool,
+    json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // `--force` is only meaningful for a running instance. If the caller did
     // not choose a disposition we default to retain (safe — never destroys data
@@ -869,7 +886,7 @@ pub fn remove(
         RemoveDisposition::Delete => "delete",
         RemoveDisposition::Retain => "retain",
     };
-    route(
+    let routed = route(
         "DELETE",
         &format!(
             "/v0/instances/{}?disposition={wire}&force={force}",
@@ -878,6 +895,15 @@ pub fn remove(
         None,
     )
     .map_err(RoutedError::into_diagnostic)?;
+    if json {
+        return print_verb_document(&RemoveDocument {
+            schema_version: VERB_DOCUMENT_SCHEMA_VERSION,
+            verb: "remove",
+            name,
+            disposition: wire,
+            host_pid: routed.host_pid,
+        });
+    }
     let verb = match resolved {
         RemoveDisposition::Delete => "removed (Agent Home deleted)",
         RemoveDisposition::Retain => "removed (Agent Home retained)",
@@ -1495,22 +1521,52 @@ fn render_usage_instance(entry: &FleetEntry) {
 /// instance is still refused before any side effect (its metering listener
 /// lives in the host and a host exit would strand it —
 /// [`EngineError::DetachRefused`] → `AgentDetachRefused`).
-pub fn start(name: &str, detach: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn start(
+    name: &str,
+    detach: bool,
+    follow: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     validate_instance_name(name)?;
+    let prior = state_before(name);
     let body = detach.then(|| json!({ "detach": true }));
+    let waiting = waiting_line(json, format!("starting {name}"), None);
     let routed = route(
         "POST",
         &format!("/v0/instances/{}/start", segment(name)),
         body,
-    )
-    .map_err(RoutedError::into_diagnostic)?;
+    );
+    drop(waiting);
+    let routed = routed.map_err(RoutedError::into_diagnostic)?;
     let entry = routed.instance_or_err(name)?;
-    ui::success(format!(
-        "Started Agent Instance {}",
-        ui::skill_name(entry.name.as_str())
-    ));
-    // Command result to stdout: the new Lifecycle State.
-    println!("{}", entry.state);
+    if json {
+        print_verb_document(&StartDocument {
+            schema_version: VERB_DOCUMENT_SCHEMA_VERSION,
+            verb: "start",
+            name: entry.name.as_str(),
+            prior_state: prior,
+            instance: &entry,
+            host_pid: routed.host_pid,
+            detached: detach,
+        })?;
+    } else {
+        let supervision = entry
+            .supervision
+            .map(|supervision| supervision.as_str().to_string())
+            .unwrap_or_default();
+        ui::success_line(ui::verb::transition_line(
+            ui::Look::stdout(),
+            entry.name.as_str(),
+            "started",
+            prior.as_ref().map(LifecycleState::as_str),
+            entry.state.as_str(),
+            &[supervision, format!("host pid {}", routed.host_pid)],
+        ));
+        // Command result to stdout: the new Lifecycle State. Kept for one
+        // more release (D7): `--json` carries it now, and the bare word goes
+        // in the next minor.
+        println!("{}", entry.state);
+    }
     if detach {
         // Story 12-1, reworded by 21-4 — the detached notice to STDERR
         // (AD-12): the handle is disarmed, so the agent survives the host's
@@ -1527,7 +1583,7 @@ pub fn start(name: &str, detach: bool) -> Result<(), Box<dyn std::error::Error>>
              enforcement and no usage/event delivery. Stop it with: hekma agent stop {name}",
             pid = routed.host_pid,
         ));
-    } else {
+    } else if !json {
         // Story 21-4 — the agent runs under the host and outlives this
         // command (AD-12: notices → stderr, never stdout).
         ui::note(format!(
@@ -1536,7 +1592,89 @@ pub fn start(name: &str, detach: bool) -> Result<(), Box<dyn std::error::Error>>
             pid = routed.host_pid,
         ));
     }
+    if follow {
+        return logs(name, LogsArgs::follow());
+    }
+    if !json {
+        ui::next_hint(&format!("hekma agent logs {name} --follow"));
+    }
     Ok(())
+}
+
+/// The schema version of the `--json` documents `agent start`, `register`,
+/// `remove` and `send` print (D12). A frozen v1 surface: keys are only ever
+/// added.
+pub(crate) const VERB_DOCUMENT_SCHEMA_VERSION: u32 = 1;
+
+/// `agent start --json` (schema v1).
+#[derive(Serialize)]
+struct StartDocument<'a> {
+    schema_version: u32,
+    verb: &'static str,
+    name: &'a str,
+    /// The state before the start, `null` when it could not be read.
+    prior_state: Option<LifecycleState>,
+    /// The host's read-back of the agent, as one `agent list --json` row.
+    instance: &'a FleetEntry,
+    host_pid: u32,
+    detached: bool,
+}
+
+/// `agent register --json` (schema v1).
+#[derive(Serialize)]
+struct RegisterDocument<'a> {
+    schema_version: u32,
+    verb: &'static str,
+    name: &'a str,
+    instance: &'a FleetEntry,
+    host_pid: u32,
+}
+
+/// `agent remove --json` (schema v1).
+#[derive(Serialize)]
+struct RemoveDocument<'a> {
+    schema_version: u32,
+    verb: &'static str,
+    name: &'a str,
+    /// `retain` or `delete`: what became of the Agent Home.
+    disposition: &'a str,
+    host_pid: u32,
+}
+
+/// `agent send --json` (schema v1).
+#[derive(Serialize)]
+struct SendDocument<'a> {
+    schema_version: u32,
+    verb: &'static str,
+    name: &'a str,
+    host_pid: u32,
+}
+
+/// Print one verb's `--json` document (pretty, one document on stdout).
+fn print_verb_document(document: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
+    let text = serde_json::to_string_pretty(document).map_err(|e| serialize_error("result", e))?;
+    println!("{text}");
+    Ok(())
+}
+
+/// An agent's Lifecycle State before a verb acts on it, for the verb line's
+/// `<before> → <after>`. A read-only read that never starts a host; when it
+/// cannot be read (no state yet, an older schema) the line shows only the
+/// state after, never a guessed one.
+fn state_before(name: &str) -> Option<LifecycleState> {
+    let engine = Engine::open_read_only(None).ok()?;
+    let entry = engine.blocking().fleet_entry(name).ok()?;
+    Some(entry.state)
+}
+
+/// The waiting line for a verb that may take a while (`ui::ticker`); none
+/// under `--json`.
+fn waiting_line(json: bool, doing: String, bound: Option<u64>) -> ui::ticker::Ticker {
+    if json {
+        ui::ticker::Ticker::idle()
+    } else {
+        ui::ticker::Ticker::start(doing, bound)
+    }
 }
 
 /// The Service Host's stop-window bounds (the Control API's `window_secs`
@@ -1570,18 +1708,30 @@ pub fn stop(name: &str, timeout_secs: Option<u64>) -> Result<(), Box<dyn std::er
     validate_instance_name(name)?;
     let window = timeout_secs.map(served_stop_window);
     let body = window.map(|secs| json!({ "window_secs": secs }));
+    let prior = state_before(name);
+    let started = Instant::now();
+    // The bound is shown only when this command sets the window: without
+    // `--timeout` the host's own stop window applies, which this command
+    // does not know, so the line counts seconds without a guessed bound.
+    let waiting = waiting_line(false, format!("stopping {name}"), window);
     let routed = route(
         "POST",
         &format!("/v0/instances/{}/stop", segment(name)),
         body,
-    )
-    .map_err(RoutedError::into_diagnostic)?;
+    );
+    drop(waiting);
+    let routed = routed.map_err(RoutedError::into_diagnostic)?;
     let entry = routed.instance_or_err(name)?;
-    ui::success(format!(
-        "Stopped Agent Instance {}",
-        ui::skill_name(entry.name.as_str())
+    ui::success_line(ui::verb::transition_line(
+        ui::Look::stdout(),
+        entry.name.as_str(),
+        "stopped",
+        prior.as_ref().map(LifecycleState::as_str),
+        entry.state.as_str(),
+        &[ui::verb::after(started.elapsed())],
     ));
-    // Command result to stdout: the final Lifecycle State.
+    // Command result to stdout: the final Lifecycle State (kept one more
+    // release, D7).
     println!("{}", entry.state);
     Ok(())
 }
@@ -1600,6 +1750,7 @@ pub fn stop(name: &str, timeout_secs: Option<u64>) -> Result<(), Box<dyn std::er
 /// qualifier note/diagnostics → stderr.
 pub fn pause(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     validate_instance_name(name)?;
+    let prior = state_before(name);
     let routed = route(
         "POST",
         &format!("/v0/instances/{}/pause", segment(name)),
@@ -1607,12 +1758,18 @@ pub fn pause(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(RoutedError::into_diagnostic)?;
     let entry = routed.instance_or_err(name)?;
-    ui::success(format!(
-        "Paused Agent Instance {}",
-        ui::skill_name(entry.name.as_str())
+    ui::success_line(ui::verb::transition_line(
+        ui::Look::stdout(),
+        entry.name.as_str(),
+        "paused",
+        prior.as_ref().map(LifecycleState::as_str),
+        entry.state.as_str(),
+        &[],
     ));
-    // Command result to stdout: the new Lifecycle State.
+    // Command result to stdout: the new Lifecycle State (kept one more
+    // release, D7).
     println!("{}", entry.state);
+    ui::next_hint(&format!("hekma agent resume {name}"));
     // AC2 honesty: if pause is best-effort on this OS, surface the
     // qualifier to STDERR (the human half of "surfaced not silent").
     note_if_best_effort(name, "pause");
@@ -1626,6 +1783,7 @@ pub fn pause(name: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// to stderr.
 pub fn resume(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     validate_instance_name(name)?;
+    let prior = state_before(name);
     let routed = route(
         "POST",
         &format!("/v0/instances/{}/resume", segment(name)),
@@ -1633,11 +1791,16 @@ pub fn resume(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(RoutedError::into_diagnostic)?;
     let entry = routed.instance_or_err(name)?;
-    ui::success(format!(
-        "Resumed Agent Instance {}",
-        ui::skill_name(entry.name.as_str())
+    ui::success_line(ui::verb::transition_line(
+        ui::Look::stdout(),
+        entry.name.as_str(),
+        "resumed",
+        prior.as_ref().map(LifecycleState::as_str),
+        entry.state.as_str(),
+        &[],
     ));
-    // Command result to stdout: the new Lifecycle State.
+    // Command result to stdout: the new Lifecycle State (kept one more
+    // release, D7).
     println!("{}", entry.state);
     note_if_best_effort(name, "resume");
     // A budget `pause` that could not pause the agent, or an Operator hold
@@ -1668,21 +1831,33 @@ pub fn resume(name: &str) -> Result<(), Box<dyn std::error::Error>> {
 pub fn drain(name: &str, timeout_ms: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
     validate_instance_name(name)?;
     let body = timeout_ms.map(|ms| json!({ "timeout_ms": ms }));
+    let prior = state_before(name);
+    let started = Instant::now();
+    // No bound on the line: the drain's wait bound may come from the
+    // manifest, and the stop that follows uses the host's own window, so
+    // any total this command printed would be a guess.
+    let waiting = waiting_line(false, format!("draining {name}"), None);
     let routed = route(
         "POST",
         &format!("/v0/instances/{}/drain", segment(name)),
         body,
-    )
-    .map_err(RoutedError::into_diagnostic)?;
+    );
+    drop(waiting);
+    let routed = routed.map_err(RoutedError::into_diagnostic)?;
     let entry = routed.instance_or_err(name)?;
     let document = routed.value.unwrap_or(Value::Null);
     let completed = document["completed"].as_bool().unwrap_or(true);
     let waited_ms = document["waited_ms"].as_u64().unwrap_or(0);
-    ui::success(format!(
-        "Drained Agent Instance {}",
-        ui::skill_name(entry.name.as_str())
+    ui::success_line(ui::verb::transition_line(
+        ui::Look::stdout(),
+        entry.name.as_str(),
+        "drained",
+        prior.as_ref().map(LifecycleState::as_str),
+        entry.state.as_str(),
+        &[ui::verb::after(started.elapsed())],
     ));
-    // Command result to stdout: the final Lifecycle State.
+    // Command result to stdout: the final Lifecycle State (kept one more
+    // release, D7).
     println!("{}", entry.state);
     if !completed {
         // Timed-out honesty (surfaced, not silent — AI-18): the bound burned
@@ -1712,14 +1887,22 @@ pub fn drain(name: &str, timeout_ms: Option<u64>) -> Result<(), Box<dyn std::err
 /// 21-4: the send goes through the local Service Host, which holds the pipe
 /// of every agent it started — so it reaches an agent a separate `start`
 /// command started.
-pub fn send(name: &str, text: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn send(name: &str, text: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     validate_instance_name(name)?;
-    route(
+    let routed = route(
         "POST",
         &format!("/v0/instances/{}/send", segment(name)),
         Some(json!({ "text": text })),
     )
     .map_err(RoutedError::into_diagnostic)?;
+    if json {
+        return print_verb_document(&SendDocument {
+            schema_version: VERB_DOCUMENT_SCHEMA_VERSION,
+            verb: "send",
+            name,
+            host_pid: routed.host_pid,
+        });
+    }
     ui::success(format!(
         "Sent input to Agent Instance {}",
         ui::skill_name(name)
@@ -1955,9 +2138,16 @@ fn raw_fallback_qualifier(skipped_beyond: u64) -> String {
 /// human, or JSON (fix pass, M1: see [`emit_log_lines`]). It is not an error; the
 /// consumer got what it asked for, and a `--follow` loop stops rather than
 /// spinning against a dead pipe.
-pub fn logs(name: &str, follow: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn logs(name: &str, args: LogsArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let LogsArgs {
+        follow,
+        json,
+        tail,
+        stream,
+    } = args;
     let engine = open_read_only_engine()?;
     let facade = engine.blocking();
+    let mut view = LogView::new(name, json, stream);
 
     // Fix pass (M1, review of #80): `read_agent_log` returns the byte-cursor
     // it reached ALONGSIDE its one-shot dump — this primes the follow loop's
@@ -1967,9 +2157,12 @@ pub fn logs(name: &str, follow: bool, json: bool) -> Result<(), Box<dyn std::err
     // which any emitted output was lost before `--follow` ever started
     // polling).
     let (lines, mut cursor) = facade.read_agent_log(name).map_err(map_engine_error)?;
+    // `--stream` keeps one stream; `--tail N` keeps the last N lines of the
+    // dump (of that stream). The follow that comes after is never cut.
+    let lines = view.last(lines, tail);
     // Fix pass (M1): a consumer that stopped reading (`| head -5`) ends the command
     // CLEANLY (exit 0), never a `println!` panic (exit 101) — see `emit_log_lines`.
-    if emit_log_lines(&lines, json)? == EmitOutcome::PipeClosed || !follow {
+    if emit_log_lines(&lines, &mut view, &facade)? == EmitOutcome::PipeClosed || !follow {
         return Ok(());
     }
     // The bounded BACKLOG prime (the between-commands gap): instead of
@@ -2008,7 +2201,7 @@ pub fn logs(name: &str, follow: bool, json: bool) -> Result<(), Box<dyn std::err
             .read_agent_log_since(name, cursor)
             .map_err(map_engine_error)?;
         note_if_rotated(next_cursor, cursor, name);
-        if emit_log_lines(&new_lines, json)? == EmitOutcome::PipeClosed {
+        if emit_log_lines(&new_lines, &mut view, &facade)? == EmitOutcome::PipeClosed {
             return Ok(());
         }
         cursor = next_cursor;
@@ -2029,7 +2222,7 @@ pub fn logs(name: &str, follow: bool, json: bool) -> Result<(), Box<dyn std::err
             raw_qualifier_shown = true;
             ui::note(&raw_qualifier);
         }
-        if emit_log_lines(&raw_lines, json)? == EmitOutcome::PipeClosed {
+        if emit_log_lines(&raw_lines, &mut view, &facade)? == EmitOutcome::PipeClosed {
             return Ok(());
         }
         raw_cursor = next_raw_cursor;
@@ -2061,7 +2254,7 @@ pub fn logs(name: &str, follow: bool, json: bool) -> Result<(), Box<dyn std::err
                     .read_agent_log_since(name, cursor)
                     .map_err(map_engine_error)?;
                 note_if_rotated(next_cursor, cursor, name);
-                if emit_log_lines(&more, json)? == EmitOutcome::PipeClosed {
+                if emit_log_lines(&more, &mut view, &facade)? == EmitOutcome::PipeClosed {
                     return Ok(());
                 }
                 cursor = next_cursor;
@@ -2077,7 +2270,7 @@ pub fn logs(name: &str, follow: bool, json: bool) -> Result<(), Box<dyn std::err
                     raw_qualifier_shown = true;
                     ui::note(&raw_qualifier);
                 }
-                if emit_log_lines(&raw_more, json)? == EmitOutcome::PipeClosed {
+                if emit_log_lines(&raw_more, &mut view, &facade)? == EmitOutcome::PipeClosed {
                     return Ok(());
                 }
                 raw_cursor = next_raw_cursor;
@@ -2101,16 +2294,262 @@ pub fn logs(name: &str, follow: bool, json: bool) -> Result<(), Box<dyn std::err
                 }
                 std::thread::sleep(FOLLOW_FINAL_DRAIN_POLL_INTERVAL);
             }
-            ui::note(follow_exit_note(name, status.instance.state));
+            let last = facade
+                .transition_events(name)
+                .ok()
+                .and_then(|events| events.into_iter().last());
+            match breach_of(last.as_ref(), status.instance.state) {
+                Some(breach) => {
+                    for line in breach_exit_lines(ui::Look::stderr(), name, &breach) {
+                        eprintln!("{line}");
+                    }
+                }
+                None => ui::note(follow_exit_note(name, status.instance.state)),
+            }
             return Ok(());
         }
     }
 }
 
-/// Render one [`LogLine`] in the human `<at> [<stream>] <text>` form (AC-G: the
-/// caller is responsible for never re-sorting). Pure — the caller writes it.
-fn human_log_line(line: &LogLine) -> String {
-    format!("{} [{}] {}", line.at, line.stream, line.text)
+/// `hekma agent logs` flags (and `agent start --follow`'s).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogsArgs {
+    /// `--follow`: keep printing new lines until the agent stops or pauses.
+    pub follow: bool,
+    /// `--json`: one NDJSON record per line.
+    pub json: bool,
+    /// `--tail N`: only the last N lines of the dump.
+    pub tail: Option<usize>,
+    /// `--stream`: one stream only.
+    pub stream: Option<LogStreamArg>,
+}
+
+impl LogsArgs {
+    /// `--follow` and nothing else (`agent start --follow`).
+    pub(crate) fn follow() -> Self {
+        Self {
+            follow: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// A `--stream` value: the agent's stdout, its stderr, or the engine's
+/// lines about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum LogStreamArg {
+    /// The agent's stdout (`agent-out`).
+    Out,
+    /// The agent's stderr (`agent-err`).
+    Err,
+    /// The engine's lines about the agent (`engine`).
+    Engine,
+}
+
+impl LogStreamArg {
+    fn matches(self, stream: hekma_engine::LogStream) -> bool {
+        use hekma_engine::LogStream;
+        matches!(
+            (self, stream),
+            (Self::Out, LogStream::AgentOut)
+                | (Self::Err, LogStream::AgentErr)
+                | (Self::Engine, LogStream::Engine)
+        )
+    }
+}
+
+/// How one `logs` session prints: JSON or human, which stream, and which
+/// engine lines are breaches.
+struct LogView {
+    name: String,
+    json: bool,
+    stream: Option<LogStreamArg>,
+    /// The `(at, text)` of every engine line a budget breach wrote, read
+    /// from the instance's recorded transitions (`None` until an engine line
+    /// first needs it).
+    breaches: Option<std::collections::HashSet<(String, String)>>,
+    /// Whether the recorded transitions were read again in the batch being
+    /// printed (at most once a batch, so a dump of many engine lines reads
+    /// them once, not once a line).
+    reread: bool,
+}
+
+impl LogView {
+    fn new(name: &str, json: bool, stream: Option<LogStreamArg>) -> Self {
+        Self {
+            name: name.to_string(),
+            json,
+            stream,
+            breaches: None,
+            reread: false,
+        }
+    }
+
+    fn keeps(&self, line: &LogLine) -> bool {
+        self.stream.is_none_or(|stream| stream.matches(line.stream))
+    }
+
+    /// The lines this view keeps, the last `tail` of them when given.
+    fn last(&self, lines: Vec<LogLine>, tail: Option<usize>) -> Vec<LogLine> {
+        let kept: Vec<LogLine> = lines.into_iter().filter(|line| self.keeps(line)).collect();
+        match tail {
+            Some(tail) if tail < kept.len() => kept[kept.len() - tail..].to_vec(),
+            _ => kept,
+        }
+    }
+
+    /// Whether `line` is the engine line a budget breach wrote: the same
+    /// timestamp and text as a recorded `BudgetExceeded` transition's line
+    /// (`TransitionEvent::engine_line_text`), never a reading of the words.
+    /// The recorded transitions (`read`) are read on the first engine line,
+    /// and again, once a batch, when an engine line is not among the
+    /// breaches known so far (a breach that happened since).
+    fn is_breach(
+        &mut self,
+        line: &LogLine,
+        read: impl FnOnce() -> Vec<hekma_engine::TransitionEvent>,
+    ) -> bool {
+        if line.stream != hekma_engine::LogStream::Engine {
+            return false;
+        }
+        let key = (line.at.clone(), line.text.clone());
+        if let Some(known) = &self.breaches {
+            if known.contains(&key) {
+                return true;
+            }
+            if self.reread {
+                return false;
+            }
+        }
+        self.reread = true;
+        let found = breach_lines(&read());
+        let breach = found.contains(&key);
+        self.breaches = Some(found);
+        breach
+    }
+
+    /// A new batch of lines: the transitions may be read again.
+    fn next_batch(&mut self) {
+        self.reread = false;
+    }
+}
+
+/// The `(at, text)` of the engine line each budget breach in `events` wrote.
+fn breach_lines(
+    events: &[hekma_engine::TransitionEvent],
+) -> std::collections::HashSet<(String, String)> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.cause,
+                hekma_engine::TransitionCause::BudgetExceeded { .. }
+            )
+        })
+        .map(|event| (event.at.clone(), event.engine_line_text()))
+        .collect()
+}
+
+/// The stream's column tag: `out`, `err` or `engine`.
+fn stream_tag(stream: hekma_engine::LogStream) -> &'static str {
+    match stream {
+        hekma_engine::LogStream::AgentOut => "out",
+        hekma_engine::LogStream::AgentErr => "err",
+        hekma_engine::LogStream::Engine => "engine",
+    }
+}
+
+/// Render one [`LogLine`] for a person: `<at>  <stream>  <text>`, the
+/// timestamp dim, the stream its own column (`out` plain, `err` amber,
+/// `engine` cyan), and a breach line marked `▴` in bold red. The text is
+/// the captured line, verbatim (AC-G: the caller never re-sorts). Pure — the
+/// caller writes it.
+fn human_log_line(look: ui::Look, line: &LogLine, breach: bool) -> String {
+    use ui::palette::Role;
+    let role = match line.stream {
+        hekma_engine::LogStream::AgentOut => Role::Text,
+        hekma_engine::LogStream::AgentErr => Role::Warn,
+        hekma_engine::LogStream::Engine => Role::Handle,
+    };
+    let tag = format!("{:<6}", stream_tag(line.stream));
+    let text = if breach {
+        look.paint_bold(
+            Role::Bad,
+            format!(
+                "{} {}",
+                look.glyphs.mark(ui::marks::Mark::Anomaly),
+                line.text
+            ),
+        )
+    } else {
+        line.text.clone()
+    };
+    format!(
+        "{}  {}  {text}",
+        look.paint(Role::Quiet, &line.at),
+        look.paint(role, tag)
+    )
+}
+
+/// A breach that parked or ended the agent, read from its last recorded
+/// transition: the budget's scope and dimension (`cumulative dollars`).
+struct BreachExit {
+    state: LifecycleState,
+    what: String,
+}
+
+/// The breach behind `state`, when the last recorded transition is the
+/// budget breach that put the agent there.
+fn breach_of(
+    last: Option<&hekma_engine::TransitionEvent>,
+    state: LifecycleState,
+) -> Option<BreachExit> {
+    let last = last?;
+    match &last.cause {
+        hekma_engine::TransitionCause::BudgetExceeded {
+            scope, dimension, ..
+        } if last.new_state == state => Some(BreachExit {
+            state,
+            what: format!("{scope} {dimension}"),
+        }),
+        _ => None,
+    }
+}
+
+/// What `--follow` says when a budget breach paused or stopped the agent:
+/// a `!` line naming the breach, then the command that undoes it.
+fn breach_exit_lines(look: ui::Look, name: &str, breach: &BreachExit) -> Vec<String> {
+    use ui::palette::Role;
+    let (said, then, undo) = if breach.state == LifecycleState::Paused {
+        (
+            "paused",
+            "No further output until it is resumed.",
+            format!("hekma agent resume {name}"),
+        )
+    } else {
+        (
+            breach.state.as_str(),
+            "No further output will arrive.",
+            format!("hekma agent start {name}"),
+        )
+    };
+    let label = if breach.state == LifecycleState::Paused {
+        "resume"
+    } else {
+        "start"
+    };
+    vec![
+        format!(
+            "{} {name} is {said}: breach of {}. {then}",
+            look.paint_bold(Role::Warn, "!"),
+            breach.what
+        ),
+        format!(
+            "  {}  {}",
+            look.paint(Role::Quiet, format!("{label:<6}")),
+            look.paint(Role::Handle, undo)
+        ),
+    ]
 }
 
 /// Whether the stdout consumer is still reading, as observed by [`emit_log_lines`]
@@ -2131,7 +2570,7 @@ enum EmitOutcome {
 /// Emit a batch of [`LogLine`]s to stdout in the append order given (AC-G — never
 /// re-sorted), choosing the surface by `json` (story 4-3): `true` → one compact
 /// NDJSON object per line via [`log_line_json`]; `false` → the human
-/// `<at> [<stream>] <text>` form via [`human_log_line`]. Shared by the one-shot
+/// `<at>  <stream>  <text>` columns via [`human_log_line`]. Shared by the one-shot
 /// dump and every `--follow` poll/drain so both modes stay byte-consistent. An
 /// empty batch emits nothing (an empty log is zero stdout lines, not `[]`).
 ///
@@ -2146,17 +2585,26 @@ enum EmitOutcome {
 /// disposition change, which would alter behavior for every other command.
 fn emit_log_lines(
     lines: &[LogLine],
-    json: bool,
+    view: &mut LogView,
+    facade: &hekma_engine::Blocking<'_>,
 ) -> Result<EmitOutcome, Box<dyn std::error::Error>> {
     use std::io::Write;
 
+    let look = ui::Look::stdout();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    view.next_batch();
+    let name = view.name.clone();
     for line in lines {
-        let rendered = if json {
+        if !view.keeps(line) {
+            continue;
+        }
+        let rendered = if view.json {
             log_line_json(line)?
         } else {
-            human_log_line(line)
+            let breach =
+                view.is_breach(line, || facade.transition_events(&name).unwrap_or_default());
+            human_log_line(look, line, breach)
         };
         if let Err(err) = writeln!(out, "{rendered}") {
             return classify_stdout_write(err);
@@ -2179,6 +2627,7 @@ fn classify_stdout_write(err: std::io::Error) -> Result<EmitOutcome, Box<dyn std
     } else {
         Err(AgentIo {
             message: format!("Failed to write the log output to stdout: {err}"),
+            ..Default::default()
         }
         .into())
     }
@@ -2432,13 +2881,18 @@ pub fn config_get(
                 // operator is steered to the right leaf in one step. Surfaced, not
                 // silent: the shape mismatch is a diagnostic, not a bare "no value".
                 if let Some(message) = table_prefix_diagnostic(name, key, &effective) {
-                    return Err(AgentUnknownConfigKey { message }.into());
+                    return Err(AgentUnknownConfigKey {
+                        message,
+                        ..Default::default()
+                    }
+                    .into());
                 }
                 return Err(AgentUnknownConfigKey {
                     message: format!(
                         "Agent Instance '{name}' has no effective value for config key '{key}'. \
                          List the effective config with: hekma agent config get {name}"
                     ),
+                    ..Default::default()
                 }
                 .into());
             }
@@ -2715,9 +3169,10 @@ pub fn memory_attach(name: &str, kind: &str, json: bool) -> Result<(), Box<dyn s
         other => {
             return Err(AgentUnknownKind {
                 message: format!(
-                "Unknown Memory Backing kind '{other}'. This release accepts: --kind filesystem, \
-                 --kind native."
-            ),
+                    "Unknown Memory Backing kind '{other}'. This release accepts: --kind \
+                     filesystem, --kind native."
+                ),
+                ..Default::default()
             }
             .into())
         }
@@ -2756,6 +3211,7 @@ pub fn memory_attach(name: &str, kind: &str, json: bool) -> Result<(), Box<dyn s
                         "Attached the Memory Backing to '{name}', but the engine reports no \
                          attachment; re-run hekma agent memory attach {name} --kind {kind} --json."
                     ),
+                    ..Default::default()
                 }
                 .into())
             }
@@ -2778,6 +3234,7 @@ pub fn memory_attach(name: &str, kind: &str, json: bool) -> Result<(), Box<dyn s
                      at a UTF-8 path.",
                     dir.display()
                 ),
+                ..Default::default()
             }
             .into()
         })?;
@@ -2824,6 +3281,7 @@ fn attach_readback_failed(name: &str, kind: &str, err: &RegistryError) -> AgentI
              `hekma agent memory attach {name} --kind {kind} --json` (a same-kind re-attach is an \
              idempotent success) or undo it with `hekma agent memory detach {name}`."
         ),
+        ..Default::default()
     }
 }
 
@@ -2869,6 +3327,7 @@ fn map_config_error(err: ConfigError) -> Box<dyn std::error::Error> {
                 "{err}. Set a known unified key, or use the agent.* pass-through namespace for \
                  agent-native extras (e.g. hekma agent config set <name> agent.<key> <value>)."
             ),
+            ..Default::default()
         }
         .into(),
         // Patch #3: a write that would nest a child under an existing scalar is
@@ -2879,21 +3338,24 @@ fn map_config_error(err: ConfigError) -> Box<dyn std::error::Error> {
                 "{err}. Nothing was changed. Unset or rename the conflicting key first, then \
                  set the nested key."
             ),
+            ..Default::default()
         }
         .into(),
-        ConfigError::InvalidName { name, reason } => AgentInvalidName {
-            message: format!(
-                "Invalid Agent Instance name '{name}': {reason}. Names must match \
-                 ^[a-z0-9][a-z0-9_-]*$ (lowercase letters, digits, '_' or '-', not starting \
-                 with '_' or '-')."
-            ),
-        }
+        ConfigError::InvalidName { name, reason } => AgentInvalidName::split_why(
+            format!("Invalid Agent Instance name '{name}'"),
+            ": ",
+            reason.to_string(),
+            ". ",
+            "Names must match ^[a-z0-9][a-z0-9_-]*$ (lowercase letters, digits, '_' or '-', \
+             not starting with '_' or '-').",
+        )
         .into(),
-        ConfigError::NotFound { name } => AgentNotFound {
-            message: format!(
-                "No Agent Instance named '{name}' is registered. List the Fleet with: hekma agent list"
-            ),
-        }
+        ConfigError::NotFound { name } => AgentNotFound::split(
+            format!("No Agent Instance named '{name}' is registered"),
+            ". ",
+            "List the Fleet with: hekma agent list",
+        )
+        .about(name)
         .into(),
         ConfigError::MalformedLayer {
             layer,
@@ -2904,6 +3366,7 @@ fn map_config_error(err: ConfigError) -> Box<dyn std::error::Error> {
                 "The {layer} config layer at '{path}' could not be read/parsed: {detail}. \
                  Fix the TOML (or restore the file) and try again."
             ),
+            ..Default::default()
         }
         .into(),
         ConfigError::Store { name, detail } => AgentStore {
@@ -2911,6 +3374,7 @@ fn map_config_error(err: ConfigError) -> Box<dyn std::error::Error> {
                 "State store error for Agent Instance '{name}': {detail}. The state database may \
                  be inaccessible."
             ),
+            ..Default::default()
         }
         .into(),
         // Story 2-4 (AC-C/AC11): `--reveal` re-resolved a secret and it failed
@@ -2922,6 +3386,7 @@ fn map_config_error(err: ConfigError) -> Box<dyn std::error::Error> {
                 "{detail}. Set the environment variable, or add it to the engine secrets file \
                  (chmod 600), then try --reveal again."
             ),
+            ..Default::default()
         }
         .into(),
         // Story 3-2 (AC-C): a KNOWN budget key with a malformed VALUE — a
@@ -2931,6 +3396,7 @@ fn map_config_error(err: ConfigError) -> Box<dyn std::error::Error> {
         // changed); the message names the key + value + the accepted form.
         ConfigError::InvalidValue { .. } => AgentConfig {
             message: format!("{err}. Nothing was changed. Fix the value and try again."),
+            ..Default::default()
         }
         .into(),
     }
@@ -2984,6 +3450,7 @@ fn classify_governance_stdout_write(err: std::io::Error) -> Result<(), Box<dyn s
     } else {
         Err(AgentIo {
             message: format!("Failed to write the governance vectors output to stdout: {err}"),
+            ..Default::default()
         }
         .into())
     }
@@ -3010,6 +3477,7 @@ fn governance_vectors_summary(
                     "The embedded governance vectors artifact does not match its schema: {err}. \
                      The artifact in this build is corrupt — please report it."
                 ),
+                ..Default::default()
             }
             .into())
         }
@@ -3052,6 +3520,15 @@ fn governance_vectors_summary(
         rearm_cases,
         hekma_engine::GOVERNANCE_VECTORS_ARTIFACT_PATH,
     ))
+}
+
+/// The registered agent closest to `wanted`, for the error block's "did you
+/// mean" (`ui::diag::nearest`). A read-only read that never starts a host;
+/// any failure to read the Fleet offers nothing.
+pub(crate) fn nearest_registered(wanted: &str) -> Option<String> {
+    let engine = Engine::open_read_only(None).ok()?;
+    let fleet = engine.blocking().fleet().ok()?;
+    ui::diag::nearest(wanted, fleet.iter().map(|entry| entry.name.as_str()))
 }
 
 /// Open the engine READ-ONLY using the default (or env-overridden) state dir
@@ -3152,6 +3629,7 @@ impl Routed {
                      no read-back of the instance; check it with: hekma agent show {name}",
                     self.host_pid
                 ),
+                ..Default::default()
             }
             .into()
         })
@@ -3243,46 +3721,54 @@ fn route_with(
 /// remediation hint (NFR-1: name the instance + reason + remediation).
 pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
     match err {
-        RegistryError::DuplicateName { name } => AgentDuplicateName {
-            message: format!(
-                "An Agent Instance named '{name}' already exists. Choose a different name, \
-                 or remove the existing instance with: hekma agent remove {name}"
+        RegistryError::DuplicateName { name } => AgentDuplicateName::split(
+            format!("An Agent Instance named '{name}' already exists"),
+            ". ",
+            format!(
+                "Choose a different name, or remove the existing instance with: \
+                 hekma agent remove {name}"
             ),
-        }
+        )
         .into(),
-        RegistryError::InvalidName { name, reason } => AgentInvalidName {
-            message: format!(
-                "Invalid Agent Instance name '{name}': {reason}. Names must match \
-                 ^[a-z0-9][a-z0-9_-]*$ (lowercase letters, digits, '_' or '-', not starting \
-                 with '_' or '-')."
-            ),
-        }
+        RegistryError::InvalidName { name, reason } => AgentInvalidName::split_why(
+            format!("Invalid Agent Instance name '{name}'"),
+            ": ",
+            reason.to_string(),
+            ". ",
+            "Names must match ^[a-z0-9][a-z0-9_-]*$ (lowercase letters, digits, '_' or '-', \
+             not starting with '_' or '-').",
+        )
         .into(),
-        RegistryError::NotFound { name } => AgentNotFound {
-            message: format!(
-                "No Agent Instance named '{name}' is registered. List the Fleet with: hekma agent list"
-            ),
-        }
+        RegistryError::NotFound { name } => AgentNotFound::split(
+            format!("No Agent Instance named '{name}' is registered"),
+            ". ",
+            "List the Fleet with: hekma agent list",
+        )
+        .about(name)
         .into(),
-        RegistryError::RunningRequiresForce { name } => AgentRunningRequiresForce {
-            message: format!(
-                "Agent Instance '{name}' is running. Stop it first, or pass --force to remove \
-                 it anyway: hekma agent remove {name} --delete --force"
+        RegistryError::RunningRequiresForce { name } => AgentRunningRequiresForce::split(
+            format!("Agent Instance '{name}' is running"),
+            ". ",
+            format!(
+                "Stop it first, or pass --force to remove it anyway: \
+                 hekma agent remove {name} --delete --force"
             ),
-        }
+        )
         .into(),
-        RegistryError::Io { name, path, source } => AgentIo {
-            message: format!(
-                "Filesystem error for Agent Instance '{name}' at '{path}': {source}. Check \
-                 directory permissions and available disk space."
-            ),
-        }
+        RegistryError::Io { name, path, source } => AgentIo::split_why(
+            format!("Filesystem error for Agent Instance '{name}' at '{path}'"),
+            ": ",
+            source.to_string(),
+            ". ",
+            "Check directory permissions and available disk space.",
+        )
         .into(),
         RegistryError::RemoveLeftoverHome { name, path, detail } => AgentIo {
             message: format!(
                 "Agent Instance '{name}' was removed from the Fleet, but its Agent Home at \
                  '{path}' could not be deleted: {detail}. Remove the directory manually."
             ),
+            ..Default::default()
         }
         .into(),
         // Story 2-3: the effective-config snapshot could not be written (AD-9/AD-6).
@@ -3293,6 +3779,7 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
                 "Could not write the effective-config snapshot for '{name}' at '{path}': {detail}. \
                  Check directory permissions and available disk space, then start it again."
             ),
+            ..Default::default()
         }
         .into(),
         RegistryError::RegisterOrphanRow {
@@ -3305,35 +3792,37 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
                  be created ({home_error}) and the automatic rollback also failed \
                  ({rollback_error}). Remove the stale entry with: hekma agent remove {name} --force"
             ),
+            ..Default::default()
         }
         .into(),
-        RegistryError::UnknownAdapterKind { kind } => AgentUnknownKind {
-            message: format!(
-                "Unknown adapter kind '{kind}'. Register a native adapter with a known kind \
-                 (e.g. --kind mock), or supply a manifest adapter with --manifest <path>."
-            ),
-        }
+        RegistryError::UnknownAdapterKind { kind } => AgentUnknownKind::split(
+            format!("Unknown adapter kind '{kind}'"),
+            ". ",
+            "Register a native adapter with a known kind (e.g. --kind mock), or supply a \
+             manifest adapter with --manifest <path>.",
+        )
         .into(),
-        RegistryError::ManifestNotFound { path } => AgentManifestNotFound {
-            message: format!(
-                "No adapter.toml found at '{path}'. Point --manifest at a directory containing \
-                 an adapter.toml, or at the file itself."
-            ),
-        }
+        RegistryError::ManifestNotFound { path } => AgentManifestNotFound::split(
+            format!("No adapter.toml found at '{path}'"),
+            ". ",
+            "Point --manifest at a directory containing an adapter.toml, or at the file itself.",
+        )
         .into(),
-        RegistryError::ManifestUnreadable { path, detail } => AgentManifestUnreadable {
-            message: format!(
-                "Could not read the adapter manifest at '{path}': {detail}. Check that it exists \
-                 and is readable (a regular file, with read permission)."
-            ),
-        }
+        RegistryError::ManifestUnreadable { path, detail } => AgentManifestUnreadable::split_why(
+            format!("Could not read the adapter manifest at '{path}'"),
+            ": ",
+            detail.to_string(),
+            ". ",
+            "Check that it exists and is readable (a regular file, with read permission).",
+        )
         .into(),
-        RegistryError::ManifestInvalid { path, detail } => AgentManifestInvalid {
-            message: format!(
-                "The adapter manifest at '{path}' is invalid: {detail}. Fix the named section \
-                 and try again."
-            ),
-        }
+        RegistryError::ManifestInvalid { path, detail } => AgentManifestInvalid::split_why(
+            format!("The adapter manifest at '{path}' is invalid"),
+            ": ",
+            detail.to_string(),
+            ". ",
+            "Fix the named section and try again.",
+        )
         .into(),
         // Story 6-6 (FR-30, the v1 freeze): the manifest is well-formed but its
         // contract MAJOR does not negotiate with this engine. `detail` already
@@ -3345,6 +3834,7 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
                  to retarget the manifest's contract_version to this engine's contract major — \
                  see docs/adapter-contract.md."
             ),
+            ..Default::default()
         }
         .into(),
         RegistryError::NoMeteringSource { adapter } => AgentNoMeteringSource {
@@ -3353,6 +3843,7 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
                  section with source = \"self-reported\" or \"engine-observed\" — Hekma rejects \
                  adapters with no metering source."
             ),
+            ..Default::default()
         }
         .into(),
         RegistryError::NoCapabilities { adapter } => AgentNoCapabilities {
@@ -3360,6 +3851,7 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
                 "Adapter '{adapter}' declares no capabilities. Add a `[capabilities]` section \
                  declaring at least one capability."
             ),
+            ..Default::default()
         }
         .into(),
         // Story 5-1: the two Memory Backing guards. Both are invalid-STATE
@@ -3372,30 +3864,33 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
                  Attach/detach need a terminal state (registered, stopped, or failed). Bring it \
                  to a terminal state first: hekma agent stop {name} from running or paused"
             ),
+            ..Default::default()
         }
         .into(),
         RegistryError::MemoryBackingKindConflict {
             name,
             attached,
             requested,
-        } => AgentMemoryKindConflict {
-            message: format!(
-                "Agent Instance '{name}' already has a '{attached}' Memory Backing attached; \
-                 detach it before attaching '{requested}': hekma agent memory detach {name}"
-            ),
-        }
+        } => AgentMemoryKindConflict::split(
+            format!("Agent Instance '{name}' already has a '{attached}' Memory Backing attached"),
+            "; ",
+            format!("detach it before attaching '{requested}': hekma agent memory detach {name}"),
+        )
         .into(),
         // Story 15-6 review round 1: the memory attach/detach commands hit a
         // busy store — the retry-class arm (never the catch-all's "database
         // may be inaccessible" misdiagnosis; contention is transient).
-        RegistryError::Store(hekma_engine::ports::StoreError::Busy { waited_ms }) => AgentStore {
-            message: format!(
-                "The state store remained busy within the bounded {waited_ms}ms window — another \
-                 hekma command holds the write transaction. Retry the command once the other one \
-                 finishes."
-            ),
+        RegistryError::Store(hekma_engine::ports::StoreError::Busy { waited_ms }) => {
+            AgentStore::split(
+                format!(
+                    "The state store remained busy within the bounded {waited_ms}ms window — \
+                 another hekma command holds the write transaction"
+                ),
+                ". ",
+                "Retry the command once the other one finishes.",
+            )
+            .into()
         }
-        .into(),
         // Story 15-6 review round 1: the attachment row COMMITTED but the
         // managed directory could not be ensured — a post-commit partial
         // failure that must name the committed state (the attachment stands)
@@ -3407,10 +3902,12 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
                  stands; the next start re-creates the directory (the start-path self-heal) \
                  once the path problem is fixed — no detach is needed."
             ),
+            ..Default::default()
         }
         .into(),
         RegistryError::Store(inner) => AgentStore {
             message: format!("State store error: {inner}. The state database may be inaccessible."),
+            ..Default::default()
         }
         .into(),
         // Story 17-2, review finding 16: the serve-options open-time-only
@@ -3427,6 +3924,7 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
                 "{detail}. This is an internal invariant of the engine's open path — \
                  please report it with the command you ran."
             ),
+            ..Default::default()
         }
         .into(),
         // Story 17-4 (review finding 1): the outbox journal/ack file is
@@ -3435,6 +3933,7 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
         // quarantine + re-sync remediation — surfaced verbatim.
         RegistryError::OutboxOpenRefused { detail } => AgentIo {
             message: format!("{detail}. Nothing was started or changed."),
+            ..Default::default()
         }
         .into(),
     }
@@ -3464,43 +3963,45 @@ pub(crate) fn map_engine_error_parked(
     still_parked: Option<&str>,
 ) -> Box<dyn std::error::Error> {
     match err {
-        EngineError::NotFound { name } => AgentNotFound {
-            message: format!(
-                "No Agent Instance named '{name}' is registered. List the Fleet with: hekma agent list"
-            ),
-        }
+        EngineError::NotFound { name } => AgentNotFound::split(
+            format!("No Agent Instance named '{name}' is registered"),
+            ". ",
+            "List the Fleet with: hekma agent list",
+        )
+        .about(name)
         .into(),
-        EngineError::InvalidName { name, reason } => AgentInvalidName {
-            message: format!(
-                "Invalid Agent Instance name '{name}': {reason}. Names must match \
-                 ^[a-z0-9][a-z0-9_-]*$ (lowercase letters, digits, '_' or '-', not starting \
-                 with '_' or '-')."
-            ),
-        }
+        EngineError::InvalidName { name, reason } => AgentInvalidName::split_why(
+            format!("Invalid Agent Instance name '{name}'"),
+            ": ",
+            reason.to_string(),
+            ". ",
+            "Names must match ^[a-z0-9][a-z0-9_-]*$ (lowercase letters, digits, '_' or '-', \
+             not starting with '_' or '-').",
+        )
         .into(),
         // AC4: the ONE uniform invalid-transition class, identical for every
         // adapter (it comes from the shared transition table).
-        EngineError::InvalidTransition(inner) => AgentInvalidTransition {
-            message: match still_parked {
+        EngineError::InvalidTransition(inner) => AgentInvalidTransition::split(
+            match still_parked {
                 // A resume of a running agent whose calls a budget `pause`
                 // parks (AI-18): said where the operator reads the refusal.
-                Some(why) => format!(
-                    "{inner}; {why}. Check the instance's current state with: hekma agent list"
-                ),
-                None => {
-                    format!("{inner}. Check the instance's current state with: hekma agent list")
-                }
+                Some(why) => format!("{inner}; {why}"),
+                None => inner.to_string(),
             },
-        }
+            ". ",
+            "Check the instance's current state with: hekma agent list",
+        )
         .into(),
         // AC2: the adapter/process diagnostic is preserved verbatim; the instance
         // is left in `failed`.
-        EngineError::LaunchFailed { name, detail } => AgentLaunchFailed {
-            message: format!(
-                "Agent Instance '{name}' failed to launch: {detail}. The instance is now in the \
-                 'failed' state; fix the adapter's launch command and try starting it again."
-            ),
-        }
+        EngineError::LaunchFailed { name, detail } => AgentLaunchFailed::split_why(
+            format!("Agent Instance '{name}' failed to launch"),
+            ": ",
+            detail.to_string(),
+            ". ",
+            "The instance is now in the 'failed' state; fix the adapter's launch command and \
+             try starting it again.",
+        )
         .into(),
         // Story 22-1: no Run Key could be issued (the OS random source
         // failed): nothing was spawned and nothing changed.
@@ -3510,6 +4011,7 @@ pub(crate) fn map_engine_error_parked(
                  agent '{name}' was not started. Nothing changed; check the system's random \
                  source and try again."
             ),
+            ..Default::default()
         }
         .into(),
         // AC3: pause is UNSUPPORTED on this OS — fail fast QUOTING the declaration
@@ -3519,12 +4021,13 @@ pub(crate) fn map_engine_error_parked(
             capability,
             os,
             level,
-        } => AgentCapabilityUnsupported {
-            message: format!(
-                "Agent Instance '{name}' cannot {capability}: this agent declares {capability} \
-                 '{level}' on {os}. Inspect its Capability Declaration with: hekma agent show {name}"
-            ),
-        }
+        } => AgentCapabilityUnsupported::split_why(
+            format!("Agent Instance '{name}' cannot {capability}"),
+            ": ",
+            format!("this agent declares {capability} '{level}' on {os}"),
+            ". ",
+            format!("Inspect its Capability Declaration with: hekma agent show {name}"),
+        )
         .into(),
         // AI-7: `resume` targeted a PAUSED instance whose adapter declares PAUSE
         // unsupported on this OS — the engine cannot signal the suspension awake,
@@ -3540,12 +4043,14 @@ pub(crate) fn map_engine_error_parked(
                  cannot change this host's OS). Inspect the Capability Declaration with: \
                  hekma agent show {name}"
             ),
+            ..Default::default()
         }
         .into(),
         EngineError::AdapterUnresolved { name, detail } => AgentLaunchFailed {
             message: format!(
                 "Could not resolve the adapter to start Agent Instance '{name}': {detail}."
             ),
+            ..Default::default()
         }
         .into(),
         EngineError::Log { name, path, detail } => AgentIo {
@@ -3553,6 +4058,7 @@ pub(crate) fn map_engine_error_parked(
                 "Could not write the instance log for '{name}' at '{path}': {detail}. Check \
                  directory permissions and available disk space."
             ),
+            ..Default::default()
         }
         .into(),
         // Story 2-3: the effective-config snapshot could not be written at start
@@ -3564,6 +4070,7 @@ pub(crate) fn map_engine_error_parked(
                 "Could not write the effective-config snapshot for '{name}' at '{path}': {detail}. \
                  Check directory permissions and available disk space, then start it again."
             ),
+            ..Default::default()
         }
         .into(),
         // Story 2-4 (AC-A/AC9): a `secret:NAME` reference could not be resolved at
@@ -3571,25 +4078,25 @@ pub(crate) fn map_engine_error_parked(
         // runs before the `starting` transition, so the instance stays in its prior
         // state; the detail names the NAME + resolvers + a remediation, never a
         // value (NFR-6).
-        EngineError::Secret { name, detail } => AgentConfig {
-            message: format!(
-                "Agent Instance '{name}' could not start: {}. Nothing was changed; set the \
-                 secret and start it again.",
-                without_final_stop(&detail)
-            ),
-        }
+        EngineError::Secret { name, detail } => AgentConfig::split_why(
+            format!("Agent Instance '{name}' could not start"),
+            ": ",
+            without_final_stop(&detail),
+            ". ",
+            "Nothing was changed; set the secret and start it again.",
+        )
         .into(),
         // Story 3-4 (AC-A): the engine-observed loopback forward listener could not
         // start (no configured upstream URL, a non-http upstream, or a bind failure).
         // It starts before the `starting` transition, so the instance stays in its
         // prior state; the detail is traffic-free (never a body/header/key — NFR-6).
-        EngineError::ObservedMetering { name, detail } => AgentConfig {
-            message: format!(
-                "Agent Instance '{name}' could not start engine-observed metering: {}. \
-                 Nothing was changed; fix the metering configuration and start it again.",
-                without_final_stop(&detail)
-            ),
-        }
+        EngineError::ObservedMetering { name, detail } => AgentConfig::split_why(
+            format!("Agent Instance '{name}' could not start engine-observed metering"),
+            ": ",
+            without_final_stop(&detail),
+            ". ",
+            "Nothing was changed; fix the metering configuration and start it again.",
+        )
         .into(),
         // Story 12-1 (AC2): `start --detach` was refused for an engine-observed
         // instance — its loopback forward listener dies with the command, so a
@@ -3602,6 +4109,7 @@ pub(crate) fn map_engine_error_parked(
                  changed.",
                 without_final_stop(&detail)
             ),
+            ..Default::default()
         }
         .into(),
         EngineError::DetachRefused { name, detail } => AgentDetachRefused {
@@ -3610,10 +4118,12 @@ pub(crate) fn map_engine_error_parked(
                  was changed.",
                 without_final_stop(&detail)
             ),
+            ..Default::default()
         }
         .into(),
         EngineError::Backend { name, source } => AgentIo {
             message: format!("Process control failed for Agent Instance '{name}': {source}."),
+            ..Default::default()
         }
         .into(),
         // Story 4.1 AC-C: `send` targeted an instance that is not `running`.
@@ -3633,12 +4143,11 @@ pub(crate) fn map_engine_error_parked(
             } else {
                 format!("start it first with: hekma agent start {name}")
             };
-            AgentNotRunning {
-                message: format!(
-                    "Agent Instance '{name}' is not running (current state: {state}); \
-                     {remediation}. List the Fleet with: hekma agent list"
-                ),
-            }
+            AgentNotRunning::split(
+                format!("Agent Instance '{name}' is not running (current state: {state})"),
+                "; ",
+                format!("{remediation}. List the Fleet with: hekma agent list"),
+            )
             .into()
         }
         // Story 4.1 AC-D: the instance IS running, but this engine session
@@ -3649,6 +4158,7 @@ pub(crate) fn map_engine_error_parked(
         // single-lifetime boundary honestly rather than implying a bug.
         EngineError::InteractionUnavailable { name, detail } => AgentInteractionUnavailable {
             message: format!("Agent Instance '{name}' cannot receive input right now: {detail}."),
+            ..Default::default()
         }
         .into(),
         // Story 4.1 fix pass (CRITICAL finding, review of #79): `send`'s
@@ -3658,15 +4168,21 @@ pub(crate) fn map_engine_error_parked(
         // a live pipe and attempted the write; it simply never came back.
         // The instance's interaction channel is now permanently unusable for
         // the rest of this session, so the remediation is a fresh start.
-        EngineError::InteractionTimedOut { name, timeout_secs } => AgentInteractionTimedOut {
-            message: format!(
-                "Agent Instance '{name}' is not draining its input within {timeout_secs}s and \
-                 may be stuck. Its interaction channel is now unavailable for the rest of this \
-                 session; restart it for a fresh one: hekma agent stop {name} && hekma agent start \
-                 {name}"
+        EngineError::InteractionTimedOut { name, timeout_secs } => {
+            AgentInteractionTimedOut::split_why(
+                format!(
+                    "Agent Instance '{name}' is not draining its input within {timeout_secs}s and \
+                 may be stuck"
+                ),
+                ". ",
+                "Its interaction channel is now unavailable for the rest of this session",
+                "; ",
+                format!(
+                "restart it for a fresh one: hekma agent stop {name} && hekma agent start {name}"
             ),
+            )
+            .into()
         }
-        .into(),
         // Fix pass (review of #80 follow-up — the CRITICAL finding): `stop`
         // sent SIGKILL but could not confirm the process's death within the
         // bound — most likely because it is stuck in an OS-level
@@ -3684,33 +4200,39 @@ pub(crate) fn map_engine_error_parked(
                  succeed once the process actually exits (which may require relieving disk \
                  pressure or waiting for the stuck I/O to resolve)."
             ),
+            ..Default::default()
         }
         .into(),
         // Story 14-1 (spine AD-19): a second prompt targeted an `acp`
         // instance while a turn was in flight — the surfaced typed refusal
         // (ACP serializes turns per session; the first turn is unaffected).
-        EngineError::AcpTurnInFlight { name } => AgentAcpTurnInFlight {
-            message: format!(
-                "Agent Instance '{name}' already has an ACP turn in flight; the acp kind \
-                 serializes turns per session. Wait for the current turn to complete (its \
-                 stopReason lands in: hekma agent logs {name}), or stop the instance with: \
-                 hekma agent stop {name}"
+        EngineError::AcpTurnInFlight { name } => AgentAcpTurnInFlight::split_why(
+            format!("Agent Instance '{name}' already has an ACP turn in flight"),
+            "; ",
+            "the acp kind serializes turns per session",
+            ". ",
+            format!(
+                "Wait for the current turn to complete (its stopReason lands in: \
+                 hekma agent logs {name}), or stop the instance with: hekma agent stop {name}"
             ),
-        }
+        )
         .into(),
         // Story 15-6 review round 1: the typed RETRY-class store refusals get
         // dedicated arms — a busy store or a raced conditional transition is
         // TRANSIENT, and the catch-all's "database may be inaccessible" text
         // would misdiagnose exactly the contention the busy_timeout exists
         // to bound (AI-18: the remediation must match the failure).
-        EngineError::Store(hekma_engine::ports::StoreError::Busy { waited_ms }) => AgentStore {
-            message: format!(
-                "The state store remained busy within the bounded {waited_ms}ms window — another \
-                 hekma command holds the write transaction. Retry the command once the other one \
-                 finishes."
-            ),
+        EngineError::Store(hekma_engine::ports::StoreError::Busy { waited_ms }) => {
+            AgentStore::split(
+                format!(
+                    "The state store remained busy within the bounded {waited_ms}ms window — \
+                 another hekma command holds the write transaction"
+                ),
+                ". ",
+                "Retry the command once the other one finishes.",
+            )
+            .into()
         }
-        .into(),
         // A conditional transition lost the race: another command transitioned
         // the instance first (e.g. a concurrent `start`). Invalid-state class
         // (4) like the transition gate — the state at command time was not
@@ -3725,19 +4247,24 @@ pub(crate) fn map_engine_error_parked(
                  command transitioned it first, so the conditional transition was refused. Retry \
                  the command — it re-reads the current state. List the Fleet with: hekma agent list"
             ),
+            ..Default::default()
         }
         .into(),
         // NotFound-in-txn keeps the not-found class (3): an instance deleted
         // between this command's read and its store transaction is the
         // ordinary not-found outcome, not a store failure.
-        EngineError::Store(hekma_engine::ports::StoreError::NotFound { name }) => AgentNotFound {
-            message: format!(
-                "No Agent Instance named '{name}' is registered. List the Fleet with: hekma agent list"
-            ),
+        EngineError::Store(hekma_engine::ports::StoreError::NotFound { name }) => {
+            AgentNotFound::split(
+                format!("No Agent Instance named '{name}' is registered"),
+                ". ",
+                "List the Fleet with: hekma agent list",
+            )
+            .about(name)
+            .into()
         }
-        .into(),
         EngineError::Store(inner) => AgentStore {
             message: format!("State store error: {inner}. The state database may be inaccessible."),
+            ..Default::default()
         }
         .into(),
         // Story 15-6: the memory backing changed between the start's pre-check
@@ -3760,6 +4287,7 @@ pub(crate) fn map_engine_error_parked(
                  log directories remain, and the next start rewrites them. Retry: \
                  hekma agent start {name}"
             ),
+            ..Default::default()
         }
         .into(),
         // Story 18-4: the adapter's declared lifecycle COMMAND failed (nonzero
@@ -3779,20 +4307,23 @@ pub(crate) fn map_engine_error_parked(
                  change was NOT applied: {detail} (command: {command}). Fix the command in \
                  the adapter's manifest and retry: hekma agent show {name}"
             ),
+            ..Default::default()
         }
         .into(),
         // Story 18-4: `drain` targeted an instance that is not `running` —
         // the same invalid-state class as `send`'s gate (the instance exists,
         // the timing is wrong). The engine's message names drain's own
         // remediation (start it, or plain stop for a paused one).
-        EngineError::DrainRefused { name, state } => AgentNotRunning {
-            message: format!(
-                "Agent Instance '{name}' is not running (current state: {state}); drain stops \
-                 a running agent — start it first with: hekma agent start {name}, or use \
-                 plain stop for a paused one with: hekma agent stop {name}. List the Fleet \
-                 with: hekma agent list"
+        EngineError::DrainRefused { name, state } => AgentNotRunning::split_why(
+            format!("Agent Instance '{name}' is not running (current state: {state})"),
+            "; ",
+            "drain stops a running agent",
+            " — ",
+            format!(
+                "start it first with: hekma agent start {name}, or use plain stop for a \
+                 paused one with: hekma agent stop {name}. List the Fleet with: hekma agent list"
             ),
-        }
+        )
         .into(),
         // Story 18-4: a drain bound outside 1..=600000 was requested
         // programmatically (the CLI's clap range refuses it at parse time).
@@ -3803,6 +4334,7 @@ pub(crate) fn map_engine_error_parked(
                  adapter-contract maximum); a zero bound could never let a drain's pause \
                  command start"
             ),
+            ..Default::default()
         }
         .into(),
     }
@@ -5939,7 +6471,7 @@ mod tests {
         unsafe {
             std::env::set_var("HEKMA_LOGS_BACKLOG_LINES", "not-a-number");
         }
-        let followed = logs("logsy", true, false);
+        let followed = logs("logsy", LogsArgs::follow());
         unsafe {
             std::env::remove_var("HEKMA_LOGS_BACKLOG_LINES");
             std::env::remove_var("KTESIO_STATE_DIR");
@@ -6064,6 +6596,7 @@ mod tests {
         }
         let ready: Box<dyn std::error::Error> = AgentIo {
             message: "x".into(),
+            ..Default::default()
         }
         .into();
         assert_eq!(code(RoutedError::Diagnostic(ready)), ExitCode::General);
@@ -6355,16 +6888,17 @@ mod tests {
         })));
         let mock = AdapterArg::Kind("mock".to_string());
         // An empty 201: the row is read from the local state instead.
-        register("committed", &mock).expect("the local row stands in for the read-back");
+        register("committed", &mock, false).expect("the local row stands in for the read-back");
         // An empty 201 for a row the local state does not have: not found.
-        let err = register("vanished", &mock).unwrap_err();
+        let err = register("vanished", &mock, false).unwrap_err();
         assert_eq!(classify(err.as_ref()), ExitCode::NotFound, "{err}");
         assert!(err.to_string().contains("vanished"), "{err}");
         // A row whose capabilities cannot be read back here: still registered
         // (the read-back failure is a warning, never the command's failure).
-        register("elsewhere", &mock).expect("a capability read-back never fails a registration");
+        register("elsewhere", &mock, false)
+            .expect("a capability read-back never fails a registration");
         // A refusal with no engine error: the host's own class, exit 1.
-        let err = register("broken", &mock).unwrap_err();
+        let err = register("broken", &mock, false).unwrap_err();
         assert!(
             err.downcast_ref::<crate::error::ServiceHostRefused>()
                 .is_some(),
@@ -6550,8 +7084,14 @@ mod tests {
         let owner = owner.unwrap();
         child.unwrap();
 
+        // One planned refusal is said once, on stdout: the error keeps its
+        // class and exit code but is marked as already reported.
         let err = planned.unwrap_err();
-        assert!(err.is::<RunInvalidState>(), "{err}");
+        let reported = err
+            .downcast_ref::<crate::error::AlreadyReported>()
+            .expect("a single planned refusal is said once");
+        assert!(reported.0.is::<RunInvalidState>(), "{err}");
+        assert_eq!(crate::exit_code::classify(err.as_ref()).code(), 4);
         assert!(
             err.to_string()
                 .starts_with("1 of 1 Runs would not be labeled; the first refusal:"),
@@ -6575,7 +7115,10 @@ mod tests {
             true,
         ))
         .unwrap_err();
-        assert!(err.is::<RunInvalidState>(), "{err}");
+        let reported = err
+            .downcast_ref::<crate::error::AlreadyReported>()
+            .expect("a single planned refusal is said once");
+        assert!(reported.0.is::<RunInvalidState>(), "{err}");
         assert!(err.to_string().contains("has ended"), "{err}");
 
         // A host that applies the write but answers without the labels.
@@ -6596,6 +7139,241 @@ mod tests {
         assert!(
             err.to_string().contains(&format!("hekma run show {owner}")),
             "{err}"
+        );
+    }
+
+    // --- C4: agent logs columns, --tail/--stream, breach marking ---------
+
+    fn plain_look() -> ui::Look {
+        ui::Look::forced(
+            false,
+            ui::palette::Palette::Ansi,
+            ui::marks::Glyphs::Unicode,
+        )
+    }
+
+    fn log_line(stream: hekma_engine::LogStream, text: &str, at: &str) -> LogLine {
+        LogLine::new("logsy", stream, text, at)
+    }
+
+    fn breach_event(at: &str) -> hekma_engine::TransitionEvent {
+        hekma_engine::TransitionEvent::new(
+            "logsy",
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            hekma_engine::TransitionCause::budget_exceeded(
+                hekma_engine::BreachScope::Cumulative,
+                100,
+                120,
+            ),
+            at,
+        )
+    }
+
+    #[test]
+    fn a_human_log_line_is_three_columns_with_the_stream_padded() {
+        use hekma_engine::LogStream;
+        let look = plain_look();
+        let at = "2026-12-13T10:00:00Z";
+        assert_eq!(
+            human_log_line(look, &log_line(LogStream::AgentOut, "hi", at), false),
+            format!("{at}  out     hi")
+        );
+        assert_eq!(
+            human_log_line(look, &log_line(LogStream::AgentErr, "oops", at), false),
+            format!("{at}  err     oops")
+        );
+        assert_eq!(
+            human_log_line(look, &log_line(LogStream::Engine, "engine: x", at), false),
+            format!("{at}  engine  engine: x")
+        );
+        // A breach line carries the anomaly mark (ASCII `!` without Unicode).
+        assert_eq!(
+            human_log_line(look, &log_line(LogStream::Engine, "breach", at), true),
+            format!("{at}  engine  ▴ breach")
+        );
+        let ascii = ui::Look::forced(false, ui::palette::Palette::Ansi, ui::marks::Glyphs::Ascii);
+        assert_eq!(
+            human_log_line(ascii, &log_line(LogStream::Engine, "breach", at), true),
+            format!("{at}  engine  ! breach")
+        );
+        // In colour the timestamp is dim and the breach bold red; the text
+        // itself is never changed.
+        let colour = ui::Look::forced(true, ui::palette::Palette::Ansi, ui::marks::Glyphs::Unicode);
+        let painted = human_log_line(colour, &log_line(LogStream::Engine, "breach", at), true);
+        assert!(painted.contains("\u{1b}["), "{painted:?}");
+        assert!(painted.contains("breach"), "{painted:?}");
+    }
+
+    // Cites int-zmhadn#ac3
+
+    #[test]
+    fn stream_and_tail_keep_the_last_lines_of_one_stream() {
+        use hekma_engine::LogStream;
+        let lines = vec![
+            log_line(LogStream::AgentOut, "o1", "t1"),
+            log_line(LogStream::Engine, "e1", "t2"),
+            log_line(LogStream::AgentOut, "o2", "t3"),
+            log_line(LogStream::AgentErr, "r1", "t4"),
+            log_line(LogStream::AgentOut, "o3", "t5"),
+        ];
+        let texts = |kept: Vec<LogLine>| kept.into_iter().map(|l| l.text).collect::<Vec<_>>();
+        let all = LogView::new("logsy", false, None);
+        assert_eq!(texts(all.last(lines.clone(), None)).len(), 5);
+        assert_eq!(texts(all.last(lines.clone(), Some(2))), ["r1", "o3"]);
+        assert_eq!(
+            texts(all.last(lines.clone(), Some(0))),
+            Vec::<String>::new()
+        );
+        assert_eq!(texts(all.last(lines.clone(), Some(99))).len(), 5);
+        let out = LogView::new("logsy", false, Some(LogStreamArg::Out));
+        assert_eq!(texts(out.last(lines.clone(), Some(2))), ["o2", "o3"]);
+        let err = LogView::new("logsy", false, Some(LogStreamArg::Err));
+        assert_eq!(texts(err.last(lines.clone(), None)), ["r1"]);
+        let engine = LogView::new("logsy", true, Some(LogStreamArg::Engine));
+        assert_eq!(texts(engine.last(lines, None)), ["e1"]);
+    }
+
+    // Cites int-zmhadn#ac3
+
+    #[test]
+    fn a_breach_line_is_found_from_the_recorded_transition_not_its_words() {
+        use hekma_engine::LogStream;
+        let event = breach_event("2026-12-13T10:00:05Z");
+        let text = event.engine_line_text();
+        let mut view = LogView::new("logsy", false, None);
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            vec![event.clone()]
+        };
+        // Agent output is never a breach and never reads the transitions,
+        // whatever it says.
+        assert!(!view.is_breach(&log_line(LogStream::AgentOut, &text, &event.at), read));
+        assert_eq!(reads.get(), 0);
+        // The engine line with the transition's timestamp and text is.
+        assert!(view.is_breach(&log_line(LogStream::Engine, &text, &event.at), read));
+        // The same words at another time are not.
+        view.next_batch();
+        assert!(!view.is_breach(
+            &log_line(LogStream::Engine, &text, "2026-12-13T10:00:06Z"),
+            read
+        ));
+        // Within one batch the transitions are read again at most once.
+        let before = reads.get();
+        view.next_batch();
+        assert!(!view.is_breach(&log_line(LogStream::Engine, "other", "t"), read));
+        assert!(!view.is_breach(&log_line(LogStream::Engine, "other 2", "t"), read));
+        assert_eq!(reads.get(), before + 1);
+        // A known breach is answered without a read.
+        assert!(view.is_breach(&log_line(LogStream::Engine, &text, &event.at), read));
+        assert_eq!(reads.get(), before + 1);
+    }
+
+    #[test]
+    fn breach_lines_keep_only_budget_breaches() {
+        let breach = breach_event("t1");
+        let other = hekma_engine::TransitionEvent::new(
+            "logsy",
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            hekma_engine::TransitionCause::command("pause"),
+            "t2",
+        );
+        let found = breach_lines(&[breach.clone(), other]);
+        assert_eq!(found.len(), 1);
+        assert!(found.contains(&(breach.at.clone(), breach.engine_line_text())));
+    }
+
+    #[test]
+    fn the_follow_exit_names_a_breach_and_the_command_that_undoes_it() {
+        let look = plain_look();
+        let event = breach_event("t1");
+        assert!(breach_of(None, LifecycleState::Paused).is_none());
+        // A breach into another state than the one now is not this exit.
+        assert!(breach_of(Some(&event), LifecycleState::Stopped).is_none());
+        let paused = breach_of(Some(&event), LifecycleState::Paused).expect("a breach");
+        assert_eq!(
+            breach_exit_lines(look, "logsy", &paused),
+            [
+                "! logsy is paused: breach of cumulative tokens. No further output until it is \
+                 resumed."
+                    .to_string(),
+                "  resume  hekma agent resume logsy".to_string(),
+            ]
+        );
+        let stopped = BreachExit {
+            state: LifecycleState::Stopped,
+            what: "per-run dollars".into(),
+        };
+        assert_eq!(
+            breach_exit_lines(look, "logsy", &stopped),
+            [
+                "! logsy is stopped: breach of per-run dollars. No further output will arrive."
+                    .to_string(),
+                "  start   hekma agent start logsy".to_string(),
+            ]
+        );
+        let command = hekma_engine::TransitionEvent::new(
+            "logsy",
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            hekma_engine::TransitionCause::command("pause"),
+            "t2",
+        );
+        assert!(breach_of(Some(&command), LifecycleState::Paused).is_none());
+    }
+
+    #[test]
+    fn log_stream_args_match_their_streams_only() {
+        use hekma_engine::LogStream;
+        for (arg, stream) in [
+            (LogStreamArg::Out, LogStream::AgentOut),
+            (LogStreamArg::Err, LogStream::AgentErr),
+            (LogStreamArg::Engine, LogStream::Engine),
+        ] {
+            for other in [LogStream::AgentOut, LogStream::AgentErr, LogStream::Engine] {
+                assert_eq!(arg.matches(other), other == stream, "{arg:?} {other:?}");
+            }
+        }
+        assert_eq!(
+            LogsArgs::follow(),
+            LogsArgs {
+                follow: true,
+                json: false,
+                tail: None,
+                stream: None
+            }
+        );
+    }
+
+    // Cites int-zmhadn#ac4
+
+    #[test]
+    fn verb_documents_are_versioned_with_their_keys_in_order() {
+        let remove = serde_json::to_value(RemoveDocument {
+            schema_version: VERB_DOCUMENT_SCHEMA_VERSION,
+            verb: "remove",
+            name: "a",
+            disposition: "retain",
+            host_pid: 7,
+        })
+        .unwrap();
+        assert_eq!(
+            remove,
+            json!({"schema_version": 1, "verb": "remove", "name": "a",
+                   "disposition": "retain", "host_pid": 7})
+        );
+        let send = serde_json::to_string(&SendDocument {
+            schema_version: VERB_DOCUMENT_SCHEMA_VERSION,
+            verb: "send",
+            name: "a",
+            host_pid: 7,
+        })
+        .unwrap();
+        assert_eq!(
+            send,
+            r#"{"schema_version":1,"verb":"send","name":"a","host_pid":7}"#
         );
     }
 }

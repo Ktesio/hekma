@@ -231,7 +231,11 @@ fn stream_refusal(err: CallError, since: Option<u64>) -> Box<dyn std::error::Err
 }
 
 fn invalid(message: String) -> Box<dyn std::error::Error> {
-    RunInvalid { message }.into()
+    RunInvalid {
+        message,
+        ..Default::default()
+    }
+    .into()
 }
 
 /// One frame, read.

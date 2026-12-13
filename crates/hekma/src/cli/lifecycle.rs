@@ -153,8 +153,33 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
                     .entry(agent.to_string())
                     .or_insert_with(|| agent_is_running(agent))
             };
-            let render_in_set = |result: &ActResult| render_with(&running, result);
-            fanout::run_selector(
+            // Each agent's state before the act, read once the set is
+            // fixed, for the rows' `<before> → <after>`.
+            let before = RefCell::new(HashMap::new());
+            let snapshot = |runs: &[RunRecord]| {
+                let mut before = before.borrow_mut();
+                for agent in runs.iter().filter_map(|run| run.instance.as_deref()) {
+                    if !before.contains_key(agent) {
+                        before.insert(agent.to_string(), agent_state(agent));
+                    }
+                }
+                Ok(true)
+            };
+            // A human act prints one summary and the aligned rows after it;
+            // a dry run and `--json` print as they always did.
+            let human_act = !flags.dry_run && !flags.json;
+            let acted = RefCell::new(Vec::new());
+            let render_in_set = |result: &ActResult| {
+                if human_act {
+                    acted
+                        .borrow_mut()
+                        .push(set_row(&running, &before.borrow(), result));
+                    None
+                } else {
+                    render_with(&running, result)
+                }
+            };
+            let outcome = fanout::run_selector(
                 &selector,
                 &words,
                 flags,
@@ -166,9 +191,21 @@ pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn st
                     per_run,
                     render: &render_in_set,
                     decorate: &fanout::as_answered,
-                    before_act: None,
+                    before_act: Some(&snapshot),
                 },
-            )
+            );
+            let rows = acted.into_inner();
+            if !rows.is_empty() {
+                let look = ui::Look::stdout();
+                println!(
+                    "{}",
+                    ui::verb::set_summary(look, words.past, rows.len(), &selector.to_string())
+                );
+                for line in ui::verb::set_rows(look, &rows) {
+                    println!("{line}");
+                }
+            }
+            outcome
         }
     }
 }
@@ -325,6 +362,7 @@ fn single(
                  read-back of its agent; check it with: hekma run show {run_id}",
                 routed.host_pid
             ),
+            ..Default::default()
         }) as Box<dyn std::error::Error>
     })?;
     let row = ActResult::ok(run_id, words.past)
@@ -390,6 +428,71 @@ fn agent_is_running(agent: &str) -> bool {
             .fleet_entry(agent)
             .is_ok_and(|entry| entry.state == LifecycleState::Running)
     })
+}
+
+/// An agent's Lifecycle State, or `None` when it cannot be read (the row
+/// then shows only the state after).
+fn agent_state(agent: &str) -> Option<String> {
+    let engine = open_read_only_engine().ok()?;
+    let entry = engine.blocking().fleet_entry(agent).ok()?;
+    Some(entry.state.as_str().to_string())
+}
+
+/// One set row (`ui::verb::set_rows`): the Run, its agent, the agent's
+/// state before (`before`, read when the set was fixed) and after (the
+/// host's read-back), and the rest — on a Run with no process, what was
+/// acted on; a bounded wait that timed out; calls still parked.
+fn set_row(
+    running: &dyn Fn(&str) -> bool,
+    before: &HashMap<String, Option<String>>,
+    result: &ActResult,
+) -> ui::verb::SetRow {
+    let text = |key: &str| result.field(key).and_then(Value::as_str);
+    let instance = result.field("instance");
+    let agent = instance
+        .and_then(|instance| instance["name"].as_str())
+        .or_else(|| text("agent"));
+    let after = instance
+        .and_then(|instance| instance["state"].as_str())
+        .map(str::to_string);
+    let prior = after
+        .as_ref()
+        .and(agent)
+        .and_then(|agent| before.get(agent).cloned().flatten());
+    let on_calls = text("acts_on") == Some("calls");
+    let mut detail = String::new();
+    if after.is_none() {
+        detail = if on_calls {
+            // A resume releases calls; it says nothing about a process.
+            let kept = result.outcome != "resumed" && agent.is_none_or(running);
+            if kept {
+                "   its model calls; the process keeps running".to_string()
+            } else {
+                "   its model calls".to_string()
+            }
+        } else {
+            // The agent's verb committed, but its read-back did not.
+            let read = if agent.is_some() {
+                "could not be read; "
+            } else {
+                ""
+            };
+            format!("   {read}check it with: hekma run show {}", result.run_id)
+        };
+    }
+    if result.field("completed").and_then(Value::as_bool) == Some(false) {
+        detail.push_str(" — the bounded wait timed out; stopped anyway");
+    }
+    if let Some(why) = text("still_parked") {
+        detail.push_str(&format!(" — but {why}"));
+    }
+    (
+        result.run_id.clone(),
+        agent.unwrap_or("—").to_string(),
+        prior,
+        after,
+        detail,
+    )
 }
 
 /// One human line per acted (or planned) Run, for a single target (the set
@@ -609,6 +712,63 @@ mod tests {
         assert!(render_close(&ActResult::ok("r", "closed"))
             .unwrap()
             .contains("Run r closed"));
+    }
+
+    #[test]
+    fn a_set_row_names_the_state_before_and_after_and_what_else_happened() {
+        let running = |_: &str| true;
+        let stopped = |_: &str| false;
+        let before: HashMap<String, Option<String>> = [
+            ("a".to_string(), Some("running".to_string())),
+            ("b".to_string(), None),
+        ]
+        .into();
+        let acted = ActResult::ok("run_A", "paused")
+            .with("instance", json!({"name": "a", "state": "paused"}));
+        assert_eq!(
+            set_row(&running, &before, &acted),
+            (
+                "run_A".to_string(),
+                "a".to_string(),
+                Some("running".to_string()),
+                Some("paused".to_string()),
+                String::new()
+            )
+        );
+        // A state that could not be read before shows only the state after.
+        let unread = ActResult::ok("run_B", "stopped")
+            .with("instance", json!({"name": "b", "state": "stopped"}))
+            .with("completed", json!(false));
+        let row = set_row(&running, &before, &unread);
+        assert_eq!(row.2, None);
+        assert_eq!(row.4, " — the bounded wait timed out; stopped anyway");
+        // A Run with no process: its model calls, and whether it keeps running.
+        let calls = ActResult::ok("run_C", "paused")
+            .with("agent", json!("c"))
+            .with("acts_on", json!("calls"));
+        assert_eq!(
+            set_row(&running, &before, &calls).4,
+            "   its model calls; the process keeps running"
+        );
+        assert_eq!(set_row(&stopped, &before, &calls).4, "   its model calls");
+        let resumed = ActResult::ok("run_C", "resumed")
+            .with("agent", json!("c"))
+            .with("acts_on", json!("calls"))
+            .with("still_parked", json!("an Operator hold parks its calls"));
+        assert_eq!(
+            set_row(&running, &before, &resumed).4,
+            "   its model calls — but an Operator hold parks its calls"
+        );
+        // A committed verb whose read-back failed points at run show.
+        let lost = ActResult::ok("run_D", "stopped").with("agent", json!("d"));
+        assert_eq!(
+            set_row(&running, &before, &lost).4,
+            "   could not be read; check it with: hekma run show run_D"
+        );
+        let anonymous = ActResult::ok("run_E", "stopped");
+        let row = set_row(&running, &before, &anonymous);
+        assert_eq!(row.1, "—");
+        assert_eq!(row.4, "   check it with: hekma run show run_E");
     }
 
     // Cites int-0fwpsp#ac1

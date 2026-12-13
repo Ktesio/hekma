@@ -542,7 +542,11 @@ fn headroom_cell(item: &hekma_engine::RunSummary) -> String {
 
 /// A request that cannot be honored as given (exit `2`).
 fn invalid(message: String) -> Box<dyn std::error::Error> {
-    RunInvalid { message }.into()
+    RunInvalid {
+        message,
+        ..Default::default()
+    }
+    .into()
 }
 
 /// The STATUS cell (story 23-4): a held Run with parked calls shows how

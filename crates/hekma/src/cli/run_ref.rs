@@ -75,6 +75,7 @@ fn decide(raw: &str, matches: &RunSuffixMatches) -> Result<Suffix, Box<dyn std::
         [only] if matches.unique => Ok(Suffix::Run(only.clone())),
         many => Err(RunInvalid {
             message: ambiguous_message(raw, many, matches.truncated),
+            ..Default::default()
         }
         .into()),
     }
@@ -150,6 +151,7 @@ pub(crate) fn run_id_arg(raw: &str) -> Result<String, Box<dyn std::error::Error>
         Suffix::Unshaped => Ok(raw.to_string()),
         Suffix::NoMatch => Err(RunNotFound {
             message: format!("no Run id ends in `{raw}`; list the Runs with: hekma ps --all"),
+            ..Default::default()
         }
         .into()),
     }

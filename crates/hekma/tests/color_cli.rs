@@ -174,7 +174,9 @@ fn an_error_is_styled_for_stderr_even_when_stdout_is_piped() {
     );
     assert_eq!(always.code, Some(3), "not found: {}", always.stderr);
     assert!(
-        always.stderr.starts_with("\u{1b}[31m\u{1b}[1m✗\u{1b}[0m "),
+        always
+            .stderr
+            .starts_with("\u{1b}[31m\u{1b}[1m✗ error:\u{1b}[0m "),
         "a red, bold ✗ on stderr: {:?}",
         always.stderr
     );
@@ -185,7 +187,7 @@ fn an_error_is_styled_for_stderr_even_when_stdout_is_piped() {
         &[("CLICOLOR_FORCE", "1")],
     );
     assert_eq!(never.code, Some(3));
-    assert!(never.stderr.starts_with("✗ "), "{:?}", never.stderr);
+    assert!(never.stderr.starts_with("✗ error: "), "{:?}", never.stderr);
     assert!(!coloured(&never.stderr));
 }
 
