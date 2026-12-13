@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first · order held ───────────────────────────────────── selector: team=pay ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ …5YY37YCD       —          announced   ● active  breach[warn]    ██████████│█ 104%      ≈ 1.2k over 8.0M           │
+│   docs-writer     opencode   supervised  ‖ held    —               ███░░░░░░░│   38%           — 124M                │
+│   …710NP5MW       —          wire        ? silent  —               — no limit                  — —                   │
+│   pay-triage      hermes     supervised  ● active  —               █████░░░░░│   56%       ≈ 840 88.0M               │
+│   claims-b        mock       supervised  ■ ended   —               — no limit                  — —                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                     ┌─ DRAIN every Run matching team=pay? ─────────────────────────────────────┐                     │
+│                     │ drain acts on each of the host's set: exactly these 2 Runs, no others    │                     │
+│                     │   (it holds for 10 minutes, once).                                       │                     │
+│                     │   run_01M9NG78Z7HVPA9WH9DNQFHXN9  pay-triage  supervised  active         │                     │
+├─ …5YY37YCD ─────────│   run_01M9NG79PAYB0000000000001  pay-b  supervised  active               │─────────────────────┤
+│ RUN        run_01M9N│                                                                          │as they happen.      │
+│ CONTROL    announced│ same as hekma agent drain --selector team=pay                            │                     │
+│ STATUS     ● active │                                                                          │                     │
+│ ANOMALY    ▴ breach[│ [y/N]  y drain all 2 · n or esc keep it running                          │                     │
+│ ON BREACH  warn (fro└──────────────────────────────────────────────────────────────────────────┘                     │
+│                                                             │                                                        │
+│ tokens per run     ██████████│█ 104%  over 8.0M             │                                                        │
+│ burn               ≈ 1.2k tok/s, 60 s average               │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 1–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
+│ * every Run matching team=pay · p r h u d t w c v act on the host's whole set (asks first) · * or esc cancels        │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

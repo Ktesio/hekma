@@ -32,5 +32,5 @@ expression: "frame(&model, &theme, width, height)"
 │                                                             │                                                        │
 │                                                             │                                                        │
 ├─ rows 7–17 of 45 · 28 more ↓ · more load as you scroll ─────┴────────────────────────────────────────────────────────┤
-│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · Z clear ended · ? help · q quit            │
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · space mark · ? keys, actions · q quit      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

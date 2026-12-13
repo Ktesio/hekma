@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first · order held ───────────────────────────────────────── selector: none ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸*docs-writer     opencode   supervised  ‖ held    —               ███░░░░░░░│   38%           — 124M                │
+│   …710NP5MW       —          wire        ? silent  —               — no limit                  — —                   │
+│  *pay-triage      hermes     supervised  ● active  —               █████░░░░░│   56%       ≈ 840 88.0M               │
+│   claims-b        mock       supervised  ■ ended   —               — no limit                  — —                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                     ┌─ PAUSE 2 marked Runs? ───────────────────────────────────────────────────┐                     │
+│                     │ pay-triage: pauses agent pay-triage: 1 Run (active → held)               │                     │
+│                     │ docs-writer: not here (verb-unavailable): docs-writer is held, not       │                     │
+│                     │   running                                                                │                     │
+│                     │                                                                          │                     │
+├─ docs-writer ───────│ Reaches 1 Run in all.                                                    │─────────────────────┤
+│ RUN        run_01M9N│                                                                          │                     │
+│ CONTROL    supervise│ same as hekma agent pause <run>, once for each of the 2 Runs             │ out 140             │
+│ STATUS     ‖ held · │                                                                          │e                    │
+│ ON BREACH  pause (fr│ [y/N]  y pause it · n or esc keep it running                             │out 90               │
+│                     └──────────────────────────────────────────────────────────────────────────┘                     │
+│ tokens per run     ███░░░░░░░│   38%  124M left             │                          tokens per run · warn         │
+│ burn               — tok/s                                  │ 13:52:10  transition     docs-writer                   │
+│                                                             │                          running → paused              │
+│                                                             │ 13:20:04  transition     pay-triage                    │
+│                                                             │                          starting → running            │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 2–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
+│ 2 marked · p r h u d t w c act on them (asks first) · space unmarks · esc clears                                     │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

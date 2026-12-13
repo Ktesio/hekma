@@ -8,8 +8,10 @@
 //! 100x28 the board shares the screen with the selected Run and the events
 //! tail.
 //!
-//! `top` is read-only in this release: no footer, hint or help line
-//! advertises a key that changes anything.
+//! Actions (C6) draw as dialogs over the screen: the host's plan, its
+//! blast radius and the matching CLI command, defaulting to no. With
+//! `--read-only` no footer, hint or help line advertises a key that
+//! changes anything.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -23,8 +25,11 @@ use hekma_engine::{
     ScopeUsage,
 };
 
+use super::action::{
+    blast_line, status_move, Payload, Plan, Target, Verb, BREACH_CHOICES, BUDGET_FIELDS,
+};
 use super::data::{DetailData, EventLine, LogPane, OpenDetail, RateSupport, SourceState, Tab};
-use super::model::{run_name, tightest, Model, Typing};
+use super::model::{dialog_title, run_name, tightest, BudgetEditor, Dialog, Model, Typing};
 use super::theme::Theme;
 use crate::cli::limits::{amount_text, limit_label};
 use crate::ui::marks::{Glyphs, Mark};
@@ -109,9 +114,17 @@ pub(crate) fn draw_on(buf: &mut Buffer, area: Rect, model: &Model, theme: &Theme
             }
         }
     };
-    p.footer(footer_rule, footer(model, area.width, theme));
+    p.footer(
+        footer_rule,
+        inflight_text(model, theme),
+        footer(model, area.width, theme),
+    );
     if model.help {
-        help(p.buf, area, theme);
+        help(p.buf, area, model, theme);
+    }
+    if let Some(dialog) = &model.dialog {
+        let (title, lines) = dialog_lines(model, dialog, theme, area.width);
+        overlay(p.buf, area, theme, &title, &lines);
     }
     geometry
 }
@@ -264,7 +277,7 @@ impl<'a> Painter<'a> {
 
     /// The rule above the footer, then the footer, on the frame's last
     /// rows.
-    fn footer(&mut self, rule: Option<String>, footer: Line<'static>) {
+    fn footer(&mut self, rule: Option<String>, right: Option<String>, footer: Line<'static>) {
         let j = joins(&self.theme);
         let y = self.end();
         hline(
@@ -273,11 +286,14 @@ impl<'a> Painter<'a> {
             y,
             (j.left, j.right),
             rule.as_deref(),
-            None,
+            right.as_deref(),
             &self.theme,
         );
         for x in std::mem::take(&mut self.footer_joins) {
-            self.buf.set_string(x, y, j.up, Style::new());
+            // Only where the rule shows: never through its words.
+            if self.buf[(x, y)].symbol() == self.theme.rule() {
+                self.buf.set_string(x, y, j.up, Style::new());
+            }
         }
         let (x, w) = (self.x(), self.inner_w());
         self.buf.set_line(x, y + 1, &footer, w);
@@ -401,7 +417,10 @@ fn title_right(model: &Model, width: u16, theme: &Theme) -> String {
         SourceState::ReadOnly { problem: Some(_) } => {
             "! state not readable · read-only".to_string()
         }
-        SourceState::Connecting { addr, .. } => format!("connecting to {addr}"),
+        SourceState::Connecting { addr, .. } => match &model.remote {
+            Some(url) => format!("connecting to remote {url}"),
+            None => format!("connecting to {addr}"),
+        },
         SourceState::Live {
             addr,
             version,
@@ -412,10 +431,15 @@ fn title_right(model: &Model, width: u16, theme: &Theme) -> String {
             } else {
                 format!("{} live · events reconnecting", theme.mark(Mark::Live))
             };
-            if width >= WIDE_WIDTH {
-                format!("host {addr} · hekma {version} · {live} · {at}")
-            } else {
-                format!("{live} · {at}")
+            match &model.remote {
+                Some(url) if width >= TABLE_WIDTH => {
+                    format!("remote {url} · hekma {version} · {live}")
+                }
+                Some(_) => format!("remote · {live}"),
+                None if width >= WIDE_WIDTH => {
+                    format!("host {addr} · hekma {version} · {live} · {at}")
+                }
+                None => format!("{live} · {at}"),
             }
         }
         SourceState::Lost {
@@ -543,6 +567,9 @@ fn board(p: &mut Painter, model: &Model) -> (Geometry, Option<String>) {
     if !model.find.is_empty() || model.typing == Typing::Find {
         title.push_str(&format!(" · find: {}", model.find));
     }
+    if model.frozen() {
+        title.push_str(" · order held");
+    }
     let mut selector = format!("selector: {}", model.selector.as_deref().unwrap_or("none"));
     if p.area.width < TABLE_WIDTH {
         // Cards: the counts the tab bar has no room for, and the order.
@@ -622,7 +649,7 @@ fn board(p: &mut Painter, model: &Model) -> (Geometry, Option<String>) {
             model,
             row.summary.clone(),
             row.rate.as_ref(),
-            selected,
+            (selected, model.is_marked(row.run_id())),
             wide,
             &theme,
         ));
@@ -852,18 +879,18 @@ fn row_line(
     model: &Model,
     summary: RunSummary,
     rate: Option<&RunRate>,
-    selected: bool,
+    (selected, marked): (bool, bool),
     wide: bool,
     theme: &Theme,
 ) -> Line<'static> {
     let ended = summary.record.status == RunStatus::Ended;
     let quiet = theme.role(Role::Quiet);
     let text_style = if ended { quiet } else { Style::new() };
-    let mut spans = vec![Span::raw(if selected {
-        format!("{} ", theme.pointer())
-    } else {
-        "  ".to_string()
-    })];
+    let pointer = if selected { theme.pointer() } else { " " };
+    let mut spans = vec![Span::raw(format!(
+        "{pointer}{}",
+        if marked { "*" } else { " " }
+    ))];
     spans.push(Span::styled(
         cell(&name_of(&summary, theme), RUN_W, theme) + " ",
         text_style,
@@ -1442,6 +1469,11 @@ fn detail(p: &mut Painter, model: &Model) {
         vec![Span::styled("esc back", theme.strong(Role::Text))],
         w,
     ));
+    if let Some(verbs) = open.verbs.as_ref().filter(|_| !model.read_only) {
+        for line in verb_lines(verbs, &theme) {
+            p.line(fold_line(line, &theme));
+        }
+    }
     if record.status == RunStatus::Ended {
         let at = record.ended_at.as_deref().unwrap_or("-");
         let cause = record
@@ -2129,6 +2161,44 @@ fn footer(model: &Model, width: u16, theme: &Theme) -> Line<'static> {
         }
         Typing::Nothing => {}
     }
+    if let Some(done) = &model.done {
+        return fold_line(
+            Line::from(vec![
+                Span::styled(format!("{} ", theme.glyphs.check()), theme.strong(Role::Ok)),
+                Span::raw(done.clone()),
+            ]),
+            theme,
+        );
+    }
+    if model.whole_selector {
+        let selector = model.selector.as_deref().unwrap_or_default();
+        return fold_line(
+            Line::from(vec![
+                Span::styled(
+                    format!("* every Run matching {selector}"),
+                    theme.strong(Role::Text),
+                ),
+                Span::styled(
+                    " · p r h u d t w c v act on the host's whole set (asks first) · * or esc cancels",
+                    theme.role(Role::Quiet),
+                ),
+            ]),
+            theme,
+        );
+    }
+    if !model.marks.is_empty() && model.detail.is_none() {
+        let n = model.marks.len();
+        return fold_line(
+            Line::from(vec![
+                Span::styled(format!("{n} marked"), theme.strong(Role::Text)),
+                Span::styled(
+                    " · p r h u d t w c act on them (asks first) · space unmarks · esc clears",
+                    theme.role(Role::Quiet),
+                ),
+            ]),
+            theme,
+        );
+    }
     let lost = matches!(model.source, SourceState::Lost { .. });
     let mut keys: Vec<&str> = if model.detail.is_some() {
         vec!["esc back", "? help", "q quit"]
@@ -2154,8 +2224,16 @@ fn footer(model: &Model, width: u16, theme: &Theme) -> Line<'static> {
             "f find",
             "s sort",
             "x exceptions only",
-            "Z clear ended",
-            "? help",
+            if model.read_only {
+                "Z clear ended"
+            } else {
+                "space mark"
+            },
+            if model.read_only {
+                "? help"
+            } else {
+                "? keys, actions"
+            },
             "q quit",
         ]
     };
@@ -2176,29 +2254,87 @@ fn footer(model: &Model, width: u16, theme: &Theme) -> Line<'static> {
     Line::styled(text, theme.role(Role::Quiet))
 }
 
-const HELP: [&str; 17] = [
-    "MOVE",
-    "↑ ↓  j k        move                  1–5     switch tab",
-    "PgUp PgDn  g G  page, first, last     enter   open the Run",
-    "esc             back, cancel          ctrl-c  quit",
+/// The key help: moving and viewing, then the actions (left out under
+/// `--read-only`, which has none).
+const HELP_VIEW: [&str; 11] = [
+    "MOVE                                  VIEW",
+    "↑ ↓  j k        move                  s   sort: attention, %, tok/s,",
+    "PgUp PgDn  g G  page, first, last         newest, name",
+    "enter           open the Run          x   exceptions only / all open",
+    "esc             back, cancel          Z   clear ended Runs",
+    "1–5             switch tab            m   mouse on/off",
     "",
-    "FIND                                  VIEW",
-    "/   Selector, as --selector           s   sort: attention, %, tok/s,",
-    "f   find by name or id                    newest, name",
-    "                                      x   exceptions only / all open",
-    "                                      Z   clear ended Runs",
-    "",
-    "This view reads; it changes nothing. hekma agent, hekma hold and",
-    "hekma budget act on agents and Runs.",
-    "",
-    "m   mouse on/off (off keeps the terminal's own select and copy)",
-    "ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit",
+    "FIND",
+    "/   Selector, as --selector           f   find by name, id or the",
+    "                                          end of an id",
     "",
 ];
 
-fn help(buf: &mut Buffer, area: Rect, theme: &Theme) {
-    let width = 72.min(area.width.saturating_sub(2));
-    let height = (HELP.len() as u16 + 2).min(area.height.saturating_sub(2));
+const HELP_ACTIONS: [&str; 12] = [
+    "ACT (ask first: only y confirms, enter never does)",
+    "p  pause         d  drain           w  reject its calls",
+    "t  stop (- + window)                c  close (no process)",
+    "h  hold its calls                   v  reroute its calls",
+    "b  budget, this Run only",
+    "ACT AT ONCE (leave an undo line)",
+    "r  resume        u  release         e  labels",
+    "",
+    "space  mark Runs for the next action   esc clears the marks",
+    "*      the next action takes every Run the Selector matches",
+    "Capitals never act. Quitting does not cancel what the host is doing.",
+    "",
+];
+
+const HELP_READ_ONLY: [&str; 3] = [
+    "--read-only: this view only reads, and every action key is off.",
+    "hekma agent, hekma hold and hekma budget act on agents and Runs.",
+    "",
+];
+
+const HELP_END: [&str; 1] = ["ctrl-r  read and reconnect now    ctrl-l  redraw    q  quit"];
+
+fn help(buf: &mut Buffer, area: Rect, model: &Model, theme: &Theme) {
+    let mut text: Vec<&str> = HELP_VIEW.to_vec();
+    if model.read_only {
+        text.extend(HELP_READ_ONLY);
+    } else {
+        text.extend(HELP_ACTIONS);
+    }
+    text.extend(HELP_END);
+    let lines: Vec<Line<'static>> =
+        text.iter()
+            .map(|text| {
+                let heading = !text.is_empty()
+                    && text.split(" (").next().is_some_and(|head| {
+                        head.chars().all(|c| c.is_ascii_uppercase() || c == ' ')
+                    });
+                let style = if heading {
+                    theme.strong(Role::Text)
+                } else {
+                    Style::new()
+                };
+                let text = match theme.glyphs {
+                    Glyphs::Unicode => (*text).to_string(),
+                    Glyphs::Ascii => text.replace("↑ ↓", "up dn").replace('–', "-"),
+                };
+                Line::styled(text, style)
+            })
+            .collect();
+    boxed(buf, area, theme, ("KEYS", "? or esc closes"), &lines, 72);
+}
+
+/// A box over the screen, centred, `width` wide at most, with `lines` in
+/// it (cut to the screen).
+fn boxed(
+    buf: &mut Buffer,
+    area: Rect,
+    theme: &Theme,
+    (title, right): (&str, &str),
+    lines: &[Line<'static>],
+    width: u16,
+) {
+    let width = width.min(area.width.saturating_sub(2));
+    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
     let rect = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -2216,8 +2352,8 @@ fn help(buf: &mut Buffer, area: Rect, theme: &Theme) {
         rect,
         rect.y,
         (set.top_left, set.top_right),
-        Some("KEYS"),
-        Some("? or esc closes"),
+        Some(title),
+        Some(right),
         theme,
     );
     hline(
@@ -2229,27 +2365,507 @@ fn help(buf: &mut Buffer, area: Rect, theme: &Theme) {
         None,
         theme,
     );
-    for (i, text) in HELP
+    for (i, line) in lines
         .iter()
         .enumerate()
         .take(height.saturating_sub(2) as usize)
     {
-        let style = if text.chars().all(|c| c.is_ascii_uppercase() || c == ' ') && !text.is_empty()
-        {
-            theme.strong(Role::Text)
-        } else {
-            Style::new()
-        };
-        let text = match theme.glyphs {
-            Glyphs::Unicode => (*text).to_string(),
-            Glyphs::Ascii => text.replace("↑ ↓", "up dn").replace('–', "-"),
-        };
-        buf.set_string(
+        buf.set_line(
             rect.x + 2,
             rect.y + 1 + i as u16,
-            fit(&text, width as usize - 4, theme),
-            style,
+            line,
+            width.saturating_sub(4),
         );
+    }
+}
+
+// ---- actions -----------------------------------------------------------------
+
+/// The dialog box's width on a screen `width` wide.
+fn dialog_width(width: u16) -> u16 {
+    76.min(width.saturating_sub(2))
+}
+
+/// A dialog over the screen.
+fn overlay(buf: &mut Buffer, area: Rect, theme: &Theme, title: &str, lines: &[Line<'static>]) {
+    boxed(
+        buf,
+        area,
+        theme,
+        (title, ""),
+        lines,
+        dialog_width(area.width),
+    );
+}
+
+/// The in-flight queue, on the footer's rule: `1 in flight: stopping
+/// pay-triage since 14:02:07Z (up to 30 s)`.
+fn inflight_text(model: &Model, theme: &Theme) -> Option<String> {
+    let first = model.inflight.first()?;
+    let n = model.inflight.len();
+    let text = if n == 1 {
+        format!("1 in flight: {}", first.words())
+    } else {
+        format!("{n} in flight {} oldest: {}", theme.dot(), first.words())
+    };
+    Some(theme.fold(&text))
+}
+
+/// The detail's `keys here` and `not here` lines, from the host's verbs.
+fn verb_lines(verbs: &hekma_engine::RunVerbs, theme: &Theme) -> Vec<Line<'static>> {
+    let dot = theme.dot();
+    let mut can = Vec::new();
+    let mut cannot = Vec::new();
+    for verb in Verb::ALL {
+        if !verb.takes_a_set() {
+            continue;
+        }
+        match verbs.get(verb.word()) {
+            Some(availability) if availability.available => {
+                can.push(format!("{} {}", verb.key(), verb.word()));
+            }
+            Some(availability) => cannot.push(format!(
+                "{} {} ({})",
+                verb.key(),
+                verb.word(),
+                availability.code.as_deref().unwrap_or("unavailable")
+            )),
+            None => {}
+        }
+    }
+    can.push(format!("b budget {dot} e labels"));
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("{:<LABEL_W$}", "keys here"),
+            theme.role(Role::Quiet),
+        ),
+        Span::raw(can.join(&format!(" {dot} "))),
+    ])];
+    if !cannot.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<LABEL_W$}", "not here"), theme.role(Role::Quiet)),
+            Span::styled(cannot.join(&format!(" {dot} ")), theme.role(Role::Quiet)),
+        ]));
+    }
+    lines
+}
+
+/// A dialog's title and lines.
+fn dialog_lines(
+    model: &Model,
+    dialog: &Dialog,
+    theme: &Theme,
+    width: u16,
+) -> (String, Vec<Line<'static>>) {
+    let w = dialog_width(width).saturating_sub(4);
+    let quiet = theme.role(Role::Quiet);
+    let warn = theme.strong(Role::Warn);
+    let wrap = |text: &str, style: Style| wrap_lines(&theme.fold(text), w, style);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let title = match dialog {
+        Dialog::StartHost { action } => {
+            lines.extend(wrap(
+                &format!(
+                    "To {} {}, top needs a running Service Host, and none is running. \
+                     Nothing has been done yet.",
+                    action.verb.word(),
+                    action.target.words()
+                ),
+                Style::new(),
+            ));
+            lines.push(Line::raw(""));
+            let dir = model.state_dir.as_deref().unwrap_or("this state directory");
+            lines.extend(wrap(
+                &format!("This starts a Service Host on {dir}. Continue? [y/N]"),
+                theme.strong(Role::Text),
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                theme.fold("y starts it · n or esc cancels · enter does nothing"),
+                quiet,
+            ));
+            "START A SERVICE HOST?".to_string()
+        }
+        Dialog::Planning { action } => {
+            lines.push(Line::raw(theme.fold("asking the host what this would do…")));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                theme.fold("nothing has been done yet · esc cancels"),
+                quiet,
+            ));
+            dialog_title(action)
+        }
+        Dialog::Confirm {
+            action,
+            plan,
+            changed,
+            enter_hint,
+        } => {
+            if let Some(why) = changed {
+                lines.extend(wrap(
+                    &format!(
+                        "! Changed since it was shown: {why}. Nothing was done; this is the \
+                         new plan."
+                    ),
+                    warn,
+                ));
+                lines.push(Line::raw(""));
+            }
+            lines.extend(plan_lines(action.verb, plan, theme, w));
+            if let Payload::Stop { window_secs } = action.payload {
+                lines.push(Line::raw(""));
+                lines.extend(wrap(
+                    &format!(
+                        "It gets {window_secs} s to finish its work, then it is stopped hard. \
+                         - and + change the window."
+                    ),
+                    Style::new(),
+                ));
+            }
+            lines.push(Line::raw(""));
+            lines.extend(wrap(&format!("same as  {}", action.same_as()), quiet));
+            lines.push(Line::raw(""));
+            let reach = plan.reach();
+            let (yes, no) = action.verb.answers();
+            let yes = if reach > 1 || matches!(action.target, Target::Selector(_)) {
+                format!("{} all {reach}", action.verb.word())
+            } else {
+                yes.to_string()
+            };
+            if *enter_hint {
+                lines.extend(wrap(
+                    &format!("enter does not confirm here: press y to {yes}, n to {no}"),
+                    warn,
+                ));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("[y/N]  ", theme.strong(Role::Text)),
+                    Span::raw(theme.fold(&format!("y {yes} · n or esc {no}"))),
+                ]));
+            }
+            dialog_title(action)
+        }
+        Dialog::Budget(editor) => {
+            lines.extend(budget_editor_lines(editor, theme, w));
+            format!("BUDGET {} · this Run only", editor.run.name)
+        }
+        Dialog::Text {
+            verb,
+            run,
+            text,
+            error,
+        } => {
+            let (how, enter) = if *verb == Verb::Labels {
+                (
+                    "Type key=value to bind a label, -key to unbind one (spaces or commas \
+                     between).",
+                    "enter sets them at once, with an undo line · esc cancels",
+                )
+            } else {
+                (
+                    "Route its calls via <binding>/<route>; leave it empty to send them back \
+                     to their own route.",
+                    "enter shows the host's plan (asks first) · esc cancels",
+                )
+            };
+            lines.extend(wrap(how, Style::new()));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("> ", theme.strong(Role::Text)),
+                Span::raw(format!("{text}_")),
+            ]));
+            if let Some(error) = error {
+                lines.push(Line::raw(""));
+                lines.extend(wrap(&format!("! {error}"), theme.role(Role::Bad)));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(theme.fold(enter), quiet));
+            format!("{} {}", verb.word().to_uppercase(), run.name)
+        }
+        Dialog::Failed { title, message } => {
+            lines.extend(wrap(message, Style::new()));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("esc or enter closes", quiet));
+            title.clone()
+        }
+        Dialog::Quit => {
+            let n = model.inflight.len();
+            lines.push(Line::raw(format!(
+                "{n} action{} still in flight:",
+                if n == 1 { " is" } else { "s are" }
+            )));
+            for inflight in model.inflight.iter().take(5) {
+                lines.push(Line::raw(theme.fold(&format!("  {}", inflight.words()))));
+            }
+            lines.push(Line::raw(""));
+            lines.extend(wrap(
+                "Quitting does not cancel them: the host finishes each one (a stop runs its \
+                 whole window). Their results will not show here; hekma ps shows them after.",
+                Style::new(),
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("[y/N]  ", theme.strong(Role::Text)),
+                Span::raw(theme.fold("y quits · n or esc stays")),
+            ]));
+            "QUIT?".to_string()
+        }
+    };
+    (theme.fold(&title), lines)
+}
+
+/// What a plan would do, for its dialog.
+fn plan_lines(verb: Verb, plan: &Plan, theme: &Theme, w: u16) -> Vec<Line<'static>> {
+    let quiet = theme.role(Role::Quiet);
+    let mut lines = Vec::new();
+    let wrap = |text: &str, style: Style| wrap_lines(&theme.fold(text), w, style);
+    match plan {
+        Plan::Runs(plans) => {
+            for run in plans.iter().take(8) {
+                match &run.plan {
+                    Ok(planned) => {
+                        let mut text = if plans.len() == 1 {
+                            // The title names the one Run already.
+                            blast_line(verb, planned)
+                        } else {
+                            format!("{}: {}", run.run.name, blast_line(verb, planned))
+                        };
+                        if let Some((from, to)) = status_move(planned.from, planned.to) {
+                            text.push_str(&format!(" ({from} → {to})"));
+                        }
+                        lines.extend(wrap(&text, Style::new()));
+                        for reason in &planned.reasons {
+                            lines.extend(wrap(&format!("  {reason}"), quiet));
+                        }
+                    }
+                    Err(refused) => lines.extend(wrap(
+                        &format!(
+                            "{}: not here ({}): {}",
+                            run.run.name, refused.code, refused.message
+                        ),
+                        theme.role(Role::Warn),
+                    )),
+                }
+            }
+            if plans.len() > 8 {
+                lines.push(Line::styled(
+                    theme.fold(&format!("…and {} more marked Runs", plans.len() - 8)),
+                    quiet,
+                ));
+            }
+            let reach = plan.reach();
+            if plans.len() > 1 || reach > 1 {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    format!(
+                        "Reaches {reach} Run{} in all.",
+                        if reach == 1 { "" } else { "s" }
+                    ),
+                    theme.strong(Role::Text),
+                ));
+            }
+        }
+        Plan::Set { rows, .. } => {
+            lines.extend(wrap(
+                &format!(
+                    "{} {} the host's set: exactly these {} Runs, no others (it holds for 10 \
+                     minutes, once).",
+                    verb.word(),
+                    if rows.len() == 1 {
+                        "acts on"
+                    } else {
+                        "acts on each of"
+                    },
+                    rows.len()
+                ),
+                Style::new(),
+            ));
+            for row in rows.iter().take(6) {
+                lines.push(Line::styled(
+                    theme.fold(&format!(
+                        "  {}  {}  {}  {}",
+                        row.run_id, row.agent, row.control, row.status
+                    )),
+                    quiet,
+                ));
+            }
+            if rows.len() > 6 {
+                lines.push(Line::styled(
+                    theme.fold(&format!("  …and {} more", rows.len() - 6)),
+                    quiet,
+                ));
+            }
+        }
+        Plan::Budget { run, outcome } => match outcome.as_ref() {
+            Ok(outcome) => {
+                lines.extend(wrap(
+                    &format!(
+                        "Sets {}'s own limits; they end with this Run (a fresh start does \
+                         not keep them). {}",
+                        run.name,
+                        direction_words(outcome.direction)
+                    ),
+                    Style::new(),
+                ));
+                if outcome.fired.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::raw("Nothing breaches at once."));
+                } else {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::styled(
+                        "! This breaches at once:",
+                        theme.strong(Role::Warn),
+                    ));
+                    for fired in &outcome.fired {
+                        lines.extend(wrap(
+                            &format!("  {}", crate::cli::breach_confirm::at_once_line(fired)),
+                            Style::new(),
+                        ));
+                    }
+                }
+                for note in &outcome.notes {
+                    lines.extend(wrap(&format!("  {note}"), quiet));
+                }
+            }
+            Err(refused) => lines.extend(wrap(
+                &format!("refused ({}): {}", refused.code, refused.message),
+                theme.role(Role::Warn),
+            )),
+        },
+    }
+    lines
+}
+
+/// How a budget change moves the Run's limits, in words.
+fn direction_words(direction: hekma_engine::LimitsDirection) -> &'static str {
+    use hekma_engine::LimitsDirection;
+    match direction {
+        LimitsDirection::Raised => "This raises its limits.",
+        LimitsDirection::Lowered => "This lowers its limits.",
+        LimitsDirection::Cleared => "This clears its own limits; the next layer applies again.",
+        LimitsDirection::Unchanged => "Its limits are already these.",
+        _ => "This changes its limits.",
+    }
+}
+
+/// The budget editor's lines.
+fn budget_editor_lines(editor: &BudgetEditor, theme: &Theme, w: u16) -> Vec<Line<'static>> {
+    let quiet = theme.role(Role::Quiet);
+    let wrap = |text: &str, style: Style| wrap_lines(&theme.fold(text), w, style);
+    let mut lines = vec![Line::styled(
+        format!("{:<22}{:<26}{}", "", "now", "new"),
+        quiet,
+    )];
+    let mut breaches = Vec::new();
+    for (i, ((field, label), typed)) in BUDGET_FIELDS.iter().zip(&editor.fields).enumerate() {
+        let (dimension, scope) = field_dimension(*field);
+        let now = editor
+            .uses
+            .iter()
+            .find(|limit| limit.dimension == dimension && limit.scope == scope);
+        let now_text = match now {
+            Some(limit) => format!(
+                "{} of {}",
+                amount_text(limit.dimension, limit.used),
+                amount_text(limit.dimension, limit.limit)
+            ),
+            None => theme.dash().to_string(),
+        };
+        let focused = editor.focus == i;
+        let pointer = if focused { theme.pointer() } else { " " };
+        let cursor = if focused { "_" } else { "" };
+        let line = Line::from(vec![
+            Span::raw(format!("{pointer} {label:<20}")),
+            Span::styled(cell(&theme.fold(&now_text), 26, theme), quiet),
+            Span::raw(format!("{typed}{cursor}")),
+        ]);
+        lines.push(if focused {
+            line.patch_style(theme.selected())
+        } else {
+            line
+        });
+        if let (Some(now), Some(new)) = (now, typed_ceiling(*field, typed)) {
+            if new <= now.used {
+                breaches.push(format!(
+                    "{label}: {} used, at or past the new {}",
+                    amount_text(now.dimension, now.used),
+                    amount_text(now.dimension, new)
+                ));
+            }
+        }
+    }
+    let focused = editor.focus == BUDGET_FIELDS.len();
+    let choice = match BREACH_CHOICES[editor.breach] {
+        None => "leave as it is".to_string(),
+        Some(action) => action.as_str().to_string(),
+    };
+    let pointer = if focused { theme.pointer() } else { " " };
+    let line = Line::from(vec![
+        Span::raw(format!("{pointer} {:<20}", "breach action")),
+        Span::styled(cell("", 26, theme), quiet),
+        Span::raw(format!("< {choice} >")),
+    ]);
+    lines.push(if focused {
+        line.patch_style(theme.selected())
+    } else {
+        line
+    });
+    lines.push(Line::raw(""));
+    if !breaches.is_empty() {
+        lines.push(Line::styled(
+            "! This breaches at once:",
+            theme.strong(Role::Warn),
+        ));
+        for breach in &breaches {
+            lines.extend(wrap(&format!("  {breach}"), Style::new()));
+        }
+        lines.extend(wrap(
+            "  A breach fires the Breach Action the moment you confirm: warn serves the next \
+             call with a warning, pause parks it (the Run is paused), stop ends the Run, block \
+             refuses it with HTTP 402. The next screen shows which applies.",
+            Style::new(),
+        ));
+        lines.push(Line::raw(""));
+    }
+    if let Some(error) = &editor.error {
+        lines.extend(wrap(&format!("! {error}"), theme.role(Role::Bad)));
+        lines.push(Line::raw(""));
+    }
+    lines.extend(wrap(
+        "tokens: whole numbers (150000000) · dollars: 12.50 · blank leaves a limit · - clears \
+         this Run's own",
+        quiet,
+    ));
+    lines.extend(wrap(
+        "tab or ↑↓ next field · ←→ breach action · enter shows the host's plan (asks first) · \
+         esc cancels",
+        quiet,
+    ));
+    lines
+}
+
+/// The dimension and scope a budget field limits.
+fn field_dimension(
+    field: hekma_engine::RunLimitField,
+) -> (hekma_engine::BreachDimension, hekma_engine::BreachScope) {
+    use hekma_engine::{BreachDimension, BreachScope, RunLimitField};
+    match field {
+        RunLimitField::TokensPerRun => (BreachDimension::Tokens, BreachScope::PerRun),
+        RunLimitField::TokensCumulative => (BreachDimension::Tokens, BreachScope::Cumulative),
+        RunLimitField::DollarsPerRun => (BreachDimension::Dollars, BreachScope::PerRun),
+        _ => (BreachDimension::Dollars, BreachScope::Cumulative),
+    }
+}
+
+/// A typed new ceiling, in the limit's unit, when it reads as one.
+fn typed_ceiling(field: hekma_engine::RunLimitField, typed: &str) -> Option<u64> {
+    use hekma_engine::RunLimitField;
+    let typed = typed.trim();
+    match field {
+        RunLimitField::TokensPerRun | RunLimitField::TokensCumulative => typed.parse().ok(),
+        _ => hekma_engine::parse_dollars_to_micros(typed)
+            .ok()
+            .and_then(|micros| u64::try_from(micros.get()).ok()),
     }
 }
 

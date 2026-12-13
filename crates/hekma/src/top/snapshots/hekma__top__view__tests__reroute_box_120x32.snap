@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first · order held ───────────────────────────────────────── selector: none ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ pay-triage      hermes     supervised  ● active  —               █████░░░░░│   56%       ≈ 840 88.0M               │
+│   claims-b        mock       supervised  ■ ended   —               — no limit                  — —                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                     ┌─ REROUTE pay-triage ─────────────────────────────────────────────────────┐                     │
+│                     │ Route its calls via <binding>/<route>; leave it empty to send them back  │                     │
+│                     │   to their own route.                                                    │                     │
+├─ pay-triage ────────│                                                                          │─────────────────────┤
+│ RUN        run_01M9N│ > openai/cheap_                                                          │                     │
+│ CONTROL    supervise│                                                                          │ out 140             │
+│ STATUS     ● active │ enter shows the host's plan (asks first) · esc cancels                   │e                    │
+│ ON BREACH  warn (fro└──────────────────────────────────────────────────────────────────────────┘out 90               │
+│                                                             │ 13:58:41  budget_breach  …5YY37YCD                     │
+│ tokens per run     █████░░░░░│   56%  88.0M left            │                          tokens per run · warn         │
+│ burn               ≈ 840 tok/s, 60 s average                │ 13:52:10  transition     docs-writer                   │
+│                                                             │                          running → paused              │
+│                                                             │ 13:20:04  transition     pay-triage                    │
+│                                                             │                          starting → running            │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 4–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · space mark · ? keys, actions · q quit      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

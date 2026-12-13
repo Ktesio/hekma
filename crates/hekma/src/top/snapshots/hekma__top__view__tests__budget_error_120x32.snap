@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first · order held ───────────────────────────────────────── selector: none ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ pay-triage      hermes     supervised  ● active  —               █████░░░░░│   56%       ≈ 840 88.0M               │
+│   claims-b        mock       supervised  ■ ended   —               — no limit                  — —                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                     ┌─ BUDGET pay-triage · this Run only ──────────────────────────────────────┐                     │
+│                     │                       now                       new                      │                     │
+│                     │ ▸ tokens per run      112000000 of 200000000    150M_                    │                     │
+│                     │   tokens cumulative   —                                                  │                     │
+│                     │   dollars per run     —                                                  │                     │
+│                     │   dollars cumulative  —                                                  │                     │
+│                     │   breach action                                 < leave as it is >       │                     │
+├─ pay-triage ────────│                                                                          │─────────────────────┤
+│ RUN        run_01M9N│ ! tokens per run: `150M` is not a whole number of tokens (type           │                     │
+│ CONTROL    supervise│   150000000, not 150M)                                                   │ out 140             │
+│ STATUS     ● active │                                                                          │e                    │
+│ ON BREACH  warn (fro│ tokens: whole numbers (150000000) · dollars: 12.50 · blank leaves a      │out 90               │
+│                     │   limit · - clears this Run's own                                        │                     │
+│ tokens per run     █│ tab or ↑↓ next field · ←→ breach action · enter shows the host's plan    │r run · warn         │
+│ burn               ≈│   (asks first) · esc cancels                                             │er                   │
+│                     └──────────────────────────────────────────────────────────────────────────┘ paused              │
+│                                                             │ 13:20:04  transition     pay-triage                    │
+│                                                             │                          starting → running            │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 4–5 of 5 ─────────────────────────────────────────────┴────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · space mark · ? keys, actions · q quit      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

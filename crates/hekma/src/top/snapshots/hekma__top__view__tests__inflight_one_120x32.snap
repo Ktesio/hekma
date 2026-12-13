@@ -1,0 +1,36 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ─────────────────────────────────────────────── host 127.0.0.1:59607 · hekma 0.13.0 · ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host                             5 listed · 3 need you · 1 healthy open │
+├─ YOUR FLEET · all open Runs · attention first ────────────────────────────────────────────────────── selector: none ─┤
+│   RUN             KIND       CONTROL     STATUS    ANOMALIES       BUDGET (tightest) TOK/S, 60 s LEFT                │
+│ ▸ pay-triage      hermes     supervised  ● active  —               █████░░░░░│   56%       ≈ 840 88.0M               │
+│   claims-b        mock       supervised  ■ ended   —               — no limit                  — —                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+├─ pay-triage ────────────────────────────────────────────────┬─ EVENTS · all Runs · newest first ─────────────────────┤
+│ RUN        run_01M9NG78Z7HVPA9WH9DNQFHXN9                   │ 14:02:05  usage_update   …5YY37YCD                     │
+│ CONTROL    supervised                                       │                          in 1200 / out 140             │
+│ STATUS     ● active · changed 14:02:05Z                     │ 14:02:03  usage_update   pay-triage                    │
+│ ON BREACH  warn (from Policy fleet-prod)                    │                          in 800 / out 90               │
+│                                                             │ 13:58:41  budget_breach  …5YY37YCD                     │
+│ tokens per run     █████░░░░░│   56%  88.0M left            │                          tokens per run · warn         │
+│ burn               ≈ 840 tok/s, 60 s average                │ 13:52:10  transition     docs-writer                   │
+│                                                             │                          running → paused              │
+│                                                             │ 13:20:04  transition     pay-triage                    │
+│                                                             │                          starting → running            │
+│                                                             │                                                        │
+│                                                             │                                                        │
+│                                                             │                                                        │
+├─ rows 4–5 of 5 ────────────────────────────────────── 1 in flight: stopping pay-triage since 14:02:09Z (up to 30 s) ─┤
+│ ↑↓ move · enter open · / selector · f find · s sort · x exceptions only · space mark · ? keys, actions · q quit      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ───────────────────────────────────────────── ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host      5 listed · 3 need you │
+├─ YOUR FLEET · all open Runs · attention first ────────── selector: team=pay ─┤
+│   RUN             CONTROL     STATUS    ANOMALIES       BUDGET (tightest)    │
+│ ▸ …5YY37YCD       announced   ● active  breach[warn]    ██████████│█ 104%    │
+│   docs-writer     supervised  ‖ held    —               ███░░░░░░░│   38%    │
+│   …710NP5MW       wire        ? silent  —               — no limit           │
+│   pay-triage      supervised  ● active  —               █████░░░░░│   56%    │
+│   claims-b        supervised  ■ ended   —               — no limit           │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+├─ rows 1–5 of 5 ──────────────────────────────────────────────────────────────┤
+│ …5YY37YCD · 208M of 200M tokens per run · over 8.0M · ≈ 1.2k tok/s, 60 s ave │
+│ ▴ breach[warn], still running                                                │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ * every Run matching team=pay · p r h u d t w c v act on the host's whole se │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,28 @@
+---
+source: crates/hekma/src/top/view_tests.rs
+expression: "frame(model, &Theme::monochrome(), width, height)"
+---
+┌─ hekma top ───────────────────────────────────────────── ● live · 14:02:07Z ─┐
+│ [1 RUNS]  2 Fleet   3 Policies   4 Calls   5 Host      5 listed · 3 need you │
+├─ YOUR FLEET · all open Runs · attention first · order held ──────────────────┤
+│   RUN             CONTROL     STATUS    ANOMALIES       BUDGET (tightest)    │
+│ ▸ pay-triage      supervised  ● active  —               █████░░░░░│   56%    │
+│   claims-b        supervised  ■ ended   —               — no limit           │
+│ ┌─ STOP pay-triage? ───────────────────────────────────────────────────────┐ │
+│ │ stops agent pay-triage: 3 Runs (active → ended)                          │ │
+│ │                                                                          │ │
+│ │ Reaches 3 Runs in all.                                                   │ │
+│ │                                                                          │ │
+│ │ It gets 30 s to finish its work, then it is stopped hard. - and + change │ │
+│ │   the window.                                                            │ │
+│ │                                                                          │ │
+│ │ same as hekma agent stop pay-triage --timeout 30                         │ │
+│ │                                                                          │ │
+│ │ [y/N]  y stop all 3 · n or esc keep it running                           │ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+├─ rows 4–5 of 5 ──────────────────────────────────────────────────────────────┤
+│ pay-triage · 112M of 200M tokens per run · 88.0M left · ≈ 840 tok/s, 60 s av │
+│ run_01M9NG78Z7HVPA9WH9DNQFHXN9 · supervised                                  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ move · enter open · / selector · s sort · x exceptions · ? help · q quit  │
+└──────────────────────────────────────────────────────────────────────────────┘

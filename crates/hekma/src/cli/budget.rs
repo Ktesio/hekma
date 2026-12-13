@@ -152,7 +152,7 @@ fn change_from(args: &SetArgs) -> Result<RunLimitChange, Box<dyn std::error::Err
 }
 
 /// The routed body for `change` (dollars travel as decimal strings).
-fn change_body(change: &RunLimitChange) -> Value {
+pub(crate) fn change_body(change: &RunLimitChange) -> Value {
     let mut body = json!({});
     if let Some(tokens) = change.set.token_per_run {
         body["tokens_per_run"] = json!(tokens);
@@ -181,7 +181,7 @@ fn change_body(change: &RunLimitChange) -> Value {
 
 /// Exact decimal dollars for the wire (`"3.000001"` — no cent rounding: the
 /// host parses back to the same micro-dollars).
-fn micros_text(micros: Micros) -> String {
+pub(crate) fn micros_text(micros: Micros) -> String {
     let raw = micros.get().max(0);
     format!("{}.{:06}", raw / 1_000_000, raw % 1_000_000)
 }

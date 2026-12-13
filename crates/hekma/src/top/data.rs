@@ -4,9 +4,11 @@
 
 use hekma_engine::{
     CallRecord, CompactedRun, FleetEntry, LatchedSince, LogLine, PolicyRecord, RunRate, RunSummary,
-    RunView,
+    RunVerbs, RunView,
 };
 use serde_json::Value;
+
+use super::action::{ActionFeed, ActionRequest};
 
 /// One of the five tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,6 +161,10 @@ pub(crate) struct OpenDetail {
     /// The agent's log, read from this machine's disk (`None`: no log
     /// read, `--read-only`, or a Run that owns no process).
     pub(crate) log: Option<LogPane>,
+    /// Which verbs the Run takes now, each refused one with the host's own
+    /// reason (`?include=verbs`, or the engine's read); `None` when the
+    /// source does not say.
+    pub(crate) verbs: Option<RunVerbs>,
 }
 
 /// The log pane's lines.
@@ -288,6 +294,8 @@ pub(crate) enum Feed {
     Lagged(u64),
     /// Something the screen should say once (a refused Selector).
     Notice(String),
+    /// An action thread's plan or result.
+    Action(Box<ActionFeed>),
 }
 
 /// A request from the screen to the data thread.
@@ -303,6 +311,9 @@ pub(crate) enum Request {
     More,
     /// Read (and reconnect) now.
     Retry,
+    /// Plan, do or look something up on an action thread (never the data
+    /// thread's: a 30 s stop must not hold the reads up).
+    Action(Box<ActionRequest>),
 }
 
 /// What the data thread reads, as the screen last asked.
@@ -346,6 +357,7 @@ impl Want {
                 true
             }
             Request::Retry => true,
+            Request::Action(_) => false,
         }
     }
 }

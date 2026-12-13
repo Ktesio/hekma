@@ -76,18 +76,26 @@ pub(crate) fn warning(runs: &[FiredRun]) -> String {
             None => format!("Run {}", run.run_id),
         };
         for fired in &run.fired {
-            out.push_str(&format!(
-                "  {who}: {} {}: {} used against the new ceiling {}; Breach Action {}: {}\n",
-                fired.dimension.as_str(),
-                fired.scope.as_str(),
-                figure(fired.dimension, fired.observed),
-                figure(fired.dimension, fired.limit),
-                fired.action.as_str(),
-                next_call(fired.action),
-            ));
+            out.push_str(&format!("  {who}: {}\n", at_once_line(fired)));
         }
     }
     out
+}
+
+/// What one breach at once means, in the warning's words (pure; shared by
+/// the CLI's warning and `hekma top`'s budget editor): `tokens per-run: 300
+/// used against the new ceiling 100; Breach Action warn: the next call is
+/// served, with a warning`.
+pub(crate) fn at_once_line(fired: &GovernanceDecision) -> String {
+    format!(
+        "{} {}: {} used against the new ceiling {}; Breach Action {}: {}",
+        fired.dimension.as_str(),
+        fired.scope.as_str(),
+        figure(fired.dimension, fired.observed),
+        figure(fired.dimension, fired.limit),
+        fired.action.as_str(),
+        next_call(fired.action),
+    )
 }
 
 /// The line a change with no terminal to ask on prints before it goes
