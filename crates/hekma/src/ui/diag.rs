@@ -299,11 +299,13 @@ mod tests {
         for line in narrow.lines() {
             assert!(console::measure_text_width(line) <= 40, "{line:?}");
         }
+        // The headline hangs under its text, past `✗ error: ` (nine
+        // columns); the fix under its value, past `  fix:  ` (eight).
         assert!(
-            narrow.contains("\n          "),
+            narrow.contains("\n         seven"),
             "the headline hangs: {narrow}"
         );
-        assert!(narrow.contains("\n        "), "the fix hangs: {narrow}");
+        assert!(narrow.contains("\n        zeta"), "the fix hangs: {narrow}");
         assert_eq!(wrapped("a b", Some(5), 2), "a b", "too narrow to wrap");
         assert_eq!(wrapped("x\ny", None, 2), "x\ny");
         assert_eq!(
