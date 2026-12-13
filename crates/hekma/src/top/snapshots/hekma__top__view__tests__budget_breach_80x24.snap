@@ -17,12 +17,12 @@ expression: "frame(model, &Theme::monochrome(), width, height)"
 │ │ A breach fires the Breach Action the moment you confirm: warn serves the │ │
 │ │   next call with a warning, pause parks it (the Run is paused), stop     │ │
 │ │   ends the Run, block refuses it with HTTP 402. The next screen shows    │ │
+│ │   which applies.                                                         │ │
 │ │                                                                          │ │
 │ │ tokens: whole numbers (150000000) · dollars: 12.50 · blank leaves a      │ │
-│ │   limit · - clears this Run's own                                        │ │
-├─│ tab or ↑↓ next field · ←→ breach action · enter shows the host's plan    │─┤
+├─│   limit · - clears this Run's own                                        │─┤
+│ │ tab or ↑↓ next field · ←→ breach action · enter shows the host's plan    │ │
 │ │   (asks first) · esc cancels                                             │ │
-│ └──────────────────────────────────────────────────────────────────────────┘ │
-├──────────────────────────────────────────────────────────────────────────────┤
+├─└──────────────────────────────────────────────────────────────────────────┘─┤
 │ ↑↓ move · enter open · / selector · s sort · x exceptions · ? help · q quit  │
 └──────────────────────────────────────────────────────────────────────────────┘

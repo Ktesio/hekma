@@ -21,13 +21,13 @@ expression: "frame(model, &Theme::monochrome(), width, height)"
 │ RUN        run_01M9N│ A breach fires the Breach Action the moment you confirm: warn serves the │                     │
 │ CONTROL    supervise│   next call with a warning, pause parks it (the Run is paused), stop     │ out 140             │
 │ STATUS     ● active │   ends the Run, block refuses it with HTTP 402. The next screen shows    │e                    │
-│ ON BREACH  warn (fro│                                                                          │out 90               │
-│                     │ tokens: whole numbers (150000000) · dollars: 12.50 · blank leaves a      │                     │
-│ tokens per run     █│   limit · - clears this Run's own                                        │r run · warn         │
-│ burn               ≈│ tab or ↑↓ next field · ←→ breach action · enter shows the host's plan    │er                   │
-│                     │   (asks first) · esc cancels                                             │ paused              │
-│                     └──────────────────────────────────────────────────────────────────────────┘e                    │
-│                                                             │                          starting → running            │
+│ ON BREACH  warn (fro│   which applies.                                                         │out 90               │
+│                     │                                                                          │                     │
+│ tokens per run     █│ tokens: whole numbers (150000000) · dollars: 12.50 · blank leaves a      │r run · warn         │
+│ burn               ≈│   limit · - clears this Run's own                                        │er                   │
+│                     │ tab or ↑↓ next field · ←→ breach action · enter shows the host's plan    │ paused              │
+│                     │   (asks first) · esc cancels                                             │e                    │
+│                     └──────────────────────────────────────────────────────────────────────────┘→ running            │
 │                                                             │                                                        │
 │                                                             │                                                        │
 │                                                             │                                                        │

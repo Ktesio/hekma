@@ -949,6 +949,16 @@ fn the_remote_header() {
     );
     feed(&mut model, Feed::Snapshot(Box::new(fixtures::snapshot())));
     two_sizes("remote", &model);
+    // The log pane says why it is empty.
+    act(&mut model, Action::Open);
+    let mut detail = fixtures::detail(0, true);
+    if let crate::top::data::DetailData::Open(open) = &mut detail.data {
+        open.log = Some(crate::top::data::LogPane::Unreadable(
+            crate::top::source::REMOTE_LOG.to_string(),
+        ));
+    }
+    feed(&mut model, Feed::Detail(Box::new(detail)));
+    two_sizes("remote_detail", &model);
 }
 
 #[test]

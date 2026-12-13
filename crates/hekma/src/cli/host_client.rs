@@ -562,12 +562,24 @@ impl HostClient {
                     )))
                 }
             };
+            // The hekma build is on `/v0/host` (`/v0/version` carries the
+            // host crate's own version); fall back to that when it is not.
+            let hekma_version = probe
+                .get(format!("{}/v0/host", spec.url))
+                .header("Authorization", format!("Bearer {token}"))
+                .call()
+                .ok()
+                .filter(|response| response.status().as_u16() == 200)
+                .and_then(|response| response.into_body().read_json::<Value>().ok())
+                .and_then(|host| host["hekma_version"].as_str().map(str::to_string))
+                .or_else(|| body["host_version"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "?".to_string());
             return Ok(HostClient {
                 base: spec.url.clone(),
                 token,
                 agent: agent_with(None, Some(&tls)),
                 pid: 0,
-                hekma_version: body["host_version"].as_str().unwrap_or("?").to_string(),
+                hekma_version,
                 addr: spec.url.clone(),
                 autostarted: false,
                 state_root: PathBuf::new(),
@@ -1389,14 +1401,13 @@ mod tests {
         }
         let foreign = fake_host(|_, _| Some((200, r#"{"api":"something-else"}"#)));
         assert!(HostClient::remote(&spec(foreign)).is_err());
-        let host = fake_host(|_, _| {
-            Some((
-                200,
-                r#"{"api":"hekma-control-api","host_version":"0.13.0"}"#,
-            ))
+        let host = fake_host(|_, path| match path {
+            "/v0/host" => Some((200, r#"{"hekma_version":"0.13.0"}"#)),
+            _ => Some((200, r#"{"api":"hekma-control-api","host_version":"0.1.0"}"#)),
         });
         let client = HostClient::remote(&spec(host)).unwrap();
         assert!(client.is_remote());
+        // The hekma build, from /v0/host, not the host crate's version.
         assert_eq!(client.hekma_version(), "0.13.0");
         assert!(client.describe().starts_with("the Service Host at http://"));
         // The token never shows in a debug print.

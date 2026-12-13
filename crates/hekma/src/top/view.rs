@@ -516,6 +516,14 @@ fn fold_line(line: Line<'static>, theme: &Theme) -> Line<'static> {
 
 /// `text` wrapped at `width` columns, at most 3 lines.
 fn wrap_lines(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
+    let mut lines = wrap_full(text, width, style);
+    lines.truncate(3);
+    lines
+}
+
+/// `text` wrapped to `width` with a two-column hanging indent, every line
+/// kept (a dialog's words are never cut).
+fn wrap_full(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
@@ -531,7 +539,6 @@ fn wrap_lines(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
     if !current.trim().is_empty() {
         lines.push(current);
     }
-    lines.truncate(3);
     lines
         .into_iter()
         .map(|line| Line::from(Span::styled(line, style)))
@@ -1573,7 +1580,7 @@ fn detail(p: &mut Painter, model: &Model) {
         let bottom = p.end();
         match log {
             Some(log) => {
-                p.rule(Some(&log_title(&theme)), None);
+                p.rule(Some(&log_title(model)), None);
                 p.buf.set_string(mid, second, j.cross, Style::new());
                 hline(
                     p.buf,
@@ -1635,7 +1642,7 @@ fn detail(p: &mut Painter, model: &Model) {
     }
     if let Some(log) = log {
         if p.left() > 2 {
-            p.rule(Some(&log_title(&theme)), None);
+            p.rule(Some(&log_title(model)), None);
             let room = p.left() as usize;
             for line in log_lines(log, room, &theme) {
                 p.line(line);
@@ -1644,13 +1651,26 @@ fn detail(p: &mut Painter, model: &Model) {
     }
 }
 
-fn log_title(theme: &Theme) -> String {
-    let _ = theme;
-    "LOG · read from this machine's disk".to_string()
+fn log_title(model: &Model) -> String {
+    if model.remote.is_some() {
+        "LOG · not available remotely".to_string()
+    } else {
+        "LOG · read from this machine's disk".to_string()
+    }
 }
 
 fn log_lines(log: &LogPane, room: usize, theme: &Theme) -> Vec<Line<'static>> {
     match log {
+        // A remote host's agent log is on the host's disk: say so, in
+        // lines short enough for the pane.
+        LogPane::Unreadable(why) if why == super::source::REMOTE_LOG => [
+            "The agent's log is a file on the host's own disk,",
+            "and this view is remote (--host), so it is not shown.",
+            "On the host, hekma agent logs reads it.",
+        ]
+        .into_iter()
+        .map(|line| Line::styled(line, theme.role(Role::Quiet)))
+        .collect(),
         LogPane::Unreadable(why) => vec![Line::styled(
             format!("the log could not be read: {why}"),
             theme.role(Role::Quiet),
@@ -2460,7 +2480,7 @@ fn dialog_lines(
     let w = dialog_width(width).saturating_sub(4);
     let quiet = theme.role(Role::Quiet);
     let warn = theme.strong(Role::Warn);
-    let wrap = |text: &str, style: Style| wrap_lines(&theme.fold(text), w, style);
+    let wrap = |text: &str, style: Style| wrap_full(&theme.fold(text), w, style);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let title = match dialog {
         Dialog::StartHost { action } => {
@@ -2618,7 +2638,7 @@ fn dialog_lines(
 fn plan_lines(verb: Verb, plan: &Plan, theme: &Theme, w: u16) -> Vec<Line<'static>> {
     let quiet = theme.role(Role::Quiet);
     let mut lines = Vec::new();
-    let wrap = |text: &str, style: Style| wrap_lines(&theme.fold(text), w, style);
+    let wrap = |text: &str, style: Style| wrap_full(&theme.fold(text), w, style);
     match plan {
         Plan::Runs(plans) => {
             for run in plans.iter().take(8) {
@@ -2751,7 +2771,7 @@ fn direction_words(direction: hekma_engine::LimitsDirection) -> &'static str {
 /// The budget editor's lines.
 fn budget_editor_lines(editor: &BudgetEditor, theme: &Theme, w: u16) -> Vec<Line<'static>> {
     let quiet = theme.role(Role::Quiet);
-    let wrap = |text: &str, style: Style| wrap_lines(&theme.fold(text), w, style);
+    let wrap = |text: &str, style: Style| wrap_full(&theme.fold(text), w, style);
     let mut lines = vec![Line::styled(
         format!("{:<22}{:<26}{}", "", "now", "new"),
         quiet,

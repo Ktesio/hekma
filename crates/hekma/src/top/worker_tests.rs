@@ -16,8 +16,9 @@ type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
 
 type Script = dyn Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync;
 
-/// A loopback "host" answering `/v0/version` with `features`, and every
-/// other request with `script`. Runs until the test process exits.
+/// A loopback "host" answering `/v0/version` with `features` (and
+/// `/v0/host`, which the client reads once), and every other request with
+/// `script`. Runs until the test process exits.
 fn fake(
     features: &[&str],
     script: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
@@ -60,6 +61,8 @@ fn fake(
                     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
                     let (status, answer) = if path == "/v0/version" {
                         (200, version)
+                    } else if path == "/v0/host" {
+                        (200, json!({"hekma_version": "0.13.0"}))
                     } else {
                         seen.lock().unwrap().push((
                             method.to_string(),
