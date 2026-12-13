@@ -17,8 +17,11 @@
 //!   ([`HostClient::find`]); `top` switches to it when one appears and back
 //!   to the state directory when its `control.json` goes away.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hekma_engine::{
@@ -40,6 +43,11 @@ pub(crate) const FULL_READ: Duration = Duration::from_secs(2);
 /// The least time between two reads an event asks for (at most 4 a
 /// second).
 pub(crate) const DIRTY_READ: Duration = Duration::from_millis(250);
+
+/// The longest one read of the host may take before the host counts as
+/// not answering (a host that accepted the connection and then hung would
+/// otherwise freeze the data thread, and no banner would ever say so).
+const READ_BOUND: Duration = Duration::from_secs(10);
 
 /// The waits between attempts to reach a host that stopped answering.
 const BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 15];
@@ -104,6 +112,13 @@ pub(crate) struct Feeder {
     closed: bool,
     /// The last source state sent (sent again only when it changes).
     sent: Option<SourceState>,
+    /// The generation of the stream being read, `0` for none. A stream
+    /// thread whose generation is no longer this one stops at its next
+    /// item and closes its connection, so a replaced stream neither leaks
+    /// nor holds the host up (D8).
+    live_stream: Arc<AtomicU64>,
+    /// The last generation handed out (never reused, across hosts too).
+    last_stream: u64,
 }
 
 impl Feeder {
@@ -131,6 +146,8 @@ impl Feeder {
             },
             closed: false,
             sent: None,
+            live_stream: Arc::new(AtomicU64::new(0)),
+            last_stream: 0,
         }
     }
 
@@ -182,7 +199,7 @@ impl Feeder {
                 return None;
             }
             if hekma_host::control_file(&self.root).exists() {
-                if let Some(host) = HostClient::find(&self.root) {
+                if let Some(host) = find_host(&self.root) {
                     // Let go of the read-only handle before the host's
                     // writes (a migration among them).
                     drop(engine);
@@ -261,7 +278,7 @@ impl Feeder {
                     if !hekma_host::control_file(&self.root).exists() {
                         return;
                     }
-                    match HostClient::find(&self.root) {
+                    match find_host(&self.root) {
                         Some(found) => {
                             host = found;
                             session = Session::start(&host, self.want.selector.as_deref());
@@ -320,7 +337,7 @@ impl Feeder {
                         // A new serve mints a new token: read control.json
                         // once and try again.
                         reauthed = true;
-                        match HostClient::find(&self.root) {
+                        match find_host(&self.root) {
                             Some(found) => {
                                 host = found;
                                 session = Session::start(&host, self.want.selector.as_deref());
@@ -355,6 +372,10 @@ impl Feeder {
                 }
                 if let Some(state) = &lost {
                     stream = None;
+                    self.live_stream.store(0, Ordering::Release);
+                    // Let go of the log read's handle: the host that comes
+                    // back may be a newer build that migrates the schema.
+                    log_engine = None;
                     let shown = state.shown();
                     self.source(shown);
                 }
@@ -445,8 +466,10 @@ impl Feeder {
         session: &mut Session,
         resume: Option<u64>,
     ) -> Option<u64> {
-        session.generation += 1;
-        let generation = session.generation;
+        self.last_stream += 1;
+        let generation = self.last_stream;
+        // Whatever happens below, the stream read until now is done.
+        self.live_stream.store(0, Ordering::Release);
         let path = stream_path(session.selector.as_deref(), session.has("events-kinds"));
         let body = match host.open_stream(&path, resume) {
             Ok(body) => body,
@@ -470,15 +493,29 @@ impl Feeder {
             Err(_) => return None,
         };
         let tx = self.inbox_tx.clone();
+        let live = Arc::clone(&self.live_stream);
+        live.store(generation, Ordering::Release);
         let spawned = std::thread::Builder::new()
             .name("hekma-top-stream".into())
-            .spawn(move || forward(body, generation, tx));
-        spawned.ok().map(|_| generation)
+            .spawn(move || forward(body, generation, &live, tx));
+        match spawned {
+            Ok(_) => Some(generation),
+            Err(_) => {
+                self.live_stream.store(0, Ordering::Release);
+                None
+            }
+        }
     }
 }
 
-/// Read one stream until it ends, handing each item to the data thread.
-fn forward(body: ureq::BodyReader<'static>, generation: u64, tx: Sender<Inbox>) {
+/// Read one stream until it ends, handing each item to the data thread;
+/// stop (dropping the connection) once `live` names another stream.
+fn forward<R: Read + Send + 'static>(
+    body: R,
+    generation: u64,
+    live: &AtomicU64,
+    tx: Sender<Inbox>,
+) {
     let mut reader = TimedReader::spawn(std::io::BufReader::new(body), SILENCE_LIMIT);
     loop {
         let item = match reader.next() {
@@ -506,6 +543,9 @@ fn forward(body: ureq::BodyReader<'static>, generation: u64, tx: Sender<Inbox>) 
                 limit.as_secs()
             )),
         };
+        if live.load(Ordering::Acquire) != generation {
+            return;
+        }
         let last = matches!(item, StreamItem::Down(_));
         if tx.send(Inbox::Stream { generation, item }).is_err() || last {
             return;
@@ -538,8 +578,6 @@ pub(crate) struct Session {
     selector: Option<String>,
     /// The last event's outbox position, to resume after.
     last_seq: Option<u64>,
-    /// The current stream's generation.
-    generation: u64,
     /// When the shown data was read.
     data_at: Instant,
 }
@@ -555,7 +593,6 @@ impl Session {
             features,
             selector: selector.map(str::to_string),
             last_seq: None,
-            generation: 0,
             data_at: Instant::now(),
         }
     }
@@ -611,6 +648,14 @@ impl Lost {
             reason: self.reason.clone(),
         }
     }
+}
+
+/// The live host serving `root`, never started, as `top` reads it: each
+/// read bounded by [`READ_BOUND`] and marked passive, so `top`'s polling
+/// does not keep an auto-started host up (only its event stream does,
+/// inside the stream's 8-hour cap, D8).
+fn find_host(root: &Path) -> Option<HostClient> {
+    HostClient::find(root).map(|host| host.passive().planning(READ_BOUND))
 }
 
 /// The wait before attempt `attempt` (1, 2, 4, 8, then 15 s).

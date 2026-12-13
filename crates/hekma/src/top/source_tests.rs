@@ -152,3 +152,36 @@ fn the_feeder_reads_the_state_directory_and_stops_with_the_screen() {
     drop(inbox_tx);
     thread.join().unwrap();
 }
+
+#[test]
+fn the_live_stream_hands_on_its_items_then_says_it_ended() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let live = AtomicU64::new(7);
+    let raw: &'static [u8] = b": keep-alive\n\ndata: {\"kind\":\"lagged\",\"skipped\":3}\n\n";
+    forward(raw, 7, &live, tx);
+    match rx.recv().unwrap() {
+        Inbox::Stream {
+            generation: 7,
+            item: StreamItem::Lagged(3),
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    match rx.recv().unwrap() {
+        Inbox::Stream {
+            generation: 7,
+            item: StreamItem::Down(why),
+        } => assert!(why.contains("closed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_replaced_stream_stops_and_hands_nothing_on() {
+    // A newer stream (or none) is live: the old thread drops its
+    // connection instead of reading it for ever.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let live = AtomicU64::new(8);
+    let raw: &'static [u8] = b"data: {\"kind\":\"run\",\"run_id\":\"run_x\"}\n\n";
+    forward(raw, 7, &live, tx);
+    assert!(rx.try_recv().is_err());
+}

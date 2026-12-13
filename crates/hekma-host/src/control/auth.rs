@@ -524,8 +524,17 @@ pub(crate) async fn require_bearer(
     let credential = Credential(sha256(presented.unwrap_or_default().as_bytes()));
     request.extensions_mut().insert(credential);
     request.extensions_mut().insert(authority);
-    let _active = state.activity.enter();
+    // A passive read (`hekma top`'s polling, since 0.13.0) is not activity:
+    // only its event stream, inside the stream's cap, holds the host (D8).
+    let _active =
+        counts_as_activity(request.method(), request.headers()).then(|| state.activity.enter());
     next.run(request).await
+}
+
+/// Whether a request keeps the auto-started host from idling out: every
+/// request but a `GET` marked [`crate::PASSIVE_READ_HEADER`].
+fn counts_as_activity(method: &Method, headers: &axum::http::HeaderMap) -> bool {
+    !(method == Method::GET && headers.contains_key(crate::PASSIVE_READ_HEADER))
 }
 
 /// Resolve and authorize one presentation for `family`.
@@ -692,6 +701,19 @@ pub(crate) struct Credential(pub(crate) [u8; 32]);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_get_marked_passive_is_not_activity() {
+        let mut passive = axum::http::HeaderMap::new();
+        passive.insert(crate::PASSIVE_READ_HEADER, "1".parse().unwrap());
+        let plain = axum::http::HeaderMap::new();
+        assert!(!counts_as_activity(&Method::GET, &passive));
+        assert!(counts_as_activity(&Method::GET, &plain));
+        // A write is activity whatever it carries.
+        for method in [Method::POST, Method::PATCH, Method::PUT, Method::DELETE] {
+            assert!(counts_as_activity(&method, &passive), "{method}");
+        }
+    }
 
     #[test]
     fn a_presented_credential_resolves_to_its_class_and_nothing_else_does() {

@@ -131,6 +131,9 @@ pub(crate) struct HostClient {
     /// The call only PLANS (a `dry_run`): a timeout says nothing was
     /// changed, not that acts may still be committing.
     planning: bool,
+    /// Each `GET` carries [`hekma_host::PASSIVE_READ_HEADER`], so it does not
+    /// keep an auto-started host from idling out (`hekma top`'s polling).
+    passive: bool,
 }
 
 /// The `ureq` agent every call uses: status codes are answers (never
@@ -253,8 +256,10 @@ impl HostClient {
         path: &str,
         last_event_id: Option<u64>,
     ) -> Result<ureq::BodyReader<'static>, CallError> {
-        let mut request = self
-            .agent
+        // A stream is read for as long as it lasts, so it never takes a
+        // bounded client's overall timeout ([`HostClient::bounded`]); its
+        // reader bounds the silence instead (`sse::TimedReader`).
+        let mut request = agent(None)
             .get(format!("{}{path}", self.base))
             .header("Authorization", format!("Bearer {}", self.token))
             .header("Accept", "text/event-stream");
@@ -281,9 +286,7 @@ impl HostClient {
     #[cfg_attr(not(feature = "top"), allow(dead_code))]
     pub(crate) fn get_document(&self, path: &str) -> Result<(u16, Option<Value>), CallError> {
         let response = self
-            .agent
-            .get(format!("{}{path}", self.base))
-            .header("Authorization", format!("Bearer {}", self.token))
+            .get_request(&format!("{}{path}", self.base))
             .call()
             .map_err(|err| self.transport_error(err))?;
         let status = response.status().as_u16();
@@ -359,6 +362,7 @@ impl HostClient {
             state_root: state_root.to_path_buf(),
             bound: None,
             planning: false,
+            passive: false,
         })
     }
 
@@ -379,6 +383,31 @@ impl HostClient {
         self
     }
 
+    /// The same client with each `GET` marked a passive read: it does not
+    /// keep an auto-started host from idling out (D8: only an event stream,
+    /// inside its cap, holds the host for a live view). A host older than
+    /// 0.13 ignores the mark.
+    // Used by `hekma top` (the default-on `top` feature).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) fn passive(mut self) -> Self {
+        self.passive = true;
+        self
+    }
+
+    /// A `GET` request to `url` with the bearer, and the passive mark when
+    /// this client sends it.
+    fn get_request(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        let request = self
+            .agent
+            .get(url)
+            .header("Authorization", format!("Bearer {}", self.token));
+        if self.passive {
+            request.header(hekma_host::PASSIVE_READ_HEADER, "1")
+        } else {
+            request
+        }
+    }
+
     /// One Control API call. `Ok(Some(json))` for a 2xx with a body,
     /// `Ok(None)` for a 2xx without one; a failure decodes as [`CallError`].
     pub(crate) fn call(
@@ -390,7 +419,7 @@ impl HostClient {
         let url = format!("{}{path}", self.base);
         let auth = format!("Bearer {}", self.token);
         let sent = match (method, body) {
-            ("GET", _) => self.agent.get(&url).header("Authorization", &auth).call(),
+            ("GET", _) => self.get_request(&url).call(),
             ("DELETE", _) => self
                 .agent
                 .delete(&url)

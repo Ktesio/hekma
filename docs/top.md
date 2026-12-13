@@ -67,7 +67,13 @@ seconds with its `control.json` left behind (it crashed) is treated as gone,
 and `top` reads the state directory again.
 
 An open `top` keeps an auto-started host from idling out, as `hekma events`
-does, for at most 8 hours. The Host tab shows how much of that hold is left.
+does, for at most 8 hours. Only its event stream holds the host: its
+2-second reads are marked passive (`X-Hekma-Passive`), so they never count
+as activity, and past the cap the host idles out as usual and `top` goes
+back to reading the state directory. The Host tab shows how much of that
+hold is left. A host older than 0.13 has no cap and counts every read, so it
+stays up while `top` is open. A read the host takes more than 10 seconds to
+answer counts as the host not answering.
 
 ## The board
 
