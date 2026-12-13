@@ -249,7 +249,7 @@ stopped
 - **The state it left, then the state it is in now**, each with its [mark](#marks). A state that could not be read before the verb is left out rather than guessed.
 - **Facts follow, dim:** how a started agent is supervised and the host's pid; how long a stop or a drain waited.
 - **The bare state word** (`running`, `paused`, `stopped`) still follows on its own line. It goes in the next minor version; a script should read `--json` (`agent start`, `register`, `remove` and `send` print one versioned document) or the exit code.
-- **A waiting line.** When stderr is a terminal and `start`, `stop` or `drain` has waited a second, a dim line counts the seconds against the bound, `… stopping echo1 · 12 s of 30 s`, and is cleared when the verb returns. In a pipe, or under `--json`, there is none.
+- **A waiting line.** When stderr is a terminal and `start`, `stop` or `drain` has waited a second, a dim line counts the seconds, `… stopping echo1 · 12 s`, against the window when `stop --timeout` sets one (`… stopping echo1 · 12 s of 30 s`), and is cleared when the verb returns. In a pipe, or under `--json`, there is none.
 - **A next step.** When stderr is a terminal, `start` adds `next: hekma agent logs <name> --follow` and `pause` adds `next: hekma agent resume <name>`, dim, on stderr.
 - **A set says it once.** A verb on a Selector prints one summary, `✓ Stopped 2 Runs matching team=core`, then one row per Run with its columns aligned (see [Selectors on the lifecycle verbs](commands.md#selectors-on-the-lifecycle-verbs)). A note every row would carry, such as `budget set`'s Run-scoped note, is printed once after the rows.
 

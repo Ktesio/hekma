@@ -1710,11 +1710,10 @@ pub fn stop(name: &str, timeout_secs: Option<u64>) -> Result<(), Box<dyn std::er
     let body = window.map(|secs| json!({ "window_secs": secs }));
     let prior = state_before(name);
     let started = Instant::now();
-    let waiting = waiting_line(
-        false,
-        format!("stopping {name}"),
-        Some(window.unwrap_or(30)),
-    );
+    // The bound is shown only when this command sets the window: without
+    // `--timeout` the host's own stop window applies, which this command
+    // does not know, so the line counts seconds without a guessed bound.
+    let waiting = waiting_line(false, format!("stopping {name}"), window);
     let routed = route(
         "POST",
         &format!("/v0/instances/{}/stop", segment(name)),
@@ -1834,9 +1833,10 @@ pub fn drain(name: &str, timeout_ms: Option<u64>) -> Result<(), Box<dyn std::err
     let body = timeout_ms.map(|ms| json!({ "timeout_ms": ms }));
     let prior = state_before(name);
     let started = Instant::now();
-    // The bounded wait, then the stop ladder's default window.
-    let bound = timeout_ms.unwrap_or(30_000).div_ceil(1000) + 30;
-    let waiting = waiting_line(false, format!("draining {name}"), Some(bound));
+    // No bound on the line: the drain's wait bound may come from the
+    // manifest, and the stop that follows uses the host's own window, so
+    // any total this command printed would be a guess.
+    let waiting = waiting_line(false, format!("draining {name}"), None);
     let routed = route(
         "POST",
         &format!("/v0/instances/{}/drain", segment(name)),
@@ -3169,9 +3169,9 @@ pub fn memory_attach(name: &str, kind: &str, json: bool) -> Result<(), Box<dyn s
         other => {
             return Err(AgentUnknownKind {
                 message: format!(
-                "Unknown Memory Backing kind '{other}'. This release accepts: --kind filesystem, \
-                 --kind native."
-            ),
+                    "Unknown Memory Backing kind '{other}'. This release accepts: --kind \
+                     filesystem, --kind native."
+                ),
                 ..Default::default()
             }
             .into())

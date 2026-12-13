@@ -229,7 +229,7 @@ running
 The bare state word (`running`) on the last line stays for this release and goes in the next minor; a script should read `--json` instead. On a terminal, a dim `next: hekma agent logs my-agent --follow` line follows on stderr, and a start that takes longer than a second shows a waiting line on stderr until it returns (see [Output and colour](output.md#verb-lines)).
 
 - `--follow` (`-f`) — after the start, follow the agent's output as `hekma agent logs <name> --follow` does, until it stops or pauses. Not with `--json`.
-- `--json` — print one versioned document instead of the human lines, and no stderr notes: `{"schema_version": 1, "verb": "start", "name", "prior_state", "instance", "host_pid", "detached"}`. `prior_state` is the state before the start (`null` when it could not be read) and `instance` the agent's `hekma agent list --json` row after it.
+- `--json` — print one versioned document instead of the human lines, and no stderr notes except `--detach`'s warning: `{"schema_version": 1, "verb": "start", "name", "prior_state", "instance", "host_pid", "detached"}`. `prior_state` is the state before the start (`null` when it could not be read) and `instance` the agent's `hekma agent list --json` row after it.
 
 A launch failure lands the instance in `failed` with a diagnostic on stderr. Before the process spawns, the start seam can emit one-line engine diagnostics on stderr (or the host sink): a report of every launch environment variable the config mapping **overwrote** (the config value wins), and a warn-only report of config keys whose `secret:` cleartext was delivered into a **flag** target (visible on the process argv) — neither ever rejects the start.
 
@@ -261,7 +261,7 @@ On an agent, each of the four prints one line naming the state the agent left an
 stopped
 ```
 
-As with `start`, the bare state word on the last line goes in the next minor. On a terminal, `stop` and `drain` show a waiting line on stderr once they have waited a second (`… stopping my-agent · 12 s of 30 s`), cleared when they return; `pause` adds a dim `next: hekma agent resume my-agent` line on stderr.
+As with `start`, the bare state word on the last line goes in the next minor. On a terminal, `stop` and `drain` show a waiting line on stderr once they have waited a second (`… stopping my-agent · 12 s`, or `12 s of 30 s` when `--timeout 30` sets the window), cleared when they return; `pause` adds a dim `next: hekma agent resume my-agent` line on stderr.
 
 - `--timeout <secs>` — the graceful-shutdown window before a forced kill (default 30). No child process survives. The Service Host serves windows of `1` to `86400` seconds: `--timeout 0` is served as a 1-second window (SIGTERM, then a forced kill after at most one second), and a stderr note says so; a value above `86400` is served as `86400`, with the same note.
 
