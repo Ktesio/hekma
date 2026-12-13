@@ -489,6 +489,99 @@ pub mod headless {
 mod tests {
     use super::*;
 
+    fn args(host: Option<&str>, bearer: Option<&str>, ca: Option<PathBuf>) -> TopArgs {
+        TopArgs {
+            selector: None,
+            limit: None,
+            read_only: false,
+            mouse: false,
+            host: host.map(str::to_string),
+            bearer_secret: bearer.map(str::to_string),
+            ca_cert: ca,
+        }
+    }
+
+    fn usage_message(result: Result<Option<RemoteHost>, Box<dyn Error>>) -> String {
+        let err = result.expect_err("a usage error");
+        assert_eq!(
+            crate::exit_code::classify(err.as_ref()),
+            crate::exit_code::ExitCode::Usage
+        );
+        err.to_string()
+    }
+
+    #[test]
+    fn host_flags_are_checked_before_the_screen_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(remote_host(&args(None, None, None), root)
+            .unwrap()
+            .is_none());
+        let alone = usage_message(remote_host(&args(None, Some("T"), None), root));
+        assert!(alone.contains("go with --host"), "{alone}");
+        let clear = usage_message(remote_host(
+            &args(Some("http://fleet.example:7420"), Some("T"), None),
+            root,
+        ));
+        assert!(clear.contains("use https://"), "{clear}");
+        let no_bearer = usage_message(remote_host(
+            &args(Some("https://fleet.example:7420"), None, None),
+            root,
+        ));
+        assert!(no_bearer.contains("--bearer-secret <NAME>"), "{no_bearer}");
+        let unknown = usage_message(remote_host(
+            &args(
+                Some("https://fleet.example:7420"),
+                Some("HEKMA_TOP_TEST_NO_SUCH_SECRET_8C1F"),
+                None,
+            ),
+            root,
+        ));
+        assert!(
+            unknown.contains("--bearer-secret HEKMA_TOP_TEST_NO_SUCH_SECRET_8C1F"),
+            "{unknown}"
+        );
+        // A name the environment holds resolves; the CA file is read.
+        std::env::set_var("HEKMA_TOP_TEST_BEARER_8C1F", "secret-token");
+        let missing = usage_message(remote_host(
+            &args(
+                Some("https://fleet.example:7420/"),
+                Some("HEKMA_TOP_TEST_BEARER_8C1F"),
+                Some(root.join("absent.pem")),
+            ),
+            root,
+        ));
+        assert!(missing.contains("--ca-cert"), "{missing}");
+        let empty = root.join("empty.pem");
+        std::fs::write(&empty, "no certificate here").unwrap();
+        let none = usage_message(remote_host(
+            &args(
+                Some("https://fleet.example:7420"),
+                Some("HEKMA_TOP_TEST_BEARER_8C1F"),
+                Some(empty),
+            ),
+            root,
+        ));
+        assert!(none.contains("no PEM certificate"), "{none}");
+        let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../hekma-host/tests/fixtures/tls/ec-p256.crt");
+        let spec = remote_host(
+            &args(
+                Some("https://fleet.example:7420/"),
+                Some("HEKMA_TOP_TEST_BEARER_8C1F"),
+                Some(ca),
+            ),
+            root,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(spec.url, "https://fleet.example:7420");
+        assert_eq!(spec.token.expose_secret(), "secret-token");
+        assert_eq!(spec.ca_certs.len(), 1);
+        // The token never shows in a debug print.
+        assert!(!format!("{spec:?}").contains("secret-token"));
+    }
+
     #[test]
     fn top_refuses_without_a_terminal_and_under_ci() {
         assert!(refuse_without_terminal(true, true, false).is_ok());

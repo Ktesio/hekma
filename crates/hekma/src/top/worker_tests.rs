@@ -484,3 +484,344 @@ fn no_host_is_started_unless_the_screen_was_answered_yes() {
     }
     assert!(!root.path().join("control.json").exists());
 }
+
+#[test]
+fn a_budget_change_plans_with_its_dry_run_then_patches_the_limits() {
+    let (connector, seen) = fake(&["run-dry-run"], |_, _, body| {
+        if is_dry(body) {
+            // A host that sends no outcome: the plan is a refusal.
+            (200, json!({}))
+        } else {
+            (200, json!({"changed": true}))
+        }
+    });
+    let change = crate::top::action::parse_budget(
+        &["100".into(), String::new(), String::new(), String::new()],
+        None,
+    )
+    .unwrap();
+    let budget = action(Verb::Budget, Payload::Budget { change });
+    let planned = run(
+        &connector,
+        ActionRequest::Plan {
+            action: budget.clone(),
+            start_host: false,
+        },
+    );
+    let ActionFeed::Planned { plan, .. } = planned else {
+        panic!("{planned:?}");
+    };
+    match &plan {
+        Plan::Budget { outcome, .. } => {
+            assert_eq!(outcome.as_ref().as_ref().unwrap_err().code, "no-plan");
+        }
+        other => panic!("{other:?}"),
+    }
+    let done = run(
+        &connector,
+        ActionRequest::Act {
+            action: budget,
+            shown: plan,
+        },
+    );
+    match done {
+        ActionFeed::Done { results, .. } => {
+            assert_eq!(results[0].result.as_deref(), Ok("changed"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen
+        .iter()
+        .all(|(method, path, _)| method == "PATCH" && path == &format!("/v0/runs/{RUN}/limits")));
+    assert_eq!(seen.last().unwrap().2["tokens_per_run"], 100);
+}
+
+#[test]
+fn a_reroute_carries_its_route_and_reads_the_hosts_notes() {
+    let (connector, seen) = fake(&["run-dry-run"], |_, _, body| {
+        if is_dry(body) {
+            (200, dry_run_answer("reroute", "active", "active"))
+        } else {
+            (
+                200,
+                json!({"changed": false, "qualifier": "already there", "reasons": ["r1"], "still_parked": "a hold"}),
+            )
+        }
+    });
+    let reroute = action(
+        Verb::Reroute,
+        Payload::Reroute {
+            route: Some("openai/cheap".into()),
+        },
+    );
+    let ActionFeed::Planned { plan, .. } = run(
+        &connector,
+        ActionRequest::Plan {
+            action: reroute.clone(),
+            start_host: false,
+        },
+    ) else {
+        panic!("no plan");
+    };
+    match run(
+        &connector,
+        ActionRequest::Act {
+            action: reroute,
+            shown: plan,
+        },
+    ) {
+        ActionFeed::Done { results, notes, .. } => {
+            assert_eq!(
+                results[0].result.as_deref(),
+                Ok("unchanged (already rerouted)")
+            );
+            assert_eq!(notes, ["a hold", "already there", "r1"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen
+        .iter()
+        .all(|(_, _, body)| body["route"] == "openai/cheap"));
+}
+
+#[test]
+fn a_stop_sends_its_window_and_a_refused_run_is_never_sent() {
+    const OTHER: &str = "run_01M9NG78Z7HVPA9WH9DNQOTHER";
+    let (connector, seen) = fake(&["run-dry-run"], |_, path, body| {
+        if path.contains(OTHER) {
+            return (
+                409,
+                json!({"error": {"code": "run-ended", "message": "the Run ended"}}),
+            );
+        }
+        if is_dry(body) {
+            (200, dry_run_answer("stop", "active", "ended"))
+        } else {
+            (200, json!({"run_id": RUN}))
+        }
+    });
+    let mut stop = action(Verb::Stop, Payload::Stop { window_secs: 10 });
+    if let Target::Runs(runs) = &mut stop.target {
+        runs.push(RunRef {
+            run_id: OTHER.into(),
+            name: "other".into(),
+            agent: None,
+        });
+    }
+    let ActionFeed::Planned { plan, .. } = run(
+        &connector,
+        ActionRequest::Plan {
+            action: stop.clone(),
+            start_host: false,
+        },
+    ) else {
+        panic!("no plan");
+    };
+    match run(
+        &connector,
+        ActionRequest::Act {
+            action: stop,
+            shown: plan,
+        },
+    ) {
+        ActionFeed::Done { results, .. } => {
+            assert_eq!(results[0].result.as_deref(), Ok("stopped"));
+            assert_eq!(results[1].result.as_ref().unwrap_err().code, "run-ended");
+        }
+        other => panic!("{other:?}"),
+    }
+    let acted = acts(&seen);
+    assert_eq!(acted.len(), 1, "{acted:?}");
+    assert_eq!(acted[0].2["window_secs"], 10);
+}
+
+#[test]
+fn a_set_stop_sends_its_window_and_reads_each_runs_row() {
+    let (connector, seen) = fake(&[], |_, path, _| match path {
+        "/v0/runs/select" => (200, selection()),
+        _ => (
+            200,
+            json!({"results": [
+                {"run_id": "run_a", "outcome": "stopped"},
+                {"run_id": "run_b", "outcome": "refused", "error": {"code": "run-ended", "message": "ended"}},
+            ]}),
+        ),
+    });
+    let stop = Action {
+        payload: Payload::Stop { window_secs: 5 },
+        ..selector_action(Verb::Stop)
+    };
+    let shown = Plan::Set {
+        token: "set_shown".into(),
+        rows: Vec::new(),
+        minted: Instant::now(),
+    };
+    match run(
+        &connector,
+        ActionRequest::Act {
+            action: stop,
+            shown,
+        },
+    ) {
+        ActionFeed::Done { results, .. } => {
+            assert_eq!(results[0].result.as_deref(), Ok("stopped"));
+            assert_eq!(results[1].result.as_ref().unwrap_err().code, "run-ended");
+        }
+        other => panic!("{other:?}"),
+    }
+    let acted = acts(&seen);
+    let sent = acted
+        .iter()
+        .find(|(_, path, _)| path == "/v0/runs/stop")
+        .unwrap();
+    assert_eq!(sent.2["window_secs"], 5);
+}
+
+#[test]
+fn a_selector_that_does_not_parse_or_mints_nothing_is_refused() {
+    let (connector, _) = fake(&[], |_, _, _| (200, json!({"runs": []})));
+    let bad = Action {
+        target: Target::Selector("not a selector!".into()),
+        ..selector_action(Verb::Pause)
+    };
+    match run(
+        &connector,
+        ActionRequest::Plan {
+            action: bad,
+            start_host: false,
+        },
+    ) {
+        ActionFeed::Failed { refused, .. } => assert_eq!(refused.code, "invalid-selector"),
+        other => panic!("{other:?}"),
+    }
+    match run(
+        &connector,
+        ActionRequest::Plan {
+            action: selector_action(Verb::Pause),
+            start_host: false,
+        },
+    ) {
+        ActionFeed::Failed { refused, .. } => {
+            assert_eq!(refused.code, "no-plan");
+            assert!(refused.message.contains("nothing was done"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // y on a set the host will not mint again fails, and nothing acts.
+    let shown = Plan::Set {
+        token: "set_shown".into(),
+        rows: Vec::new(),
+        minted: Instant::now(),
+    };
+    assert!(matches!(
+        run(
+            &connector,
+            ActionRequest::Act {
+                action: selector_action(Verb::Pause),
+                shown,
+            },
+        ),
+        ActionFeed::Failed { .. }
+    ));
+}
+
+#[test]
+fn a_label_edit_the_host_refuses_or_finds_unchanged() {
+    let (refusing, _) = fake(&[], |_, _, _| {
+        (
+            409,
+            json!({"error": {"code": "run-ended", "message": "the Run ended"}}),
+        )
+    });
+    let (set, remove) = crate::top::action::parse_labels("env=prod").unwrap();
+    let edit = action(Verb::Labels, Payload::Labels { set, remove });
+    match run(
+        &refusing,
+        ActionRequest::Plan {
+            action: edit.clone(),
+            start_host: false,
+        },
+    ) {
+        ActionFeed::Failed { refused, .. } => assert_eq!(refused.code, "run-ended"),
+        other => panic!("{other:?}"),
+    }
+    let (same, _) = fake(&[], |_, _, _| (200, json!({"changed": false})));
+    match run(
+        &same,
+        ActionRequest::Act {
+            action: edit,
+            shown: Plan::Runs(Vec::new()),
+        },
+    ) {
+        ActionFeed::Done { results, undo, .. } => {
+            assert!(results[0]
+                .result
+                .as_deref()
+                .unwrap()
+                .starts_with("unchanged"));
+            assert_eq!(undo, None);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_remote_host_without_the_resolver_says_so() {
+    let (connector, _) = fake(&[], |_, _, _| (404, json!({})));
+    match run(
+        &connector,
+        ActionRequest::Resolve {
+            suffix: "abc123".into(),
+        },
+    ) {
+        ActionFeed::Resolved { found, .. } => {
+            assert!(found.unwrap_err().contains("runs-resolve"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_local_lookup_with_no_host_reads_the_state_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let connector = Connector::Local(dir.path().to_path_buf());
+    match run(
+        &connector,
+        ActionRequest::Resolve {
+            suffix: "abc123".into(),
+        },
+    ) {
+        // An empty state directory: nothing matches, or it cannot be read;
+        // either way it is an answer, never a host started.
+        ActionFeed::Resolved { found, .. } => {
+            if let Ok((matches, _)) = found {
+                assert!(matches.is_empty());
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!hekma_host::control_file(dir.path()).exists());
+}
+
+#[test]
+fn host_failures_keep_their_code_and_sentence() {
+    let coded = refused_of(CallError::Coded {
+        code: "run-ended".into(),
+        message: "ended".into(),
+    });
+    assert_eq!(
+        (coded.code.as_str(), coded.message.as_str()),
+        ("run-ended", "ended")
+    );
+    assert_eq!(refused_of(CallError::Refused("no".into())).code, "refused");
+    assert_eq!(
+        refused_of(CallError::Unavailable("gone".into())).code,
+        "service-host"
+    );
+    assert_eq!(
+        refused_of(CallError::NotSent("gone".into())).code,
+        "service-host"
+    );
+}

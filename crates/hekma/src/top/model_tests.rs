@@ -1061,3 +1061,249 @@ fn reroute_with_the_whole_selector_on_says_why_it_does_nothing() {
         .unwrap()
         .contains("press * to turn it off"));
 }
+
+#[test]
+fn the_budget_editor_moves_between_fields_and_cycles_the_breach_action() {
+    let mut model = live_model();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Budget));
+    let editor = |model: &Model| match &model.dialog {
+        Some(Dialog::Budget(editor)) => editor.clone(),
+        other => panic!("{other:?}"),
+    };
+    act(&mut model, Action::Down);
+    assert_eq!(editor(&model).focus, 1);
+    act(&mut model, Action::Up);
+    act(&mut model, Action::PrevField);
+    // Back from the first field wraps to the breach action.
+    assert_eq!(editor(&model).focus, 4);
+    act(&mut model, Action::Left);
+    assert_eq!(editor(&model).breach, BREACH_CHOICES.len() - 1);
+    act(&mut model, Action::Type(' '));
+    assert_eq!(editor(&model).breach, 0);
+    // Typing on the breach field types nothing.
+    act(&mut model, Action::Type('9'));
+    assert!(editor(&model).fields.iter().all(String::is_empty));
+    act(&mut model, Action::Back);
+    assert!(model.dialog.is_none());
+}
+
+#[test]
+fn the_text_box_erases_and_esc_closes_it() {
+    let mut model = live_model();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Labels));
+    act(&mut model, Action::Type('a'));
+    act(&mut model, Action::Type('b'));
+    act(&mut model, Action::Erase);
+    match &model.dialog {
+        Some(Dialog::Text { text, .. }) => assert_eq!(text, "a"),
+        other => panic!("{other:?}"),
+    }
+    // Keys the box does not read do nothing.
+    act(&mut model, Action::NextField);
+    assert!(matches!(model.dialog, Some(Dialog::Text { .. })));
+    act(&mut model, Action::Back);
+    assert!(model.dialog.is_none());
+}
+
+#[test]
+fn a_plan_where_nothing_acts_says_why_instead_of_asking() {
+    // Every Run refused.
+    let mut model = live_model();
+    select(&mut model, PAY_TRIAGE);
+    let action = planned_action(&act(&mut model, Action::Verb(Verb::Close)));
+    let Target::Runs(runs) = &action.target else {
+        panic!("not Runs")
+    };
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan: Plan::Runs(vec![RunPlan {
+                run: runs[0].clone(),
+                plan: Err(Refused::new("owns-process", "it owns a process")),
+            }]),
+        },
+    );
+    match &model.dialog {
+        Some(Dialog::Failed { message, .. }) => {
+            assert!(message.contains("not available here"), "{message}");
+            assert!(message.contains("owns-process"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    act(&mut model, Action::Submit);
+    assert!(model.dialog.is_none());
+    // An empty set.
+    let mut model = Model::new(false, false, Some("team=none".into()));
+    feed(&mut model, Feed::Source(fixtures::live()));
+    feed(&mut model, Feed::Snapshot(Box::new(fixtures::snapshot())));
+    act(&mut model, Action::WholeSelector);
+    let action = planned_action(&act(&mut model, Action::Verb(Verb::Pause)));
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan: Plan::Set {
+                token: "t".into(),
+                rows: Vec::new(),
+                minted: std::time::Instant::now(),
+            },
+        },
+    );
+    match &model.dialog {
+        Some(Dialog::Failed { message, .. }) => {
+            assert!(message.contains("No open Run matches"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // A budget change the host refuses.
+    let mut model = live_model();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Verb(Verb::Budget));
+    act(&mut model, Action::Type('5'));
+    let action = planned_action(&act(&mut model, Action::Submit));
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan: Plan::Budget {
+                run: RunRef {
+                    run_id: PAY_TRIAGE.into(),
+                    name: "pay-triage".into(),
+                    agent: None,
+                },
+                outcome: Box::new(Err(Refused::new("run-ended", "the Run ended"))),
+            },
+        },
+    );
+    match &model.dialog {
+        Some(Dialog::Failed { message, .. }) => {
+            assert!(message.contains("refused this change"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn results_with_refusals_say_so_and_a_replan_behind_a_dialog_is_a_notice() {
+    let (mut model, action, _) = stop_dialog();
+    act(&mut model, Action::Yes);
+    action_feed(
+        &mut model,
+        ActionFeed::Done {
+            id: action.id,
+            results: vec![RunResult {
+                run_id: PAY_TRIAGE.into(),
+                result: Err(Refused::new("run-ended", "the Run ended")),
+            }],
+            notes: Vec::new(),
+            undo: None,
+        },
+    );
+    let notice = model.notice.clone().unwrap();
+    assert!(
+        notice.contains("was not stopped: the Run ended"),
+        "{notice}"
+    );
+    // Marked Runs: some refused.
+    let mut model = live_model();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Mark);
+    select(&mut model, DOCS_WRITER);
+    act(&mut model, Action::Mark);
+    let action = planned_action(&act(&mut model, Action::Verb(Verb::Hold)));
+    let plan = plan_for(&action, "hold", "active", "held");
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan,
+        },
+    );
+    act(&mut model, Action::Yes);
+    // Another dialog is open when the re-plan comes back: it waits as a
+    // notice.
+    act(&mut model, Action::Verb(Verb::Labels));
+    action_feed(
+        &mut model,
+        ActionFeed::Replanned {
+            id: action.id,
+            plan: plan_for(&action, "hold", "held", "held"),
+            why: "the Run changed".into(),
+        },
+    );
+    let notice = model.notice.clone().unwrap();
+    assert!(notice.contains("press h again"), "{notice}");
+    act(&mut model, Action::Back);
+    // Two marked Runs held, with a note.
+    let mut model = live_model();
+    select(&mut model, PAY_TRIAGE);
+    act(&mut model, Action::Mark);
+    select(&mut model, DOCS_WRITER);
+    act(&mut model, Action::Mark);
+    let action = planned_action(&act(&mut model, Action::Verb(Verb::Hold)));
+    let plan = plan_for(&action, "hold", "active", "held");
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan,
+        },
+    );
+    act(&mut model, Action::Yes);
+    action_feed(
+        &mut model,
+        ActionFeed::Done {
+            id: action.id,
+            results: vec![
+                RunResult {
+                    run_id: PAY_TRIAGE.into(),
+                    result: Ok("held".into()),
+                },
+                RunResult {
+                    run_id: DOCS_WRITER.into(),
+                    result: Err(Refused::new("run-ended", "ended")),
+                },
+            ],
+            notes: Vec::new(),
+            undo: None,
+        },
+    );
+    let notice = model.notice.clone().unwrap();
+    assert!(notice.contains("1 of 2 Runs were not held"), "{notice}");
+    // All held, with a note: one line, and the marks clear.
+    let action = planned_action(&act(&mut model, Action::Verb(Verb::Hold)));
+    let plan = plan_for(&action, "hold", "active", "held");
+    action_feed(
+        &mut model,
+        ActionFeed::Planned {
+            id: action.id,
+            plan,
+        },
+    );
+    act(&mut model, Action::Yes);
+    action_feed(
+        &mut model,
+        ActionFeed::Done {
+            id: action.id,
+            results: vec![
+                RunResult {
+                    run_id: PAY_TRIAGE.into(),
+                    result: Ok("held".into()),
+                },
+                RunResult {
+                    run_id: DOCS_WRITER.into(),
+                    result: Ok("held".into()),
+                },
+            ],
+            notes: vec!["a note".into()],
+            undo: None,
+        },
+    );
+    let done = model.done.clone().unwrap();
+    assert!(done.contains("2 Runs held"), "{done}");
+    assert!(done.contains("a note"), "{done}");
+    assert!(model.marks.is_empty());
+}

@@ -305,3 +305,209 @@ fn the_budget_editor_reads_whole_tokens_and_engine_dollars() {
     // Dollars the engine refuses are refused here too.
     assert!(parse_budget(&fields("", "", "twelve", ""), None).is_err());
 }
+
+#[test]
+fn every_verb_has_its_words_its_route_and_its_cli_command() {
+    for verb in Verb::ALL {
+        assert!(!verb.word().is_empty());
+        assert!(verb.gerund().ends_with("ing") || verb.gerund().ends_with(" of"));
+        assert!(!verb.past().is_empty());
+        let (yes, no) = verb.answers();
+        assert!(!yes.is_empty() && !no.is_empty());
+        assert!(verb.cli().starts_with("hekma "), "{verb:?}");
+        // The verbs a Run plans have a route for one Run and for a set;
+        // the editors have neither and act on the selected Run only.
+        assert_eq!(verb.kind().is_some(), verb.set_path().is_some());
+        assert_eq!(verb.takes_a_set(), verb.kind().is_some());
+        if let Some(path) = verb.set_path() {
+            assert!(path.starts_with("/v0/runs/"), "{path}");
+        }
+        assert_eq!(
+            verb.undo_hint().is_some(),
+            matches!(verb, Verb::Resume | Verb::Release)
+        );
+    }
+    let expected = [
+        (Verb::Pause, "hekma agent pause pay-triage"),
+        (Verb::Resume, "hekma agent resume pay-triage"),
+        (Verb::Drain, "hekma agent drain pay-triage"),
+        (Verb::Release, "hekma release run_01PAY"),
+        (Verb::Reject, "hekma reject run_01PAY"),
+        (Verb::Close, "hekma run close run_01PAY"),
+    ];
+    for (verb, command) in expected {
+        assert_eq!(one(verb, Payload::Plain).same_as(), command);
+    }
+    // A Run that owns no process is named by its id, also for agent verbs.
+    let wire = Action {
+        target: Target::Runs(vec![run("run_01WIRE", "wire", None)]),
+        ..one(Verb::Stop, Payload::Stop { window_secs: 10 })
+    };
+    assert_eq!(wire.same_as(), "hekma agent stop run_01WIRE --timeout 10");
+    assert_eq!(
+        one(Verb::Reroute, Payload::Reroute { route: None }).same_as(),
+        "hekma reroute run_01PAY --off"
+    );
+    // A label edit with no Run to name says so.
+    let unbound = Action {
+        target: Target::Runs(Vec::new()),
+        ..one(
+            Verb::Labels,
+            Payload::Labels {
+                set: BTreeMap::new(),
+                remove: vec!["team".into()],
+            },
+        )
+    };
+    assert_eq!(unbound.same_as(), "hekma label remove <run> team");
+}
+
+#[test]
+fn a_budget_change_names_every_flag_it_sets_and_clears() {
+    let change = RunLimitChange {
+        set: hekma_engine::RunLimits {
+            token_per_run: Some(100),
+            token_cumulative: Some(500),
+            dollar_per_run_micros: Some(hekma_engine::Micros(2_500_000)),
+            dollar_cumulative_micros: Some(hekma_engine::Micros(10_000_001)),
+            breach_action: Some(BreachAction::Pause),
+            ..Default::default()
+        },
+        clear: vec![RunLimitField::TokensPerRun, RunLimitField::DollarsPerRun],
+    };
+    assert_eq!(
+        budget_flags(&change),
+        " --tokens-per-run 100 --tokens-cumulative 500 --dollars-per-run 2.500000 \
+         --dollars-cumulative 10.000001 --breach-action pause --clear tokens-per-run,dollars-per-run"
+    );
+    let flags = budget_flags(&change);
+    assert_eq!(
+        one(Verb::Budget, Payload::Budget { change }).same_as(),
+        format!("hekma budget set run_01PAY{flags}")
+    );
+}
+
+#[test]
+fn the_blast_radius_reads_for_calls_runs_and_unowned_processes() {
+    let with = |acts_on: &str, agent: Option<&str>, would: &str, affected: &[&str]| -> VerbPlan {
+        serde_json::from_value(serde_json::json!({
+            "run_id": "run_1",
+            "verb": "hold",
+            "would": would,
+            "acts_on": acts_on,
+            "agent": agent,
+            "from": "active",
+            "to": "held",
+            "reasons": [],
+            "affected_runs": affected,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        blast_line(Verb::Hold, &with("calls", None, "hold", &["run_1"])),
+        "holds this Run's calls: 1 Run"
+    );
+    assert_eq!(
+        blast_line(
+            Verb::Hold,
+            &with("calls", None, "hold", &["run_1", "run_2"])
+        ),
+        "holds the calls of 2 Runs (this one and every open Run beneath it)"
+    );
+    assert_eq!(
+        blast_line(Verb::Close, &with("run", None, "close", &["run_1"])),
+        "closes this Run: 1 Run"
+    );
+    assert_eq!(
+        blast_line(Verb::Pause, &with("process", None, "pause", &["run_1"])),
+        "pauses 1 Run"
+    );
+    assert_eq!(
+        blast_line(Verb::Reroute, &with("calls", None, "reroute", &["run_1"])),
+        "reroutes this Run's calls: 1 Run"
+    );
+    assert_eq!(
+        blast_line(Verb::Pause, &with("process", Some("a"), "", &["run_1"])),
+        "acts on agent a: 1 Run"
+    );
+    assert_eq!(
+        status_move(RunStatus::Active, RunStatus::Held),
+        Some(("active".to_string(), "held".to_string()))
+    );
+    assert_eq!(status_move(RunStatus::Held, RunStatus::Held), None);
+}
+
+#[test]
+fn sets_and_budget_plans_count_reach_and_compare() {
+    let row = |id: &str, status: &str| PlanRow {
+        run_id: id.into(),
+        control: "supervised".into(),
+        status: status.into(),
+        agent: "a".into(),
+    };
+    let set = |rows: Vec<PlanRow>| Plan::Set {
+        token: "t".into(),
+        rows,
+        minted: Instant::now(),
+    };
+    let two = set(vec![row("run_1", "active"), row("run_2", "active")]);
+    assert_eq!(two.reach(), 2);
+    assert!(!two.nothing_acts());
+    assert!(set(Vec::new()).nothing_acts());
+    assert!(!two.acts_at_once(Verb::Resume), "a set always asks");
+    assert!(two.same_as(&set(vec![row("run_1", "active"), row("run_2", "active")])));
+    assert!(!two.same_as(&set(vec![row("run_1", "active"), row("run_2", "held")])));
+    let refused = |code: &str| Plan::Budget {
+        run: run("run_1", "a", None),
+        outcome: Box::new(Err(Refused::new(code, "no"))),
+    };
+    assert_eq!(refused("run-ended").reach(), 0);
+    assert!(refused("run-ended").nothing_acts());
+    assert!(!refused("run-ended").token_expired(Instant::now()));
+    assert!(refused("run-ended").same_as(&refused("run-ended")));
+    assert!(!refused("run-ended").same_as(&refused("run-not-found")));
+    // Plans of different kinds are never the same.
+    assert!(!two.same_as(&refused("run-ended")));
+    // A refusal that turns into a plan is a change.
+    let planned = Plan::Runs(vec![RunPlan {
+        run: run("run_1", "a", None),
+        plan: Ok(plan_of("run_1", "pause", "active", "held", &["run_1"])),
+    }]);
+    let now_refused = Plan::Runs(vec![RunPlan {
+        run: run("run_1", "a", None),
+        plan: Err(Refused::new("run-ended", "ended")),
+    }]);
+    assert!(!planned.same_as(&now_refused));
+    assert!(now_refused.same_as(&now_refused.clone()));
+    assert_eq!(now_refused.reach(), 0);
+}
+
+#[test]
+fn the_budget_editor_reads_cumulative_limits_and_refuses_huge_numbers() {
+    let fields = |a: &str, b: &str, c: &str, d: &str| {
+        [a.to_string(), b.to_string(), c.to_string(), d.to_string()]
+    };
+    let change = parse_budget(&fields("", "900", "", "40"), None).unwrap();
+    assert_eq!(change.set.token_cumulative, Some(900));
+    assert!(change.set.dollar_cumulative_micros.is_some());
+    let err = parse_budget(&fields("99999999999999999999999", "", "", ""), None).unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+}
+
+#[test]
+fn a_lookup_feed_belongs_to_no_action() {
+    let feed = ActionFeed::Resolved {
+        suffix: "abc123".into(),
+        found: Ok((Vec::new(), false)),
+    };
+    assert_eq!(feed.id(), None);
+    let failed = ActionFeed::Failed {
+        id: 3,
+        refused: Refused::new("x", "y"),
+    };
+    assert_eq!(failed.id(), Some(3));
+    assert_eq!(
+        Target::Selector("env=prod".into()).words(),
+        "every Run matching env=prod"
+    );
+}
