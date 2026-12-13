@@ -1287,15 +1287,23 @@ fn event_lines(
             ),
             Span::raw(format!("{:<15}", event.kind)),
         ];
+        let detail = theme.fold(&event.detail);
+        // Without a subject the detail rides the event's line when it
+        // fits, and gets its own line when the pane is too narrow for it.
+        let own_line = subject || 25 + width_of(&detail) > width as usize;
         if subject {
             spans.push(Span::raw(event_subject(model, event)));
-        } else if !event.detail.is_empty() {
-            spans.push(Span::raw(theme.fold(&event.detail)));
+        } else if !own_line {
+            spans.push(Span::raw(detail.clone()));
         }
         lines.push(Line::from(spans));
-        if subject && !event.detail.is_empty() {
+        if own_line && !event.detail.is_empty() {
             lines.push(Line::from(Span::styled(
-                format!("{:<25}{}", "", theme.fold(&event.detail)),
+                format!(
+                    "{:<indent$}{detail}",
+                    "",
+                    indent = if subject { 25 } else { 10 }
+                ),
                 theme.role(Role::Quiet),
             )));
         }

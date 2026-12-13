@@ -463,6 +463,30 @@ fn an_empty_events_pane_wraps_its_words_to_the_pane() {
 }
 
 #[test]
+fn a_run_event_too_wide_for_its_pane_puts_its_detail_on_its_own_line() {
+    let model = live_board();
+    let events: Vec<&EventLine> = model.events.iter().collect();
+    let theme = Theme::monochrome();
+    let text = |width: u16| -> Vec<String> {
+        event_lines(&model, &events[..1], false, &theme, width)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    };
+    let wide = text(80);
+    assert_eq!(wide.len(), 1, "{wide:#?}");
+    assert!(wide[0].ends_with(&events[0].detail), "{wide:#?}");
+    let narrow = text(38);
+    assert_eq!(narrow.len(), 2, "{narrow:#?}");
+    assert_eq!(narrow[1].trim_start(), events[0].detail, "{narrow:#?}");
+}
+
+#[test]
 fn a_status_word_before_more_words_is_not_padded() {
     let theme = Theme::monochrome();
     assert_eq!(status_word("held", &theme).content, "‖ held");

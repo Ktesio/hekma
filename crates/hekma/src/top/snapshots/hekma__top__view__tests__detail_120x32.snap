@@ -11,10 +11,10 @@ expression: "frame(&model, &theme, width, height)"
 │ burn               ≈ 840 tok/s, 60 s average                                 │ cached     —                          │
 │ at this rate       ≈ 28 h to the per-run token limit                         │ children   2 open                     │
 ├─ LOG · read from this machine's disk ────────────────────────────────────────┼─ EVENTS · this Run ───────────────────┤
-│ 14:00:20  out   PAY-2294 routed to billing                                   │ 14:02:03  usage_update   in 800 / out │
-│ 14:00:22  out   PAY-2295 routed to billing                                   │ 13:20:04  transition     starting → r │
-│ 14:00:24  out   PAY-2296 routed to billing                                   │                                       │
-│ 14:00:26  out   PAY-2297 routed to billing                                   │                                       │
+│ 14:00:20  out   PAY-2294 routed to billing                                   │ 14:02:03  usage_update                │
+│ 14:00:22  out   PAY-2295 routed to billing                                   │           in 800 / out 90             │
+│ 14:00:24  out   PAY-2296 routed to billing                                   │ 13:20:04  transition                  │
+│ 14:00:26  out   PAY-2297 routed to billing                                   │           starting → running          │
 │ 14:00:28  out   PAY-2298 routed to billing                                   │                                       │
 │ 14:00:30  out   PAY-2299 routed to billing                                   │                                       │
 │ 14:00:32  out   PAY-2300 routed to billing                                   │                                       │
