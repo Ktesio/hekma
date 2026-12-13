@@ -811,7 +811,7 @@ hekma budget set run_01JZ6Q9G3S8V2X7K4M1N5P0R2T --dollars-per-run 3.00 --breach-
 hekma budget set --selector team=core --clear tokens-per-run,breach-action --yes
 ```
 
-`show` prints one [card](output.md#cards) per Run: a `▸ Run <id>  ● <status>` heading, AGENT and CONTROL; the limits grid (one row per limit set: used and limit, a [meter](output.md#budget-meter), what is left and the SOURCE of the ceiling); then ON BREACH with its source, USED (what the Run and its agent used), NO LIMIT (the limits left unset), LATCHED, SET ON THIS RUN and, when the Caller set any, SET BY THE CALLER.
+`show` prints one [card](output.md#cards) per Run: a `▸ Run <id>  ● <status>` heading, AGENT and CONTROL; the limits grid (one row per limit this Run meters: used and limit, a [meter](output.md#budget-meter), what is left and the SOURCE of the ceiling); then ON BREACH with its source, USED (what the Run and its agent used), NOT METERED (a limit that is set but that this Run does not meter, with its ceiling and source: a dollar cap with no Rate to price it, or an agent-level limit on a child Run, which the agent's own Run meters), NO LIMIT (the limits left unset), LATCHED, SET ON THIS RUN and, when the Caller set any, SET BY THE CALLER.
 
 | Flag (`set`) | Meaning |
 |---|---|

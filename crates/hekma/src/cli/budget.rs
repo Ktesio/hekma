@@ -846,25 +846,52 @@ fn budget_card(look: ui::Look, view: &RunLimitsView) -> ui::card::Card {
         ),
         ("USED (est. $)".to_string(), used),
     ];
-    let unset: Vec<String> = [
+    // Each limit the grid does not draw is either unset (no layer resolves
+    // a ceiling) or set but not metered on this Run: a dollar cap with no
+    // Rate to price it, or an agent-level limit on a child Run, which the
+    // agent's own Run meters. Never call a resolved ceiling "no limit".
+    let resolved = |dimension: BreachDimension, scope: BreachScope| match (dimension, scope) {
+        (BreachDimension::Tokens, BreachScope::PerRun) => {
+            resolution.tokens.per_run.map(|v| v.to_string())
+        }
+        (BreachDimension::Tokens, BreachScope::Cumulative) => {
+            resolution.tokens.cumulative.map(|v| v.to_string())
+        }
+        (BreachDimension::Dollars, BreachScope::PerRun) => {
+            resolution.dollars.per_run.map(render_dollars_bare)
+        }
+        (BreachDimension::Dollars, BreachScope::Cumulative) => {
+            resolution.dollars.cumulative.map(render_dollars_bare)
+        }
+    };
+    let (mut unset, mut not_metered) = (Vec::new(), Vec::new());
+    for (dimension, scope) in [
         (BreachDimension::Tokens, BreachScope::PerRun),
         (BreachDimension::Tokens, BreachScope::Cumulative),
         (BreachDimension::Dollars, BreachScope::PerRun),
         (BreachDimension::Dollars, BreachScope::Cumulative),
-    ]
-    .into_iter()
-    .filter(|(dimension, scope)| {
-        !uses
+    ] {
+        if uses
             .iter()
-            .any(|limit| limit.dimension == *dimension && limit.scope == *scope)
-    })
-    .map(|(dimension, scope)| super::limits::limit_label(dimension, scope))
-    .collect();
+            .any(|limit| limit.dimension == dimension && limit.scope == scope)
+        {
+            continue;
+        }
+        let label = super::limits::limit_label(dimension, scope);
+        match resolved(dimension, scope) {
+            Some(ceiling) => not_metered.push(format!(
+                "{label} {ceiling} ({})",
+                source_of(dimension, scope)
+            )),
+            None => unset.push(label),
+        }
+    }
+    let separator = format!(" {} ", look.glyphs.dot());
+    if !not_metered.is_empty() {
+        layers.push(("NOT METERED".to_string(), not_metered.join(&separator)));
+    }
     if !unset.is_empty() {
-        layers.push((
-            "NO LIMIT".to_string(),
-            unset.join(&format!(" {} ", look.glyphs.dot())),
-        ));
+        layers.push(("NO LIMIT".to_string(), unset.join(&separator)));
     }
     layers.push((
         "LATCHED".to_string(),
@@ -1235,6 +1262,23 @@ mod tests {
             !rendered.contains("SET BY THE CALLER"),
             "an unset Caller layer prints no line"
         );
+        // A dollar cap that resolves but has no Rate to price it is not
+        // armed (the view carries no budget), yet it is set: it reads as not
+        // metered, never as "no limit".
+        let mut unpriced = view.clone();
+        unpriced.resolution.dollars.per_run = Some(Micros(3_000_000));
+        unpriced.resolution.sources.dollars_per_run = LimitSource::Run;
+        let rendered = render_view(&unpriced);
+        let not_metered = line_of(&rendered, "NOT METERED");
+        assert!(
+            not_metered.contains("dollars per run $3.00 ("),
+            "{rendered}"
+        );
+        assert!(
+            !line_of(&rendered, "NO LIMIT").contains("dollars per run"),
+            "{rendered}"
+        );
+        assert!(!render_view(&view).contains("NOT METERED"));
         // An armed limit draws its row: use, meter, left and source.
         let rendered = render_view(&RunLimitsView {
             usage: hekma_engine::RunUsage {
