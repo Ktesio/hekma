@@ -1,11 +1,11 @@
 ---
 title: "Runs, Control Depth, ps and top"
-description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget shipped in 0.12.0; hekma top, a live view with actions that ask first, is unreleased."
+description: "Every agent workload as a Run with an id, labels, a status and a Control Depth: supervised Runs, child Runs, hekma label, hekma ps, Selectors on the lifecycle verbs and hekma budget shipped in 0.12.0; hekma top, a live view with actions that ask first, shipped in 0.13.0."
 ---
 
 # Runs, Control Depth, ps and top
 
-> **New in 0.12.0.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` shipped in 0.12.0, and so did Runs Hekma did not start, at depth `wire` and through [announce](announce.md). [`hekma top`](top.md), a live view of the Runs with action keys that ask first, is unreleased: it ships in the next release. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **New in 0.12.0.** Runs for supervised agents, child Runs, labels from configuration, `hekma run`, `hekma label`, `hekma ps`, Selectors on the lifecycle verbs and `hekma budget` shipped in 0.12.0, and so did Runs Hekma did not start, at depth `wire` and through [announce](announce.md). [`hekma top`](top.md), a live view of the Runs with action keys that ask first, is new in 0.13.0. See [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/runs/](https://hekma.ktesio.dev/docs/runs/), where it is kept current.
 
@@ -132,8 +132,9 @@ A **Run** is one unit of agent work with a stable run id, a Control Depth, label
 | Run Keys: a key per launch, child Run credentials, refresh, revocation | 0.12.0 |
 | Selectors, `--dry-run` and `--yes` on `stop`, `pause`, `resume`, `drain` and `run close`; `hekma budget` | 0.12.0 |
 | Hold, release, reroute and reject, one Run or a set (`hekma hold`, `release`, `reroute`, `reject`) | 0.12.0 |
-| `hekma top`: the board, burn rate, events, tabs and the Run detail ([hekma top](top.md)) | Unreleased |
-| `hekma top` action keys (pause, stop, hold, a limit, labels; each asks first with the host's plan) and `--host` for a remote host | Unreleased |
+| `hekma top`: the board, burn rate, events, tabs and the Run detail ([hekma top](top.md)) | 0.13.0 |
+| `hekma top` action keys (pause, stop, hold, a limit, labels; each asks first with the host's plan) and `--host` for a remote host | 0.13.0 |
+| Attach in `hekma top`: an agent's live input and output | Planned |
 | Runs Hekma did not start at depth `wire`: binding Runs, split and child Runs, the unattributed Run | 0.12.0 |
 | Runs Hekma did not start at depths `announced` and `observed`: announce, Leases, `silent` | 0.12.0 |
 | Inbound OTLP: `observed` Runs from their own telemetry | 0.12.0 |
@@ -173,7 +174,7 @@ by name, or the default Policy) — plus the `depth-fallback` and
 
 A **Selector** (`key=value,…`) names a set of Runs on any listing or verb, as it already does for `hekma label`, `hekma ps`, `hekma budget` and the lifecycle verbs. When it matches more than one Run on a verb, the verb shows the set and asks you to confirm (`--yes` skips this); `--dry-run` only shows it. Listing Selectors page past the 1000-Run cap the verbs keep.
 
-**`hekma top`** shows each Run's status, depth, burn rate and budget left, live, and reads only ([hekma top](top.md), unreleased). Planned: hotkeys that pause, stop, hold, raise a limit and attach, confirming as the matching command does, and watching a remote `hekma serve`.
+**`hekma top`** shows each Run's status, depth, burn rate and budget left, live ([hekma top](top.md), since 0.13.0). Its keys pause, stop, hold, raise a limit and edit labels, and anything that ends, parks or breaches a Run asks first with the host's plan, at least as strictly as the matching command; `--host` watches a remote `hekma serve`. Planned: attach, an agent's live input and output, which waits on the decision to serve raw output over the Control API.
 
 Every filter, Selector and page parameter of `hekma ps` has a [Control API](https://hekma.ktesio.dev/docs/control-api/) equivalent — `GET /v0/runs?selector=&view=&limit=&cursor=` — so teams can work from scripts and their own observability stack. The goal is that listing stays fast from thousands to millions of Runs.
 

@@ -18,7 +18,7 @@ Depend on the released version:
 
 ```toml
 [dependencies]
-hekma-engine = "0.12"
+hekma-engine = "0.13"
 ```
 
 Prefer to track `main` between releases? Pin the repository to a
@@ -93,6 +93,19 @@ literals need the new public fields (among them `SpawnSpec.inherit_env`,
 `SpawnRecord.owner`); `RunId::mint` returns the ULID shape; and `state.db`
 migrates one way. The
 [changelog](../CHANGELOG.md) lists every change under v0.12.0.
+
+**0.13.0** (ships with Hekma v0.13.0) is additive for hosts: nothing a
+0.12.0 host builds, matches or implements changes, and `state.db` keeps its
+schema. It adds the reads behind the live views: `Engine::run_verbs`,
+`plan_verb`, `run_rates`, `latched_since`, `resolve_run_suffix`,
+`calls_summary`, `usage_for_period` and `explain` (each with its blocking
+twin) and the types in `hekma_engine::domain::insight`; `BudgetView`'s
+`limit_uses()`, `limit_uses_with()` and `tightest()` (with `LimitUse` and
+`ScopeUsage`); `EngineEvent::kind`
+and `ENGINE_EVENT_KINDS`; `TransitionEvent::engine_line_text`; and
+`owner_only_file_check_applies()`. The
+[changelog](../CHANGELOG.md) lists them (in its Unreleased banners until the
+v0.13.0 release notes land).
 
 Two things to know before depending: the engine's minimum supported Rust is
 **1.96.1** (the workspace `rust-version`; any toolchain at or above it

@@ -261,6 +261,24 @@ widen a gate or an allowlist to make a baseline pass.
 
 ### Decision log
 
+- **Release go (v0.13.0 + engine 0.13.0, host 0.2.0):** GRANTED 2026-12-12 —
+  Islam's goal for the terminal plan reads "Apply the entire plan, go with your
+  recommendations. Merge PRs you create after they go green. Finally cut a
+  release."; the session transcript is the recorded artifact, as for v0.11.0
+  and v0.12.0. Scope: two publishes — `hekma-engine` 0.13.0 (step 3) and
+  `hekma-host` 0.2.0 (step 3h) — then the step-4 probe and `cargo package -p
+  hekma`, the step-5 docs flip, the step-6 tag and the step-7 Homebrew check.
+  Steps 1 and 2 skip: `hekma-adapter-api` 0.3.0 and `hekma-adapters-hermes`
+  0.3.0 are on crates.io and nothing under their directories changed since
+  v0.12.0 (`git diff v0.12.0 -- crates/hekma-adapter-api
+  crates/hekma-adapters-hermes` is empty). Step 0 flips nothing and no crate
+  joins the chain. Why `hekma-host` moves: its Control API additions changed
+  it since 0.1.0 and it depends on engine 0.13.0, so the `hekma` CLI's publish
+  would otherwise build against the old host code (precondition 2). The
+  in-repo semver baselines (adapter-api, engine) stay where they are (KEEP,
+  below; they move only at the next freeze). The coordinator executes the publishes and the
+  tag only after both review passes on the release PR and green CI.
+
 - **Release go (v0.12.0 + engine 0.12.0, adapter-api 0.3.0, adapters-hermes 0.3.0,
   host 0.1.0):** GRANTED 2026-12-12 — Islam's explicit goal set for this release
   session reads "1. Merge all when green (554 to 557) and 2. Verify/evidence Github

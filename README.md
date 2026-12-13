@@ -10,7 +10,7 @@
 
 **Hekma is the control plane for agent workloads.** One way to run, see and steer any agent — a coding agent such as OpenCode, a personal agent such as Hermes Agent, a CrewAI or LangGraph flow, or a raw model call — from a laptop to a fleet, built so that it is never the reason prod stops. It is a single Rust binary for macOS, Linux and Windows, and an engine you can embed in your own Rust program.
 
-Hekma is built in the open, in stages. **Today, in 0.12.0,** it supervises, meters and budgets the agents you run, as Runs with Policies, Run Keys and wire control at its metering proxy, from an always-on Service Host. Some parts are a *preview* and others are *planned*; they are marked below and in the docs, and their names and defaults may change before they are supported.
+Hekma is built in the open, in stages. **Today, in 0.13.0,** it supervises, meters and budgets the agents you run, as Runs with Policies, Run Keys and wire control at its metering proxy, from an always-on Service Host, and `hekma top` shows and steers them live in the terminal. Some parts are a *preview* and others are *planned*; they are marked below and in the docs, and their names and defaults may change before they are supported.
 
 **Docs: [hekma.ktesio.dev/docs](https://hekma.ktesio.dev/docs/)**, starting with the [five-minute quickstart](https://hekma.ktesio.dev/docs/get-started/). The [roadmap](https://hekma.ktesio.dev/docs/status/#roadmap) shows what lands next.
 
@@ -36,7 +36,7 @@ These are the rules the control plane is built to; what does not make them true 
 | **Budgets** | Token and dollar ceilings, per run or over the agent's life, with the action you choose — `warn`, `pause` or `stop` — applied at the usage event that crossed the line, or `block`, which makes the metering proxy refuse further model calls. Dollar figures are estimates from rates you set. |
 | **Any agent** | A built-in `acp` kind for Agent Client Protocol agents (OpenCode, Hermes Agent, GitHub Copilot CLI and Claude Code, through a third-party adapter, are tested against it), and an `adapter.toml` manifest for anything else you can start as a process. The [adapter gallery](https://hekma.ktesio.dev/docs/adapters/) is the validated index of which agents run today, with per-capability honesty tables. |
 | **Scripting** | Versioned JSON output and stable exit codes on every command. |
-| **Live view** | Unreleased: `hekma top`, a terminal view of every open Run, attention first, with budget meters, the 60-second burn rate, live events, Fleet, Policies, calls and the host, and one Run's budget, events and log; its action keys (pause, stop, hold, a limit, labels) ask first with the host's plan, and `--host` watches a remote host. [hekma top](https://hekma.ktesio.dev/docs/top/) |
+| **Live view** | New in 0.13.0: `hekma top`, a terminal view of every open Run, attention first, with budget meters, the 60-second burn rate, live events, Fleet, Policies, calls and the host, and one Run's budget, events and log; its action keys (pause, stop, hold, a limit, labels) ask first with the host's plan, and `--host` watches a remote host. [hekma top](https://hekma.ktesio.dev/docs/top/) |
 | **Embedding** | The engine is the `hekma-engine` crate, with an event stream, so your program can run the fleet without the CLI. |
 
 ## Runs, Policies and wire control
@@ -50,7 +50,7 @@ New in 0.12.0. Each item links to its docs page, which marks any part that is st
 | **Always-on host** | `hekma serve` supervises all the time, and the CLI starts a local one on demand, so agents outlive your terminal. [Run Hekma as a service](https://hekma.ktesio.dev/docs/hosting/) |
 | **Run Keys** | Each Run's own credential: a key per supervised launch in `HEKMA_RUN_KEY`, shown once, stored as a hash, revoked on exit, end or `hekma run revoke-keys`. Key custody (a preview, not yet supported): the Run Key in the agent's API-key slot, so the real provider key never leaves Hekma. [Run Keys](https://hekma.ktesio.dev/docs/run-keys/) |
 | **Attach and wire control** | Framework flows join through one shared proxy, a header or inbound OpenTelemetry; hold a Run's next model call with its state intact, then release, reroute or reject it; sit in front of a gateway such as LiteLLM or Portkey, which can attribute each call by its Run id and labels; and serve clients on other machines over TLS, each call carrying a credential. [Attach](https://hekma.ktesio.dev/docs/attach/) |
-| **Never the reason prod stops** | A preview (Unix): agents in their own Shim survive host crashes and in-place upgrades, and, with Handoff Mode, host restarts; a Shim flags calls that go around the proxy. Unreleased: `hekma top` shows it all live ([hekma top](https://hekma.ktesio.dev/docs/top/)). [Roadmap](https://hekma.ktesio.dev/docs/status/#roadmap) |
+| **Never the reason prod stops** | A preview (Unix): agents in their own Shim survive host crashes and in-place upgrades, and, with Handoff Mode, host restarts; a Shim flags calls that go around the proxy. Since 0.13.0, `hekma top` shows it all live ([hekma top](https://hekma.ktesio.dev/docs/top/)). [Roadmap](https://hekma.ktesio.dev/docs/status/#roadmap) |
 
 ## Install
 
@@ -120,7 +120,7 @@ Letting an agent loose in CI? The [Agents in GitHub Actions](https://hekma.ktesi
 | `hekma agent remove` | Remove an agent |
 | `hekma self-update` | Update Hekma through the channel you installed it with |
 
-For Runs and Policies: `hekma run`, `hekma label`, `hekma ps`, `hekma policy` and `hekma budget` (limits on one Run), with `--selector` on `stop`, `pause`, `resume`, `drain` and `run close`; for wire control, `hekma hold`, `release`, `reroute`, `reject`, `hekma binding` and `hekma calls`; `hekma serve` for the Service Host; and for a look at the whole setup, `hekma status`, `hekma events` (a live tail), `hekma why <agent|run>` and `hekma doctor`; and `hekma top` (unreleased) to watch it all live.
+For Runs and Policies: `hekma run`, `hekma label`, `hekma ps`, `hekma policy` and `hekma budget` (limits on one Run), with `--selector` on `stop`, `pause`, `resume`, `drain` and `run close`; for wire control, `hekma hold`, `release`, `reroute`, `reject`, `hekma binding` and `hekma calls`; `hekma serve` for the Service Host; and for a look at the whole setup, `hekma status`, `hekma events` (a live tail), `hekma why <agent|run>` and `hekma doctor`; and `hekma top` to watch and steer it all live.
 
 The [CLI reference](https://hekma.ktesio.dev/docs/commands/) has every flag, the [exit codes](https://hekma.ktesio.dev/docs/exit-codes/) and the [JSON documents](https://hekma.ktesio.dev/docs/json-output/).
 
@@ -128,7 +128,7 @@ The [CLI reference](https://hekma.ktesio.dev/docs/commands/) has every flag, the
 
 ```toml
 [dependencies]
-hekma-engine = "0.12"
+hekma-engine = "0.13"
 ```
 
 The engine runs in your process with a blocking or async API, an event stream, and no global state. Your program then holds the engine for as long as it runs, so supervision, budgets, `send` and ACP prompt turns work continuously. See [Embed the engine](https://hekma.ktesio.dev/docs/embedding/).
@@ -152,7 +152,7 @@ fn my_adapter_conforms() {
 
 ## Status
 
-Hekma is at 0.12.0 and moving quickly toward the control plane described above. The CLI, the JSON output, the exit codes and the adapter contract are compatibility surfaces: a breaking change is announced at least one minor release ahead and lands only in a major release. 0.12.0 changed the default breach action to `warn`, announced ahead in the release notes; an upgrade keeps `pause` for agents that relied on the old default. [Status and roadmap](https://hekma.ktesio.dev/docs/status/) lists what ships today, what is a preview and what is planned, and the [release notes](https://hekma.ktesio.dev/docs/release-notes/) cover each release.
+Hekma is at 0.13.0 and moving quickly toward the control plane described above. The CLI's commands and flags, the JSON output, the exit codes, the error codes and the adapter contract are compatibility surfaces: a breaking change is announced at least one minor release ahead and lands only in a major release. Human-readable text (tables, cards, errors, help) may change in a minor release, with a line in the release notes: 0.13.0 reshapes it, and the bare state word a lifecycle verb still prints goes in the next minor. 0.12.0 changed the default breach action to `warn`, announced ahead in the release notes; an upgrade keeps `pause` for agents that relied on the old default. [Status and roadmap](https://hekma.ktesio.dev/docs/status/) lists what ships today, what is a preview and what is planned, and the [release notes](https://hekma.ktesio.dev/docs/release-notes/) cover each release.
 
 ## Contributing
 
