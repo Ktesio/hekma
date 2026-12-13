@@ -119,6 +119,10 @@ pub(crate) struct HostClient {
     pub(crate) pid: u32,
     /// The hekma build that wrote `control.json`.
     hekma_version: String,
+    /// The local endpoint's address (`127.0.0.1:<port>`).
+    addr: String,
+    /// Whether a CLI command auto-started the host.
+    autostarted: bool,
     state_root: PathBuf,
     /// The overall bound on each call (story 21-6: a set act's bounded
     /// wait); `None` = unbounded (a single `stop` may hold its request for
@@ -224,6 +228,51 @@ impl HostClient {
         (self.hekma_version != env!("CARGO_PKG_VERSION")).then_some(self.hekma_version.as_str())
     }
 
+    /// The hekma build that wrote `control.json`.
+    pub(crate) fn hekma_version(&self) -> &str {
+        &self.hekma_version
+    }
+
+    /// The local endpoint's address (`127.0.0.1:<port>`).
+    pub(crate) fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    /// Whether a CLI command auto-started the host (it exits when idle).
+    pub(crate) fn autostarted(&self) -> bool {
+        self.autostarted
+    }
+
+    /// Open a streamed `GET` (the `GET /v0/events` SSE stream), resuming
+    /// after `last_event_id` when given (sent as `Last-Event-ID`). The body
+    /// is read as it arrives, with no overall timeout; a non-2xx answer is
+    /// decoded as any other call's failure (a `409 cursor-below-retention`
+    /// is [`CallError::Coded`]).
+    pub(crate) fn open_stream(
+        &self,
+        path: &str,
+        last_event_id: Option<u64>,
+    ) -> Result<ureq::BodyReader<'static>, CallError> {
+        let mut request = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Accept", "text/event-stream");
+        if let Some(id) = last_event_id {
+            request = request.header("Last-Event-ID", id.to_string());
+        }
+        let response = request.call().map_err(|err| self.transport_error(err))?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(response.into_body().into_reader());
+        }
+        let text = response
+            .into_body()
+            .read_to_string()
+            .map_err(|err| self.transport_error(err))?;
+        Err(decode_failure(status, serde_json::from_str(&text).ok()))
+    }
+
     /// One stderr note when the host is from another hekma build (it is used
     /// as-is).
     pub(crate) fn note_version_skew(&self) {
@@ -276,6 +325,8 @@ impl HostClient {
             agent: agent(None),
             pid: discovery.pid,
             hekma_version: discovery.hekma_version,
+            addr: discovery.addr.to_string(),
+            autostarted: discovery.autostarted,
             state_root: state_root.to_path_buf(),
             bound: None,
             planning: false,

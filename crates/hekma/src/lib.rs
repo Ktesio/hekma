@@ -307,6 +307,61 @@ Examples:
   hekma ps --all --limit 100
   hekma ps --cursor dnVuXzFfMDEx --json";
 
+const STATUS_AFTER_HELP: &str = "\
+Details:
+  One screen: the Service Host (HOST), the metering proxy (PROXY), the Fleet
+  (FLEET), the Runs that need you (RUNS) and whether an update is out
+  (UPDATE). It never starts a host: the host is found through control.json,
+  and the state is read read-only. The UPDATE row reads the last passive
+  check's cache only, never the network (HEKMA_NO_UPDATE_CHECK,
+  KTESIO_NO_UPDATE_CHECK and CI=true turn checks off). Exit 0 whatever it
+  finds.
+
+Examples:
+  hekma status
+  hekma status --json";
+
+const EVENTS_AFTER_HELP: &str = "\
+Details:
+  A live tail of the running Service Host's event stream, one line per event
+  (times in UTC), or one NDJSON record per line with --json:
+  {\"schema_version\":1,\"seq\":N,\"event\":{...}}. The host's own markers
+  (lagged, filter-error, replay-error) are records with \"seq\": null. It never
+  starts a host: with none running it exits 1. --since <seq> resumes after an
+  event's seq; a seq the outbox no longer holds, or one past its tail, exits
+  2. When the host shuts down the stream ends and the command exits 0.
+
+Examples:
+  hekma events
+  hekma events --selector env=prod --kinds transition,budget_breach
+  hekma events --since 120 --json";
+
+const WHY_AFTER_HELP: &str = "\
+Details:
+  Why an agent or a Run is in its state (a breach, with the config key that
+  sets the crossed limit and where the limit came from; a hold; a paused
+  agent; a held parent; an end; an anomaly) and the command that undoes it.
+  The engine works it out; the CLI only prints it. The target is an agent's
+  name, a Run id, or the end of one (6 or more characters). Exit codes: 3 no
+  such agent or Run, 2 an ambiguous suffix or a malformed name, 0 otherwise.
+
+Examples:
+  hekma why pay-triage
+  hekma why s3hsj3 --json";
+
+const DOCTOR_AFTER_HELP: &str = "\
+Details:
+  Checks the state directory (the owner-only files in it), the control file,
+  the host's build, the state database's schema, whether any Policy sets a
+  Rate, the host's handoff check, and the terminal (colour, UTF-8, width),
+  each with a fix line. Checks only a running host can answer are marked
+  host-only when none runs: doctor never starts one. Exit 1 when a check
+  fails, 0 otherwise.
+
+Examples:
+  hekma doctor
+  hekma doctor --json";
+
 #[derive(Parser)]
 #[command(
     name = "hekma",
@@ -467,6 +522,59 @@ enum Commands {
         #[arg(long)]
         yes: bool,
         /// Print the results as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the host, the proxy, the Fleet, the Runs that need you and updates
+    #[command(
+        about = "Show the host, the proxy, the Fleet, the Runs that need you and updates",
+        after_help = STATUS_AFTER_HELP
+    )]
+    Status {
+        /// Print the status as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Follow the running host's events, one line each
+    #[command(
+        about = "Follow the running host's events, one line each",
+        after_help = EVENTS_AFTER_HELP
+    )]
+    Events {
+        /// Only events whose Run carries all these labels (key=value[,key=value...])
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// Only these event kinds (comma-separated: transition, budget_breach,
+        /// usage_update, run, policy, ...)
+        #[arg(long, value_name = "KIND,...")]
+        kinds: Option<String>,
+        /// Resume after this event's seq (the host replays what came after it)
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+        /// Print one NDJSON record per event
+        #[arg(long)]
+        json: bool,
+    },
+    /// Say why an agent or Run is in its state, and what undoes it
+    #[command(
+        about = "Say why an agent or Run is in its state, and what undoes it",
+        after_help = WHY_AFTER_HELP
+    )]
+    Why {
+        /// An agent's name, a Run id, or the end of one
+        #[arg(value_name = "AGENT|RUN")]
+        target: String,
+        /// Print the explanation as one JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the state directory, the host and the terminal
+    #[command(
+        about = "Check the state directory, the host and the terminal",
+        after_help = DOCTOR_AFTER_HELP
+    )]
+    Doctor {
+        /// Print the checks as one JSON document
         #[arg(long)]
         json: bool,
     },
@@ -948,6 +1056,27 @@ enum CallsCommands {
         /// The call's id (call_ plus 26 characters)
         call_id: String,
         /// Print the record as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sum the per-call records by model, Run, binding or day
+    Summary {
+        /// Group by model (the default), run, binding or day (UTC)
+        #[arg(long, value_name = "model|run|binding|day")]
+        by: Option<String>,
+        /// Only calls that started at or after this time (RFC 3339)
+        #[arg(long, value_name = "TIME")]
+        from: Option<String>,
+        /// Only calls that started before this time (RFC 3339)
+        #[arg(long, value_name = "TIME")]
+        to: Option<String>,
+        /// Only this Run's calls (a Run id or the end of one)
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Only calls made through this binding
+        #[arg(long, value_name = "NAME")]
+        binding: Option<String>,
+        /// Print the summary as one JSON document
         #[arg(long)]
         json: bool,
     },
@@ -1499,6 +1628,10 @@ enum AgentCommands {
     Usage {
         /// Optional Agent Instance name; omitted reports the Fleet-wide totals
         name: Option<String>,
+        /// Only the usage recorded since this period: a duration back from
+        /// now (30m, 24h, 7d, 2w) or an RFC 3339 time; needs a name
+        #[arg(long, value_name = "PERIOD")]
+        since: Option<String>,
         /// Emit the usage snapshot as a machine-readable JSON document
         #[arg(long)]
         json: bool,
@@ -1780,7 +1913,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     stream,
                 },
             ),
-            AgentCommands::Usage { name, json } => cli::agent::usage(name.as_deref(), json),
+            AgentCommands::Usage {
+                name,
+                since: Some(since),
+                json,
+            } => cli::usage_period::run(name.as_deref(), &since, json),
+            AgentCommands::Usage {
+                name,
+                since: None,
+                json,
+            } => cli::agent::usage(name.as_deref(), json),
             AgentCommands::List { json, wide } => cli::agent::list(json, wide),
             AgentCommands::Show { name, json } => cli::agent::show(&name, json),
             AgentCommands::Config { command } => match command {
@@ -1906,6 +2048,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 json,
             }),
             CallsCommands::Show { call_id, json } => cli::calls::show(&call_id, json),
+            CallsCommands::Summary {
+                by,
+                from,
+                to,
+                run,
+                binding,
+                json,
+            } => cli::calls::summary(cli::calls::SummaryArgs {
+                by,
+                from,
+                to,
+                run,
+                binding,
+                json,
+            }),
         },
         Some(Commands::Proxy { command }) => match command {
             ProxyCommands::Show { json } => cli::proxy::show(json),
@@ -2146,6 +2303,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 json,
             }),
         },
+        Some(Commands::Status { json }) => cli::status::run(json),
+        Some(Commands::Events {
+            selector,
+            kinds,
+            since,
+            json,
+        }) => cli::events::run(cli::events::EventsArgs {
+            selector,
+            kinds,
+            since,
+            json,
+        }),
+        Some(Commands::Why { target, json }) => cli::why::run(&target, json),
+        Some(Commands::Doctor { json }) => cli::doctor::run(json),
         Some(Commands::Ps {
             selector,
             all,
@@ -2302,7 +2473,7 @@ fn send_help_args(args: &[std::ffi::OsString]) -> Option<Vec<std::ffi::OsString>
 }
 
 fn should_check_for_updates(command: &Option<Commands>) -> bool {
-    matches!(command, Some(command) if !matches!(command, Commands::SelfUpdate { .. } | Commands::Serve { .. } | Commands::Shim { .. }))
+    matches!(command, Some(command) if !matches!(command, Commands::SelfUpdate { .. } | Commands::Serve { .. } | Commands::Shim { .. } | Commands::Status { .. }))
 }
 
 /// Classify a returned diagnostic into the documented, stable numeric exit
@@ -2478,7 +2649,6 @@ mod tests {
             "publish",
             "list",
             "show",
-            "doctor",
             "uninstall",
             "remove",
         ] {
@@ -2487,6 +2657,10 @@ mod tests {
                 "retired command `{retired}` must not exist at the top level",
             );
         }
+        // `doctor` was the skill manager's, retired in 0.6.0; 0.13.0 brings
+        // the name back for the agent runner's own checks (the terminal
+        // plan's 6.5, schema approved under D12), not the old command.
+        assert!(cmd.find_subcommand("doctor").is_some());
     }
 
     #[test]
@@ -2912,7 +3086,7 @@ mod tests {
         // No name → None (the Fleet-wide form); a name → Some.
         let parsed = Cli::try_parse_from(["hekma", "agent", "usage", "--json"]).unwrap();
         let Some(Commands::Agent {
-            command: AgentCommands::Usage { name, json },
+            command: AgentCommands::Usage { name, json, .. },
         }) = parsed.command
         else {
             panic!("expected Agent(Usage)");
@@ -2922,13 +3096,85 @@ mod tests {
 
         let parsed = Cli::try_parse_from(["hekma", "agent", "usage", "svc"]).unwrap();
         let Some(Commands::Agent {
-            command: AgentCommands::Usage { name, json },
+            command: AgentCommands::Usage { name, json, since },
         }) = parsed.command
         else {
             panic!("expected Agent(Usage)");
         };
         assert_eq!(name.as_deref(), Some("svc"));
         assert!(!json);
+        assert_eq!(since, None);
+
+        let parsed =
+            Cli::try_parse_from(["hekma", "agent", "usage", "svc", "--since", "24h"]).unwrap();
+        let Some(Commands::Agent {
+            command: AgentCommands::Usage { since, .. },
+        }) = parsed.command
+        else {
+            panic!("expected Agent(Usage)");
+        };
+        assert_eq!(since.as_deref(), Some("24h"));
+    }
+
+    #[test]
+    fn the_read_commands_parse_and_status_runs_no_passive_update_check() {
+        let parsed = Cli::try_parse_from(["hekma", "status", "--json"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Status { json: true })
+        ));
+        assert!(!should_check_for_updates(&parsed.command));
+        let parsed = Cli::try_parse_from([
+            "hekma",
+            "events",
+            "--selector",
+            "env=prod",
+            "--kinds",
+            "run",
+            "--since",
+            "7",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::Events {
+            selector,
+            kinds,
+            since,
+            json,
+        }) = parsed.command
+        else {
+            panic!("expected Events");
+        };
+        assert_eq!(selector.as_deref(), Some("env=prod"));
+        assert_eq!(kinds.as_deref(), Some("run"));
+        assert_eq!(since, Some(7));
+        assert!(json);
+        assert!(Cli::try_parse_from(["hekma", "events", "--since", "-1"]).is_err());
+        let parsed = Cli::try_parse_from(["hekma", "why", "pay-triage"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Why { ref target, json: false }) if target == "pay-triage"
+        ));
+        assert!(Cli::try_parse_from(["hekma", "why"]).is_err());
+        let parsed = Cli::try_parse_from(["hekma", "doctor"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Doctor { json: false })
+        ));
+        assert!(should_check_for_updates(&parsed.command));
+        let parsed = Cli::try_parse_from([
+            "hekma", "calls", "summary", "--by", "day", "--run", "s3hsj3", "--json",
+        ])
+        .unwrap();
+        let Some(Commands::Calls {
+            command: CallsCommands::Summary { by, run, json, .. },
+        }) = parsed.command
+        else {
+            panic!("expected Calls(Summary)");
+        };
+        assert_eq!(by.as_deref(), Some("day"));
+        assert_eq!(run.as_deref(), Some("s3hsj3"));
+        assert!(json);
     }
 
     #[test]

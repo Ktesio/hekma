@@ -3719,7 +3719,7 @@ fn route_with(
 
 /// Translate a [`RegistryError`] into a `miette` diagnostic carrying a
 /// remediation hint (NFR-1: name the instance + reason + remediation).
-fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
+pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
     match err {
         RegistryError::DuplicateName { name } => AgentDuplicateName::split(
             format!("An Agent Instance named '{name}' already exists"),

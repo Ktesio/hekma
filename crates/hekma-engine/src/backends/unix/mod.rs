@@ -1091,6 +1091,10 @@ fn confirm_death(handle: &mut UnixProcess, timeout: Duration) -> Result<(), Back
     }
 }
 
+/// Whether [`check_secrets_file_permissions`] inspects a file's mode here
+/// (since 0.13.0): on Unix it does.
+pub const OWNER_ONLY_FILES_CHECKED: bool = true;
+
 /// Check that the engine secrets file at `path` is owner-only (mode `0600`),
 /// story 2-4 AC6 (spine AD-10/AD-4 — the OS-specific permission INSPECTION, which
 /// MUST live under `backends/`, the sole allowlisted `#[cfg]` home).

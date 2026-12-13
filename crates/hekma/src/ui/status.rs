@@ -55,6 +55,13 @@ pub(crate) fn status_text(look: Look, status: &str) -> String {
     }
 }
 
+/// A state word in its role's colour on stdout, without its mark: for a word
+/// inside a sentence (`hekma status`, `why`, `events`), where the word itself
+/// carries the state. With colour off it is exactly the word.
+pub(crate) fn state_word(status: &str) -> String {
+    Look::stdout().paint(status_role(status), status.trim())
+}
+
 /// A state word with its mark, in its role's colour. With colour off the
 /// cell is exactly [`status_text`].
 pub(crate) fn status_label_on(look: Look, status: &str) -> String {

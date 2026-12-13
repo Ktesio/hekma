@@ -97,7 +97,9 @@ fn body_and_bound(verb: RunLifecycleVerb, args: &LifecycleArgs) -> (Value, Durat
 
 /// `hekma agent stop|pause|resume|drain <TARGET|--selector SEL>`.
 pub fn run(verb: RunLifecycleVerb, args: LifecycleArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let target = Target::parse(args.target.as_deref(), args.selector.as_deref())?.prefer_agent();
+    let target = Target::parse(args.target.as_deref(), args.selector.as_deref())?
+        .prefer_agent()
+        .resolve_suffix()?;
     let flags = FanoutFlags {
         dry_run: args.dry_run,
         yes: args.yes,
@@ -564,7 +566,8 @@ fn render_with(running: &dyn Fn(&str) -> bool, result: &ActResult) -> Option<Str
 
 /// `hekma run close <RUN_ID|--selector SEL> [--dry-run] [--yes] [--json]`.
 pub fn close(args: LifecycleArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let target = Target::parse(args.target.as_deref(), args.selector.as_deref())?;
+    let target =
+        Target::parse(args.target.as_deref(), args.selector.as_deref())?.resolve_suffix()?;
     let flags = FanoutFlags {
         dry_run: args.dry_run,
         yes: args.yes,

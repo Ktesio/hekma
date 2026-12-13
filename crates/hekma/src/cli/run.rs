@@ -44,7 +44,14 @@ pub struct OpenArgs {
 
 /// `hekma run open --parent <run-id|instance> …` — open a child Run.
 pub fn open(args: OpenArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let request = open_request(&args)?;
+    let mut request = open_request(&args)?;
+    // A parent that is not a registered agent but is the end of one Run's
+    // id is that Run (short Run ids).
+    if let RunParent::Instance(name) = &request.parent {
+        if let Some(run_id) = super::run_ref::agent_or_run(name)? {
+            request.parent = RunParent::Run(hekma_engine::RunId::from_wire(run_id));
+        }
+    }
     let mut body = json!({
         "labels": request
             .labels
@@ -129,6 +136,7 @@ const BEFORE_RUN_KEYS: &str = "This Run started before Run Keys; it gets one at 
 /// `hekma run keys <run-id>` — a Run's credentials, read-only: token ids,
 /// classes, states and causes, never a key. Starts nothing.
 pub fn keys(run_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let run_id = &super::run_ref::run_id_arg(run_id)?;
     let engine = open_read_only_engine()?;
     let blocking = engine.blocking();
     let keys = blocking.run_keys(run_id).map_err(map_run_error)?;
@@ -230,6 +238,7 @@ pub fn revoke_keys(
     cascade: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let run_id = &super::run_ref::run_id_arg(run_id)?;
     let routed = match route(
         "POST",
         &format!("/v0/runs/{}/revoke-keys", segment(run_id)),
@@ -309,6 +318,7 @@ pub fn close(run_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>>
 /// the retention window answers its summary (story 24-4), never a bare
 /// not-found.
 pub fn show(run_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let run_id = &super::run_ref::run_id_arg(run_id)?;
     let engine = open_read_only_engine()?;
     let view = match engine.blocking().run(run_id) {
         Ok(view) => view,
@@ -342,7 +352,7 @@ pub struct ReconcileArgs {
 
 /// `hekma run reconcile` (story 19-5): submit a Run's confirmed usage
 /// through the local Service Host (`POST /v0/runs/{id}/reconciliation`).
-pub fn reconcile(args: ReconcileArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub fn reconcile(mut args: ReconcileArgs) -> Result<(), Box<dyn std::error::Error>> {
     if hekma_engine::ReconcileSource::from_wire(&args.source).is_none() {
         return Err(invalid(format!(
             "--source must be `provider` or `host` (got `{}`)",
@@ -357,6 +367,7 @@ pub fn reconcile(args: ReconcileArgs) -> Result<(), Box<dyn std::error::Error>> 
         ),
         None => None,
     };
+    args.run_id = super::run_ref::run_id_arg(&args.run_id)?;
     // Without --ref the submission names itself from every field a replay
     // compares, so an identical retry is a replay and a corrected one (other
     // figures, source or note) is a new submission.

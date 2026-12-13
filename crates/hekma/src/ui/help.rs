@@ -14,13 +14,17 @@ use clap::Command;
 /// The top-level commands, in the order the help lists them.
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     ("Agents", &["agent"]),
+    ("See what happens", &["status", "events", "why"]),
     ("Runs", &["ps", "run", "label", "budget", "policy"]),
     (
         "Steer on the wire",
         &["hold", "release", "reroute", "reject"],
     ),
     ("Metering proxy", &["binding", "proxy", "calls"]),
-    ("Host and this binary", &["serve", "self-update", "help"]),
+    (
+        "Host and this binary",
+        &["serve", "doctor", "self-update", "help"],
+    ),
 ];
 
 /// clap's description of its own `help` command.
