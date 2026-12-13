@@ -7084,8 +7084,14 @@ mod tests {
         let owner = owner.unwrap();
         child.unwrap();
 
+        // One planned refusal is said once, on stdout: the error keeps its
+        // class and exit code but is marked as already reported.
         let err = planned.unwrap_err();
-        assert!(err.is::<RunInvalidState>(), "{err}");
+        let reported = err
+            .downcast_ref::<crate::error::AlreadyReported>()
+            .expect("a single planned refusal is said once");
+        assert!(reported.0.is::<RunInvalidState>(), "{err}");
+        assert_eq!(crate::exit_code::classify(err.as_ref()).code(), 4);
         assert!(
             err.to_string()
                 .starts_with("1 of 1 Runs would not be labeled; the first refusal:"),
@@ -7109,7 +7115,10 @@ mod tests {
             true,
         ))
         .unwrap_err();
-        assert!(err.is::<RunInvalidState>(), "{err}");
+        let reported = err
+            .downcast_ref::<crate::error::AlreadyReported>()
+            .expect("a single planned refusal is said once");
+        assert!(reported.0.is::<RunInvalidState>(), "{err}");
         assert!(err.to_string().contains("has ended"), "{err}");
 
         // A host that applies the write but answers without the labels.

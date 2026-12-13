@@ -2207,7 +2207,11 @@ fn pause_prints_paused_state_and_exits_zero_guaranteed_unix() {
         paused.stderr
     );
     assert!(paused.stdout.contains("paused"), "stdout={}", paused.stdout);
-    assert!(paused.stdout.contains("Paused"), "stdout={}", paused.stdout);
+    assert!(
+        paused.stdout.contains("svc paused"),
+        "stdout={}",
+        paused.stdout
+    );
     // A guaranteed pause emits NO best-effort qualifier on stderr.
     assert!(
         !paused.stderr.contains("best-effort"),
@@ -2311,7 +2315,7 @@ fn pause_after_windows_engine_death_reconciles_and_fails_honestly_windows() {
     );
     // NEVER a fabricated success: no `paused` result line on stdout.
     assert!(
-        !paused.stdout.contains("Paused"),
+        !paused.stdout.contains("be paused"),
         "pause must not claim success for a reconciled-dead instance; stdout={}",
         paused.stdout
     );
@@ -2633,7 +2637,7 @@ fn drain_completes_and_exits_zero_unix() {
         run.stdout
     );
     assert!(
-        run.stdout.contains("Drained"),
+        run.stdout.contains("svc drained"),
         "the success line is on stdout: {}",
         run.stdout
     );

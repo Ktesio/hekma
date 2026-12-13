@@ -1133,11 +1133,12 @@ mod tests {
             "re-armed tokens per-run",
             "fence lifted for tokens per-run",
             "breach: dollars per-run at $2.50",
-            "set on this Run only",
-            "budget.* configuration or a Policy",
         ] {
             assert!(line.contains(needle), "{needle}: {line}");
         }
+        // The Run-scoped note rides the row; `fanout::finish` says it once,
+        // after the rows, not on each line.
+        assert!(!line.contains("set on this Run only"), "{line}");
         let planned = outcome_row(&RunLimitsOutcome {
             dry_run: true,
             ..outcome
