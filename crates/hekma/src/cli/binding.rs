@@ -24,6 +24,7 @@ const BINDING_DOCUMENT_SCHEMA_VERSION: u32 = 1;
 fn invalid(message: impl Into<String>) -> Box<dyn std::error::Error> {
     RunInvalid {
         message: message.into(),
+        ..Default::default()
     }
     .into()
 }
@@ -154,6 +155,7 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
         .map_err(engine_error)?
         .ok_or_else(|| crate::error::RunNotFound {
             message: format!("no binding is named `{name}`"),
+            ..Default::default()
         })?;
     // The client base URL: the recorded proxy address + the prefix. Without
     // a recorded port (no host ever served this directory) the honest line

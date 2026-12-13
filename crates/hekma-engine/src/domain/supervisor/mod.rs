@@ -2401,6 +2401,17 @@ fn shadowed_env_keys(
         .collect()
 }
 
+impl TransitionEvent {
+    /// The text of the `engine`-attributed capture line this transition
+    /// writes (`engine: running -> paused (breach: cumulative dollars)`), so
+    /// a reader of the capture can tell which line a recorded transition
+    /// wrote by comparing it with the line's own text and timestamp (the
+    /// line's `at` is the transition's `at`), never by parsing the text.
+    pub fn engine_line_text(&self) -> String {
+        engine_transition_line_text(self)
+    }
+}
+
 /// A best-effort, HUMAN-READABLE one-line rendering of a [`TransitionEvent`]
 /// for the `engine`-attributed capture line (story 4-2, Task 4) — the
 /// RECOMMENDED default: mirror every `TransitionEvent` (start/stop/pause/

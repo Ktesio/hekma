@@ -128,13 +128,19 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
             flags.otlp_ca_file.map(PathBuf::from),
         )
     })
-    .map_err(|message| ServeOptionsInvalid { message })?;
+    .map_err(|message| ServeOptionsInvalid {
+        message,
+        ..Default::default()
+    })?;
     // Story 24-3: whether the Operator chose a mode, and which.
     let chosen_handoff = hekma_host::handoff_mode(
         flags.handoff,
         std::env::var("HEKMA_HANDOFF").ok().as_deref(),
     )
-    .map_err(|message| ServeOptionsInvalid { message })?;
+    .map_err(|message| ServeOptionsInvalid {
+        message,
+        ..Default::default()
+    })?;
     let options = hekma_host::ServeOptions {
         state_base: flags.state_dir.map(PathBuf::from),
         stop_window: flags.stop_window,
@@ -150,10 +156,18 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
             (_, true) => Some(false),
             _ => None,
         },
-        proxy_allowed_hosts: proxy_allowed_hosts(flags.proxy_allowed_hosts)
-            .map_err(|message| ServeOptionsInvalid { message })?,
-        proxy_allowed_origins: proxy_allowed_origins(flags.proxy_allowed_origins)
-            .map_err(|message| ServeOptionsInvalid { message })?,
+        proxy_allowed_hosts: proxy_allowed_hosts(flags.proxy_allowed_hosts).map_err(|message| {
+            ServeOptionsInvalid {
+                message,
+                ..Default::default()
+            }
+        })?,
+        proxy_allowed_origins: proxy_allowed_origins(flags.proxy_allowed_origins).map_err(
+            |message| ServeOptionsInvalid {
+                message,
+                ..Default::default()
+            },
+        )?,
         control_listen: flags.listen,
         bearer_secret: flags.bearer_secret,
         // Story 17-4: the capture posture — `None` (no flag) means the
@@ -196,13 +210,16 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         match err {
             hekma_host::ServeError::StateDirLocked { .. } => Box::new(ServeStateDirBusy {
                 message: err.to_string(),
+                ..Default::default()
             })
                 as Box<dyn std::error::Error>,
             hekma_host::ServeError::InvalidOptions { .. } => Box::new(ServeOptionsInvalid {
                 message: err.to_string(),
+                ..Default::default()
             }),
             hekma_host::ServeError::Startup { .. } => Box::new(ServeStartupFailed {
                 message: err.to_string(),
+                ..Default::default()
             }),
         }
     })
@@ -267,6 +284,7 @@ pub(crate) fn upgrade(state_dir: Option<PathBuf>) -> Result<(), Box<dyn std::err
     let root = hekma_engine::paths::EnginePaths::new(state_dir)
         .map_err(|err| ServeOptionsInvalid {
             message: err.to_string(),
+            ..Default::default()
         })?
         .state_base()
         .to_path_buf();
@@ -277,6 +295,7 @@ pub(crate) fn upgrade(state_dir: Option<PathBuf>) -> Result<(), Box<dyn std::err
                  starts one on the binary now installed",
                 root.display()
             ),
+            ..Default::default()
         }));
     };
     let before = host_pid(&root);
@@ -284,6 +303,7 @@ pub(crate) fn upgrade(state_dir: Option<PathBuf>) -> Result<(), Box<dyn std::err
         .call("POST", "/v0/host/upgrade", None)
         .map_err(|err| ServeStartupFailed {
             message: format!("the host refused the upgrade: {}", call_message(&err)),
+            ..Default::default()
         })?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
     loop {
@@ -304,6 +324,7 @@ pub(crate) fn upgrade(state_dir: Option<PathBuf>) -> Result<(), Box<dyn std::err
                      its own output (its terminal, or the service manager's log) otherwise",
                     root.join("serve.log").display()
                 ),
+                ..Default::default()
             }));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));

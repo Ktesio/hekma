@@ -611,7 +611,7 @@ fn start_prints_running_state_and_exits_zero() {
     let run = run_hekma_agent(&["agent", "start", "svc"], &ctx.project_dir, state_dir);
     assert!(run.success, "start should exit 0; stderr={}", run.stderr);
     assert!(run.stdout.contains("running"), "stdout={}", run.stdout);
-    assert!(run.stdout.contains("Started"), "stdout={}", run.stdout);
+    assert!(run.stdout.contains("svc started"), "stdout={}", run.stdout);
 }
 
 #[test]
@@ -2317,7 +2317,7 @@ fn resume_on_a_seeded_paused_row_prints_running_and_exits_zero() {
         resumed.stderr
     );
     assert!(
-        resumed.stdout.contains("Resumed Agent Instance"),
+        resumed.stdout.contains("rz resumed"),
         "stdout should carry the resume confirmation; stdout={}",
         resumed.stdout
     );
@@ -6457,7 +6457,7 @@ fn logs_reads_retained_output_after_the_instance_stops_unix() {
     let logs = run_hekma_agent(&["agent", "logs", "svc"], &ctx.project_dir, state_dir);
     assert!(logs.success, "logs should exit 0; stderr={}", logs.stderr);
     assert!(
-        logs.stdout.contains("[agent-out]"),
+        logs.stdout.contains("  out     "),
         "attributed agent-out lines must be present; stdout={}",
         logs.stdout
     );
@@ -6467,7 +6467,7 @@ fn logs_reads_retained_output_after_the_instance_stops_unix() {
         logs.stdout
     );
     assert!(
-        logs.stdout.contains("[engine]"),
+        logs.stdout.contains("  engine  engine: "),
         "an engine-attributed transition line must be present; stdout={}",
         logs.stdout
     );
@@ -6602,7 +6602,7 @@ fn logs_follow_on_an_adopted_instance_reads_history_and_exits_cleanly_on_stop_un
     }
 
     assert!(
-        stdout.contains("[agent-out]"),
+        stdout.contains("  out     "),
         "the pre-crash captured history must be readable via follow's initial dump; stdout={stdout}"
     );
     assert!(stdout.contains("heartbeat"), "stdout={stdout}");
@@ -7650,15 +7650,22 @@ fn assert_ndjson_log_lines(stdout: &str, instance: &str) -> Vec<String> {
         );
         texts.push(line["text"].as_str().expect("text is a string").to_string());
     }
-    // Stdout is PURE NDJSON — the human `<at> [<stream>] <text>` rendering never
+    // Stdout is PURE NDJSON — the human `<at>  <stream>  <text>` rendering never
     // leaks into it, and every notice rides stderr (AD-12/DC-3).
     assert!(
-        !stdout.contains("[agent-out]")
-            && !stdout.contains("[agent-err]")
-            && !stdout.contains("[engine]"),
+        !stdout.contains("  out     ")
+            && !stdout.contains("  err     ")
+            && !stdout.contains("  engine  "),
         "stdout must be pure NDJSON, not the human form; stdout={stdout}",
     );
     texts
+}
+
+/// The text of one human `agent logs` line, `<at>  <stream>  <text>` with
+/// the stream padded to six columns.
+fn human_log_text(line: &str) -> Option<&str> {
+    let (_at, rest) = line.split_once("  ")?;
+    rest.get(8..)
 }
 
 #[test]
@@ -7712,7 +7719,7 @@ fn logs_json_wire_shape_is_frozen_ndjson_on_every_os() {
         .stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| l.split_once("] ").map(|(_, text)| text.to_string()))
+        .filter_map(|l| human_log_text(l).map(str::to_string))
         .collect();
     assert_eq!(texts, human_texts, "both modes share one order");
 }
@@ -8119,10 +8126,10 @@ fn logs_json_emits_newline_delimited_self_versioned_loglines_in_append_order_uni
         texts.push(line["text"].as_str().expect("text is a string").to_string());
     }
 
-    // Stdout is PURE NDJSON: the human `<at> [<stream>]` rendering never leaks
+    // Stdout is PURE NDJSON: the human `<at>  <stream>` rendering never leaks
     // into it, and notices ride stderr (AD-12/DC-3).
     assert!(
-        !run.stdout.contains("[agent-out]") && !run.stdout.contains("[engine]"),
+        !run.stdout.contains("  out     ") && !run.stdout.contains("  engine  "),
         "stdout must be pure NDJSON, not the human form; stdout={}",
         run.stdout
     );
@@ -8134,8 +8141,8 @@ fn logs_json_emits_newline_delimited_self_versioned_loglines_in_append_order_uni
         .stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
-        // Human form is `<at> [<stream>] <text>` — take everything after "] ".
-        .filter_map(|l| l.split_once("] ").map(|(_, text)| text.to_string()))
+        // Human form is `<at>  <stream>  <text>`, the stream padded to 6.
+        .filter_map(|l| human_log_text(l).map(str::to_string))
         .collect();
     assert_eq!(
         texts, human_texts,

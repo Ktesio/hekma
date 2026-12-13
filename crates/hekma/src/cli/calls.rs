@@ -106,6 +106,7 @@ pub fn show(call_id: &str, json: bool) -> Result<(), Box<dyn std::error::Error>>
             message: format!(
                 "{call_id} is not a call id this engine records (call_ plus 26 characters)"
             ),
+            ..Default::default()
         }
         .into());
     }
@@ -134,6 +135,7 @@ fn call_error_class(err: &CallError) -> Box<dyn std::error::Error> {
         | CallError::InvalidTime { .. }
         | CallError::InvalidFilter { .. } => RunInvalid {
             message: err.to_string(),
+            ..Default::default()
         }
         .into(),
         CallError::NotFound { .. } => {

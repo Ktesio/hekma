@@ -2616,6 +2616,11 @@ fn cause_suffix_and_engine_transition_line_text_cover_every_transition_cause() {
         engine_transition_line_text(&event),
         "engine: running -> paused (best-effort: windows)"
     );
+    // The public twin a capture reader matches lines with.
+    assert_eq!(
+        event.engine_line_text(),
+        engine_transition_line_text(&event)
+    );
 }
 
 // ---- Story 4-2: Supervisor::read_agent_log / read_agent_log_since ----

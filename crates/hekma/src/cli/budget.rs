@@ -561,6 +561,7 @@ fn apply(run_id: &str, change: &RunLimitChange) -> Result<ActResult, Refusal> {
                 code: "service-host".to_string(),
                 diagnostic: AgentIo {
                     message: message.clone(),
+                    ..Default::default()
                 }
                 .into(),
                 message,
@@ -604,8 +605,9 @@ fn limits_text(limits: &RunLimits) -> String {
     }
 }
 
-/// One human line per changed (or planned) Run — the Run-scoped note rides
-/// every line.
+/// One human line per changed (or planned) Run. The Run-scoped note every
+/// row carries in `--json` is said once, after the rows
+/// (`fanout::finish`).
 fn render_set(result: &ActResult) -> Option<String> {
     let outcome: RunLimitsOutcome = serde_json::from_value(result.field("limits")?.clone()).ok()?;
     let verb = if outcome.dry_run {
@@ -644,7 +646,6 @@ fn render_set(result: &ActResult) -> Option<String> {
             fired.action.as_str(),
         ));
     }
-    line.push_str(&format!(" — {RUN_SCOPED_NOTE}"));
     Some(if outcome.dry_run {
         line
     } else {

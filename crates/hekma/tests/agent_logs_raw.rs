@@ -140,9 +140,9 @@ fn assert_ndjson_texts(stdout: &str, instance: &str) -> Vec<String> {
         texts.push(line["text"].as_str().expect("text is a string").to_string());
     }
     assert!(
-        !stdout.contains("[agent-out]")
-            && !stdout.contains("[agent-err]")
-            && !stdout.contains("[engine]"),
+        !stdout.contains("  out     ")
+            && !stdout.contains("  err     ")
+            && !stdout.contains("  engine  "),
         "stdout must be pure NDJSON, not the human form; stdout={stdout}",
     );
     texts
