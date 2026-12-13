@@ -14,7 +14,17 @@ use clap::Command;
 /// The top-level commands, in the order the help lists them.
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     ("Agents", &["agent"]),
-    ("See what happens", &["status", "events", "why"]),
+    (
+        "See what happens",
+        &[
+            "status",
+            "events",
+            "why",
+            // `hekma top` is behind the default-on `top` feature (D2).
+            #[cfg(feature = "top")]
+            "top",
+        ],
+    ),
     ("Runs", &["ps", "run", "label", "budget", "policy"]),
     (
         "Steer on the wire",
