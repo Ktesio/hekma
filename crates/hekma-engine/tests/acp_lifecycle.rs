@@ -2269,3 +2269,75 @@ fn an_off_engine_acp_instance_fleets_the_capture_off_sentinel() {
     let stopped = blocking.stop(name, None).expect("stop");
     assert_eq!(stopped.state, LifecycleState::Stopped);
 }
+
+#[test]
+fn engine_reads_acp_session_id_and_pass_through_secrets_independently() {
+    let base = TempDir::new().unwrap();
+    let engine = open(&base, None);
+    let name = "acp-open-reads";
+    register_acp(&engine, base.path(), name);
+    configure_and_start(&engine, name, "chunky", &[]);
+
+    let blocking = engine.blocking();
+    // Before first start: no session id recorded yet.
+    assert_eq!(blocking.acp_session_id(name).unwrap(), None);
+    assert!(matches!(
+        blocking.acp_session_id("ghost-agent"),
+        Err(EngineError::NotFound { .. })
+    ));
+    assert!(matches!(
+        blocking.acp_session_id("BAD NAME"),
+        Err(EngineError::InvalidName { .. })
+    ));
+
+    // Start establishes an ACP session id and persists it.
+    let started = blocking.start(name).expect("start");
+    assert_eq!(started.state, LifecycleState::Running);
+    let session_id = blocking
+        .acp_session_id(name)
+        .unwrap()
+        .expect("handshake persists acp_session_id");
+    assert!(!session_id.is_empty());
+    blocking.stop(name, None).expect("stop");
+
+    // `reveal_pass_through_secrets` resolves `agent.*` secrets without
+    // touching `provider.api_key` (even if the provider secret is absent from
+    // the caller's environment, as when it lives only in a running Service Host).
+    let tool_var = "HEKMA_TEST_OPEN_PASSTHROUGH_SECRET";
+    std::env::set_var(tool_var, "tool-secret-value");
+    blocking
+        .set_config(name, "agent.TOOL_TOKEN", &format!("secret:{tool_var}"))
+        .unwrap();
+    blocking
+        .set_config(
+            name,
+            "provider.api_key",
+            "secret:HEKMA_MISSING_HOST_ONLY_KEY",
+        )
+        .unwrap();
+    let passthrough = blocking.reveal_pass_through_secrets(name).unwrap();
+    assert_eq!(
+        passthrough.get("agent.TOOL_TOKEN").map(String::as_str),
+        Some("tool-secret-value")
+    );
+    assert!(
+        !passthrough.contains_key("provider.api_key"),
+        "pass-through secret reveal must never touch provider.api_key: {passthrough:?}"
+    );
+    std::env::remove_var(tool_var);
+
+    // Error arms of `reveal_pass_through_secrets`: unresolvable pass-through
+    // secret, missing instance, and invalid instance name.
+    assert!(matches!(
+        blocking.reveal_pass_through_secrets(name),
+        Err(hekma_engine::ConfigError::SecretReveal { .. })
+    ));
+    assert!(matches!(
+        blocking.reveal_pass_through_secrets("ghost-agent"),
+        Err(hekma_engine::ConfigError::NotFound { .. })
+    ));
+    assert!(matches!(
+        blocking.reveal_pass_through_secrets("BAD NAME"),
+        Err(hekma_engine::ConfigError::InvalidName { .. })
+    ));
+}

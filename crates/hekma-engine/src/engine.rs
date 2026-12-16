@@ -2940,6 +2940,30 @@ impl Engine {
         .await
     }
 
+    /// The persisted ACP session id for an instance, when its spawn record
+    /// carries one (established at the ACP handshake and retained across stops
+    /// for `session/load` resume). Reads only; returns `Ok(None)` when the
+    /// instance has no session id recorded.
+    pub async fn acp_session_id(&self, name: &str) -> Result<Option<String>, EngineError> {
+        let inner = Arc::clone(&self.inner);
+        let name = name.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let iname = InstanceName::new(&name).map_err(|reason| EngineError::InvalidName {
+                name: name.clone(),
+                reason,
+            })?;
+            let _ = registry
+                .lookup(&iname)
+                .map_err(crate::domain::registry_error_to_engine)?;
+            let record = registry
+                .spawn_record(&iname)
+                .map_err(crate::domain::registry_error_to_engine)?;
+            Ok(record.and_then(|r| r.acp_session_id))
+        })
+        .await
+    }
+
     /// Set the per-instance Restart Policy (story 1-6, AC4 "per-instance
     /// configurable") — the config SEED (Epic-2 layered TOML config is later).
     /// Persists the policy so a subsequent `start` reads it and the reaper honors
@@ -3020,6 +3044,26 @@ impl Engine {
             inner
                 .registry
                 .gate(|registry| registry.reveal_secrets(&iname, overrides))
+        })
+        .await
+    }
+
+    /// Resolve `secret:NAME` leaves under `agent.*` pass-through keys only,
+    /// never touching `provider.api_key`. Read-only; runs on the blocking pool.
+    pub async fn reveal_pass_through_secrets(
+        &self,
+        name: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, ConfigError> {
+        let inner = Arc::clone(&self.inner);
+        let name = name.to_string();
+        self.run_blocking(move || {
+            let iname = InstanceName::new(&name).map_err(|reason| ConfigError::InvalidName {
+                name: name.clone(),
+                reason: reason.to_string(),
+            })?;
+            inner
+                .registry
+                .gate(|registry| registry.reveal_pass_through_secrets(&iname))
         })
         .await
     }
@@ -5247,6 +5291,21 @@ impl Blocking<'_> {
     /// Blocking [`Engine::instance_status`] (story 1-6, AC9).
     pub fn instance_status(&self, name: &str) -> Result<InstanceStatus, EngineError> {
         self.engine.rt.block_on(self.engine.instance_status(name))
+    }
+
+    /// Blocking [`Engine::acp_session_id`].
+    pub fn acp_session_id(&self, name: &str) -> Result<Option<String>, EngineError> {
+        self.engine.rt.block_on(self.engine.acp_session_id(name))
+    }
+
+    /// Blocking [`Engine::reveal_pass_through_secrets`].
+    pub fn reveal_pass_through_secrets(
+        &self,
+        name: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, ConfigError> {
+        self.engine
+            .rt
+            .block_on(self.engine.reveal_pass_through_secrets(name))
     }
 
     /// Blocking [`Engine::set_restart_policy`] (story 1-6, AC4).

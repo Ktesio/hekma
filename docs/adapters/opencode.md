@@ -18,6 +18,18 @@ hekma agent register my-opencode --command opencode --args acp
 hekma agent start my-opencode
 ```
 
+To open opencode's own interactive terminal app on the same session (with
+model calls still routed through Hekma's metering proxy when configured):
+
+```bash
+hekma agent start my-opencode --open
+```
+
+Hekma starts `opencode acp` under the local Service Host, then launches
+`opencode --standalone --session <session_id> <agent_home>` in your terminal.
+When you exit opencode, the supervised agent stays running under the Service
+Host (`hekma agent stop my-opencode` stops it).
+
 ## Make budgets count
 
 As registered above, opencode talks to its model provider directly, so Hekma

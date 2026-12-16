@@ -254,7 +254,7 @@ were unpriced when only some were. `--json` prints `{"schema_version": 1,
 Exit codes: `2` no name, or a period that is zero, malformed or reaches back
 past 1970; `3` no agent has the name; `0` otherwise.
 
-## `hekma agent start <name> [--detach] [--follow] [--json]`
+## `hekma agent start <name> [--detach] [--follow] [--open] [--json]`
 
 Start a registered Agent Instance.
 
@@ -262,6 +262,7 @@ Start a registered Agent Instance.
 hekma agent start my-agent
 hekma agent start my-agent --detach
 hekma agent start my-agent --follow
+hekma agent start my-opencode --open
 hekma agent start my-agent --json
 ```
 
@@ -274,8 +275,9 @@ running
 
 The bare state word (`running`) on the last line stays for this release and goes in the next minor; a script should read `--json` instead. On a terminal, a dim `next: hekma agent logs my-agent --follow` line follows on stderr, and a start that takes longer than a second shows a waiting line on stderr until it returns (see [Output and colour](output.md#verb-lines)).
 
-- `--follow` (`-f`) — after the start, follow the agent's output as `hekma agent logs <name> --follow` does, until it stops or pauses. Not with `--json`.
-- `--json` — print one versioned document instead of the human lines, and no stderr notes except `--detach`'s warning: `{"schema_version": 1, "verb": "start", "name", "prior_state", "instance", "host_pid", "detached"}`. `prior_state` is the state before the start (`null` when it could not be read) and `instance` the agent's `hekma agent list --json` row after it.
+- `--follow` (`-f`) — after the start, follow the agent's output as `hekma agent logs <name> --follow` does, until it stops or pauses. Not with `--open` or `--json`.
+- `--open` — once the agent runs, launch its own interactive app on the same session with its model calls still routed through Hekma's metering proxy (currently supports `opencode`, launched as `<acp.command> --standalone --session <session_id> <agent_home>`). Needs a terminal on stdin and stdout and refuses under `CI` (exit `2`, `hekma::agent::open_needs_terminal`); an agent whose app is not supported is refused before anything starts (exit `5`, `hekma::agent::open_unsupported`). Under [key custody](run-keys.md#key-custody-preview--not-yet-supported) Hekma opens a short-lived child Run for the app, hands it that child's Run Key in `OPENAI_API_KEY` and `HEKMA_RUN_KEY` (never the real provider key), strips ambient provider variables, and closes the child Run as soon as the app exits (revoking the key at once; if `hekma` itself is abruptly killed before cleanup, the child Run stays open until `hekma agent stop <name>` or `hekma run close <id>`). When you close the app, the supervised agent keeps running under the local Service Host; stop it with `hekma agent stop <name>`. Not with `--detach`, `--follow` or `--json`.
+- `--json` — print one versioned document instead of the human lines, and no stderr notes except `--detach`'s warning: `{"schema_version": 1, "verb": "start", "name", "prior_state", "instance", "host_pid", "detached"}`. `prior_state` is the state before the start (`null` when it could not be read) and `instance` the agent's `hekma agent list --json` row after it. Not with `--follow` or `--open`.
 
 A launch failure lands the instance in `failed` with a diagnostic on stderr. Before the process spawns, the start seam can emit one-line engine diagnostics on stderr (or the host sink): a report of every launch environment variable the config mapping **overwrote** (the config value wins), and a warn-only report of config keys whose `secret:` cleartext was delivered into a **flag** target (visible on the process argv) — neither ever rejects the start.
 

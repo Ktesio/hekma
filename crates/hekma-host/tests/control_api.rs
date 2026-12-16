@@ -9024,3 +9024,66 @@ fn the_live_view_additions_answer_beside_the_unchanged_documents() {
 
     server.stop().unwrap();
 }
+
+#[test]
+fn start_returns_additive_run_id_and_acp_session_id_while_show_omits_them() {
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle);
+    let client = client();
+    let base = format!("http://{}", server.addr);
+
+    let fake_acp = hekma_conformance::fake_acp_agent_bin();
+    let mut reg = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/instances"),
+        Some(serde_json::json!({
+            "name": "acp-start-doc",
+            "kind": "acp",
+            "config": [
+                { "key": "acp.command", "value": fake_acp.to_string_lossy() },
+                { "key": "acp.args", "value": "--mode chunky" },
+            ]
+        })),
+    );
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let reg_doc = json_body(&mut reg);
+    assert!(reg_doc.get("run_id").is_none(), "{reg_doc}");
+    assert!(reg_doc.get("acp_session_id").is_none(), "{reg_doc}");
+
+    let mut started = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/instances/acp-start-doc/start"),
+        None,
+    );
+    assert_eq!(started.status(), StatusCode::OK);
+    let start_doc = json_body(&mut started);
+    assert!(
+        start_doc["run_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("run_")),
+        "start must carry run_id: {start_doc}"
+    );
+    assert!(
+        start_doc["acp_session_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "acp start must carry acp_session_id: {start_doc}"
+    );
+
+    // GET /v0/instances/{name} stays byte-identical (omits both start-only fields).
+    let mut shown = get_ok(&client, &server.addr, "/v0/instances/acp-start-doc");
+    let show_doc = json_body(&mut shown);
+    assert!(show_doc.get("run_id").is_none(), "{show_doc}");
+    assert!(show_doc.get("acp_session_id").is_none(), "{show_doc}");
+
+    let _ = call(
+        &client,
+        "POST",
+        &format!("{base}/v0/instances/acp-start-doc/stop"),
+        Some(serde_json::json!({ "window_secs": 5 })),
+    );
+    server.stop().unwrap();
+}
