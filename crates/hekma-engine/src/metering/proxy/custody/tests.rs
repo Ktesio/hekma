@@ -417,3 +417,222 @@ fn revealing_a_custodied_key_records_one_event_naming_it_and_never_its_value() {
         "nothing recorded when nothing is custodied"
     );
 }
+
+#[test]
+fn acp_agent_under_custody_receives_run_key_in_openai_api_key_and_proxy_swaps_it() {
+    // dec-p693rr: BuiltinAcp maps `provider.api_key` to `OPENAI_API_KEY`.
+    // Under key custody (default on), an observed `acp` agent gets its launch
+    // Run Key in `OPENAI_API_KEY` (never the real provider key), and the proxy
+    // swaps in the real key on its way to the pinned TLS origin.
+    let (provider_port, root, seen) = tls_provider();
+    let origin = format!("https://localhost:{provider_port}");
+    let state = tempfile::tempdir().unwrap();
+    let secret = "HEKMA_ACP_CUSTODY_KEY";
+    std::env::set_var(secret, SENTINEL);
+    let secrets = state.path().join("secrets.toml");
+    std::fs::write(
+        &secrets,
+        format!(
+            "[custody.{secret}]\norigins = [\"{origin}\"]\npaths = [\"/v1/chat/completions\"]\n"
+        ),
+    )
+    .unwrap();
+    crate::backends::restrict_to_owner(&secrets).unwrap();
+    let engine = Engine::open_with_options(
+        Some(state.path().to_path_buf()),
+        EngineOptions {
+            metering_proxy: MeteringProxyOptions {
+                test_root_der: Some(root),
+                ..MeteringProxyOptions::default()
+            },
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let proxy_port = engine.metering_proxy().unwrap().port;
+    let dump_dir = tempfile::tempdir().unwrap();
+    let dump = dump_dir.path().join("acp-env.txt");
+    let fake_acp = hekma_conformance::fake_acp_agent_bin();
+    let facade = engine.blocking();
+    facade.register("acp-custody", "acp").unwrap();
+    facade
+        .set_config("acp-custody", "acp.command", &fake_acp.to_string_lossy())
+        .unwrap();
+    facade
+        .set_config("acp-custody", "acp.args", "--mode chunky")
+        .unwrap();
+    facade
+        .set_config(
+            "acp-custody",
+            "agent.FAKE_ACP_DUMP_ENV",
+            &dump.to_string_lossy(),
+        )
+        .unwrap();
+    facade
+        .set_config(
+            "acp-custody",
+            "provider.api_key",
+            &format!("secret:{secret}"),
+        )
+        .unwrap();
+    facade
+        .set_config(
+            "acp-custody",
+            "metering.upstream_base_url",
+            &format!("{origin}/v1"),
+        )
+        .unwrap();
+
+    // Second-delivery refusal holds under custody: adding
+    // `agent.OPENAI_API_KEY` must be refused before any state change.
+    facade.register("acp-dup", "acp").unwrap();
+    facade
+        .set_config("acp-dup", "acp.command", &fake_acp.to_string_lossy())
+        .unwrap();
+    facade
+        .set_config("acp-dup", "acp.args", "--mode chunky")
+        .unwrap();
+    facade
+        .set_config("acp-dup", "provider.api_key", &format!("secret:{secret}"))
+        .unwrap();
+    facade
+        .set_config(
+            "acp-dup",
+            "metering.upstream_base_url",
+            &format!("{origin}/v1"),
+        )
+        .unwrap();
+    facade
+        .set_config(
+            "acp-dup",
+            "agent.OPENAI_API_KEY",
+            &format!("secret:{secret}"),
+        )
+        .unwrap();
+    let err = facade.start("acp-dup").unwrap_err();
+    assert!(
+        matches!(err, crate::EngineError::Custody { .. }),
+        "expected Custody refusal, got {err:?}"
+    );
+
+    facade.start("acp-custody").unwrap();
+    let run_key = dumped_env(&dump, "OPENAI_API_KEY");
+    let base = dumped_env(&dump, "OPENAI_BASE_URL");
+    assert!(
+        run_key.starts_with("hk_run_"),
+        "custodied acp agent must get a Run Key in OPENAI_API_KEY, got {run_key}"
+    );
+    assert_ne!(run_key, SENTINEL, "the real key must never reach the agent");
+    let route = base
+        .split_once(&format!(":{proxy_port}"))
+        .unwrap()
+        .1
+        .to_string();
+    let bearer = format!("Bearer {run_key}");
+    let (status, head, body) = send(
+        proxy_port,
+        "POST",
+        &format!("{route}/chat/completions"),
+        &[("authorization", &bearer)],
+    );
+    assert_eq!(status, 200, "head={head} body={body}");
+    {
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].contains(&format!("Bearer {SENTINEL}")),
+            "provider must see the swapped held key: {}",
+            requests[0]
+        );
+    }
+    assert!(!body.contains(SENTINEL), "held key leaked in body: {body}");
+    facade
+        .stop("acp-custody", Some(Duration::from_secs(5)))
+        .unwrap();
+}
+
+#[test]
+fn acp_agent_with_custody_off_receives_real_provider_key_in_openai_api_key() {
+    // dec-p693rr: with `provider.custody = off`, `provider.api_key`
+    // delivers the real resolved key into `OPENAI_API_KEY` with no
+    // `agent.OPENAI_API_KEY` workaround, and when `provider.api_key` is unset
+    // the mapping is a no-op.
+    let state = tempfile::tempdir().unwrap();
+    let secret_name = "HEKMA_ACP_OPT_OUT_KEY";
+    let real_key = "sk-acp-opt-out-real-key-9876543210";
+    std::env::set_var(secret_name, real_key);
+    let engine = Engine::open(Some(state.path().to_path_buf())).unwrap();
+    let dump_dir = tempfile::tempdir().unwrap();
+    let dump = dump_dir.path().join("acp-optout-env.txt");
+    let fake_acp = hekma_conformance::fake_acp_agent_bin();
+    let facade = engine.blocking();
+
+    facade.register("acp-optout", "acp").unwrap();
+    facade
+        .set_config("acp-optout", "acp.command", &fake_acp.to_string_lossy())
+        .unwrap();
+    facade
+        .set_config("acp-optout", "acp.args", "--mode chunky")
+        .unwrap();
+    facade
+        .set_config(
+            "acp-optout",
+            "agent.FAKE_ACP_DUMP_ENV",
+            &dump.to_string_lossy(),
+        )
+        .unwrap();
+    facade
+        .set_config(
+            "acp-optout",
+            "metering.upstream_base_url",
+            "http://127.0.0.1:1/v1",
+        )
+        .unwrap();
+    facade
+        .set_config(
+            "acp-optout",
+            "provider.api_key",
+            &format!("secret:{secret_name}"),
+        )
+        .unwrap();
+    facade
+        .set_config("acp-optout", "provider.custody", "off")
+        .unwrap();
+
+    facade.start("acp-optout").unwrap();
+    assert_eq!(dumped_env(&dump, "OPENAI_API_KEY"), real_key);
+    assert!(
+        dumped_env(&dump, "OPENAI_BASE_URL").contains("/_hekma/runs/"),
+        "observed acp agent must also receive its Run route in OPENAI_BASE_URL"
+    );
+    facade
+        .stop("acp-optout", Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Unmetered / unset `provider.api_key`: mapping is a no-op (nothing
+    // injected into launch.env).
+    let mapping = crate::adapter::native_config_mapping("acp").unwrap();
+    let effective = facade
+        .effective_config("acp-optout", crate::domain::ConfigLayer::empty())
+        .unwrap();
+    let mut without_key = effective;
+    without_key.remove("provider.api_key");
+    let mut launch = crate::adapter::StartLaunch {
+        exec: "opencode".into(),
+        args: vec!["acp".into()],
+        env: std::collections::BTreeMap::new(),
+    };
+    crate::adapter::apply_config_mapping(
+        &mut launch,
+        &mapping,
+        &without_key,
+        &std::collections::BTreeMap::new(),
+        state.path(),
+    )
+    .unwrap();
+    assert!(
+        !launch.env.contains_key("OPENAI_API_KEY"),
+        "unset provider.api_key must not inject OPENAI_API_KEY: {:?}",
+        launch.env
+    );
+}

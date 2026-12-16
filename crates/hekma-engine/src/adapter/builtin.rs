@@ -79,6 +79,14 @@ pub const ACP_MEMORY_HOME_ENV_VAR: &str = hekma_adapters_hermes::HERMES_HOME;
 /// still free to consume the listener URL however its operator configures it.
 pub const ACP_BASE_URL_ENV_VAR: &str = "OPENAI_BASE_URL";
 
+/// The builtin `acp`'s code-declared env target for [`PROVIDER_API_KEY_KEY`]:
+/// when `provider.api_key` is set on an `acp` instance, Hekma delivers this
+/// launch's Run Key (under key custody, the default) or the resolved provider
+/// key (when `provider.custody` is `off`) into `OPENAI_API_KEY`. When
+/// `provider.api_key` is unset, the mapping is a no-op (the agent keeps
+/// whatever environment it inherits).
+pub const ACP_API_KEY_ENV_VAR: &str = "OPENAI_API_KEY";
+
 /// Every native kind [`native`] resolves, in the order a listing shows them.
 pub const NATIVE_KINDS: &[&str] = &[
     crate::acp::ACP_KIND,
@@ -224,9 +232,11 @@ impl AgentAdapter for BuiltinMock {
 /// * **No `contract_version` negotiation:** a builtin does not negotiate
 ///   (epic-6 B3 precedent) — the acp kind never engages the adapter contract
 ///   v1 (D5).
-/// * **Config mapping:** exactly TWO reserved leaves (both engine-injected
-///   only, never operator-set, so each is a no-op unless its machinery ran):
-///   `metering.base_url` → `OPENAI_BASE_URL` (story 14-3's observed opt-in)
+/// * **Config mapping:** three known leaves (each is a no-op unless present in
+///   the effective config):
+///   `metering.base_url` → `OPENAI_BASE_URL` (story 14-3's observed opt-in),
+///   `provider.api_key` → `OPENAI_API_KEY` (key custody delivers the launch's
+///   Run Key here; `provider.custody = "off"` delivers the resolved key),
 ///   and `memory.dir` → `HERMES_HOME` (story 14-5's retirement parity — a
 ///   filesystem Memory Backing delivers the managed dir to a `hermes-acp`
 ///   agent under this kind exactly as the `hermes` kind does).
@@ -274,19 +284,26 @@ impl AgentAdapter for BuiltinAcp {
         MeteringSource::SelfReported
     }
 
-    /// Story 14-3 (T2) + story 14-5 (the hermes retirement parity): the TWO
-    /// reserved leaves — `metering.base_url` → the child's `OPENAI_BASE_URL`
-    /// env (the engine-observed opt-in's delivery mechanism; a no-op unless
-    /// the engine injects it) and `memory.dir` → the child's `HERMES_HOME`
-    /// env (the filesystem Memory Backing's delivery, the SAME var the
-    /// `hermes` builtin maps, so a `hermes-acp` agent under this kind gets
-    /// its memory home exactly as under the legacy kind; a no-op unless a
-    /// backing is attached).
+    /// Story 14-3 (T2), story 14-5 (the hermes retirement parity), and the
+    /// `provider.api_key` ruling (dec-p693rr): three known leaves —
+    /// `metering.base_url` → `OPENAI_BASE_URL` (the engine-observed opt-in's
+    /// delivery mechanism; a no-op unless the engine injects it),
+    /// `provider.api_key` → `OPENAI_API_KEY` (a Run Key under key custody, or
+    /// the resolved provider key when `provider.custody = "off"`; a no-op
+    /// unless `provider.api_key` is set), and `memory.dir` → `HERMES_HOME`
+    /// (the filesystem Memory Backing's delivery, the SAME var the `hermes`
+    /// builtin maps, so a `hermes-acp` agent under this kind gets its memory
+    /// home exactly as under the legacy kind; a no-op unless a backing is
+    /// attached).
     fn config_mapping(&self) -> ConfigMapping {
         ConfigMapping::new()
             .with(
                 crate::domain::METERING_BASE_URL_KEY,
                 ConfigTarget::env(ACP_BASE_URL_ENV_VAR),
+            )
+            .with(
+                crate::domain::config::PROVIDER_API_KEY_KEY,
+                ConfigTarget::env(ACP_API_KEY_ENV_VAR),
             )
             .with(
                 crate::domain::MEMORY_DIR_KEY,
@@ -353,22 +370,26 @@ mod tests {
         // so the builtin table's launch stays None — a registration snapshot
         // with no launch, exactly like mock.
         assert!(native_launch(crate::acp::ACP_KIND).is_none());
-        // Exactly TWO unified-key mappings: the reserved `metering.base_url`
-        // leaf → the child's `OPENAI_BASE_URL` env (story 14-3, T2 — the
-        // engine-observed opt-in's delivery mechanism, a no-op unless the
-        // engine injects it), and — story 14-5, the hermes retirement parity —
-        // the reserved `memory.dir` leaf → `HERMES_HOME`, the SAME var the
-        // `hermes` builtin maps, so a filesystem Memory Backing delivers to a
-        // `hermes-acp` agent under this kind exactly as under the legacy kind
-        // (a no-op unless a backing is attached).
+        // Three unified-key mappings: `metering.base_url` → `OPENAI_BASE_URL`
+        // (story 14-3, T2), `provider.api_key` → `OPENAI_API_KEY` (dec-p693rr
+        // ruling: Run Key under custody, resolved provider key when custody is
+        // off, no-op when unset), and `memory.dir` → `HERMES_HOME` (story
+        // 14-5, retirement parity).
         let mapping = native_config_mapping(crate::acp::ACP_KIND).unwrap();
-        assert_eq!(mapping.len(), 2);
+        assert_eq!(mapping.len(), 3);
         assert_eq!(
             mapping
                 .target(crate::domain::METERING_BASE_URL_KEY)
                 .unwrap()
                 .env_var(),
             Some(ACP_BASE_URL_ENV_VAR)
+        );
+        assert_eq!(
+            mapping
+                .target(crate::domain::config::PROVIDER_API_KEY_KEY)
+                .unwrap()
+                .env_var(),
+            Some(ACP_API_KEY_ENV_VAR)
         );
         assert_eq!(
             mapping

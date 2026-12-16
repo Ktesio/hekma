@@ -23,16 +23,15 @@ hekma agent start my-opencode
 As registered above, opencode talks to its model provider directly, so Hekma
 counts no tokens and a budget never triggers. To meter it, send its model
 calls through Hekma's [metering proxy](../metering-proxy.md): Hekma gives the
-agent the proxy's address in `OPENAI_BASE_URL`, you give it the key in
-`OPENAI_API_KEY`, and opencode needs a provider that reads both. This works
-with an OpenAI-compatible endpoint.
+agent the proxy's address in `OPENAI_BASE_URL` and its key in `OPENAI_API_KEY`
+(its launch Run Key under [key custody](../run-keys.md#key-custody-preview--not-yet-supported),
+or the real key when `provider.custody` is `off`), and opencode needs a
+provider that reads both. This works with an OpenAI-compatible endpoint.
 
 ```bash
 hekma agent register my-opencode --command opencode --args acp \
-  --set metering.upstream_base_url=https://api.example.com/v1 \
+  --set metering.upstream_base_url=https://api.openai.com/v1 \
   --set provider.api_key=secret:MY_KEY \
-  --set provider.custody=off \
-  --set agent.OPENAI_API_KEY=secret:MY_KEY \
   --set budget.tokens.cumulative=500000 \
   --set budget.breach_action=block \
   --set agent.OPENCODE_CONFIG_CONTENT='{"model":"metered/MODEL","provider":{"metered":{"npm":"@ai-sdk/openai-compatible","name":"Through Hekma","options":{"baseURL":"{env:OPENAI_BASE_URL}","apiKey":"{env:OPENAI_API_KEY}"},"models":{"MODEL":{"name":"MODEL"}}}}}'
@@ -40,11 +39,16 @@ hekma agent register my-opencode --command opencode --args acp \
 
 - Replace the address and each `MODEL`, and store the key as `MY_KEY` in the
   state directory's `secrets.toml`.
-- Both key settings are needed. A metered agent does not start without
-  `provider.api_key`, and the `acp` kind does not hand that key to the agent,
-  so `agent.OPENAI_API_KEY` does. The agent holds the real key: [key
-  custody](../run-keys.md#key-custody-preview--not-yet-supported) is off here,
-  because with it on an `acp` agent gets nothing in `OPENAI_API_KEY`.
+- Under [key custody](../run-keys.md#key-custody-preview--not-yet-supported)
+  (on by default), Hekma puts this launch's Run Key in `OPENAI_API_KEY` and the
+  proxy swaps in `MY_KEY` over HTTPS to a built-in provider origin or one
+  declared under `[custody.MY_KEY]` in `secrets.toml`. For a plain `http`
+  gateway (such as a local or tailnet LiteLLM), add
+  `--set provider.custody=off`, which delivers the real key in
+  `OPENAI_API_KEY` instead.
+- Setting `provider.api_key` on an `acp` agent makes Hekma set
+  `OPENAI_API_KEY` for it, replacing any `OPENAI_API_KEY` inherited from your
+  environment.
 - Give the provider a name your own `opencode.json` does not use. opencode
   merges the two, and your own settings for that name win, so its calls would
   go round Hekma.
@@ -52,9 +56,11 @@ hekma agent register my-opencode --command opencode --args acp \
   refused.
 
 Tested on 2026-12-16 with opencode `2.5.1` against a stand-in model server on
-this machine over plain `http`, not against a real provider: the key arrived,
+this machine over plain `http` (`provider.custody=off`), not against a real
+provider: the key arrived in `OPENAI_API_KEY` from `provider.api_key` alone,
 usage was counted, `block` refused the next call, and raising the limit let it
-continue.
+continue. Key custody on (`acp` receiving a Run Key in `OPENAI_API_KEY`, swapped
+at the proxy over TLS) is covered by the engine's custody integration tests.
 
 ## Honesty table
 
