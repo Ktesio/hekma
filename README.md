@@ -110,7 +110,8 @@ Letting an agent loose in CI? The [Agents in GitHub Actions](https://hekma.ktesi
 
 | Command | What it does |
 |---|---|
-| `hekma agent register` | Add an agent from a built-in kind (`--kind acp`) or an `adapter.toml` (`--manifest`) |
+| `hekma agent register` | Add an agent from its executable (`--command opencode --args acp`), a built-in kind (`--kind`) or an `adapter.toml` (`--manifest`), with its config (`--set KEY=VALUE`) in the same step |
+| `hekma agent kinds` | List the built-in kinds and the agents Hekma has recipes for, with the command each needs and how far it is tested |
 | `hekma agent start`, `stop`, `pause`, `resume` | Drive the lifecycle (`start --detach` keeps the agent running after the command exits) |
 | `hekma agent list`, `show`, `usage` | See state, budgets and token usage (`--json` for scripts) |
 | `hekma agent logs` | Read an agent's output, or follow it live (`--follow`) |

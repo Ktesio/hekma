@@ -193,6 +193,7 @@ The words of `why:` and `fix:` may change in a minor version, as all human text 
 | Code | Exit | Meaning |
 |------|------|---------|
 | `hekma::agent::invalid_name` | `2` | The name does not match `^[a-z0-9][a-z0-9_-]*$` |
+| `hekma::agent::register_invalid` | `2` | `agent register` flags that contradict each other |
 | `hekma::agent::unknown_kind` | `2` | No native adapter has that kind |
 | `hekma::agent::unknown_config_key` | `2` | The config key is not a known key |
 | `hekma::agent::duplicate_name` | `2` | An Agent Instance already has that name |
@@ -293,6 +294,26 @@ ignore fields it does not know; a field is renamed or removed only with a new
 `schema_version`, announced in the release notes. Times are RFC 3339 in UTC.
 Money is integer micro-dollars (1,000,000 = $1.00) with an `estimate_label`,
 never a formatted string.
+
+### `hekma agent kinds --json`
+
+```json
+{
+  "schema_version": 1,
+  "kinds": [
+    {"kind": "acp", "summary": "Any Agent Client Protocol agent; name it with --command"}
+  ],
+  "acp_agents": [
+    {"id": "opencode", "name": "opencode", "command": "opencode", "args": "acp",
+     "tested": "yes", "third_party_adapter": false, "on_path": true}
+  ]
+}
+```
+
+- `kinds`: every value `--kind` takes. `summary` is for people and may change.
+- `acp_agents`: the [Adapter Gallery](adapters.md)'s agents for the `acp` kind; `tested` says how far each was run. `id` is the agent's page there, `command` and `args` are what `--command` and `--args` take (`args` is empty when there are none), and `third_party_adapter` is `true` when the command is an adapter rather than the agent itself.
+- `tested`: `yes`, `start-only` or `no`.
+- `on_path`: a file of that name is on this command's `PATH`. It is not run.
 
 ### `hekma status --json`
 

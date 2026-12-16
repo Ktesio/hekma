@@ -14,9 +14,7 @@ and the engine surfaces the code, never the agent's message.
 ## Register
 
 ```bash
-hekma agent register my-gemini --kind acp
-hekma agent config set my-gemini acp.command "gemini"
-hekma agent config set my-gemini acp.args "--acp"
+hekma agent register my-gemini --command gemini --args --acp
 hekma agent start my-gemini
 ```
 

@@ -77,6 +77,7 @@ pub(crate) async fn show(
         schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
         instance: entry,
         still_parked: None,
+        config_warnings: None,
     }))
 }
 
@@ -235,10 +236,20 @@ pub(crate) async fn register(
             AdapterRef::Manifest(std::path::PathBuf::from(manifest))
         }
     };
-    state
+    let sent_config = request.config.is_some();
+    let entries: Vec<(String, String)> = request
+        .config
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+    let (_, warnings) = state
         .engine
-        .register_with_adapter(&request.name, &reference)
+        .register_with_config(&request.name, &reference, &entries)
         .await?;
+    // The acknowledgment a client needs to know the entries were applied (a
+    // host that does not know `config` ignores it and answers without this).
+    let config_warnings = sent_config.then_some(warnings);
     // The registration COMMITTED — `201` is now the committed truth, whatever
     // the read-back says (review item 13).
     let location = format!("/v0/instances/{}", request.name);
@@ -250,6 +261,7 @@ pub(crate) async fn register(
                 schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
                 instance: entry,
                 still_parked: None,
+                config_warnings,
             }),
         )
             .into_response()),
@@ -576,6 +588,7 @@ async fn read_back_show(state: &ApiState, name: &str) -> ApiResult<Json<dto::Sho
         schema_version: hekma_engine::FLEET_SCHEMA_VERSION,
         instance: entry,
         still_parked: None,
+        config_warnings: None,
     }))
 }
 

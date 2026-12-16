@@ -82,6 +82,13 @@ To try the flow without writing a manifest, register the native builtin:
 hekma agent register demo --kind mock
 ```
 
+An agent that speaks the Agent Client Protocol — most coding agents — needs no manifest either. Name its executable; `hekma agent kinds` lists the ones Hekma has recipes for, how far each is tested and which of them this machine has:
+
+```bash
+hekma agent kinds
+hekma agent register coder --command opencode --args acp
+```
+
 `mock` is a registration/config fixture — it declares capabilities and a metering source but has **no launch command**, so it cannot be started. Use a manifest adapter to run a real process.
 
 ## Set a budget and a cost cap

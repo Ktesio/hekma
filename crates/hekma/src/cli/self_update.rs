@@ -495,8 +495,10 @@ impl CommandRunner for SystemCommandRunner {
     }
 }
 
+/// Whether a file an executable named `command` could be is on this process's
+/// `PATH` (with `PATHEXT` on Windows). It is not run.
 #[cfg(not(tarpaulin_include))]
-fn command_on_path(command: &str) -> bool {
+pub(crate) fn command_on_path(command: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };

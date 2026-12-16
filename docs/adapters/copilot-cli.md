@@ -23,9 +23,7 @@ taken.
 ## Register
 
 ```bash
-hekma agent register my-copilot --kind acp
-hekma agent config set my-copilot acp.command "copilot"
-hekma agent config set my-copilot acp.args "--acp"
+hekma agent register my-copilot --command copilot --args --acp
 hekma agent start my-copilot
 ```
 

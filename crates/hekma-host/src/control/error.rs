@@ -515,6 +515,15 @@ impl ApiError {
     }
 }
 
+impl From<hekma_engine::RegisterError> for ApiError {
+    fn from(err: hekma_engine::RegisterError) -> Self {
+        match err {
+            hekma_engine::RegisterError::Registry(err) => err.into(),
+            hekma_engine::RegisterError::Config(err) => err.into(),
+        }
+    }
+}
+
 impl From<RunError> for ApiError {
     fn from(err: RunError) -> Self {
         let message = err.to_string();

@@ -26,7 +26,7 @@
 //! |------|---------|------------------------------------------|
 //! | `0` | Success | `Ok(())` |
 //! | `1` | General/internal error (catch-all) | `AgentIo`, `AgentStore`, `AgentConfig`, `AgentLaunchFailed`, `AgentManifestInvalid`, `AgentContractIncompatible`, `AgentManifestUnreadable`, `AgentNoMeteringSource`, `AgentNoCapabilities`, `SelfUpdateFailed`, `ServeStartupFailed` (story 17-2, review finding 8: a host that cannot START is an environment/system failure — state-dir creation, lock I/O, engine open, runtime build, signal registration), `AgentPauseCommandFailed` (story 18-4: the adapter's own lifecycle command failed — the change was not applied), + any unmapped error |
-//! | `2` | Usage error (invalid invocation) | clap parse/usage (unchanged — clap exits `2` itself), `AgentInvalidName`, `AgentUnknownKind`, `AgentUnknownConfigKey`, `AgentDuplicateName`, `ServeStateDirBusy` (story 17-2: the state root is already served — the invocation cannot proceed here), `ServeOptionsInvalid` (story 17-2, review finding 9: a serve option value outside its documented bounds), `AgentDrainBoundInvalid` (story 18-4: a programmatic drain bound outside `1..=600000` ms — the CLI's clap range refuses it at parse time) |
+//! | `2` | Usage error (invalid invocation) | clap parse/usage (unchanged — clap exits `2` itself), `AgentInvalidName`, `AgentRegisterInvalid`, `AgentUnknownKind`, `AgentUnknownConfigKey`, `AgentDuplicateName`, `ServeStateDirBusy` (story 17-2: the state root is already served — the invocation cannot proceed here), `ServeOptionsInvalid` (story 17-2, review finding 9: a serve option value outside its documented bounds), `AgentDrainBoundInvalid` (story 18-4: a programmatic drain bound outside `1..=600000` ms — the CLI's clap range refuses it at parse time) |
 //! | `3` | Not found | `AgentNotFound`, `AgentManifestNotFound` |
 //! | `4` | Invalid state | `AgentNotRunning`, `AgentRunningRequiresForce`, `AgentInvalidTransition`, `AgentStopUnconfirmed`, `AgentMemoryHotSwap`, `AgentMemoryKindConflict`, `AgentAcpTurnInFlight` (story 14-1: a second prompt while an acp turn is in flight) |
 //! | `5` | Unsupported capability | `AgentCapabilityUnsupported`, `AgentResumeUnsupported`, `AgentInteractionUnavailable`, `AgentDetachRefused` (story 12-1: a detached start of an engine-observed instance — the operation cannot be done for this instance) |
@@ -136,6 +136,8 @@ pub fn classify(err: &(dyn std::error::Error + 'static)) -> ExitCode {
         || err.is::<crate::error::AgentDrainBoundInvalid>()
         // Story 21-2: a Run request that cannot be honored as given.
         || err.is::<crate::error::RunInvalid>()
+        // `agent register` flags that contradict each other.
+        || err.is::<crate::error::AgentRegisterInvalid>()
         // `hekma top` without a terminal, or under CI.
         || err.is::<crate::error::TopNeedsTerminal>()
     {
@@ -280,6 +282,10 @@ mod tests {
         for err in [
             boxed(AgentInvalidName {
                 message: "bad".into(),
+                ..Default::default()
+            }),
+            boxed(crate::error::AgentRegisterInvalid {
+                message: "flags".into(),
                 ..Default::default()
             }),
             boxed(AgentUnknownKind {

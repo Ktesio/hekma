@@ -116,6 +116,12 @@ pub(crate) struct ShowDocument {
     /// `resume` only (additive): why the agent's calls are still parked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still_parked: Option<String>,
+    /// Registration with `config` only (additive): the entries were written
+    /// with the instance, and these are their warn-only steering warnings
+    /// (often empty). Absent means the host wrote no entry, which is how a
+    /// client tells a host that does not know the `config` field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_warnings: Option<Vec<String>>,
 }
 
 /// `GET /v0/instances/{name}/status` — the runtime status read.
@@ -237,6 +243,9 @@ pub(crate) struct RegisterRequest {
     /// A manifest adapter path (directory or direct `adapter.toml`). Mutually
     /// exclusive with `kind`.
     pub manifest: Option<String>,
+    /// The instance's first config entries, written with the registration as
+    /// one step: one refused entry and nothing is registered.
+    pub config: Option<Vec<ConfigPutRequest>>,
 }
 
 /// `POST /v0/instances/{name}/stop` — the optional stop body. ABSENT (an

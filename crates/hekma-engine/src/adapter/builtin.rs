@@ -79,6 +79,13 @@ pub const ACP_MEMORY_HOME_ENV_VAR: &str = hekma_adapters_hermes::HERMES_HOME;
 /// still free to consume the listener URL however its operator configures it.
 pub const ACP_BASE_URL_ENV_VAR: &str = "OPENAI_BASE_URL";
 
+/// Every native kind [`native`] resolves, in the order a listing shows them.
+pub const NATIVE_KINDS: &[&str] = &[
+    crate::acp::ACP_KIND,
+    hekma_adapters_hermes::HERMES_KIND,
+    "mock",
+];
+
 /// Resolve a native `kind` to a boxed builtin adapter, or `None` if unknown.
 ///
 /// The table carries three kinds: the inert `mock` (the conformance
@@ -298,6 +305,13 @@ mod tests {
         assert_eq!(adapter.kind(), "mock");
         assert_eq!(adapter.metering_source(), MeteringSource::SelfReported);
         assert!(!adapter.capabilities().is_empty());
+    }
+
+    #[test]
+    fn every_listed_kind_resolves_to_itself() {
+        for kind in NATIVE_KINDS {
+            assert_eq!(native(kind).expect("a listed kind resolves").kind(), *kind);
+        }
     }
 
     #[test]

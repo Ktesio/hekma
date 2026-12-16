@@ -171,6 +171,9 @@ diagnostics! {
     ServeStartupFailed => "hekma::serve::startup_failed";
     AgentDuplicateName => "hekma::agent::duplicate_name";
     AgentInvalidName => "hekma::agent::invalid_name";
+    /// `agent register`'s flags contradict each other: `--command` with a kind
+    /// that reads none, or one config key given twice. Exit `2`.
+    AgentRegisterInvalid => "hekma::agent::register_invalid";
     AgentNotFound => "hekma::agent::not_found";
     AgentRunningRequiresForce => "hekma::agent::running_requires_force";
     AgentIo => "hekma::agent::io";
@@ -338,7 +341,7 @@ mod tests {
             assert!(code.starts_with("hekma::"), "{code}");
             assert!(seen.insert(code), "{code} is used twice");
         }
-        assert_eq!(ALL_CODES.len(), 39);
+        assert_eq!(ALL_CODES.len(), 40);
     }
 
     /// D10: the codes are a public, stable surface, listed in
