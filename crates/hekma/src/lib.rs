@@ -69,10 +69,12 @@ Details:
   Agent or OpenClaw, or a coding agent such as OpenCode or GitHub Copilot CLI —
   that hekma launches, supervises, meters, and budgets as a process.
   Manages Agent Instances in the Fleet. register creates an isolated Agent Home
-  under a unique name from a native adapter (--kind) or a manifest adapter
-  (--manifest <dir-or-file>), validating its Capability Declaration and Metering
-  Source before any state is written; it prints the Agent Home path and the
-  effective per-OS Capability Declaration. start launches a registered instance
+  under a unique name from an agent's executable (--command), a built-in kind
+  (--kind) or a manifest adapter (--manifest <dir-or-file>), and writes the
+  config keys given with --set in the same step; everything is validated before
+  any state is written. It prints the Agent Home path and the effective per-OS
+  Capability Declaration. kinds lists the built-in kinds and the agents of
+  the Adapter Gallery, with the command each needs and how far it is tested. start launches a registered instance
   (its state becomes running); stop requests a graceful shutdown and escalates to
   a forced kill after the window (--timeout <secs>, default 30), leaving no
   surviving process. pause/resume suspend and resume a running instance with
@@ -97,6 +99,8 @@ Details:
   print it unmasked. Removing a running instance requires --force.
 
 Examples:
+  hekma agent kinds
+  hekma agent register coder --command opencode --args acp
   hekma agent register demo --kind mock
   hekma agent register my-agent --manifest ./my-agent
   hekma agent start my-agent
@@ -113,6 +117,38 @@ Examples:
   hekma agent config get demo --json
   hekma agent config get demo --reveal
   hekma agent remove demo --delete";
+
+const REGISTER_AFTER_HELP: &str = "\
+Kinds (--kind):
+  acp     Any agent that speaks the Agent Client Protocol (ACP)
+  hermes  The Hermes gateway (deprecated: use --command hermes-acp)
+  mock    A fixture for trying out commands; it cannot be started
+
+Agents for the acp kind:
+  opencode            --command opencode --args acp
+  GitHub Copilot CLI  --command copilot --args --acp
+  Hermes Agent        --command hermes-acp
+  Claude Code         --command claude-agent-acp  (third-party adapter)
+  Gemini CLI          --command gemini --args --acp
+  Cursor CLI          --command agent --args acp
+  goose               --command goose --args acp
+  Codex               --command codex-acp  (third-party adapter)
+  Crush               --command crush-acp  (third-party adapter)
+  See which are on your PATH, and how far each is tested: hekma agent kinds
+
+Details:
+  Quote several arguments as one text: --args \"acp --pure\". What follows --args
+  is always its value, even when it starts with a dash.
+  --command, --args and --set are written with the registration as one step: if
+  any is refused, nothing is registered. --set takes every key that `hekma agent
+  config set` takes; give a secret by name (secret:NAME), never its value.
+  Token and dollar limits count only metered agents: an acp agent needs
+  metering.upstream_base_url, or to report its own usage.
+
+Examples:
+  hekma agent register coder --command opencode --args acp
+  hekma agent register coder --command opencode --args acp --set labels.team=core
+  hekma agent register my-agent --manifest ./my-agent";
 
 const RUN_AFTER_HELP: &str = "\
 Details:
@@ -1531,21 +1567,47 @@ enum BudgetCommands {
 #[derive(Subcommand)]
 enum AgentCommands {
     /// Register a new Agent Instance under a unique name
+    #[command(
+        after_help = REGISTER_AFTER_HELP,
+        group = clap::ArgGroup::new("adapter")
+            .args(["kind", "command", "manifest"])
+            .required(true)
+            .multiple(true)
+    )]
     Register {
         /// Fleet-unique instance name (`^[a-z0-9][a-z0-9_-]*$`)
         name: String,
-        /// Native adapter kind (e.g. mock). Mutually exclusive with --manifest.
+        /// Built-in kind: acp, hermes or mock (see below). Not needed with
+        /// --command, which means acp
+        #[arg(long, conflicts_with = "manifest")]
+        kind: Option<String>,
+        /// The agent's executable, for the acp kind (sets acp.command)
+        #[arg(long, value_name = "EXECUTABLE", conflicts_with = "manifest")]
+        command: Option<String>,
+        /// Its arguments as one quoted text, split at spaces: --args "acp --pure"
+        /// (sets acp.args)
         #[arg(
             long,
-            conflicts_with = "manifest",
-            required_unless_present = "manifest"
+            value_name = "ARGS",
+            requires = "command",
+            allow_hyphen_values = true
         )]
-        kind: Option<String>,
+        args: Option<String>,
         /// Path to a manifest adapter directory (or adapter.toml file).
-        /// Mutually exclusive with --kind.
+        /// Mutually exclusive with --kind and --command.
         #[arg(long)]
         manifest: Option<String>,
+        /// A config key to set with the registration, as `hekma agent config
+        /// set` would (repeatable)
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = cli::agent::parse_setting)]
+        settings: Vec<(String, String)>,
         /// Print the result as one versioned JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the kinds and agents `register` accepts, and which are on PATH
+    Kinds {
+        /// Print the lists as one versioned JSON document
         #[arg(long)]
         json: bool,
     },
@@ -1924,12 +1986,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             AgentCommands::Register {
                 name,
                 kind,
+                command,
+                args,
                 manifest,
+                settings,
                 json,
             } => {
-                let adapter = cli::agent::AdapterArg::from_flags(kind, manifest)?;
-                cli::agent::register(&name, &adapter, json)
+                let adapter =
+                    cli::agent::AdapterArg::from_flags(kind, manifest, command.as_deref())?;
+                cli::agent::register(
+                    &name,
+                    &adapter,
+                    command.as_deref(),
+                    args.as_deref(),
+                    &settings,
+                    json,
+                )
             }
+            AgentCommands::Kinds { json } => cli::kinds::run(json),
             AgentCommands::Remove {
                 name,
                 delete,

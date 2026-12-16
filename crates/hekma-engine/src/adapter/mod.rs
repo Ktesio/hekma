@@ -45,7 +45,7 @@ use crate::domain::{pass_through_tail, EffectiveConfig};
 
 use thiserror::Error;
 
-pub use builtin::{native_config_mapping, native_launch};
+pub use builtin::{native_config_mapping, native_launch, NATIVE_KINDS};
 
 /// The canonical `adapter.toml` filename inside a manifest-adapter directory.
 pub const MANIFEST_FILE: &str = "adapter.toml";

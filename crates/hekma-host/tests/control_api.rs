@@ -590,6 +590,77 @@ fn fleet_show_and_the_error_mappings_round_trip() {
 }
 
 #[test]
+fn the_register_body_takes_the_first_config_entries_as_one_step() {
+    let state = tempfile::tempdir().unwrap();
+    let (sink_handle, _diagnostics) = SharedSink::new();
+    let server = spawn_serve_with_api(state.path().to_path_buf(), sink_handle);
+    let client = client();
+    let auth = format!("Bearer {BEARER_VALUE}");
+    let register = |body: serde_json::Value| {
+        let mut response = client
+            .post(format!("http://{}/v0/instances", server.addr))
+            .header("Authorization", &auth)
+            .send_json(body)
+            .unwrap();
+        (response.status(), json_body(&mut response))
+    };
+    let get = |path: &str| {
+        let mut response = client
+            .get(format!("http://{}{path}", server.addr))
+            .header("Authorization", &auth)
+            .call()
+            .unwrap();
+        (response.status(), json_body(&mut response))
+    };
+
+    // Applied: the answer says so, with the warn-only steering.
+    let (status, json) = register(serde_json::json!({
+        "name": "coder", "kind": "acp", "config": [
+            {"key": "acp.command", "value": "opencode"},
+            {"key": "budget.tokens.cumulative", "value": "500000"},
+        ]
+    }));
+    assert_eq!(status, StatusCode::CREATED, "{json}");
+    assert_eq!(json["instance"]["budget"]["cumulative_limit"], 500_000);
+    let warnings = json["config_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{json}");
+    let (_, config) = get("/v0/instances/coder/config");
+    assert!(config.to_string().contains("opencode"), "{config}");
+
+    // An empty list is acknowledged too: the field says the host knows it.
+    let (status, json) =
+        register(serde_json::json!({"name": "empty", "kind": "mock", "config": []}));
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(json["config_warnings"], serde_json::json!([]), "{json}");
+
+    // No `config`, no acknowledgment: the document is the one it always was.
+    let (status, json) = register(serde_json::json!({"name": "plain", "kind": "mock"}));
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(json.get("config_warnings").is_none(), "{json}");
+
+    // One refused entry: a 400, and no instance.
+    let (status, json) = register(serde_json::json!({
+        "name": "half", "kind": "acp", "config": [
+            {"key": "acp.command", "value": "opencode"},
+            {"key": "nope.key", "value": "1"},
+        ]
+    }));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("nope.key"));
+    let (status, json) = register(serde_json::json!({
+        "name": "half", "kind": "acp", "config": [
+            {"key": "acp.command", "value": "one"},
+            {"key": "acp.command", "value": "two"},
+        ]
+    }));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(get("/v0/instances/half").0, StatusCode::NOT_FOUND);
+}
+
+#[test]
 fn the_register_body_enforces_exactly_one_adapter_source() {
     let state = tempfile::tempdir().unwrap();
     let (sink_handle, _diagnostics) = SharedSink::new();

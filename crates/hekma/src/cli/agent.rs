@@ -208,17 +208,23 @@ pub enum AdapterArg {
 impl AdapterArg {
     /// Resolve clap's `Option`s into an [`AdapterArg`].
     ///
-    /// clap enforces "exactly one of --kind/--manifest"; as defense-in-depth we
-    /// prefer `--kind` if both somehow arrive and error if neither does.
+    /// clap enforces "exactly one of --kind/--manifest, or --command"; as
+    /// defense-in-depth we prefer `--kind` if both somehow arrive and error if
+    /// none does. `--command` alone means the `acp` kind, the only one that
+    /// takes a command.
     pub fn from_flags(
         kind: Option<String>,
         manifest: Option<String>,
+        command: Option<&str>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        match (kind, manifest) {
-            (Some(k), _) => Ok(AdapterArg::Kind(k)),
-            (None, Some(m)) => Ok(AdapterArg::Manifest(m)),
-            (None, None) => Err(AgentInvalidName {
-                message: "one of --kind <kind> or --manifest <path> is required".to_string(),
+        match (kind, manifest, command) {
+            (Some(k), _, _) => Ok(AdapterArg::Kind(k)),
+            (None, Some(m), _) => Ok(AdapterArg::Manifest(m)),
+            (None, None, Some(_)) => Ok(AdapterArg::Kind(ACP_KIND.to_string())),
+            (None, None, None) => Err(AgentInvalidName {
+                message: "one of --kind <kind>, --command <executable> or --manifest <path> is \
+                          required"
+                    .to_string(),
                 ..Default::default()
             }
             .into()),
@@ -238,23 +244,167 @@ impl AdapterArg {
     }
 }
 
-/// `hekma agent register <name> (--kind <kind> | --manifest <path>)`.
+/// The kind `--command` and `--args` belong to.
+const ACP_KIND: &str = "acp";
+
+/// Split one `--set KEY=VALUE` at its first `=`; the value is kept as typed.
+pub fn parse_setting(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((key, value)) if !key.trim().is_empty() => {
+            Ok((key.trim().to_string(), value.to_string()))
+        }
+        _ => Err("expected KEY=VALUE, for example budget.tokens.cumulative=500000".to_string()),
+    }
+}
+
+/// The config entries a registration writes: `--command` and `--args` as the
+/// `acp` launch keys, then each `--set` in order. Refuses a command on another
+/// kind (nothing would read it), an empty command and a key given twice.
+fn registration_config(
+    adapter: &AdapterArg,
+    command: Option<&str>,
+    args: Option<&str>,
+    settings: &[(String, String)],
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let usage = |message: String| -> Box<dyn std::error::Error> {
+        crate::error::AgentRegisterInvalid {
+            message,
+            ..Default::default()
+        }
+        .into()
+    };
+    let mut entries = Vec::new();
+    if let Some(command) = command {
+        if let AdapterArg::Kind(kind) = adapter {
+            if kind != ACP_KIND {
+                return Err(usage(format!(
+                    "--command is for the acp kind; the '{kind}' kind does not read it. Leave \
+                     --kind out, or pass --kind acp."
+                )));
+            }
+        }
+        if command.trim().is_empty() {
+            return Err(usage(
+                "--command is empty; name the agent's executable (hekma agent kinds lists the \
+                 known ones)."
+                    .to_string(),
+            ));
+        }
+        entries.push(("acp.command".to_string(), command.to_string()));
+    }
+    if let Some(args) = args {
+        entries.push(("acp.args".to_string(), args.to_string()));
+    }
+    for (key, value) in settings {
+        if entries.iter().any(|(seen, _)| seen == key) {
+            return Err(usage(format!(
+                "The config key '{key}' is given twice; give each key once."
+            )));
+        }
+        // Checked here as well as in the engine: an older host takes the
+        // entries one by one and would let the later one replace the other.
+        let inside = |outer: &str, inner: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('.'))
+        };
+        if let Some((seen, _)) = entries
+            .iter()
+            .find(|(seen, _)| inside(seen, key) || inside(key, seen))
+        {
+            return Err(usage(format!(
+                "The config keys '{seen}' and '{key}' cannot both hold a value: one is inside \
+                 the other."
+            )));
+        }
+        entries.push((key.clone(), value.clone()));
+    }
+    Ok(entries)
+}
+
+/// Write a registration's config through a host too old to take it with the
+/// registration (its answer carries no `config_warnings`): one
+/// `config set` per entry, and the registration is undone if one is refused,
+/// so the command still either works whole or registers nothing. `had_home`:
+/// the Agent Home was there before this command (an earlier removal kept it),
+/// so undoing keeps it too.
+fn configure_on_older_host(
+    name: &str,
+    entries: &[(String, String)],
+    had_home: bool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut warnings = Vec::new();
+    for (key, value) in entries {
+        let written = route(
+            "PUT",
+            &format!("/v0/instances/{}/config", segment(name)),
+            Some(json!({ "key": key, "value": value })),
+        );
+        match written {
+            Ok(routed) => warnings.extend(strings_at(routed.value.as_ref(), "warnings")),
+            Err(err) => {
+                let (disposition, flag) = if had_home {
+                    ("retain", "")
+                } else {
+                    ("delete", " --delete")
+                };
+                let undone = route(
+                    "DELETE",
+                    &format!("/v0/instances/{}?disposition={disposition}", segment(name)),
+                    None,
+                );
+                if undone.is_err() {
+                    ui::warning(format!(
+                        "'{name}' was registered but not configured, and undoing that failed; \
+                         remove it with: hekma agent remove {name}{flag}"
+                    ));
+                }
+                return Err(err.into_diagnostic());
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+/// Whether an Agent Home of this name is on disk already. A name that is not
+/// legal has none.
+fn home_exists(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    let paths = hekma_engine::Registry::resolve_state_paths(None).map_err(map_error)?;
+    Ok(hekma_engine::InstanceName::new(name).is_ok_and(|name| paths.agent_home(&name).exists()))
+}
+
+/// The strings of the array at `key` of a response document.
+fn strings_at(document: Option<&Value>, key: &str) -> Vec<String> {
+    document
+        .and_then(|document| document[key].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|text| text.as_str().map(str::to_string))
+        .collect()
+}
+
+/// `hekma agent register <name> (--kind <kind> | --command <exe> | --manifest <path>)`.
 ///
 /// Asks the local Service Host (story 21-4) to resolve + validate the adapter
 /// and register the instance, then prints the engine-computed
 /// Agent Home path plus the effective (current-OS) Capability Declaration to
-/// stdout. On an adapter/validation failure, nothing is written and a miette
-/// diagnostic naming the problem goes to stderr.
+/// stdout. `command`, `args` and `settings` are written as the instance's
+/// config in the same step. On an adapter/validation failure, nothing is
+/// registered and a miette diagnostic naming the problem goes to stderr.
 pub fn register(
     name: &str,
     adapter: &AdapterArg,
+    command: Option<&str>,
+    args: Option<&str>,
+    settings: &[(String, String)],
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let entries = registration_config(adapter, command, args, settings)?;
     // A relative `--manifest` resolves against THIS command's working
     // directory (the host's would be an invisible dependency): the CLI makes
     // it absolute first, and maps the absolute path back to the typed one in
     // any manifest diagnostic, so the text is the operator's own.
-    let (body, typed_manifest) = match adapter {
+    let (mut body, typed_manifest) = match adapter {
         AdapterArg::Kind(kind) => (json!({ "name": name, "kind": kind }), None),
         AdapterArg::Manifest(path) => {
             let absolute = absolute_manifest(path)?;
@@ -265,8 +415,18 @@ pub fn register(
             )
         }
     };
+    if !entries.is_empty() {
+        body["config"] = entries
+            .iter()
+            .map(|(key, value)| json!({ "key": key, "value": value }))
+            .collect();
+    }
+    let had_home = !entries.is_empty() && home_exists(name)?;
     let routed = match route("POST", "/v0/instances", Some(body)) {
         Ok(routed) => routed,
+        Err(RoutedError::Call(CallError::Registry(RegistryError::UnknownAdapterKind { kind }))) => {
+            return Err(unknown_kind(name, &kind));
+        }
         Err(RoutedError::Call(CallError::Registry(err))) => {
             let err = match &typed_manifest {
                 Some((absolute, typed)) => relativize_manifest_error(err, absolute, typed),
@@ -276,6 +436,40 @@ pub fn register(
         }
         Err(err) => return Err(err.into_diagnostic()),
     };
+    if !entries.is_empty() {
+        let applied = routed
+            .value
+            .as_ref()
+            .is_some_and(|document| document["config_warnings"].is_array());
+        let warnings = if applied {
+            strings_at(routed.value.as_ref(), "config_warnings")
+        } else {
+            configure_on_older_host(name, &entries, had_home)?
+        };
+        for warning in warnings {
+            ui::warning(warning);
+        }
+    }
+    if let Some((executable, rest)) = command
+        .filter(|command| args.is_none() && !std::path::Path::new(command).exists())
+        .and_then(|command| command.trim().split_once(char::is_whitespace))
+    {
+        ui::warning(format!(
+            "'{executable} {rest}' is taken as the name of one executable. If '{rest}' is its \
+             arguments, set both: hekma agent config set {name} acp.command {executable}, then \
+             hekma agent config set {name} acp.args \"{rest}\".",
+            rest = rest.trim()
+        ));
+    }
+    if let Some(agent) = command.and_then(super::kinds::needs_an_adapter) {
+        ui::warning(format!(
+            "{} does not speak ACP itself, so this agent will not start unless '{}' is an \
+             adapter of your own. Its known adapter is '{}' (third-party).",
+            agent.name,
+            command.unwrap_or_default(),
+            agent.command
+        ));
+    }
     // The `201` read-back (the Fleet row); in the rare race where the
     // instance was removed between the commit and the read-back the body is
     // empty — read the row locally then.
@@ -302,6 +496,11 @@ pub fn register(
     ));
     // Command result to stdout: the created Agent Home path.
     println!("{}", entry.agent_home);
+    // The keys only: a value may be a secret passed through to the agent.
+    if !entries.is_empty() {
+        let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+        println!("config: {}", keys.join(", "));
+    }
 
     // Surface the effective per-OS Capability Declaration (AC1). Read it
     // back from the just-persisted snapshot so what we print is exactly
@@ -3717,6 +3916,29 @@ fn route_with(
     }
 }
 
+/// The unknown-kind diagnostic: the command that registers the agent the kind
+/// names, when it names a known one, else the kinds there are.
+fn unknown_kind(name: &str, kind: &str) -> Box<dyn std::error::Error> {
+    let fix = match super::kinds::meant_by_kind(kind) {
+        Some(agent) => format!(
+            "{} runs under the acp kind{}: {}",
+            agent.name,
+            if agent.third_party_adapter {
+                ", through a third-party adapter you install first"
+            } else {
+                ""
+            },
+            agent.register_command(name)
+        ),
+        None => format!(
+            "The kinds are {}; list them, and the agents each runs, with: hekma agent kinds. \
+             For anything else supply a manifest adapter with --manifest <path>.",
+            hekma_engine::NATIVE_KINDS.join(", ")
+        ),
+    };
+    AgentUnknownKind::split(format!("Unknown adapter kind '{kind}'"), ". ", fix).into()
+}
+
 /// Translate a [`RegistryError`] into a `miette` diagnostic carrying a
 /// remediation hint (NFR-1: name the instance + reason + remediation).
 pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
@@ -3795,13 +4017,7 @@ pub(crate) fn map_error(err: RegistryError) -> Box<dyn std::error::Error> {
             ..Default::default()
         }
         .into(),
-        RegistryError::UnknownAdapterKind { kind } => AgentUnknownKind::split(
-            format!("Unknown adapter kind '{kind}'"),
-            ". ",
-            "Register a native adapter with a known kind (e.g. --kind mock), or supply a \
-             manifest adapter with --manifest <path>.",
-        )
-        .into(),
+        RegistryError::UnknownAdapterKind { kind } => unknown_kind("<name>", &kind),
         RegistryError::ManifestNotFound { path } => AgentManifestNotFound::split(
             format!("No adapter.toml found at '{path}'"),
             ". ",
@@ -5086,20 +5302,20 @@ mod tests {
     #[test]
     fn adapter_arg_from_flags_resolves_and_requires_one() {
         assert_eq!(
-            AdapterArg::from_flags(Some("mock".into()), None).unwrap(),
+            AdapterArg::from_flags(Some("mock".into()), None, None).unwrap(),
             AdapterArg::Kind("mock".into())
         );
         assert_eq!(
-            AdapterArg::from_flags(None, Some("/x".into())).unwrap(),
+            AdapterArg::from_flags(None, Some("/x".into()), None).unwrap(),
             AdapterArg::Manifest("/x".into())
         );
         // --kind wins if both somehow arrive (clap prevents this normally).
         assert_eq!(
-            AdapterArg::from_flags(Some("mock".into()), Some("/x".into())).unwrap(),
+            AdapterArg::from_flags(Some("mock".into()), Some("/x".into()), None).unwrap(),
             AdapterArg::Kind("mock".into())
         );
         // Neither is an error.
-        assert!(AdapterArg::from_flags(None, None).is_err());
+        assert!(AdapterArg::from_flags(None, None, None).is_err());
     }
 
     #[test]
@@ -6888,17 +7104,18 @@ mod tests {
         })));
         let mock = AdapterArg::Kind("mock".to_string());
         // An empty 201: the row is read from the local state instead.
-        register("committed", &mock, false).expect("the local row stands in for the read-back");
+        register("committed", &mock, None, None, &[], false)
+            .expect("the local row stands in for the read-back");
         // An empty 201 for a row the local state does not have: not found.
-        let err = register("vanished", &mock, false).unwrap_err();
+        let err = register("vanished", &mock, None, None, &[], false).unwrap_err();
         assert_eq!(classify(err.as_ref()), ExitCode::NotFound, "{err}");
         assert!(err.to_string().contains("vanished"), "{err}");
         // A row whose capabilities cannot be read back here: still registered
         // (the read-back failure is a warning, never the command's failure).
-        register("elsewhere", &mock, false)
+        register("elsewhere", &mock, None, None, &[], false)
             .expect("a capability read-back never fails a registration");
         // A refusal with no engine error: the host's own class, exit 1.
-        let err = register("broken", &mock, false).unwrap_err();
+        let err = register("broken", &mock, None, None, &[], false).unwrap_err();
         assert!(
             err.downcast_ref::<crate::error::ServiceHostRefused>()
                 .is_some(),

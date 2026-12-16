@@ -117,7 +117,7 @@ mod time;
 // (the Embedding Interface). `kt` drives the engine through the async [`Engine`]
 // and its `blocking()` facade (AD-13); `Registry` stays public for in-workspace
 // collaborators + tests but is no longer what `kt` uses directly.
-pub use adapter::{AdapterRef, ResolvedAdapter};
+pub use adapter::{AdapterRef, ResolvedAdapter, NATIVE_KINDS};
 /// Story 21-4: the detached spawn the `hekma` CLI uses to auto-start its
 /// Service Host (the engine owns process control; the OS parts live in
 /// `backends/`).
@@ -168,14 +168,14 @@ pub use domain::{
     BudgetBreachEvent, BudgetView, ConfigError, ConfigLayer, CostCap, DiagnosticSink,
     EffectiveConfig, EngineError, EngineEvent, EstimateLabel, ExportBatch, FleetEntry,
     FleetListing, FleetTotals, InstanceName, LifecycleCommand, LifecycleError, LifecycleState,
-    LimitUse, LogLine, LogStream, Micros, NameError, OutboxCursor, OutboxEntry, Rate, Registry,
-    RegistryError, RemoveDisposition, ResolvedValue, RestartPolicy, ResyncBatch, ResyncCursor,
-    RunId, ScopeUsage, SourceLayer, Supervision, TokenBudget, TransitionCause, TransitionEvent,
-    UsageEvent, UsageGapNotice, UsageTotals, UsageUpdateEvent, UsageView, BELOW_FLOOR_SENTENCE,
-    BUDGET_SCHEMA_VERSION, ENGINE_EVENT_KINDS, EVENT_BUS_CAPACITY, EVENT_SCHEMA_VERSION,
-    EXPORT_BATCH_DEFAULT_MAX, EXPORT_BATCH_MAX_CAP, FLEET_SCHEMA_VERSION, LOG_SCHEMA_VERSION,
-    MICROS_PER_DOLLAR, OUTBOX_MAX_BYTES, OUTBOX_SCHEMA_VERSION, PASS_THROUGH_PREFIX,
-    PAST_TAIL_SENTENCE, SECRET_MASK, USAGE_SCHEMA_VERSION,
+    LimitUse, LogLine, LogStream, Micros, NameError, OutboxCursor, OutboxEntry, Rate,
+    RegisterError, Registry, RegistryError, RemoveDisposition, ResolvedValue, RestartPolicy,
+    ResyncBatch, ResyncCursor, RunId, ScopeUsage, SourceLayer, Supervision, TokenBudget,
+    TransitionCause, TransitionEvent, UsageEvent, UsageGapNotice, UsageTotals, UsageUpdateEvent,
+    UsageView, BELOW_FLOOR_SENTENCE, BUDGET_SCHEMA_VERSION, ENGINE_EVENT_KINDS, EVENT_BUS_CAPACITY,
+    EVENT_SCHEMA_VERSION, EXPORT_BATCH_DEFAULT_MAX, EXPORT_BATCH_MAX_CAP, FLEET_SCHEMA_VERSION,
+    LOG_SCHEMA_VERSION, MICROS_PER_DOLLAR, OUTBOX_MAX_BYTES, OUTBOX_SCHEMA_VERSION,
+    PASS_THROUGH_PREFIX, PAST_TAIL_SENTENCE, SECRET_MASK, USAGE_SCHEMA_VERSION,
 };
 // Story 21-2: Runs as first-class entities (AD-25) — the Run model, its
 // events and errors, and the verb × Control Depth table.

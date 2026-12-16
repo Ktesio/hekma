@@ -21,30 +21,38 @@ What this means day to day:
 - **The agents' environment.** An auto-started host inherits the environment of the command that started it and passes it to the agents it starts, as the CLI always did — so `export KEY=…; hekma agent start x` keeps working in that shell. `secret:NAME` references resolve in the host (its environment, then `secrets.toml`). A variable exported AFTER the host started does not reach it: restart the host to pick up a changed environment (stop its agents and let it idle out, or end its process — `control.json` names the pid). An explicit `hekma serve` keeps its child-environment allowlist. A start under [key custody](run-keys.md#key-custody-preview--not-yet-supported) clears the agent's inherited environment under any host, auto-started or explicit: only the variables the adapter declares and the OS basics pass.
 - **A host from another build** (after an upgrade) is used with one stderr note naming both versions; restart it to match.
 
-## `hekma agent register <name> (--kind <kind> | --manifest <path>)`
+## `hekma agent register <name> [flags]`
 
 Register a new Agent Instance under a Fleet-unique name.
 
 ```bash
 hekma agent register demo --kind mock
 hekma agent register my-agent --manifest ./my-agent
+
+# An ACP agent, configured in the same step.
+hekma agent register coder --command opencode --args acp --set labels.team=core
 ```
 
 Arguments and options:
 
 - `<name>` — Fleet-unique instance name matching `^[a-z0-9][a-z0-9_-]*$`.
-- `--kind <kind>` — a native builtin adapter by kind (e.g. `mock`, `hermes`, `acp`). Mutually exclusive with `--manifest`.
-- `--manifest <path>` — a manifest adapter loaded from a directory (or an `adapter.toml` file). Mutually exclusive with `--kind`.
+- `--kind <kind>` — a native builtin adapter by kind: `acp`, `hermes` or `mock`. Mutually exclusive with `--manifest`. Not needed with `--command`.
+- `--command <executable>` — the agent's executable, for the `acp` kind; on its own it means `--kind acp`. Written as the config key `acp.command`. [`hekma agent kinds`](#hekma-agent-kinds---json) lists the agents Hekma has recipes for and the command each needs.
+- `--args <args>` — the executable's arguments as one text, split at spaces (`--args "acp --pure"`). Written as `acp.args`. Needs `--command`.
+- `--manifest <path>` — a manifest adapter loaded from a directory (or an `adapter.toml` file). Mutually exclusive with `--kind` and `--command`.
+- `--set <key>=<value>` — a config key to write with the registration, under the rules of [`hekma agent config set`](#hekma-agent-config-set-name-key-value). Repeatable; a key given twice, or inside another (`agent.a` and `agent.a.b`), is refused. The value is everything after the first `=`. Give a secret by name (`secret:NAME`), never its value: a command line is readable by other local users and kept in shell history.
+
+`--command`, `--args` and `--set` are **one step** with the registration: each entry is validated before anything is written, and if one is refused nothing is registered. Whether the executable exists is not checked until `start`. Their order does not matter, so `budget.breach_action=block` may come before the `metering.upstream_base_url` that makes it legal. On success the command prints the keys it wrote (`config: acp.command, acp.args, labels.team`), never a value. With a Service Host older than this command it writes the entries one by one, and removes the registration again if one is refused.
 
 `--json` prints one versioned document instead of the human lines: `{"schema_version": 1, "verb": "register", "name", "instance", "host_pid"}`, where `instance` is the agent's `hekma agent list --json` row.
 
-Exactly one of `--kind` or `--manifest` is required. Registration validates the adapter's per-OS Capability Declaration and Metering Source **before** any state is written — an adapter with no capabilities or no viable metering source is rejected and nothing is created. On success it prints the engine-computed Agent Home path and the effective (current-OS) Capability Declaration.
+One of `--kind`, `--command` or `--manifest` is required. Registration validates the adapter's per-OS Capability Declaration and Metering Source **before** any state is written — an adapter with no capabilities or no viable metering source is rejected and nothing is created. On success it prints the engine-computed Agent Home path and the effective (current-OS) Capability Declaration.
 
 The native `mock` kind is a fixture with no launch command; it registers and configures but cannot be started. Use a manifest adapter to run a real process, or the native `hermes` builtin to launch the real Hermes gateway (`hermes gateway run --external-supervisor`) under the engine's supervision — with filesystem Memory Backing attached, the gateway receives `HERMES_HOME` pointing at the instance's managed memory dir.
 
 **Without filesystem Memory Backing the gateway receives no `HERMES_HOME` at all and falls back to the agent's own default home.** A fleet of multiple unbacked hermes instances therefore all resolve the **same** unmanaged default home (documented fallback, not an error); attach Memory Backing (`hekma agent memory attach <name> --kind filesystem`, from a terminal state) to give each instance its own isolated home.
 
-The `acp` kind runs any agent that speaks the Agent Client Protocol (ACP) v1 — Hermes Agent among them, natively, via its `hermes-acp` entry point. The launch is per-instance configuration: set `acp.command` (required, the executable) and `acp.args` (optional) with `hekma agent config set`, then `start`/`send`/`stop` like any other instance; a `start` without `acp.command` is refused naming both keys.
+The `acp` kind runs any agent that speaks the Agent Client Protocol (ACP) v1 — Hermes Agent among them, natively, via its `hermes-acp` entry point. The launch is per-instance configuration: give `--command` (required, the executable) and `--args` (optional) when you register, or set `acp.command` and `acp.args` later with `hekma agent config set`, then `start`/`send`/`stop` like any other instance; a `start` without `acp.command` is refused naming both keys.
 
 The `acp` kind's lifecycle semantics, where they differ from a plain process:
 
@@ -114,6 +122,20 @@ sequenceDiagram
         E2->>A: session/new + an honest note on stderr
     end
 ```
+
+## `hekma agent kinds [--json]`
+
+List what `hekma agent register` accepts: the built-in kinds, and the agents the [Adapter Gallery](adapters.md) has for the `acp` kind, with the `--command` and `--args` each needs.
+
+```bash
+hekma agent kinds
+hekma agent kinds --json
+```
+
+- **On PATH** — a file of that name is on this command's `PATH`. It is not run, so this does not say that it works.
+- **Tested** — `yes`: a real prompt was answered under Hekma; `start only`: it launched and shook hands, and no prompt was answered; `not yet`: from the agent's own documentation. The gallery has the evidence.
+
+The list is not a limit: `--command` takes any executable that speaks the Agent Client Protocol (ACP) v1. Claude Code, Codex and Crush do not speak it themselves, so their command is a third-party adapter that you install and vet yourself. The command starts no Service Host. `--json` is documented in [Output](output.md#hekma-agent-kinds---json).
 
 ## `hekma agent list [--json]`
 
@@ -553,6 +575,8 @@ The write is **atomic**: the updated `config.toml` is written to a temporary fil
 The `<value>` position accepts a leading-dash value (e.g. `-x`, `--model-x`) **literally** — no `--` separator is required (the separator still works for callers who prefer it). The one exception is the [global `--color` flag](#colour---color-autoalwaysnever): a value that is exactly `--color` or starts with `--color=` is read as the flag, so put `--` before it (`hekma agent config set demo agent.flag -- --color=red`).
 
 **Warning (warn-only).** Setting a `secret:NAME` value on a key the agent's adapter maps to a **flag** target succeeds, but prints a warning to stderr: the resolved cleartext would ride the agent's command line, where argv is readable by other local users (`ps`, `/proc/<pid>/cmdline`). Prefer an **env** or **file** target for secret-carrying keys (see Architecture — Secrets); at **start** the same fact is reported as a one-line engine diagnostic.
+
+**Warning (warn-only).** A token or dollar limit on an `acp` agent whose model calls do not pass the metering proxy is written, with a warning on stderr: unless the agent reports its own usage, Hekma counts nothing for it and the limit never triggers. To meter it, set `metering.upstream_base_url` and `provider.api_key`, and point the agent at the address it gets in `OPENAI_BASE_URL` ([opencode's recipe](adapters/opencode.md#make-budgets-count)).
 
 ## `hekma agent config get <name> [<key>] [--json] [--reveal]`
 

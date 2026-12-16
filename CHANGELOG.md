@@ -4,6 +4,18 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — register an agent in one command, and `hekma agent kinds`.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Added: `--command`, `--args` and `--set KEY=VALUE` on `hekma agent register`.** `hekma agent register coder --command opencode --args acp` replaces a `register` and two `config set`s; `--command` alone means `--kind acp`. The config is written with the registration as one step: if any entry is refused, or two would overwrite each other, nothing is registered. Only the keys are printed, never a value. `docs/adapters/` now shows the one-line form for every agent.
+> - **Added: `hekma agent kinds [--json]`** lists the built-in kinds and the nine agents the Adapter Gallery has for the `acp` kind, with the `--command` and `--args` each needs, whether it is on your `PATH` and how far it is tested. `hekma agent register --help` lists them too. It starts no host.
+> - **Changed: an unknown `--kind` that names a known agent answers with the command for it**: `--kind opencode` says `hekma agent register <name> --command opencode --args acp`. Registering `claude`, `codex` or `crush` as the command warns that they do not speak the Agent Client Protocol and names the third-party adapter that does.
+> - **Added: a warning for a limit that cannot trigger.** A token or dollar limit on an `acp` agent whose model calls do not pass the metering proxy is still written, by `register` and by `config set`, and stderr now says that nothing counts it unless the agent reports its own usage. `docs/adapters/opencode.md` gains the settings that make opencode's budgets count.
+> - **Added (Control API): `config` on `POST /v0/instances`**, the first config entries, and `config_warnings` in the answer when it was sent. A host older than this ignores `config`; the CLI then writes the entries one by one and removes the registration if one is refused.
+> - **Engine surface:** additive, `Engine::register_with_config`, `RegisterError` and `NATIVE_KINDS`.
+> - **Unchanged:** existing exit codes and `--json` documents. The contradictory flag combinations have their own code, `hekma::agent::register_invalid` (exit `2`).
+
 > **Shipped in v0.13.0 — v0.13.0, the terminal release: `hekma-engine` 0.13.0 and `hekma-host` 0.2.0 publish to crates.io; `hekma-adapter-api` and `hekma-adapters-hermes` stay at 0.3.0.**
 >
 > - **`hekma` 0.13.0** (the CLI the tag publishes) ships every banner below retitled "Shipped in v0.13.0", from "state words are coloured by what they mean" up to "`hekma top` acts".

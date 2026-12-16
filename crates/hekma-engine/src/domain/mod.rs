@@ -89,7 +89,7 @@ pub use credential::{
     TokenState, ANNOUNCE_PREFIX, CREDENTIAL_EVENT_SCHEMA_VERSION, REFRESH_PREFIX, RUN_KEY_PREFIX,
     TOKEN_BODY_LEN, TOKEN_ID_LEN,
 };
-pub use error::{EngineError, RegistryError};
+pub use error::{EngineError, RegisterError, RegistryError};
 pub use event::{
     BreachDimension, BudgetBreachEvent, LogLine, LogStream, TransitionCause, TransitionEvent,
     BUDGET_SCHEMA_VERSION, EVENT_SCHEMA_VERSION, FLEET_SCHEMA_VERSION, LOG_SCHEMA_VERSION,

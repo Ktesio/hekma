@@ -182,6 +182,7 @@ CALLS_COMMANDS = {"list", "show", "summary"}
 # Model it the same way as the top level — an allowlist per nesting level — so the
 # agent-runner surface validates without a blanket bypass.
 AGENT_COMMANDS = {
+    "kinds",
     "register",
     "remove",
     "start",

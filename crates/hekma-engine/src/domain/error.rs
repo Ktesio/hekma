@@ -282,6 +282,21 @@ pub enum RegistryError {
     Store(#[from] StoreError),
 }
 
+/// Why a registration that also writes the instance's first config entries
+/// failed ([`crate::Registry::register_with_config`]). Nothing was registered
+/// in either case.
+#[derive(Debug, Error)]
+pub enum RegisterError {
+    /// The registration itself was refused: the name, the adapter or the store.
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
+
+    /// A config entry was refused: an unknown key, an invalid value, or
+    /// `block` on an instance whose model calls do not pass the metering proxy.
+    #[error(transparent)]
+    Config(#[from] super::config::ConfigError),
+}
+
 /// Errors from the lifecycle supervision surface (`start` / `stop`, story 1.4).
 ///
 /// Distinct from [`RegistryError`] (registration) so `kt` can map lifecycle

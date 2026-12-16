@@ -30,7 +30,7 @@ use crate::time::now_rfc3339;
 
 use super::budget::BreachAction;
 use super::config::{self, ConfigError, ConfigLayer, EffectiveConfig, SourceLayer};
-use super::error::RegistryError;
+use super::error::{RegisterError, RegistryError};
 use super::instance::AgentInstance;
 use super::lifecycle::LifecycleState;
 use super::name::InstanceName;
@@ -1409,6 +1409,35 @@ impl Registry {
         name: &str,
         reference: &AdapterRef,
     ) -> Result<AgentInstance, RegistryError> {
+        match self.register_with_config(name, reference, &[]) {
+            Ok((instance, _warnings)) => Ok(instance),
+            Err(RegisterError::Registry(err)) => Err(err),
+            // Only a config entry can fail this way, and none was passed.
+            Err(RegisterError::Config(err)) => Err(RegistryError::Io {
+                name: name.to_string(),
+                path: String::new(),
+                source: std::io::Error::other(err.to_string()),
+            }),
+        }
+    }
+
+    /// [`Registry::register_with_adapter`] plus the instance's first config
+    /// entries, as ONE step: either the instance exists with every entry
+    /// written, or nothing was registered.
+    ///
+    /// Each entry is `(key, value)` under the rules of
+    /// [`Registry::set_config`]: the same write-time validation, the same
+    /// instance-aware `block` refusal (read against the config as it will be,
+    /// so the order of the entries does not matter) and the same warn-only
+    /// steering, returned beside the instance. Entries are validated before
+    /// the row is inserted, and they are part of the `config.toml` the Agent
+    /// Home is created with, so no later write can be lost half-way.
+    pub fn register_with_config(
+        &self,
+        name: &str,
+        reference: &AdapterRef,
+        entries: &[(String, String)],
+    ) -> Result<(AgentInstance, Vec<String>), RegisterError> {
         // (1) Validate the name.
         let name = InstanceName::new(name).map_err(|reason| RegistryError::InvalidName {
             name: name.to_string(),
@@ -1419,7 +1448,35 @@ impl Registry {
         // failure returns before a row or home is created — atomicity is
         // preserved by never starting the write. `?` maps AdapterResolveError
         // into RegistryError via the From impl (naming the section / kind).
-        let resolved = adapter::resolve(reference)?;
+        let resolved = adapter::resolve(reference).map_err(RegistryError::from)?;
+
+        // (2b) Validate every config entry and build the instance layer, still
+        // before anything is written.
+        let mut layer = toml::value::Table::new();
+        for (index, (key, value)) in entries.iter().enumerate() {
+            config::validate_write(key, value)?;
+            // Two entries for one key, or one key inside another: whichever
+            // came last would silently replace the other.
+            for (earlier, _) in &entries[..index] {
+                if let Some(ancestor) = clashing_ancestor(earlier, key) {
+                    return Err(ConfigError::WriteShapeConflict {
+                        key: if ancestor == key { earlier } else { key }.clone(),
+                        conflicting_ancestor: ancestor.to_string(),
+                    }
+                    .into());
+                }
+            }
+            set_dotted(&mut layer, key, toml::Value::String(value.clone()))?;
+        }
+        // Read against the config as it will be, and before the write: the
+        // rollback below clears the home directory, which may be one an
+        // earlier removal kept, so a refusal must never get that far.
+        if entries
+            .iter()
+            .any(|(key, value)| asks_for_block(key, value))
+        {
+            refuse_block_unless_observed(planned_metering_source(&resolved, &layer))?;
+        }
 
         let home = self.paths.agent_home(&name);
         let now = now_rfc3339();
@@ -1442,7 +1499,7 @@ impl Registry {
 
         // (4) Create the Agent Home + config + adapter snapshot; (5) roll back
         // on failure.
-        if let Err(io_err) = self.materialize_home(&name, &resolved) {
+        if let Err(io_err) = self.materialize_home(&name, &resolved, layer) {
             // Rollback: remove the row first (restoring atomicity), then any
             // partial directory. The row delete is the load-bearing step — if
             // it fails we would leak an orphan `registered` row with no home,
@@ -1458,13 +1515,24 @@ impl Registry {
                     name: name.as_str().to_string(),
                     home_error: io_err.to_string(),
                     rollback_error: rollback_err.to_string(),
-                });
+                }
+                .into());
             }
             let _ = std::fs::remove_dir_all(&home);
-            return Err(io_err);
+            return Err(io_err.into());
         }
 
-        Ok(instance)
+        let mut warnings: Vec<String> = entries
+            .iter()
+            .flat_map(|(key, value)| self.secret_flag_steering(&name, key, value))
+            .collect();
+        // Once, however many limits were given.
+        warnings.extend(
+            entries
+                .iter()
+                .find_map(|(key, _)| self.unmetered_limit_steering(&name, key)),
+        );
+        Ok((instance, warnings))
     }
 
     /// The effective (current-OS) Capability Declaration for a registered
@@ -1533,18 +1601,29 @@ impl Registry {
         &self,
         name: &InstanceName,
         resolved: &ResolvedAdapter,
+        layer: toml::value::Table,
     ) -> Result<(), RegistryError> {
         let home = self.paths.agent_home(name);
         ensure_dir(&home, name.as_str())?;
         let config_path = self.paths.instance_config(name);
         // Minimal instance-level TOML (AD-9: TOML at every layer). Kept tiny;
         // Epic 2 owns the real config schema and layering.
-        let body = format!(
+        let mut body = format!(
             "# Hekma Agent Instance config (instance layer).\n\
              # Managed by the engine; edit with care.\n\
              name = \"{name}\"\n",
             name = name.as_str(),
         );
+        // The entries given at registration. `name` is the engine's own key
+        // and no valid entry can spell it, so the two never collide.
+        if !layer.is_empty() {
+            let entries = toml::to_string_pretty(&layer).map_err(|e| RegistryError::Io {
+                name: name.as_str().to_string(),
+                path: config_path.to_string_lossy().into_owned(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()),
+            })?;
+            body.push_str(&entries);
+        }
         // ATOMIC (story 11-2 review-1, AI-24 family): this is the SAME instance
         // `config.toml` the `set_config` write persists, so it gets the same
         // temp-file + rename treatment — a crash mid-registration cannot leave
@@ -2352,7 +2431,8 @@ impl Registry {
 
         // (2) Compute the AI-33 steering warnings (warn-only, before the write so
         // an Err return below can never carry a half-computed warning state).
-        let warnings = self.secret_flag_steering(name, key, value);
+        let mut warnings = self.secret_flag_steering(name, key, value);
+        warnings.extend(self.unmetered_limit_steering(name, key));
 
         // (3) Load the current instance layer, set the dotted key (deep), and
         // re-serialize. All through path authority — the engine owns the path.
@@ -2432,30 +2512,10 @@ impl Registry {
         key: &str,
         value: &str,
     ) -> Result<(), ConfigError> {
-        if key != config::BUDGET_BREACH_ACTION_KEY
-            || value.trim().parse::<BreachAction>() != Ok(BreachAction::Block)
-        {
+        if !asks_for_block(key, value) {
             return Ok(());
         }
-        let reason = match self.resolved_metering_source(name) {
-            Ok(source) if source == "engine-observed" => return Ok(()),
-            Ok(source) => format!(
-                "`block` fences model calls through the metering proxy, and this instance \
-                 meters via `{source}` (its calls do not pass through it) — choose pause, stop \
-                 or warn, or move the instance to engine-observed metering (set \
-                 `metering.upstream_base_url` where the adapter supports it)"
-            ),
-            Err(err) => format!(
-                "`block` needs the metering proxy, and this instance's metering source could \
-                 not be read ({err}) — fix the instance's registration snapshot, or choose \
-                 pause, stop or warn"
-            ),
-        };
-        Err(ConfigError::InvalidValue {
-            key: key.to_string(),
-            value: value.to_string(),
-            reason,
-        })
+        refuse_block_unless_observed(self.resolved_metering_source(name))
     }
 
     /// Acquire the per-instance config WRITE lock (see [`Self::set_config`]'s
@@ -2561,6 +2621,37 @@ impl Registry {
             )],
             _ => Vec::new(),
         }
+    }
+
+    /// The warning for a token or dollar limit on an `acp` instance whose model
+    /// calls do not pass the metering proxy: unless the agent prints usage lines
+    /// itself, Hekma counts nothing for it and the limit never triggers. Warn
+    /// only, and best-effort like [`Self::secret_flag_steering`]: the limit is
+    /// still written, because the metering may be configured next.
+    fn unmetered_limit_steering(&self, name: &InstanceName, key: &str) -> Option<String> {
+        let is_limit = matches!(
+            key,
+            config::BUDGET_TOKENS_PER_RUN_KEY
+                | config::BUDGET_TOKENS_CUMULATIVE_KEY
+                | config::BUDGET_DOLLARS_PER_RUN_KEY
+                | config::BUDGET_DOLLARS_CUMULATIVE_KEY
+        );
+        if !is_limit {
+            return None;
+        }
+        let instance = self.require_instance(name).ok()?;
+        if !crate::acp::is_acp_kind(&instance.kind)
+            || self.resolved_metering_source(name).ok()? != "self-reported"
+        {
+            return None;
+        }
+        Some(format!(
+            "'{name}' is not metered by Hekma yet: its model calls do not pass the metering \
+             proxy, so unless the agent reports its own usage this limit never triggers. To \
+             meter it, set metering.upstream_base_url and provider.api_key, and point the agent \
+             at the address it gets in OPENAI_BASE_URL.",
+            name = name.as_str()
+        ))
     }
 
     /// Persist the effective-config snapshot for an instance at START (story 2-3,
@@ -3192,6 +3283,68 @@ pub(crate) fn delete_home(paths: &EnginePaths, name: &InstanceName) -> Result<()
     Ok(())
 }
 
+/// The shorter of two config keys when both cannot hold a value: they are the
+/// same key, or one is inside the other (`agent.a` and `agent.a.b`).
+fn clashing_ancestor<'a>(one: &'a str, other: &'a str) -> Option<&'a str> {
+    let (short, long) = if one.len() <= other.len() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    long.strip_prefix(short)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        .then_some(short)
+}
+
+/// Whether a config write sets the Breach Action to `block`.
+fn asks_for_block(key: &str, value: &str) -> bool {
+    key == config::BUDGET_BREACH_ACTION_KEY
+        && value.trim().parse::<BreachAction>() == Ok(BreachAction::Block)
+}
+
+/// The `block` refusal itself (see
+/// [`Registry::refuse_block_without_listener`]), on a Metering Source already
+/// read, or on the reason it could not be.
+fn refuse_block_unless_observed(source: Result<String, ConfigError>) -> Result<(), ConfigError> {
+    let reason = match source {
+        Ok(source) if source == "engine-observed" => return Ok(()),
+        Ok(source) => format!(
+            "`block` fences model calls through the metering proxy, and this instance \
+             meters via `{source}` (its calls do not pass through it) — choose pause, stop \
+             or warn, or move the instance to engine-observed metering (set \
+             `metering.upstream_base_url` where the adapter supports it)"
+        ),
+        Err(err) => format!(
+            "`block` needs the metering proxy, and this instance's metering source could \
+             not be read ({err}) — fix the instance's registration snapshot, or choose \
+             pause, stop or warn"
+        ),
+    };
+    Err(ConfigError::InvalidValue {
+        key: config::BUDGET_BREACH_ACTION_KEY.to_string(),
+        value: BreachAction::Block.as_str().to_string(),
+        reason,
+    })
+}
+
+/// [`Registry::resolved_metering_source`] for an instance that is not written
+/// yet: the resolved adapter and the config layer it would be created with.
+fn planned_metering_source(
+    resolved: &ResolvedAdapter,
+    layer: &toml::value::Table,
+) -> Result<String, ConfigError> {
+    if !crate::acp::is_acp_kind(resolved.kind()) {
+        return Ok(resolved.metering_source().as_str().to_string());
+    }
+    let effective = config::resolve([
+        engine_defaults_layer()?,
+        kind_defaults_layer(resolved.kind()),
+        ConfigLayer::from_table(layer.clone()),
+        ConfigLayer::empty(),
+    ]);
+    Ok(crate::acp::resolve_acp_metering_source(&effective).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3544,6 +3697,173 @@ mod tests {
         // The orphan row is indeed still present (the delete was blocked), which
         // is exactly the partial-failure state the error names for the operator.
         assert_eq!(reg.list().unwrap().len(), 1);
+    }
+
+    // ---- Registration with its first config entries, as one step ----
+
+    fn entries(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn acp() -> AdapterRef {
+        AdapterRef::Native("acp".to_string())
+    }
+
+    #[test]
+    fn register_with_config_writes_every_entry_with_the_instance() {
+        let (_tmp, reg) = open_temp();
+        let (instance, warnings) = reg
+            .register_with_config(
+                "coder",
+                &acp(),
+                &entries(&[
+                    // `block` before the key that makes it legal: the entries
+                    // are read together, so their order does not matter.
+                    ("budget.breach_action", "block"),
+                    ("acp.command", "opencode"),
+                    ("acp.args", "acp"),
+                    ("metering.upstream_base_url", "https://example.com/v1"),
+                    ("budget.tokens.cumulative", "500000"),
+                    ("agent.note", "a = \"quoted\"\nsecond line"),
+                    // A shared beginning that is not a shared segment.
+                    ("agent.noted", "yes"),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(instance.kind, "acp");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let effective = reg
+            .effective_config(&instance.name, ConfigLayer::empty())
+            .unwrap();
+        for (key, value) in [
+            ("acp.command", "opencode"),
+            ("acp.args", "acp"),
+            ("metering.upstream_base_url", "https://example.com/v1"),
+            ("budget.tokens.cumulative", "500000"),
+            ("budget.breach_action", "block"),
+            ("agent.note", "a = \"quoted\"\nsecond line"),
+        ] {
+            let resolved = effective.get(key).unwrap_or_else(|| panic!("{key}"));
+            assert_eq!(resolved.value, toml::Value::String(value.into()), "{key}");
+            assert_eq!(resolved.source, SourceLayer::Instance, "{key}");
+        }
+        // A later single write keeps what registration wrote.
+        reg.set_config(&instance.name, "acp.args", "acp --pure")
+            .unwrap();
+        let effective = reg
+            .effective_config(&instance.name, ConfigLayer::empty())
+            .unwrap();
+        assert_eq!(
+            effective.value("acp.command"),
+            Some(&toml::Value::String("opencode".into()))
+        );
+    }
+
+    #[test]
+    fn a_refused_entry_registers_nothing_and_touches_no_kept_home() {
+        let (_tmp, reg) = open_temp();
+        // An Agent Home an earlier removal kept, with the operator's own file.
+        reg.register("coder", "mock").unwrap();
+        reg.remove("coder", RemoveDisposition::Retain, false)
+            .unwrap();
+        let name = InstanceName::new("coder").unwrap();
+        let home = reg.paths().agent_home(&name);
+        std::fs::write(home.join("notes.txt"), "mine").unwrap();
+        let config = std::fs::read(reg.paths().instance_config(&name)).unwrap();
+
+        for (adapter, pairs) in [
+            (acp(), vec![("acp.command", "x"), ("nope.key", "1")]),
+            (acp(), vec![("budget.tokens.cumulative", "many")]),
+            // One key inside another, either way round, and one key twice.
+            (acp(), vec![("agent.a.b", "1"), ("agent.a", "2")]),
+            (acp(), vec![("agent.a", "2"), ("agent.a.b", "1")]),
+            (acp(), vec![("acp.command", "x"), ("acp.command", "y")]),
+            // Legal alone, but this instance's calls pass no proxy.
+            (
+                acp(),
+                vec![("acp.command", "x"), ("budget.breach_action", " block ")],
+            ),
+            (
+                AdapterRef::Native("mock".to_string()),
+                vec![("budget.breach_action", "block")],
+            ),
+        ] {
+            let err = reg
+                .register_with_config("coder", &adapter, &entries(&pairs))
+                .unwrap_err();
+            assert!(matches!(err, RegisterError::Config(_)), "{pairs:?}: {err}");
+            assert!(reg.list().unwrap().is_empty(), "{pairs:?}");
+            assert_eq!(
+                std::fs::read_to_string(home.join("notes.txt")).unwrap(),
+                "mine"
+            );
+            assert_eq!(
+                std::fs::read(reg.paths().instance_config(&name)).unwrap(),
+                config
+            );
+        }
+        // The name and the adapter are still refused as registry errors.
+        for (name, adapter) in [
+            ("Bad Name", acp()),
+            ("ok", AdapterRef::Native("nope".to_string())),
+        ] {
+            assert!(matches!(
+                reg.register_with_config(name, &adapter, &entries(&[("acp.command", "x")])),
+                Err(RegisterError::Registry(_))
+            ));
+        }
+        assert!(reg.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_limit_on_an_unmetered_acp_agent_warns_once_and_is_written() {
+        let (_tmp, reg) = open_temp();
+        let limits = [
+            ("acp.command", "opencode"),
+            ("budget.tokens.cumulative", "500000"),
+            ("budget.dollars.per_run", "2"),
+        ];
+        let (instance, warnings) = reg
+            .register_with_config("coder", &acp(), &entries(&limits))
+            .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("never triggers"), "{warnings:?}");
+        assert!(warnings[0].contains("metering.upstream_base_url"));
+
+        // The same words from a later write, on each limit and on no other key.
+        for key in [
+            "budget.tokens.per_run",
+            "budget.tokens.cumulative",
+            "budget.dollars.per_run",
+            "budget.dollars.cumulative",
+        ] {
+            assert_eq!(reg.set_config(&instance.name, key, "9").unwrap(), warnings);
+        }
+        assert!(reg
+            .set_config(&instance.name, "budget.breach_action", "stop")
+            .unwrap()
+            .is_empty());
+
+        // Metered: silent. Another self-reported kind: silent too.
+        reg.set_config(
+            &instance.name,
+            "metering.upstream_base_url",
+            "https://example.com/v1",
+        )
+        .unwrap();
+        assert!(reg
+            .set_config(&instance.name, "budget.tokens.cumulative", "8")
+            .unwrap()
+            .is_empty());
+        let mock = reg.register("demo", "mock").unwrap();
+        assert!(reg
+            .set_config(&mock.name, "budget.tokens.cumulative", "8")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

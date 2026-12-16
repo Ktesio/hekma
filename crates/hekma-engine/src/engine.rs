@@ -67,7 +67,7 @@ use crate::adapter::AdapterRef;
 use crate::domain::{
     ack_core, broadcast, export_core, AgentInstance, BudgetBreachEvent, ConfigError, ConfigLayer,
     DiagnosticSink, EffectiveConfig, EngineError, EngineEvent, EventBus, ExportBatch, FleetEntry,
-    InstanceName, LifecycleState, LogLine, OutboxCursor, Registry, RegistryError,
+    InstanceName, LifecycleState, LogLine, OutboxCursor, RegisterError, Registry, RegistryError,
     RemoveDisposition, RestartPolicy, ResyncBatch, ResyncCursor, Supervisor, TransitionCause,
     TransitionEvent,
 };
@@ -1938,6 +1938,30 @@ impl Engine {
                 .registry
                 .critical()
                 .register_with_adapter(&name, &reference)
+        })
+        .await
+    }
+
+    /// Register a new Agent Instance and write its first config entries as one
+    /// step: on any failure nothing is registered. Each entry is
+    /// `(key, value)` under [`Engine::set_config`]'s rules; the returned
+    /// strings are its warn-only steering warnings.
+    pub async fn register_with_config(
+        &self,
+        name: &str,
+        reference: &AdapterRef,
+        entries: &[(String, String)],
+    ) -> Result<(AgentInstance, Vec<String>), RegisterError> {
+        self.refuse_if_read_only().map_err(RegistryError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        let name = name.to_string();
+        let reference = reference.clone();
+        let entries = entries.to_vec();
+        self.run_blocking(move || {
+            inner
+                .registry
+                .critical()
+                .register_with_config(&name, &reference, &entries)
         })
         .await
     }
@@ -4928,6 +4952,18 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.register_with_adapter(name, reference))
+    }
+
+    /// Blocking [`Engine::register_with_config`].
+    pub fn register_with_config(
+        &self,
+        name: &str,
+        reference: &AdapterRef,
+        entries: &[(String, String)],
+    ) -> Result<(AgentInstance, Vec<String>), RegisterError> {
+        self.engine
+            .rt
+            .block_on(self.engine.register_with_config(name, reference, entries))
     }
 
     /// Blocking [`Engine::remove`].

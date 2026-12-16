@@ -41,8 +41,7 @@ method and refuses every session and turn a consumer plan would pay for,
 leaving API keys and Claude Enterprise. That flag was not exercised here.
 
 ```bash
-hekma agent register my-claude-code --kind acp
-hekma agent config set my-claude-code acp.command "claude-agent-acp"
+hekma agent register my-claude-code --command claude-agent-acp
 hekma agent start my-claude-code
 ```
 

@@ -17,7 +17,7 @@ exercises every mechanic below against a bundled fake agent on every pull
 request, so the recipe cannot silently rot.
 
 The contracts this page uses live in [the command reference](commands.md):
-the [`agent register`](commands.md#hekma-agent-register-name---kind-kind----manifest-path)
+the [`agent register`](commands.md#hekma-agent-register-name-flags)
 surface, the unified [budget and rate keys](commands.md#unified-config-keys),
 the [`usage`/`show` JSON documents](commands.md#hekma-agent-usage-name---json),
 and the [exit codes](commands.md#exit-codes). This page points at them; it
@@ -92,8 +92,8 @@ through the metering proxy: the proxy refuses further model calls; see
 so a cap set before `start` is enforced from the first event.
 
 Agents that speak the Agent Client Protocol — most coding agents — can skip
-the manifest: register with `--kind acp` and set `acp.command` (and optionally
-`acp.args`) instead. Lifecycle, budgets, and usage work the same way — with
+the manifest: register with `--command <executable>` (and optionally `--args`)
+instead; [`hekma agent kinds`](commands.md#hekma-agent-kinds---json) lists them. Lifecycle, budgets, and usage work the same way — with
 ONE CI-shaped exception: `start --detach` does not work for `acp` instances.
 The protocol transport needs the child's stdin and stdout pipes, which a
 detached start does not hold, so the launch fails (exit 1), the instance lands
