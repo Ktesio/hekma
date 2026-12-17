@@ -4,6 +4,13 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — the `acp` kind delivers `provider.api_key` as `OPENAI_API_KEY`.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Changed: `BuiltinAcp` maps `provider.api_key` to `OPENAI_API_KEY`.** Setting `provider.api_key = secret:NAME` on an `acp` agent now delivers its launch Run Key in `OPENAI_API_KEY` under key custody (default), or the resolved provider key when `provider.custody` is `off`, so metered `acp` agents no longer need a duplicate `agent.OPENAI_API_KEY` pass-through. When `provider.api_key` is unset, `OPENAI_API_KEY` is untouched. When it is set, Hekma's value replaces any `OPENAI_API_KEY` inherited from the environment. `docs/adapters/opencode.md` simplifies its metering recipe accordingly.
+> - **Unchanged:** `--json` documents, exit codes, and `acp` agents that do not set `provider.api_key`.
+
 > **Unreleased — register an agent in one command, and `hekma agent kinds`.**
 >
 > Announced ahead of the release that ships it:
