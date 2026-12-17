@@ -1646,8 +1646,14 @@ enum AgentCommands {
         detach: bool,
         /// Once it runs, follow its output as `hekma agent logs <name>
         /// --follow` does
-        #[arg(long, short = 'f', conflicts_with = "json")]
+        #[arg(long, short = 'f', conflicts_with_all = ["json", "open"])]
         follow: bool,
+        /// Once it runs, open the agent's own interactive app on the same
+        /// session with its model calls still routed through Hekma (currently
+        /// supports opencode). Needs a terminal; not with --detach, --follow
+        /// or --json.
+        #[arg(long, conflicts_with_all = ["detach", "follow", "json"])]
+        open: bool,
         /// Print the result as one versioned JSON document
         #[arg(long)]
         json: bool,
@@ -2020,8 +2026,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 name,
                 detach,
                 follow,
+                open,
                 json,
-            } => cli::agent::start(&name, detach, follow, json),
+            } => cli::agent::start(&name, detach, follow, open, json),
             AgentCommands::Stop { name, set, timeout } => cli::lifecycle::run(
                 hekma_engine::RunLifecycleVerb::Stop,
                 lifecycle_args(name, set, timeout, None),

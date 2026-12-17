@@ -78,6 +78,8 @@ pub(crate) async fn show(
         instance: entry,
         still_parked: None,
         config_warnings: None,
+        run_id: None,
+        acp_session_id: None,
     }))
 }
 
@@ -262,6 +264,8 @@ pub(crate) async fn register(
                 instance: entry,
                 still_parked: None,
                 config_warnings,
+                run_id: None,
+                acp_session_id: None,
             }),
         )
             .into_response()),
@@ -367,7 +371,15 @@ pub(crate) async fn start(
     } else {
         state.engine.start(&name).await?;
     }
-    read_back_show(&state, &name).await
+    let Json(mut document) = read_back_show(&state, &name).await?;
+    document.run_id = state
+        .engine
+        .instance_run(&name)
+        .await
+        .ok()
+        .map(|run| run.record.run_id.as_str().to_string());
+    document.acp_session_id = state.engine.acp_session_id(&name).await.ok().flatten();
+    Ok(Json(document))
 }
 
 /// `POST /v0/instances/{name}/send` (story 21-4) — deliver text to the
@@ -589,6 +601,8 @@ async fn read_back_show(state: &ApiState, name: &str) -> ApiResult<Json<dto::Sho
         instance: entry,
         still_parked: None,
         config_warnings: None,
+        run_id: None,
+        acp_session_id: None,
     }))
 }
 

@@ -241,6 +241,15 @@ diagnostics! {
     /// value, not the environment, is at fault); no new exit-code number was
     /// minted (DC-4).
     AgentDrainBoundInvalid => "hekma::agent::drain_bound_invalid";
+    /// `hekma agent start --open` needs an interactive terminal on stdin and
+    /// stdout, and refuses under `CI` (exit `2`, the usage class).
+    AgentOpenNeedsTerminal => "hekma::agent::open_needs_terminal";
+    /// `hekma agent start --open` targeted an agent whose interactive app
+    /// Hekma does not know how to open yet (exit `5`, unsupported).
+    AgentOpenUnsupported => "hekma::agent::open_unsupported";
+    /// `hekma agent start --open` started the agent, but launching or running
+    /// its own app failed (exit `1`, general).
+    AgentOpenFailed => "hekma::agent::open_failed";
     /// Story 21-2: no Run has the id (exit `3`, the not-found class).
     RunNotFound => "hekma::run::not_found";
     /// Story 21-2: the Run request cannot be honored as given — nesting past the
@@ -341,7 +350,7 @@ mod tests {
             assert!(code.starts_with("hekma::"), "{code}");
             assert!(seen.insert(code), "{code} is used twice");
         }
-        assert_eq!(ALL_CODES.len(), 40);
+        assert_eq!(ALL_CODES.len(), 43);
     }
 
     /// D10: the codes are a public, stable surface, listed in
@@ -389,6 +398,15 @@ mod tests {
             ("host::refused", Box::new(ServiceHostRefused::default())),
             ("run::invalid_state", Box::new(RunInvalidState::default())),
             ("top::not_a_terminal", Box::new(TopNeedsTerminal::default())),
+            (
+                "agent::open_needs_terminal",
+                Box::new(AgentOpenNeedsTerminal::default()),
+            ),
+            (
+                "agent::open_unsupported",
+                Box::new(AgentOpenUnsupported::default()),
+            ),
+            ("agent::open_failed", Box::new(AgentOpenFailed::default())),
         ];
         for (code, err) in samples {
             assert_eq!(

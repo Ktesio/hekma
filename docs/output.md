@@ -198,6 +198,7 @@ The words of `why:` and `fix:` may change in a minor version, as all human text 
 | `hekma::agent::unknown_config_key` | `2` | The config key is not a known key |
 | `hekma::agent::duplicate_name` | `2` | An Agent Instance already has that name |
 | `hekma::agent::drain_bound_invalid` | `2` | A drain bound outside 1..=600000 ms |
+| `hekma::agent::open_needs_terminal` | `2` | `hekma agent start --open` needs a terminal on stdin and stdout, and refuses under `CI` |
 | `hekma::run::invalid` | `2` | A Run request that cannot be honoured as given |
 | `hekma::top::not_a_terminal` | `2` | `hekma top` needs a terminal on stdin and stdout, and refuses under `CI` |
 | `hekma::serve::state_dir_busy` | `2` | Another host already serves the state directory |
@@ -217,6 +218,7 @@ The words of `why:` and `fix:` may change in a minor version, as all human text 
 | `hekma::agent::resume_unsupported` | `5` | Resume of an agent whose pause is unsupported here |
 | `hekma::agent::interaction_unavailable` | `5` | No input channel this session can reach |
 | `hekma::agent::detach_refused` | `5` | A detached start of an `engine-observed` agent |
+| `hekma::agent::open_unsupported` | `5` | `hekma agent start --open` on an agent whose app is not supported |
 | `hekma::agent::interaction_timed_out` | `6` | The agent did not take its input in time |
 | `hekma::agent::io` | `1` | A file or I/O failure |
 | `hekma::agent::store` | `1` | The state store failed or is busy |
@@ -228,6 +230,7 @@ The words of `why:` and `fix:` may change in a minor version, as all human text 
 | `hekma::agent::no_metering_source` | `1` | The adapter declares no usable Metering Source |
 | `hekma::agent::no_capabilities` | `1` | The adapter declares no capabilities |
 | `hekma::agent::pause_command_failed` | `1` | The adapter's declared pause command failed |
+| `hekma::agent::open_failed` | `1` | `hekma agent start --open` could not launch or run the agent's app |
 | `hekma::host::unavailable` | `1` | The local Service Host could not be reached or started |
 | `hekma::host::refused` | `1` | The Service Host refused the request |
 | `hekma::serve::startup_failed` | `1` | `hekma serve` could not start |
