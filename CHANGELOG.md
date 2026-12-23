@@ -4,6 +4,14 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — `hekma agent start <name> --open` opens the agent's own app (starting with opencode).**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Added: `--open` on `hekma agent start <name>`** starts the agent under the local Service Host and opens its own interactive app on the same session, starting with `opencode` (`<acp.command> --standalone --session <session_id> <agent_home>`). Model calls keep routing through Hekma's metering proxy (`OPENAI_BASE_URL`) and count toward the agent's Usage Ledger and budgets. Under key custody (default), Hekma opens a short-lived child Run, gives the app that child's Run Key in `OPENAI_API_KEY` and `HEKMA_RUN_KEY` (never the real provider key), strips ambient provider variables, and closes the child Run when the app exits so its key is revoked immediately. When the app exits, the agent stays running under the Service Host (`hekma agent stop <name>`).
+> - **Pre-flight refusals start nothing:** `--open` on an unsupported agent exits `5` (`hekma::agent::open_unsupported`), without a terminal or under `CI` exits `2` (`hekma::agent::open_needs_terminal`), and conflicts with `--detach`, `--follow` and `--json` (exit `2`). If launching or running the app fails after start, it exits `1` (`hekma::agent::open_failed`) and names the running host pid.
+> - **Added (Control API & Engine):** `POST /v0/instances/{name}/start` carries additive `run_id` and `acp_session_id` on its read-back (`GET /v0/instances/{name}` and CLI `--json` documents are unchanged); `Engine::acp_session_id` and `Engine::reveal_pass_through_secrets` are additive.
+
 > **Unreleased — the `acp` kind delivers `provider.api_key` as `OPENAI_API_KEY`.**
 >
 > Announced ahead of the release that ships it:
