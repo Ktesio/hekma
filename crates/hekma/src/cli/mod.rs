@@ -12,6 +12,7 @@ pub mod kinds;
 pub mod label;
 pub mod lifecycle;
 pub(crate) mod limits;
+pub(crate) mod open;
 pub mod policy;
 pub mod proxy;
 pub mod ps;

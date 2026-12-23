@@ -2763,6 +2763,35 @@ impl Registry {
             .collect())
     }
 
+    /// Resolve `secret:NAME` values for `agent.*` pass-through leaves only,
+    /// skipping `provider.api_key` and other non-pass-through keys. Used by
+    /// `hekma agent start --open` under key custody so the CLI never reads a
+    /// custodied provider key (which may live only in the Service Host's
+    /// environment).
+    pub(crate) fn reveal_pass_through_secrets(
+        &self,
+        name: &InstanceName,
+    ) -> Result<std::collections::BTreeMap<String, String>, ConfigError> {
+        let mut effective = self.effective_config(name, ConfigLayer::empty())?;
+        let non_passthrough: Vec<String> = effective
+            .iter()
+            .filter(|(key, _)| crate::domain::config::pass_through_tail(key).is_none())
+            .map(|(key, _)| key.to_string())
+            .collect();
+        for key in non_passthrough {
+            let _ = effective.remove(&key);
+        }
+        let resolved = self
+            .resolve_secrets(&effective)
+            .map_err(|e| ConfigError::SecretReveal {
+                detail: e.to_string(),
+            })?;
+        Ok(resolved
+            .into_iter()
+            .map(|(key, secret)| (key, secret.expose_secret().to_string()))
+            .collect())
+    }
+
     /// Confirm an instance is registered, returning it (for its kind) — mapping
     /// absence/read failure into a [`ConfigError`] so the config surface never
     /// leaks a `RegistryError` across the AD-1 boundary.

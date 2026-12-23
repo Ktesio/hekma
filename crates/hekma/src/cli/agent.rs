@@ -1720,13 +1720,23 @@ fn render_usage_instance(entry: &FleetEntry) {
 /// instance is still refused before any side effect (its metering listener
 /// lives in the host and a host exit would strand it —
 /// [`EngineError::DetachRefused`] → `AgentDetachRefused`).
+/// OPEN APP (`--open`): runs pre-flight checks (supported agent and interactive
+/// terminal) before calling `/start`, then launches the agent's own interactive
+/// app (`opencode --standalone --session <id> <agent_home>`) with model calls
+/// still routed through Hekma's metering proxy (and a short-lived child Run Key
+/// under key custody, closed on exit). When the app exits, the supervised agent
+/// stays running under the Service Host.
 pub fn start(
     name: &str,
     detach: bool,
     follow: bool,
+    open: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_instance_name(name)?;
+    if open {
+        super::open::preflight(name)?;
+    }
     let prior = state_before(name);
     let body = detach.then(|| json!({ "detach": true }));
     let waiting = waiting_line(json, format!("starting {name}"), None);
@@ -1782,9 +1792,10 @@ pub fn start(
              enforcement and no usage/event delivery. Stop it with: hekma agent stop {name}",
             pid = routed.host_pid,
         ));
-    } else if !json {
+    } else if !json && !open {
         // Story 21-4 — the agent runs under the host and outlives this
-        // command (AD-12: notices → stderr, never stdout).
+        // command (AD-12: notices → stderr, never stdout). Under `--open`,
+        // `open_after_start` prints this reminder once after the app exits.
         ui::note(format!(
             "the agent runs under the local Service Host (pid {pid}) and keeps running after \
              this command exits; stop it with: hekma agent stop {name}",
@@ -1793,6 +1804,9 @@ pub fn start(
     }
     if follow {
         return logs(name, LogsArgs::follow());
+    }
+    if open {
+        return super::open::open_after_start(name, &entry, routed.value.as_ref(), routed.host_pid);
     }
     if !json {
         ui::next_hint(&format!("hekma agent logs {name} --follow"));
