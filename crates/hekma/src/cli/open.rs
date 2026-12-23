@@ -843,13 +843,17 @@ mod tests {
             plan.env.get("HERMES_HOME").map(String::as_str),
             Some("/tmp/agent-home/memory")
         );
+        let expected_isolated = Path::new("/tmp/agent-home")
+            .join("isolated-home")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             plan.env.get("HOME").map(String::as_str),
-            Some("/tmp/agent-home/isolated-home")
+            Some(expected_isolated.as_str())
         );
         assert_eq!(
             plan.env.get("XDG_CONFIG_HOME").map(String::as_str),
-            Some("/tmp/agent-home/isolated-home")
+            Some(expected_isolated.as_str())
         );
         assert_eq!(
             plan.env.get("TERM").map(String::as_str),
