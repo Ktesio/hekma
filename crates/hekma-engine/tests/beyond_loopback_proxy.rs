@@ -170,6 +170,7 @@ fn open(state: &TempDir, upstream: &Upstream) -> (Engine, u16, Tls) {
 /// [`open`], every peer treated as remote when `remote` (the test seam).
 fn open_as(state: &TempDir, upstream: &Upstream, remote: bool) -> (Engine, u16, Tls) {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -424,6 +425,7 @@ fn a_remote_peer_must_authenticate_and_a_proxy_access_credential_is_scoped_strip
 /// Reopen the same state directory beyond loopback (the bindings exist).
 fn open_again(state: &TempDir) -> (Engine, u16, Tls) {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -490,6 +492,7 @@ fn a_real_routable_peer_is_remote_without_the_seam() {
 /// A self-signed TLS server configuration (no client is attached).
 fn server_config() -> ProxyTls {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

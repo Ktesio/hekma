@@ -271,10 +271,13 @@ fn a_supervised_launchs_credentials_are_refused_on_a_listener_beyond_loopback() 
         Some((cert, pem_key)),
     );
     let port = server.addr.rsplit(':').next().unwrap().to_string();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::new_with_certs(&[
             ureq::tls::Certificate::from_der(certified.cert.der()).to_owned(),
         ]))
+        .unversioned_rustls_crypto_provider(provider)
         .build();
     let https: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)

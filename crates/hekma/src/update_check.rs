@@ -267,9 +267,16 @@ struct UreqReleaseTransport {
 #[cfg(not(tarpaulin_include))]
 impl UreqReleaseTransport {
     fn new() -> Self {
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::WebPki)
+            .unversioned_rustls_crypto_provider(provider)
+            .build();
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false)
+            .tls_config(tls)
             .build();
         Self {
             agent: config.into(),

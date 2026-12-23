@@ -257,13 +257,19 @@ pub(crate) fn ca_certs_of(
 /// store per agent, so the two are separate agents and the first that
 /// completes a verified handshake is used.
 fn remote_trusts(spec: &RemoteHost) -> Vec<ureq::tls::TlsConfig> {
+    // rustls 0.23.49 deprecated ring::default_provider in favor of aws-lc-rs;
+    // Hekma keeps the single vendored rustls+ring stack (NFR-8).
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let mut trusts = vec![ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::WebPki)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::clone(&provider))
         .build()];
     if !spec.ca_certs.is_empty() {
         trusts.push(
             ureq::tls::TlsConfig::builder()
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&spec.ca_certs))
+                .unversioned_rustls_crypto_provider(provider)
                 .build(),
         );
     }

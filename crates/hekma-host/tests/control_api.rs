@@ -3146,10 +3146,13 @@ fn a_tls_listener_answers_https_and_refuses_plain_http() {
         sink_handle.text()
     );
     let port = addr.rsplit(':').next().unwrap().to_string();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::new_with_certs(&[
             ureq::tls::Certificate::from_der(&der).to_owned(),
         ]))
+        .unversioned_rustls_crypto_provider(provider)
         .build();
     let https: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)

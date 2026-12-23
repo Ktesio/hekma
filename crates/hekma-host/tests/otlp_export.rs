@@ -1002,6 +1002,7 @@ fn tls_collector(dir: &Path) -> (Collector, PathBuf) {
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
     let ca = dir.join("collector-ca.pem");
     std::fs::write(&ca, certified.cert.pem()).unwrap();
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = Arc::new(
         rustls::ServerConfig::builder_with_provider(provider)

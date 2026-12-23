@@ -975,7 +975,7 @@ pub(super) fn clamp_tokens(value: u64) -> i64 {
 /// as a duplicate-name error.
 fn classify_insert(err: rusqlite::Error, name: &str) -> StoreError {
     if let rusqlite::Error::SqliteFailure(inner, _) = &err {
-        let ext = inner.extended_code;
+        let ext = inner.extended_code.get();
         if ext == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
             || ext == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
         {
@@ -997,7 +997,7 @@ fn classify_insert(err: rusqlite::Error, name: &str) -> StoreError {
 /// [`non_unique_constraint_maps_to_backend_not_duplicate`] guards for names.
 pub(super) fn classify_usage_insert(err: &rusqlite::Error) -> Option<RecordOutcome> {
     if let rusqlite::Error::SqliteFailure(inner, _) = err {
-        let ext = inner.extended_code;
+        let ext = inner.extended_code.get();
         if ext == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
             || ext == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
         {

@@ -110,7 +110,10 @@ thiserror = "2"
 # Run ids (story 21-2, AD-25): the ULID's 80 random bits. Already in the
 # tree through `ring` (rustls); a direct edge adds no crate (NFR-8).
 getrandom = "0.4"
-ureq = { version = "3", features = ["json"] }
+# ureq 3.6 switched its default `rustls` feature to `aws-lc-rs`; keep
+# `rustls-no-provider` + `rustls-webpki-roots` so the workspace keeps one
+# vendored rustls+ring stack (NFR-8, boundary TLS gate).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
 # `hekma top` (D2, D5, plan PR 4.1a): the terminal dashboard's rendering,
 # behind the `hekma` crate's default-on `top` feature. Synchronous, and used
 # through ratatui's OWN crossterm re-export (`ratatui::crossterm`), so

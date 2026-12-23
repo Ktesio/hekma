@@ -74,6 +74,7 @@ pub(crate) fn load_server_config(
             key_path.display()
         )
     })?;
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     // The key is parsed on its own first: a key this build cannot use is
     // named as that, and only a key that parses can then be blamed on the
