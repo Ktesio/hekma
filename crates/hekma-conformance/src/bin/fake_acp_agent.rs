@@ -404,6 +404,7 @@ fn main() {
     let mut advertise_load = false;
     let mut fail_load = false;
     let mut linger_on_eof = false;
+    let mut dump_env: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -417,6 +418,9 @@ fn main() {
                     delay = Duration::from_millis(ms);
                 }
             }
+            "--dump-env" => {
+                dump_env = args.next();
+            }
             "--advertise-load" => advertise_load = true,
             "--fail-load" => fail_load = true,
             "--linger-on-eof" => linger_on_eof = true,
@@ -425,6 +429,13 @@ fn main() {
                 let _ = other;
             }
         }
+    }
+    if let Some(path) = dump_env.or_else(|| std::env::var("FAKE_ACP_DUMP_ENV").ok()) {
+        let mut out = String::new();
+        for (key, value) in std::env::vars() {
+            out.push_str(&format!("env={key}={value}\n"));
+        }
+        let _ = std::fs::write(path, out);
     }
     eprintln!("fake_acp_agent: mode={mode} pid={}", std::process::id());
     // Story 14-5 (HERMES_HOME-under-acp delivery proof): echo the memory-home
