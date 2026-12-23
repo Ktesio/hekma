@@ -52,7 +52,7 @@ RUST_READS_GLOBS = (
     "docs/adapters/*",  # hekma-conformance/tests/gallery_manifests.rs
     "docs/adapters.md",  # gallery_manifests.rs
     "docs/meta.json",  # gallery_manifests.rs
-    "docs/source.config.ts",  # gallery_manifests.rs
+    "docs/lib/source.ts",  # gallery_manifests.rs
     "docs/manifest.md",  # hekma-conformance/src/gateway.rs
 )
 
