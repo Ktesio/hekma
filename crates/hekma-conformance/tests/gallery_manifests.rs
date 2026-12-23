@@ -234,7 +234,7 @@ fn every_gallery_manifest_conforms_under_a_path_shadowed_fake_exec() {
     }
 
     // Nav drift guard: every gallery page must appear in ALL THREE nav
-    // surfaces — docs/meta.json, docs/source.config.ts, and the index
+    // surfaces — docs/meta.json, docs/lib/source.ts, and the index
     // table — and every index link must target an existing page. A page
     // that vanishes from any surface fails the build by name.
     // CI: these docs paths are Rust inputs (RUST_READS_GLOBS in
@@ -243,8 +243,8 @@ fn every_gallery_manifest_conforms_under_a_path_shadowed_fake_exec() {
     let adapters_dir = repo_root().join("docs/adapters");
     let meta =
         std::fs::read_to_string(repo_root().join("docs/meta.json")).expect("read docs/meta.json");
-    let source_cfg = std::fs::read_to_string(repo_root().join("docs/source.config.ts"))
-        .expect("read docs/source.config.ts");
+    let source_cfg = std::fs::read_to_string(repo_root().join("docs/lib/source.ts"))
+        .expect("read docs/lib/source.ts");
     let index = std::fs::read_to_string(repo_root().join("docs/adapters.md"))
         .expect("read the gallery index");
     for entry in std::fs::read_dir(&adapters_dir)
@@ -265,7 +265,7 @@ fn every_gallery_manifest_conforms_under_a_path_shadowed_fake_exec() {
         );
         assert!(
             source_cfg.contains(&format!("'adapters/{stem}.md'")),
-            "nav drift: docs/source.config.ts does not list adapters/{stem}.md"
+            "nav drift: docs/lib/source.ts does not list adapters/{stem}.md"
         );
         assert!(
             index.contains(&format!("(adapters/{stem}.md)")),

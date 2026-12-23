@@ -1744,7 +1744,7 @@ class CiChangesTests(unittest.TestCase):
             "docs/adapters.md",
             "docs/manifest.md",
             "docs/meta.json",
-            "docs/source.config.ts",
+            "docs/lib/source.ts",
         ]
         for path in docs_only:
             self.assertFalse(ci_changes.needs_rust(path), path)
