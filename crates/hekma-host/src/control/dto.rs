@@ -122,6 +122,14 @@ pub(crate) struct ShowDocument {
     /// client tells a host that does not know the `config` field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_warnings: Option<Vec<String>>,
+    /// `start` only (additive): the open Run id of the started instance, when
+    /// one is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// `start` only (additive): the established ACP session id, for an `acp`
+    /// instance whose handshake established one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
 }
 
 /// `GET /v0/instances/{name}/status` — the runtime status read.

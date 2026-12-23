@@ -25,11 +25,11 @@
 //! | Code | Meaning | Mapped from (`crate::error` diagnostics) |
 //! |------|---------|------------------------------------------|
 //! | `0` | Success | `Ok(())` |
-//! | `1` | General/internal error (catch-all) | `AgentIo`, `AgentStore`, `AgentConfig`, `AgentLaunchFailed`, `AgentManifestInvalid`, `AgentContractIncompatible`, `AgentManifestUnreadable`, `AgentNoMeteringSource`, `AgentNoCapabilities`, `SelfUpdateFailed`, `ServeStartupFailed` (story 17-2, review finding 8: a host that cannot START is an environment/system failure — state-dir creation, lock I/O, engine open, runtime build, signal registration), `AgentPauseCommandFailed` (story 18-4: the adapter's own lifecycle command failed — the change was not applied), + any unmapped error |
-//! | `2` | Usage error (invalid invocation) | clap parse/usage (unchanged — clap exits `2` itself), `AgentInvalidName`, `AgentRegisterInvalid`, `AgentUnknownKind`, `AgentUnknownConfigKey`, `AgentDuplicateName`, `ServeStateDirBusy` (story 17-2: the state root is already served — the invocation cannot proceed here), `ServeOptionsInvalid` (story 17-2, review finding 9: a serve option value outside its documented bounds), `AgentDrainBoundInvalid` (story 18-4: a programmatic drain bound outside `1..=600000` ms — the CLI's clap range refuses it at parse time) |
+//! | `1` | General/internal error (catch-all) | `AgentIo`, `AgentStore`, `AgentConfig`, `AgentLaunchFailed`, `AgentManifestInvalid`, `AgentContractIncompatible`, `AgentManifestUnreadable`, `AgentNoMeteringSource`, `AgentNoCapabilities`, `SelfUpdateFailed`, `ServeStartupFailed` (story 17-2, review finding 8: a host that cannot START is an environment/system failure — state-dir creation, lock I/O, engine open, runtime build, signal registration), `AgentPauseCommandFailed` (story 18-4: the adapter's own lifecycle command failed — the change was not applied), `AgentOpenFailed` (launching or running the agent's app under `--open` failed), + any unmapped error |
+//! | `2` | Usage error (invalid invocation) | clap parse/usage (unchanged — clap exits `2` itself), `AgentInvalidName`, `AgentRegisterInvalid`, `AgentOpenNeedsTerminal`, `TopNeedsTerminal`, `AgentUnknownKind`, `AgentUnknownConfigKey`, `AgentDuplicateName`, `ServeStateDirBusy` (story 17-2: the state root is already served — the invocation cannot proceed here), `ServeOptionsInvalid` (story 17-2, review finding 9: a serve option value outside its documented bounds), `AgentDrainBoundInvalid` (story 18-4: a programmatic drain bound outside `1..=600000` ms — the CLI's clap range refuses it at parse time) |
 //! | `3` | Not found | `AgentNotFound`, `AgentManifestNotFound` |
 //! | `4` | Invalid state | `AgentNotRunning`, `AgentRunningRequiresForce`, `AgentInvalidTransition`, `AgentStopUnconfirmed`, `AgentMemoryHotSwap`, `AgentMemoryKindConflict`, `AgentAcpTurnInFlight` (story 14-1: a second prompt while an acp turn is in flight) |
-//! | `5` | Unsupported capability | `AgentCapabilityUnsupported`, `AgentResumeUnsupported`, `AgentInteractionUnavailable`, `AgentDetachRefused` (story 12-1: a detached start of an engine-observed instance — the operation cannot be done for this instance) |
+//! | `5` | Unsupported capability | `AgentCapabilityUnsupported`, `AgentResumeUnsupported`, `AgentInteractionUnavailable`, `AgentDetachRefused` (story 12-1: a detached start of an engine-observed instance — the operation cannot be done for this instance), `AgentOpenUnsupported` (`--open` on an agent whose app is not supported) |
 //! | `6` | Timed out | `AgentInteractionTimedOut` |
 //!
 //! ## Why a downcast classifier (not a `CliError` enum)
@@ -138,6 +138,8 @@ pub fn classify(err: &(dyn std::error::Error + 'static)) -> ExitCode {
         || err.is::<crate::error::RunInvalid>()
         // `agent register` flags that contradict each other.
         || err.is::<crate::error::AgentRegisterInvalid>()
+        // `hekma agent start --open` without a terminal, or under CI.
+        || err.is::<crate::error::AgentOpenNeedsTerminal>()
         // `hekma top` without a terminal, or under CI.
         || err.is::<crate::error::TopNeedsTerminal>()
     {
@@ -167,6 +169,8 @@ pub fn classify(err: &(dyn std::error::Error + 'static)) -> ExitCode {
         // this instance (its loopback listener dies with the command), the
         // same "unsupported for this instance" class as the capability arms.
         || err.is::<AgentDetachRefused>()
+        // `hekma agent start --open` on an agent whose app is not supported.
+        || err.is::<crate::error::AgentOpenUnsupported>()
     {
         ExitCode::Unsupported
     // 6 — timed out: a bounded operation exceeded its deadline.
@@ -268,6 +272,10 @@ mod tests {
                 message: "pause command failed".into(),
                 ..Default::default()
             }),
+            boxed(crate::error::AgentOpenFailed {
+                message: "open failed".into(),
+                ..Default::default()
+            }),
         ] {
             assert_eq!(
                 classify(err.as_ref()),
@@ -286,6 +294,10 @@ mod tests {
             }),
             boxed(crate::error::AgentRegisterInvalid {
                 message: "flags".into(),
+                ..Default::default()
+            }),
+            boxed(crate::error::AgentOpenNeedsTerminal {
+                message: "needs terminal".into(),
                 ..Default::default()
             }),
             boxed(AgentUnknownKind {
@@ -414,6 +426,10 @@ mod tests {
             // code 5 — the same capability-unsupported class, no new number (DC-4).
             boxed(crate::error::AgentResumeUnsupported {
                 message: "resume-unsupported".into(),
+                ..Default::default()
+            }),
+            boxed(crate::error::AgentOpenUnsupported {
+                message: "open-unsupported".into(),
                 ..Default::default()
             }),
             boxed(AgentInteractionUnavailable {
