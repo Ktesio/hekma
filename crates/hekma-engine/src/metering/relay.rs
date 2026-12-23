@@ -50,16 +50,24 @@ pub(crate) fn tls_config_with_root(der: &[u8]) -> Arc<rustls::ClientConfig> {
     roots
         .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
         .expect("a valid test root");
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports safe default TLS protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
 }
 
 pub(crate) fn default_tls_config() -> Arc<rustls::ClientConfig> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports safe default TLS protocol versions")
             .with_root_certificates(default_root_store())
             .with_no_client_auth(),
     )

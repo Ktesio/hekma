@@ -1711,6 +1711,7 @@ mod custody_tests {
         assert!(remote_host_origin_ok(&headers("x", None), &none, &origins));
         // The TLS wrapper's identity comparison, and a Debug that prints
         // nothing of the configuration.
+        #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(provider)

@@ -51,6 +51,7 @@ fn tls_config(extra: Vec<CertificateDer<'static>>) -> Result<rustls::ClientConfi
             .add(cert)
             .map_err(|err| format!("the --otlp-ca-file certificate is not usable: {err}"))?;
     }
+    #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
