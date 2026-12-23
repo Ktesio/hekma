@@ -2320,9 +2320,10 @@ fn engine_reads_acp_session_id_and_pass_through_secrets_independently() {
         passthrough.get("agent.TOOL_TOKEN").map(String::as_str),
         Some("tool-secret-value")
     );
+    let keys: Vec<&str> = passthrough.keys().map(String::as_str).collect();
     assert!(
         !passthrough.contains_key("provider.api_key"),
-        "pass-through secret reveal must never touch provider.api_key: {passthrough:?}"
+        "pass-through secret reveal must never touch provider.api_key; keys={keys:?}"
     );
     std::env::remove_var(tool_var);
 
