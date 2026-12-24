@@ -631,6 +631,13 @@ impl HostClient {
         }
     }
 
+    /// The same client using `bearer` as its `Authorization: Bearer` token
+    /// (for example a child Run's own Run Key on `POST /v0/runs/{id}/heartbeat`).
+    pub(crate) fn with_bearer(mut self, bearer: String) -> Self {
+        self.token = bearer;
+        self
+    }
+
     /// The same client with every call bounded by `bound` overall (story
     /// 21-6: a set act waits at most this long, then reports that it lost
     /// patience — never a hang).

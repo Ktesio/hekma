@@ -24,6 +24,7 @@ pub(super) enum CustodyStart {
         key_ref: String,
         origin: String,
         isolate_home: bool,
+        insecure_http: bool,
     },
 }
 
@@ -711,6 +712,53 @@ impl Supervisor {
         let usage_cursor = self.agent_log_len(registry, &name);
         let stderr_usage_cursor = self.agent_stderr_log_len(registry, &name);
 
+        // Pre-transition working-directory check: validate `cwd` before
+        // committing `→ starting` so a missing or non-directory path refuses
+        // cleanly without flipping the instance into `failed`.
+        let working_dir = match effective
+            .value(crate::domain::config::CWD_KEY)
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(configured) => {
+                let dir = std::path::PathBuf::from(configured);
+                if !dir.is_absolute() {
+                    return Err(EngineError::LaunchFailed {
+                        name: name.as_str().to_string(),
+                        detail: format!(
+                            "configured cwd '{}' must be an absolute directory path",
+                            dir.display()
+                        ),
+                    });
+                }
+                match std::fs::metadata(&dir) {
+                    Ok(meta) if meta.is_dir() => dir,
+                    Ok(_) => {
+                        return Err(EngineError::LaunchFailed {
+                            name: name.as_str().to_string(),
+                            detail: format!(
+                                "configured cwd '{}' is not a directory; set cwd to an existing \
+                                 directory",
+                                dir.display()
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        return Err(EngineError::LaunchFailed {
+                            name: name.as_str().to_string(),
+                            detail: format!(
+                                "configured cwd '{}' could not be accessed ({err}); create the \
+                                 directory or update cwd",
+                                dir.display()
+                            ),
+                        });
+                    }
+                }
+            }
+            None => home.clone(),
+        };
+
         // (3) registered/stopped/failed → starting — TRANSACTIONALLY (story
         // 15-6). The state persist and the AUTHORITATIVE backing read share
         // ONE `BEGIN IMMEDIATE` transaction, conditional on the state and
@@ -781,7 +829,7 @@ impl Supervisor {
             exec: launch.exec.clone(),
             args: launch.args,
             env: launch.env,
-            working_dir: home.clone(),
+            working_dir: working_dir.clone(),
             log_file: stdout_capture,
             // Story 4-2 (AC-E): capture is unconditional, computed from the
             // SAME Registry path authority as `log_file` (never gated on
@@ -933,10 +981,17 @@ impl Supervisor {
             // Run's life.
             custody: Some(match &custody {
                 CustodyStart::On {
-                    key_ref, origin, ..
+                    key_ref,
+                    origin,
+                    insecure_http,
+                    ..
                 } => crate::ports::RunCustodyRow {
                     state: "on".to_string(),
-                    reason: "held".to_string(),
+                    reason: if *insecure_http {
+                        "insecure-http-custody".to_string()
+                    } else {
+                        "held".to_string()
+                    },
                     origin: Some(origin.clone()),
                     key_ref: Some(key_ref.clone()),
                 },
@@ -1034,7 +1089,11 @@ impl Supervisor {
                 capture,
             ) {
                 Ok(connection) => {
-                    match crate::acp::handshake(&connection, &home, resume_session.as_deref()) {
+                    match crate::acp::handshake(
+                        &connection,
+                        &working_dir,
+                        resume_session.as_deref(),
+                    ) {
                         Ok(outcome) => {
                             // Story 14-2 (D4): persist the established session id
                             // at the point the connection establishes it — the
@@ -1660,10 +1719,21 @@ impl Supervisor {
             .value(PROVIDER_ISOLATE_HOME_KEY)
             .and_then(toml::Value::as_str)
             == Some("on");
+        if resolved.insecure_http {
+            let http_notice = format!(
+                "{}: key custody is using explicit allow_insecure_http = true for private-network \
+                 HTTP origin '{}' (secret '{}')",
+                name.as_str(),
+                resolved.origin,
+                resolved.name,
+            );
+            self.emit_diagnostic(&http_notice);
+        }
         Ok(CustodyStart::On {
             key_ref: resolved.key_ref,
             origin: resolved.origin,
             isolate_home,
+            insecure_http: resolved.insecure_http,
         })
     }
 

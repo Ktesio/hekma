@@ -43,6 +43,9 @@ pub struct ServeFlags {
     pub proxy_tls_key: Option<String>,
     /// `--proxy-public-host <name>` (story 22-5).
     pub proxy_public_host: Option<String>,
+    /// `--proxy-upstream-ca-file <pem>`: extra PEM CA roots for outbound
+    /// metering proxy HTTPS connections.
+    pub proxy_upstream_ca_file: Option<String>,
     /// `--no-identity-headers` (story 23-1): send neither
     /// `x-hekma-run-id` nor `x-hekma-labels` to the model provider.
     pub no_identity_headers: bool,
@@ -149,6 +152,7 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         proxy_tls_cert: flags.proxy_tls_cert.map(PathBuf::from),
         proxy_tls_key: flags.proxy_tls_key.map(PathBuf::from),
         proxy_public_host: flags.proxy_public_host,
+        proxy_upstream_ca_file: flags.proxy_upstream_ca_file.map(PathBuf::from),
         // Story 21-8: a flag overrides the stored setting for this run
         // only; none follows it.
         identity_headers: match (flags.identity_headers, flags.no_identity_headers) {
