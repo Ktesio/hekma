@@ -893,6 +893,10 @@ struct InstanceState {
     /// correct — a new operator session deserves to hear about a degraded
     /// read again).
     liveness_lookup_err_names: std::collections::HashSet<InstanceName>,
+    /// Phase 3A (AD-18 off-lock stop): instances whose `backend.stop` is
+    /// currently executing off-lock. Guards concurrent `stop` and `remove`
+    /// while neither global mutex is held.
+    stopping_in_flight: std::collections::HashSet<InstanceName>,
 }
 
 /// The lifecycle supervisor: owns running process handles + drives transitions.
@@ -2746,6 +2750,7 @@ mod commit;
 mod drain;
 mod interaction;
 mod lifecycle;
+pub(crate) use lifecycle::{execute_stop_off_lock, StopPrep};
 pub(crate) mod proc;
 
 pub use drain::DrainOutcome;

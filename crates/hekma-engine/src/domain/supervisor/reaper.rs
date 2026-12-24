@@ -234,7 +234,45 @@ impl Supervisor {
     /// verbatim. A paused instance is NEVER probed (a suspended process cannot
     /// heartbeat — the exact-`running` guard, silent by design), and an
     /// instance with no declared check behaves byte-identically to before.
+    /// Collect `(name, check, agent_home)` for every running instance that
+    /// declares a `[liveness]` check so the engine's reaper loop can evaluate
+    /// all probes concurrently OFF-LOCK (Phase 3A / PR 3.1).
+    pub(crate) fn collect_liveness_targets(
+        &self,
+        registry: &Registry,
+    ) -> Vec<(
+        InstanceName,
+        hekma_adapter_api::LivenessCheck,
+        std::path::PathBuf,
+    )> {
+        self.instances
+            .running
+            .iter()
+            .filter_map(|(name, supervised)| {
+                let check = supervised.liveness_check.as_ref()?;
+                let running = registry
+                    .lookup(name)
+                    .is_ok_and(|inst| inst.state == LifecycleState::Running);
+                if !running {
+                    return None;
+                }
+                Some((name.clone(), check.clone(), registry.agent_home(name)))
+            })
+            .collect()
+    }
+
     pub fn poll_once(&mut self, registry: &Registry) -> Vec<RestartPlan> {
+        self.poll_once_with_liveness(registry, None)
+    }
+
+    /// Run one reaper poll pass, consuming any `prefetched_liveness` probe
+    /// signals evaluated concurrently off-lock so `http-get` liveness timeouts
+    /// never hold the global engine locks.
+    pub(crate) fn poll_once_with_liveness(
+        &mut self,
+        registry: &Registry,
+        prefetched_liveness: Option<&std::collections::HashMap<InstanceName, LivenessSignal>>,
+    ) -> Vec<RestartPlan> {
         // First, INGEST self-reported usage from every running instance's captured
         // output (story 3-1): the reaper is the natural cadence for draining the
         // agent-output log into the Usage Ledger while an instance is `running`.
@@ -878,8 +916,13 @@ impl Supervisor {
                 }
             }
             let max_age_ms = check.max_age_ms();
-            let failing_now =
-                liveness::evaluate(&check, &registry.agent_home(&name)) == LivenessSignal::Failing;
+            let failing_now = match prefetched_liveness.and_then(|map| map.get(&name)) {
+                Some(sig) => *sig == LivenessSignal::Failing,
+                None => {
+                    liveness::evaluate(&check, &registry.agent_home(&name))
+                        == LivenessSignal::Failing
+                }
+            };
             match liveness::window_decision(failing_since, failing_now, max_age_ms) {
                 WindowDecision::Healthy => {}
                 WindowDecision::WithinWindow { .. } => {

@@ -50,8 +50,8 @@ use nix::unistd::{setsid, Pid};
 #[cfg(test)]
 use crate::ports::LogCaptureMode;
 use crate::ports::{
-    spawn_output_capture, write_stdin_bounded, BackendError, LogCapture, ProcessBackend,
-    ProcessFingerprint, ProcessStatus, SecretError, SpawnSpec, StdinState, StopOutcome,
+    write_stdin_bounded, BackendError, LogCapture, ProcessBackend, ProcessFingerprint,
+    ProcessStatus, SecretError, SharedLogTailer, SpawnSpec, StdinState, StopOutcome,
     KILL_CONFIRM_TIMEOUT, STDIN_WRITE_TIMEOUT,
 };
 
@@ -157,13 +157,17 @@ pub struct UnixProcess {
 ///
 /// Stateless — each running process is owned by its [`UnixProcess`] handle, held
 /// by the supervisor. Constructed via [`crate::backends::current`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UnixBackend;
+#[derive(Clone, Debug, Default)]
+pub struct UnixBackend {
+    tailer: SharedLogTailer,
+}
 
 impl UnixBackend {
-    /// Construct the backend.
+    /// Construct the backend with its engine-owned O(1) adaptive log tailer.
     pub fn new() -> Self {
-        UnixBackend
+        UnixBackend {
+            tailer: SharedLogTailer::new(),
+        }
     }
 }
 
@@ -480,7 +484,7 @@ impl ProcessBackend for UnixBackend {
         // which is what makes this crash-immune: nothing depends on a
         // handle this engine session holds.
         let log_capture = capture.map(|(stdout_raw_path, stderr_raw_path, attributed_log_path)| {
-            spawn_output_capture(
+            self.tailer.spawn_capture(
                 stdout_raw_path,
                 stderr_raw_path,
                 attributed_log_path,

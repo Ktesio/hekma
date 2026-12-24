@@ -106,8 +106,8 @@ use windows_sys::Win32::System::Threading::{
 #[cfg(test)]
 use crate::ports::LogCaptureMode;
 use crate::ports::{
-    spawn_output_capture, write_stdin_bounded, BackendError, LogCapture, ProcessBackend,
-    ProcessFingerprint, ProcessStatus, SecretError, SpawnSpec, StdinState, StopOutcome,
+    write_stdin_bounded, BackendError, LogCapture, ProcessBackend, ProcessFingerprint,
+    ProcessStatus, SecretError, SharedLogTailer, SpawnSpec, StdinState, StopOutcome,
     KILL_CONFIRM_TIMEOUT, STDIN_WRITE_TIMEOUT,
 };
 
@@ -247,8 +247,19 @@ impl Drop for WindowsProcess {
 ///
 /// Stateless — each running process is owned by its [`WindowsProcess`] handle.
 /// Constructed via [`crate::backends::current`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WindowsBackend;
+#[derive(Clone, Debug, Default)]
+pub struct WindowsBackend {
+    tailer: SharedLogTailer,
+}
+
+impl WindowsBackend {
+    /// Construct the backend with its engine-owned O(1) adaptive log tailer.
+    pub fn new() -> Self {
+        WindowsBackend {
+            tailer: SharedLogTailer::new(),
+        }
+    }
+}
 
 /// The OS-baseline environment FLOOR (review finding 7): the variables an
 /// `inherit_env: false` child keeps BEYOND its declared mappings — the
@@ -636,7 +647,7 @@ impl ProcessBackend for WindowsBackend {
         // since neither stream was piped) — the tailer it starts reopens
         // them by path on every poll, which is what makes this crash-immune.
         let log_capture = capture.map(|(stdout_raw_path, stderr_raw_path, attributed_log_path)| {
-            spawn_output_capture(
+            self.tailer.spawn_capture(
                 stdout_raw_path,
                 stderr_raw_path,
                 attributed_log_path,

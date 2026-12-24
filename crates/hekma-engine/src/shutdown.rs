@@ -316,55 +316,82 @@ async fn stop_pass(
     if plan.is_empty() {
         return false;
     }
-    for name in &plan {
+    // Phase 3A (PR 3.1): fan out all live agent stops concurrently via JoinSet
+    // (bounded concurrency = 64). Because `Engine::stop_off_lock` drops both
+    // global locks across `backend.stop`, N slow agents now drain in
+    // `1 × window` instead of `N × window`. Outcomes are sorted back into
+    // deterministic fleet order.
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+    let rt = engine.rt_handle();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, name) in plan.into_iter().enumerate() {
         notes.note(&format!(
             "stopping {name} (graceful window {}s) ...",
             window.as_secs_f32()
         ));
-        // Each outcome is noted the moment it settles (AI-18: the
-        // per-instance stop result is an operator notice, not just a return
-        // value — a direct shutdown caller sees the same stream serve does).
-        // The ladders serialize under the supervision lock regardless (see
-        // the module doc's wall-clock statement), so a sequential loop costs
-        // nothing over concurrent issuance.
-        let outcome = stop_one(engine, name, window).await;
-        notes.note(&outcome.to_string());
-        outcomes.push(outcome);
+        let inner = engine.inner_arc();
+        let rt_clone = rt.clone();
+        let permit_sem = std::sync::Arc::clone(&sem);
+        set.spawn_on(
+            async move {
+                let _permit = permit_sem.acquire_owned().await.ok();
+                let outcome = stop_one_inner(rt_clone, inner, &name, window).await;
+                (idx, outcome)
+            },
+            &rt,
+        );
     }
+    let mut pass_outcomes: Vec<(usize, DrainOutcome)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, outcome)) = joined {
+            notes.note(&outcome.to_string());
+            pass_outcomes.push((idx, outcome));
+        }
+    }
+    pass_outcomes.sort_by_key(|(idx, _)| *idx);
+    outcomes.extend(pass_outcomes.into_iter().map(|(_, outcome)| outcome));
     true
 }
 
-/// ONE instance's bounded stop → its classified outcome. The classification
-/// is honest by construction (finding 6): a stop error against an instance
-/// the engine now reports as ended (stopped/failed) is `ExitedOnItsOwn`,
-/// not `Failed`.
-async fn stop_one(engine: &Engine, name: &str, window: Duration) -> DrainOutcome {
-    match engine.stop(name, Some(window)).await {
+/// ONE instance's bounded stop → its classified outcome (runs off-lock inside
+/// the parallel shutdown `JoinSet`). The classification is honest by
+/// construction (finding 6): a stop error against an instance the engine now
+/// reports as ended (stopped/failed) is `ExitedOnItsOwn`, not `Failed`.
+async fn stop_one_inner(
+    rt: tokio::runtime::Handle,
+    inner: std::sync::Arc<crate::engine::EngineInner>,
+    name: &str,
+    window: Duration,
+) -> DrainOutcome {
+    match Engine::stop_off_lock(
+        rt.clone(),
+        std::sync::Arc::clone(&inner),
+        name.to_string(),
+        Some(window),
+    )
+    .await
+    {
         Ok(_instance) => {
-            // The stop committed; read WHICH ladder arm ran from the
-            // instance's committed transition log (the same committed-state
-            // seam every consumer uses — never a guess).
-            let result = match engine.transition_events(name).await {
-                Ok(events) => {
-                    match events.into_iter().rev().find(|event| {
-                        matches!(
-                            event.cause,
-                            TransitionCause::StopGraceful | TransitionCause::StopForced { .. }
-                        )
-                    }) {
-                        Some(event) => match event.cause {
-                            TransitionCause::StopGraceful => StopResult::Graceful,
-                            TransitionCause::StopForced { .. } => StopResult::Forced,
-                            _ => StopResult::Unverified(
-                                "the newest stop transition was neither graceful nor forced"
-                                    .to_string(),
-                            ),
-                        },
-                        None => StopResult::Unverified(
-                            "no stop transition found in the instance's event log".to_string(),
+            let result = match Engine::transition_events_on_inner(rt, inner, name.to_string()).await
+            {
+                Ok(events) => match events.into_iter().rev().find(|event| {
+                    matches!(
+                        event.cause,
+                        TransitionCause::StopGraceful | TransitionCause::StopForced { .. }
+                    )
+                }) {
+                    Some(event) => match event.cause {
+                        TransitionCause::StopGraceful => StopResult::Graceful,
+                        TransitionCause::StopForced { .. } => StopResult::Forced,
+                        _ => StopResult::Unverified(
+                            "the newest stop transition was neither graceful nor forced"
+                                .to_string(),
                         ),
-                    }
-                }
+                    },
+                    None => StopResult::Unverified(
+                        "no stop transition found in the instance's event log".to_string(),
+                    ),
+                },
                 Err(err) => StopResult::Unverified(err.to_string()),
             };
             DrainOutcome {
@@ -373,19 +400,7 @@ async fn stop_one(engine: &Engine, name: &str, window: Duration) -> DrainOutcome
             }
         }
         Err(err) => {
-            // Finding 6: the stop errored — but WHY? If the instance ended
-            // on its own mid-drain (state now stopped/failed), the honest
-            // outcome is "already ended on its own; the ladder was not
-            // needed" (the orphan-adoption honesty pattern), NOT a `Failed`
-            // that reads as if an agent survived the drain. Any other error
-            // (unreadable fleet included) is `Failed` with the reason.
-            let state_now = match engine.fleet().await {
-                Ok(fleet) => fleet
-                    .into_iter()
-                    .find(|entry| entry.name.as_str() == name)
-                    .map(|entry| entry.state),
-                Err(_) => None,
-            };
+            let state_now = Engine::instance_state_on_inner(rt, inner, name.to_string()).await;
             let ended_on_its_own = matches!(
                 state_now,
                 Some(LifecycleState::Stopped) | Some(LifecycleState::Failed)

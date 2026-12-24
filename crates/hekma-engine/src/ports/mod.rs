@@ -27,8 +27,7 @@ mod usage_source;
 pub use memory_backing::{GuaranteeLevel, MemoryBacking, MemoryBackingKind, MemoryBackingStatus};
 
 pub(crate) use process_backend::{
-    spawn_output_capture, write_stdin_bounded, LogCapture, LOG_ROTATE_GENERATIONS,
-    LOG_ROTATE_MAX_BYTES,
+    write_stdin_bounded, LogCapture, SharedLogTailer, LOG_ROTATE_GENERATIONS, LOG_ROTATE_MAX_BYTES,
 };
 pub use process_backend::{
     BackendError, LogCaptureMode, ProcessBackend, ProcessFingerprint, ProcessStatus, SpawnSpec,
