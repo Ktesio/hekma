@@ -378,7 +378,7 @@ pub fn shim_supported() -> bool {
 struct ShimReaperState {
     children: Vec<std::process::Child>,
     started: bool,
-    shutdown: bool,
+    owner_dropped: bool,
 }
 
 struct SharedShimReaperInner {
@@ -386,69 +386,75 @@ struct SharedShimReaperInner {
     wake: std::sync::Condvar,
 }
 
-impl Drop for SharedShimReaperInner {
+/// Owner-side drop guard: wakes the sleeping reaper immediately on drop while
+/// allowing the worker thread to finish reaping any still-live Shim children
+/// before exiting (no `<defunct>` zombies left behind if an engine drops
+/// while Shims are still alive in Handoff mode).
+struct SharedShimReaperGuard {
+    inner: std::sync::Arc<SharedShimReaperInner>,
+}
+
+impl Drop for SharedShimReaperGuard {
     fn drop(&mut self) {
         let mut state = self
+            .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.shutdown = true;
-        self.wake.notify_all();
+        state.owner_dropped = true;
+        self.inner.wake.notify_all();
     }
 }
 
 /// Engine-owned O(1) background reaper for spawned Shim processes (Phase 3A /
 /// PR 3.2). Zero global/static state (`embed_clean` compliant): starts its
 /// single reaper thread lazily on the first Shim spawn and exits cleanly on
-/// drop.
+/// drop once all tracked Shim children have been reaped.
 #[derive(Clone)]
 pub(crate) struct SharedShimReaper {
-    inner: std::sync::Arc<SharedShimReaperInner>,
-}
-
-impl Default for SharedShimReaper {
-    fn default() -> Self {
-        Self::new()
-    }
+    guard: std::sync::Arc<SharedShimReaperGuard>,
 }
 
 impl SharedShimReaper {
     pub(crate) fn new() -> Self {
         Self {
-            inner: std::sync::Arc::new(SharedShimReaperInner {
-                state: std::sync::Mutex::new(ShimReaperState {
-                    children: Vec::new(),
-                    started: false,
-                    shutdown: false,
+            guard: std::sync::Arc::new(SharedShimReaperGuard {
+                inner: std::sync::Arc::new(SharedShimReaperInner {
+                    state: std::sync::Mutex::new(ShimReaperState {
+                        children: Vec::new(),
+                        started: false,
+                        owner_dropped: false,
+                    }),
+                    wake: std::sync::Condvar::new(),
                 }),
-                wake: std::sync::Condvar::new(),
             }),
         }
     }
 
     pub(crate) fn track(&self, child: std::process::Child) {
-        let mut state = self
-            .inner
+        let inner = &self.guard.inner;
+        let mut state = inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.shutdown {
-            return;
-        }
         state.children.push(child);
         if !state.started {
-            state.started = true;
-            let weak = std::sync::Arc::downgrade(&self.inner);
-            let _ = std::thread::Builder::new()
+            let worker_inner = std::sync::Arc::clone(inner);
+            if std::thread::Builder::new()
                 .name("hekma-shim-reaper".to_string())
-                .spawn(move || run_shared_shim_reaper(weak));
+                .spawn(move || run_shared_shim_reaper(worker_inner))
+                .is_ok()
+            {
+                state.started = true;
+            }
         }
-        self.inner.wake.notify_one();
+        inner.wake.notify_one();
     }
 
     #[cfg(test)]
     fn pending_count(&self) -> usize {
-        self.inner
+        self.guard
+            .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -457,30 +463,22 @@ impl SharedShimReaper {
     }
 }
 
-fn run_shared_shim_reaper(weak: std::sync::Weak<SharedShimReaperInner>) {
+fn run_shared_shim_reaper(inner: std::sync::Arc<SharedShimReaperInner>) {
     loop {
-        let Some(inner) = weak.upgrade() else {
-            break;
-        };
         let mut state = inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while state.children.is_empty() && !state.shutdown {
-            let (guard, _) = inner
+        while state.children.is_empty() && !state.owner_dropped {
+            state = inner
                 .wake
-                .wait_timeout(state, std::time::Duration::from_millis(250))
+                .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state = guard;
-            if std::sync::Arc::strong_count(&inner) == 1 {
-                state.shutdown = true;
-                break;
-            }
         }
         state
             .children
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-        if state.shutdown {
+        if state.children.is_empty() && state.owner_dropped {
             break;
         }
         if !state.children.is_empty() {

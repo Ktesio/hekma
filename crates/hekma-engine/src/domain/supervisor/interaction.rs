@@ -214,7 +214,16 @@ impl Supervisor {
     /// token totals; a `None` simply means "no active Run" (current-run totals are
     /// zero). Held in memory alongside the process handle for this engine lifetime.
     pub fn current_run_id(&self, name: &InstanceName) -> Option<RunId> {
-        self.instances.running.get(name).map(|s| s.run_id.clone())
+        self.instances
+            .running
+            .get(name)
+            .map(|s| s.run_id.clone())
+            .or_else(|| {
+                self.instances
+                    .stopping_in_flight
+                    .get(name)
+                    .and_then(|s| s.run_id.clone())
+            })
     }
 
     /// Read the recorded [`TransitionEvent`]s for an instance from its log

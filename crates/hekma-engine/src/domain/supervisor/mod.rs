@@ -894,9 +894,16 @@ struct InstanceState {
     /// read again).
     liveness_lookup_err_names: std::collections::HashSet<InstanceName>,
     /// Phase 3A (AD-18 off-lock stop): instances whose `backend.stop` is
-    /// currently executing off-lock. Guards concurrent `stop` and `remove`
-    /// while neither global mutex is held.
-    stopping_in_flight: std::collections::HashSet<InstanceName>,
+    /// currently executing off-lock. Holds the instance's `run_id` (so
+    /// concurrent `fleet()` reads do not transiently dip to 0) and a
+    /// completion notifier so `Engine::shutdown` can wait for in-flight
+    /// operator stops before returning.
+    stopping_in_flight: HashMap<InstanceName, StoppingInFlight>,
+}
+
+pub(crate) struct StoppingInFlight {
+    pub(crate) run_id: Option<RunId>,
+    pub(crate) done: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// The lifecycle supervisor: owns running process handles + drives transitions.
@@ -907,11 +914,15 @@ struct InstanceState {
 /// context, story 3-1), the self-reported [`UsageSource`](crate::ports::UsageSource)
 /// ingestion adapter, and the [`BackoffSchedule`] the restart executor uses
 /// (production 1s×2 cap 60s; tests inject a scaled one).
+///
+/// Field drop order matters: `instances` is declared BEFORE `shared` so all
+/// live process handles drop and call `LogCapture::signal_stop()` before the
+/// backend's `SharedLogTailer` drops and shuts down its worker thread.
 pub struct Supervisor {
+    /// AD-18 Step 4b: the per-instance state (dropped BEFORE `shared`).
+    instances: InstanceState,
     /// AD-18 Step 4: the shared, `&self`-shaped state.
     shared: SupervisorShared,
-    /// AD-18 Step 4b: the per-instance state.
-    instances: InstanceState,
     /// Story 22-4: the provider-host list (set when Shim launches are on).
     bypass_feed: Option<std::sync::Arc<crate::domain::bypass::BypassFeed>>,
     /// Story 24-3: the instances the latest adoption pass took over.
@@ -1074,6 +1085,11 @@ pub struct Supervisor {
     /// compiled outside the lib's own test builds).
     #[cfg(test)]
     stop_fault_pids: std::collections::HashMap<u32, StopFault>,
+    /// cfg(test) seam (Phase 3A): deterministic delay injected inside
+    /// `execute_stop_off_lock` so concurrent off-lock stop/remove/cancel/
+    /// parallel-shutdown tests run reliably on Linux, macOS, and Windows.
+    #[cfg(test)]
+    pub(crate) stop_delay_ms: std::sync::atomic::AtomicU64,
     /// Coverage second pass (epic 20-1) — cfg(test) FAULT-INJECTION SEAM at
     /// the adoption-lease CAS ([`Registry::try_acquire_adoption_lease`]): an
     /// instance named here makes the CAS behave as the fault names — `Lost`
@@ -1387,6 +1403,8 @@ impl Supervisor {
             #[cfg(test)]
             stop_fault_pids: std::collections::HashMap::new(),
             #[cfg(test)]
+            stop_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             adoption_lease_faults: std::collections::HashMap::new(),
             #[cfg(test)]
             spawn_recheck_fault_names: std::collections::HashSet::new(),
@@ -1452,6 +1470,8 @@ impl Supervisor {
             #[cfg(test)]
             stop_fault_pids: std::collections::HashMap::new(),
             #[cfg(test)]
+            stop_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             adoption_lease_faults: std::collections::HashMap::new(),
             #[cfg(test)]
             spawn_recheck_fault_names: std::collections::HashSet::new(),
@@ -1515,6 +1535,8 @@ impl Supervisor {
             breach_record_fault_names: std::collections::HashSet::new(),
             #[cfg(test)]
             stop_fault_pids: std::collections::HashMap::new(),
+            #[cfg(test)]
+            stop_delay_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             adoption_lease_faults: std::collections::HashMap::new(),
             #[cfg(test)]
@@ -2750,7 +2772,8 @@ mod commit;
 mod drain;
 mod interaction;
 mod lifecycle;
-pub(crate) use lifecycle::{execute_stop_off_lock, StopPrep};
+pub(crate) use lifecycle::{execute_stop_off_lock, StopPrep, StopWork};
+pub(crate) use reaper::PrefetchedLiveness;
 pub(crate) mod proc;
 
 pub use drain::DrainOutcome;

@@ -14,16 +14,12 @@
 //! Semantics (unchanged from the host-era drain; the story 17-2 review
 //! findings survive the move):
 //!
-//! * **Finding 4 — every live row's stop runs through the ladder.** The stops
-//!   are issued one per agent in fleet order. The WALL CLOCK, honestly
-//!   stated: the engine's stop ladder runs under its supervision lock (the
-//!   ratified coarse two-mutex model), so instances that must run out their
-//!   full graceful window before the force-kill escalation QUEUE behind each
-//!   other — worst case Σ(window) over the fleet. (The host-era drain issued
-//!   the stops through a `JoinSet`; under that lock the ladders serialized
-//!   anyway, so the wall clock is identical — the sequential loop just makes
-//!   each agent's `stopping …` notice and its outcome adjacent, which is the
-//!   more readable shutdown stream.)
+//! * **Finding 4 — every live row's stop runs through the ladder.** Stops fan
+//!   out concurrently (bounded parallelism = 64) through the engine's off-lock
+//!   stop ladder (Phase 3A / PR 3.1), so N slow agents drain in ~1×window
+//!   instead of N×window; outcomes are sorted back into deterministic fleet
+//!   order. Any concurrent operator stops already in flight are awaited before
+//!   the final roll-up so shutdown never returns mid-stop.
 //! * **Finding 5 — the plan is re-enumerated**: an instance that enters a
 //!   live state after the first snapshot (a concurrent `start`, a restart
 //!   policy firing mid-drain) gets ONE extra ladder pass; anything still
@@ -240,6 +236,10 @@ async fn drain_except(
     // un-stoppable instance.
     let newcomer_found = stop_pass(engine, window, notes, &mut attempted, &mut outcomes).await;
 
+    // Wait for any concurrent operator off-lock stops already in flight so
+    // shutdown never returns while an agent is mid-stop (Phase 3A AI-55 fix).
+    engine.wait_for_stopping_in_flight().await;
+
     if !found_any && !newcomer_found {
         if released {
             notes.note("no agent is held directly; nothing to stop");
@@ -324,6 +324,8 @@ async fn stop_pass(
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
     let rt = engine.rt_handle();
     let mut set = tokio::task::JoinSet::new();
+    let mut task_meta: std::collections::HashMap<tokio::task::Id, (usize, String)> =
+        std::collections::HashMap::new();
     for (idx, name) in plan.into_iter().enumerate() {
         notes.note(&format!(
             "stopping {name} (graceful window {}s) ...",
@@ -332,20 +334,35 @@ async fn stop_pass(
         let inner = engine.inner_arc();
         let rt_clone = rt.clone();
         let permit_sem = std::sync::Arc::clone(&sem);
-        set.spawn_on(
+        let task_name = name.clone();
+        let handle = set.spawn_on(
             async move {
                 let _permit = permit_sem.acquire_owned().await.ok();
-                let outcome = stop_one_inner(rt_clone, inner, &name, window).await;
+                let outcome = stop_one_inner(rt_clone, inner, &task_name, window).await;
                 (idx, outcome)
             },
             &rt,
         );
+        task_meta.insert(handle.id(), (idx, name));
     }
     let mut pass_outcomes: Vec<(usize, DrainOutcome)> = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok((idx, outcome)) = joined {
-            notes.note(&outcome.to_string());
-            pass_outcomes.push((idx, outcome));
+    while let Some(joined) = set.join_next_with_id().await {
+        match joined {
+            Ok((_, (idx, outcome))) => {
+                notes.note(&outcome.to_string());
+                pass_outcomes.push((idx, outcome));
+            }
+            Err(join_err) => {
+                let (idx, name) = task_meta
+                    .remove(&join_err.id())
+                    .unwrap_or((usize::MAX, "<unknown>".to_string()));
+                let outcome = DrainOutcome {
+                    name,
+                    result: StopResult::Failed(format!("stop task failed: {join_err}")),
+                };
+                notes.note(&outcome.to_string());
+                pass_outcomes.push((idx, outcome));
+            }
         }
     }
     pass_outcomes.sort_by_key(|(idx, _)| *idx);

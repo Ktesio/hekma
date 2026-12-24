@@ -1725,37 +1725,59 @@ impl Engine {
                     }
                 }
                 let targets_inner = Arc::clone(&inner);
-                let liveness_targets = tokio::task::spawn_blocking(move || {
+                let collected = tokio::task::spawn_blocking(move || {
                     let registry = targets_inner.registry.critical();
                     let supervisor = targets_inner.supervisor.after(&registry);
                     supervisor.collect_liveness_targets(&registry)
                 })
-                .await
-                .unwrap_or_default();
+                .await;
+                let targets_seen =
+                    watch.outcome(ReaperPart::Poll, collected, inner.state_poisoned());
+                if Self::reaper_said(&inner, &lost_said, targets_seen.note, targets_seen.stop).await
+                {
+                    break;
+                }
+                let liveness_targets = targets_seen.value.unwrap_or_default();
                 let prefetched_liveness = if liveness_targets.is_empty() {
                     None
                 } else {
-                    // Evaluate declared liveness probes concurrently OFF-LOCK
-                    // (bounded parallelism = 32) so slow HTTP checks never
-                    // stall global engine locks.
+                    // Evaluate declared `http-get` liveness probes concurrently
+                    // OFF-LOCK (bounded parallelism = 32) so slow network
+                    // checks never stall global engine locks. Each result
+                    // carries its `(run_id, launch_generation, running_since)`
+                    // identity and `probed_at` timestamp so stale probes from
+                    // before a restart/resume cannot be misapplied and sibling
+                    // probe latency cannot inflate `failing_since`.
                     let sem = Arc::new(tokio::sync::Semaphore::new(32));
                     let mut set = tokio::task::JoinSet::new();
-                    for (name, check, home) in liveness_targets {
+                    for target in liveness_targets {
                         let permit_sem = Arc::clone(&sem);
                         set.spawn(async move {
                             let _permit = permit_sem.acquire_owned().await.ok();
+                            let check = target.check;
+                            let home = target.home;
                             let sig = tokio::task::spawn_blocking(move || {
                                 crate::domain::liveness::evaluate(&check, &home)
                             })
                             .await
-                            .unwrap_or(crate::domain::liveness::LivenessSignal::Failing);
-                            (name, sig)
+                            .ok()?;
+                            let probed_at = std::time::Instant::now();
+                            Some((
+                                target.name,
+                                crate::domain::PrefetchedLiveness {
+                                    run_id: target.run_id,
+                                    launch_generation: target.launch_generation,
+                                    running_since: target.running_since,
+                                    signal: sig,
+                                    probed_at,
+                                },
+                            ))
                         });
                     }
                     let mut map = std::collections::HashMap::new();
                     while let Some(joined) = set.join_next().await {
-                        if let Ok((name, sig)) = joined {
-                            map.insert(name, sig);
+                        if let Ok(Some((name, prefetched))) = joined {
+                            map.insert(name, prefetched);
                         }
                     }
                     Some(map)
@@ -2063,10 +2085,14 @@ impl Engine {
         self.refuse_if_read_only().map_err(RegistryError::Store)?;
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
-        // Phase 3A: check for an active off-lock stop or prepare an off-lock
-        // pre-remove stop so `remove --force` never holds global locks across
-        // the stop window and never deletes a row mid-stop.
-        let stop_prep = {
+        // Phase 3A: never drop global locks between checking/finishing stop and
+        // `registry.remove_row` (closes AI-11/NFR-1 TOCTOU), while still
+        // running `backend.stop` and `delete_home` completely off-lock.
+        enum RemoveStep {
+            Removed(InstanceName),
+            StopThenRemove(Box<crate::domain::StopWork>),
+        }
+        let step = {
             let inner = Arc::clone(&inner);
             let name = name.clone();
             self.run_blocking(move || {
@@ -2088,59 +2114,74 @@ impl Engine {
                         );
                         let will_delete = force || instance.state.is_removable_without_force();
                         if live && will_delete {
-                            return supervisor
+                            match supervisor
                                 .prepare_stop(&registry, &name, None, None, None)
-                                .map(Some)
-                                .map_err(stop_error_to_registry);
+                                .map_err(stop_error_to_registry)?
+                            {
+                                crate::domain::StopPrep::RunOffLock(work) => {
+                                    return Ok(RemoveStep::StopThenRemove(work));
+                                }
+                                crate::domain::StopPrep::Settled(_) => {}
+                            }
                         }
                     }
                 }
-                Ok(None)
+                let removed = registry.remove_row(&name, force)?;
+                Ok(RemoveStep::Removed(removed))
             })
             .await?
         };
-        if let Some(crate::domain::StopPrep::RunOffLock(work)) = stop_prep {
-            let (work, raw_stop) = self
-                .run_blocking(move || crate::domain::execute_stop_off_lock(*work))
-                .await;
-            let finish_inner = Arc::clone(&inner);
-            self.run_blocking(move || {
-                let registry = finish_inner.registry.critical();
-                let mut supervisor = finish_inner.supervisor.after(&registry);
-                supervisor
-                    .finish_stop(&registry, work, raw_stop)
-                    .map_err(stop_error_to_registry)
-            })
-            .await?;
+        let removed = match step {
+            RemoveStep::Removed(removed) => removed,
+            RemoveStep::StopThenRemove(work) => {
+                // Shielded task on `self.rt`: even if the caller drops the
+                // `remove` future mid-stop, `finish_stop` always runs so
+                // `stopping_in_flight` never leaks, and `remove_row` executes
+                // under the exact same lock hold with zero TOCTOU gap.
+                let finish_inner = Arc::clone(&inner);
+                let rt = self.rt.handle().clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let stop_res = tokio::task::spawn_blocking(move || {
+                        crate::domain::execute_stop_off_lock(*work)
+                    })
+                    .await;
+                    let result = match stop_res {
+                        Ok((work, raw_stop)) => {
+                            let name_for_row = name.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let registry = finish_inner.registry.critical();
+                                let mut supervisor = finish_inner.supervisor.after(&registry);
+                                supervisor
+                                    .finish_stop(&registry, work, raw_stop)
+                                    .map_err(stop_error_to_registry)?;
+                                registry.remove_row(&name_for_row, force)
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(RegistryError::Store(crate::ports::StoreError::Backend(
+                                    format!("remove finish task failed: {e}"),
+                                )))
+                            })
+                        }
+                        Err(e) => Err(RegistryError::Store(crate::ports::StoreError::Backend(
+                            format!("off-lock stop task failed: {e}"),
+                        ))),
+                    };
+                    let _ = tx.send(result);
+                });
+                rx.await.map_err(|_| {
+                    RegistryError::Store(crate::ports::StoreError::Backend(
+                        "remove stop task channel closed".to_string(),
+                    ))
+                })??
+            }
+        };
+        if disposition == RemoveDisposition::Delete {
+            self.run_blocking(move || crate::domain::delete_home(&inner.paths, &removed))
+                .await?;
         }
-        self.run_blocking(move || {
-            let registry = inner.registry.critical();
-            let supervisor = inner.supervisor.after(&registry);
-            if let Ok(iname) = InstanceName::new(&name) {
-                if supervisor.is_stopping_in_flight(&iname) {
-                    return Err(stop_error_to_registry(EngineError::InvalidTransition(
-                        crate::domain::LifecycleError::InvalidTransition {
-                            from: LifecycleState::Stopping,
-                            command: crate::domain::LifecycleCommand::Stop,
-                        },
-                    )));
-                }
-            }
-            // (2) Delete the row. The authoritative name validation and the
-            // `running` running-guard live here, so a malformed name /
-            // not-found / running-without-force is reported exactly as
-            // before.
-            let removed = registry.remove_row(&name, force)?;
-            // (3) AD-18 Step 3: the Agent Home is deleted after both locks
-            // drop — a slow recursive delete never holds the store.
-            drop(supervisor);
-            drop(registry);
-            if disposition == RemoveDisposition::Delete {
-                crate::domain::delete_home(&inner.paths, &removed)?;
-            }
-            Ok(())
-        })
-        .await
+        Ok(())
     }
 
     /// List the whole Fleet, ordered by name.
@@ -2649,36 +2690,66 @@ impl Engine {
                 supervisor.prepare_stop(&registry, &prep_name, window, None, None)
             })
             .await
-            .map_err(|e| EngineError::Log {
-                name: name.clone(),
-                path: String::new(),
-                detail: format!("stop prepare task failed: {e}"),
-            })??;
+            .map_err(|e| stop_task_error(&name, "stop prepare", e))??;
 
         match prep {
             crate::domain::StopPrep::Settled(instance) => Ok(instance),
             crate::domain::StopPrep::RunOffLock(work) => {
-                let (work, raw_stop) = rt
-                    .spawn_blocking(move || crate::domain::execute_stop_off_lock(*work))
-                    .await
-                    .map_err(|e| EngineError::Log {
-                        name: name.clone(),
-                        path: String::new(),
-                        detail: format!("off-lock stop task failed: {e}"),
-                    })?;
-                let finish_inner = Arc::clone(&inner);
-                rt.spawn_blocking(move || {
-                    let registry = finish_inner.registry.critical();
-                    let mut supervisor = finish_inner.supervisor.after(&registry);
+                Self::run_off_lock_stop_shielded(rt, inner, name, work).await
+            }
+        }
+    }
+
+    /// Execute `execute_stop_off_lock` + `finish_stop` inside a single detached
+    /// task on `rt` so cancelling/dropping the caller's future can never skip
+    /// `finish_stop` or permanently leak `stopping_in_flight` (AI-55 fix).
+    async fn run_off_lock_stop_shielded(
+        rt: tokio::runtime::Handle,
+        inner: Arc<EngineInner>,
+        name: String,
+        work: Box<crate::domain::StopWork>,
+    ) -> Result<AgentInstance, EngineError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let err_name = name.clone();
+        rt.spawn(async move {
+            let outcome = match tokio::task::spawn_blocking(move || {
+                crate::domain::execute_stop_off_lock(*work)
+            })
+            .await
+            {
+                Ok((work, raw_stop)) => tokio::task::spawn_blocking(move || {
+                    let registry = inner.registry.critical();
+                    let mut supervisor = inner.supervisor.after(&registry);
                     supervisor.finish_stop(&registry, work, raw_stop)
                 })
                 .await
-                .map_err(|e| EngineError::Log {
-                    name,
-                    path: String::new(),
-                    detail: format!("stop finish task failed: {e}"),
-                })?
-            }
+                .unwrap_or_else(|e| Err(stop_task_error(&err_name, "stop finish", e))),
+                Err(e) => Err(stop_task_error(&err_name, "off-lock stop", e)),
+            };
+            let _ = tx.send(outcome);
+        });
+        rx.await.unwrap_or_else(|_| {
+            Err(EngineError::Log {
+                name,
+                path: String::new(),
+                detail: "off-lock stop task channel closed".to_string(),
+            })
+        })
+    }
+
+    /// Wait for any concurrent operator off-lock stops currently in flight so
+    /// `Engine::shutdown` never exits while an instance is still mid-stop.
+    pub(crate) async fn wait_for_stopping_in_flight(&self) {
+        let inner = Arc::clone(&self.inner);
+        let waiters = self
+            .run_blocking(move || {
+                let registry = inner.registry.critical();
+                let supervisor = inner.supervisor.after(&registry);
+                supervisor.stopping_in_flight_waiters()
+            })
+            .await;
+        for done in waiters {
+            done.notified().await;
         }
     }
 
@@ -2699,6 +2770,7 @@ impl Engine {
         inner: Arc<EngineInner>,
         name: String,
     ) -> Result<Vec<TransitionEvent>, EngineError> {
+        let err_name = name.clone();
         rt.spawn_blocking(move || {
             let registry = inner.registry.critical();
             let iname = InstanceName::new(&name).map_err(|reason| EngineError::InvalidName {
@@ -2710,11 +2782,7 @@ impl Engine {
                 .map_err(crate::domain::registry_error_to_engine)
         })
         .await
-        .map_err(|e| EngineError::Log {
-            name: String::new(),
-            path: String::new(),
-            detail: format!("transition_events task failed: {e}"),
-        })?
+        .map_err(|e| stop_task_error(&err_name, "transition_events", e))?
     }
 
     /// Read current lifecycle state for `name` directly from `EngineInner`
@@ -2743,12 +2811,12 @@ impl Engine {
     /// and drops the engine only after it settles. [`Engine::stop`] is the
     /// per-agent ladder; this runs it for the whole fleet:
     ///
-    /// * every `running` AND `paused` row is stopped through the same
-    ///   bounded ladder (a paused row is resumed first so the graceful
-    ///   signal can be delivered — never the raw kill-on-drop teardown),
-    ///   one agent at a time in fleet order (the ladders serialize under
-    ///   the supervision lock regardless — worst case Σ(window) over the
-    ///   fleet);
+    /// * every `running` AND `paused` row is stopped concurrently (bounded
+    ///   parallelism = 64) through the same off-lock bounded ladder (a paused
+    ///   row is resumed first so the graceful signal can be delivered — never
+    ///   the raw kill-on-drop teardown), draining N slow agents in ~1×window
+    ///   instead of N×window; outcomes are returned in deterministic fleet
+    ///   order;
     /// * the fleet is re-enumerated once afterwards and any newcomer (a
     ///   concurrent `start`, a restart policy firing mid-drain) gets the
     ///   ladder too — capped at one extra pass;
@@ -3879,12 +3947,40 @@ impl Engine {
         run_id: &str,
         window: Option<Duration>,
     ) -> Result<AgentInstance, RunVerbError> {
-        self.act_on_run(
-            run_id,
-            RunLifecycleVerb::Stop,
-            move |registry, supervisor, name| supervisor.stop(registry, name, window),
-        )
-        .await
+        self.refuse_if_read_only()
+            .map_err(|err| RunVerbError::Run(RunError::Store(err)))?;
+        let inner = Arc::clone(&self.inner);
+        let run_id = RunId::from_wire(run_id);
+        let (instance_name, prep) = {
+            let inner = Arc::clone(&inner);
+            self.run_blocking(move || {
+                let registry = inner.registry.critical();
+                let mut supervisor = inner.supervisor.after(&registry);
+                let record = registry
+                    .run_record(&run_id)?
+                    .ok_or_else(|| RunError::NotFound {
+                        run_id: run_id.as_str().to_string(),
+                    })?;
+                refuse_resume_under_held_ancestor(&registry, RunLifecycleVerb::Stop, &record)?;
+                let instance = registry.lifecycle_target(RunLifecycleVerb::Stop, &record)?;
+                let prep = supervisor
+                    .prepare_stop(&registry, &instance, window, None, None)
+                    .map_err(RunVerbError::Engine)?;
+                Ok::<_, RunVerbError>((instance, prep))
+            })
+            .await?
+        };
+        match prep {
+            crate::domain::StopPrep::Settled(instance) => Ok(instance),
+            crate::domain::StopPrep::RunOffLock(work) => Self::run_off_lock_stop_shielded(
+                self.rt.handle().clone(),
+                inner,
+                instance_name,
+                work,
+            )
+            .await
+            .map_err(RunVerbError::Engine),
+        }
     }
 
     /// Pause the instance whose process Run `run_id` owns (story 21-6):
@@ -6323,6 +6419,14 @@ fn resume_refusal_why(name: &str, parking: u8, unpaused: u8) -> String {
     }
 }
 
+fn stop_task_error(name: &str, phase: &str, err: tokio::task::JoinError) -> EngineError {
+    EngineError::Log {
+        name: name.to_string(),
+        path: String::new(),
+        detail: format!("{phase} task failed: {err}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8510,13 +8614,20 @@ mod tests {
         let manifest = format!(
             "contract_version = \"1.0.0\"\n\n\
              [adapter]\nkind = \"slow-stop\"\n\n\
-             [lifecycle.start]\nexec = {exec:?}\nargs = [\"--linger-ms\", \"600000\", \"--ignore-sigterm\"]\n\n\
+             [lifecycle.start]\nexec = {exec:?}\nargs = [\"--linger-ms\", \"600000\"]\n\n\
              [capabilities.interaction]\nlinux = \"guaranteed\"\nmacos = \"guaranteed\"\nwindows = \"guaranteed\"\n\n\
              [metering]\nsource = \"self-reported\"\n",
             exec = bin.to_string_lossy(),
         );
         std::fs::write(manifest_dir.path().join("adapter.toml"), manifest).unwrap();
         let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        {
+            let registry = engine.inner.registry.critical();
+            let supervisor = engine.inner.supervisor.after(&registry);
+            supervisor
+                .stop_delay_ms
+                .store(350, std::sync::atomic::Ordering::Relaxed);
+        }
         let adapter = AdapterRef::Manifest(manifest_dir.path().join("adapter.toml"));
         for name in ["slow-a", "slow-b", "slow-c"] {
             engine
@@ -8526,14 +8637,14 @@ mod tests {
             engine.blocking().start(name).unwrap();
         }
 
-        // Parallel shutdown of 3 SIGTERM-ignoring agents with a 600ms stop window
-        // must finish near 1x window (well under sequential 3 * 600ms = 1800ms),
-        // and concurrent fleet() reads must not stall behind the stop window.
+        // Parallel shutdown of 3 slow-stopping agents (350ms each) must finish
+        // near 1x delay (well under sequential 3 * 350ms = 1050ms), and
+        // concurrent fleet() reads must not stall behind the stop delay.
         let started = std::time::Instant::now();
         let (outcomes, fleet_read_elapsed) = engine.rt.block_on(async {
             let shutdown_fut = engine.shutdown(std::time::Duration::from_millis(600), None);
             let probe_fut = async {
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 let t0 = std::time::Instant::now();
                 let _ = engine.fleet().await;
                 t0.elapsed()
@@ -8542,7 +8653,7 @@ mod tests {
         });
         let elapsed = started.elapsed();
         assert!(
-            fleet_read_elapsed < std::time::Duration::from_millis(250),
+            fleet_read_elapsed < std::time::Duration::from_millis(200),
             "fleet() stalled during off-lock stop: {fleet_read_elapsed:?}"
         );
         assert_eq!(outcomes.len(), 3);
@@ -8551,8 +8662,71 @@ mod tests {
             vec!["slow-a", "slow-b", "slow-c"]
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(1600),
-            "parallel shutdown took {elapsed:?} (expected parallel < 1600ms)"
+            elapsed < std::time::Duration::from_millis(950),
+            "parallel shutdown took {elapsed:?} (expected parallel < 950ms)"
+        );
+
+        // Concurrent stop + stop, stop + remove, and cancelled stop future:
+        // verify stopping_in_flight guards reject duplicates, shielded stop
+        // finishes even when the caller drops its future, and stop_run works off-lock.
+        engine.blocking().start("slow-a").unwrap();
+        let (dup_stop_err, dup_remove_err) = engine.rt.block_on(async {
+            let stop_a = engine.stop("slow-a", Some(std::time::Duration::from_millis(400)));
+            let probe = async {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let s_err = engine
+                    .stop("slow-a", Some(std::time::Duration::from_millis(100)))
+                    .await
+                    .unwrap_err();
+                let r_err = engine
+                    .remove("slow-a", RemoveDisposition::Delete, true)
+                    .await
+                    .unwrap_err();
+                (s_err, r_err)
+            };
+            let (stop_res, (s_err, r_err)) = tokio::join!(stop_a, probe);
+            assert!(stop_res.is_ok(), "first stop should succeed: {stop_res:?}");
+
+            // Start slow-b, start stopping it with a 400ms window, cancel the
+            // caller future after 80ms, and confirm the shielded task still
+            // completes `finish_stop` and clears `stopping_in_flight`.
+            engine.start("slow-b").await.unwrap();
+            let timed = tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                engine.stop("slow-b", Some(std::time::Duration::from_millis(350))),
+            )
+            .await;
+            assert!(timed.is_err(), "caller future should time out mid-stop");
+            engine.wait_for_stopping_in_flight().await;
+            let state_b = engine.fleet_entry("slow-b").await.unwrap().state;
+            assert_eq!(state_b, LifecycleState::Stopped);
+
+            // Verify off-lock `stop_run` and off-lock `remove --force`.
+            engine.start("slow-c").await.unwrap();
+            let run_id = {
+                let registry = engine.inner.registry.critical();
+                let supervisor = engine.inner.supervisor.after(&registry);
+                supervisor
+                    .current_run_id(&InstanceName::new("slow-c").unwrap())
+                    .expect("slow-c active run")
+            };
+            let stopped_c = engine
+                .stop_run(run_id.as_str(), Some(std::time::Duration::from_millis(300)))
+                .await
+                .unwrap();
+            assert_eq!(stopped_c.state, LifecycleState::Stopped);
+
+            engine.start("slow-c").await.unwrap();
+            engine
+                .remove("slow-c", RemoveDisposition::Delete, true)
+                .await
+                .unwrap();
+            (s_err, r_err)
+        });
+        assert!(matches!(dup_stop_err, EngineError::InvalidTransition(_)));
+        assert!(
+            dup_remove_err.to_string().contains("stopping"),
+            "unexpected duplicate remove error: {dup_remove_err}"
         );
         drop(engine);
     }
