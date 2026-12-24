@@ -162,6 +162,31 @@ pub(crate) struct RemoteHost {
     pub(crate) token: std::sync::Arc<hekma_engine::SecretString>,
     /// The certificates of `--ca-cert`, trusted beside the webpki roots.
     pub(crate) ca_certs: Vec<ureq::tls::Certificate<'static>>,
+    /// Optional `(secret_name, secrets_file)` source so `hekma top --host` can
+    /// re-resolve a rotated `--bearer-secret` on remote `401` (Phase 3B / PR 3.5).
+    #[cfg_attr(not(feature = "top"), allow(dead_code))]
+    pub(crate) bearer_secret_ref: Option<(String, std::path::PathBuf)>,
+}
+
+impl RemoteHost {
+    /// Re-resolve `--bearer-secret` from env / `secrets.toml` when a remote
+    /// host answers `401` after live secret rotation. Returns `true` if a new
+    /// non-empty secret was loaded.
+    #[cfg(feature = "top")]
+    pub(crate) fn refresh_token(&mut self) -> bool {
+        let Some((name, secrets_file)) = &self.bearer_secret_ref else {
+            return false;
+        };
+        let resolver =
+            hekma_engine::ports::CompositeSecretResolver::env_then_file(secrets_file.clone());
+        match resolver.require(name) {
+            Ok(secret) if !secret.expose_secret().is_empty() => {
+                self.token = std::sync::Arc::new(secret);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for RemoteHost {
@@ -428,10 +453,25 @@ impl HostClient {
         path: &str,
         last_event_id: Option<u64>,
     ) -> Result<ureq::BodyReader<'static>, CallError> {
-        // A stream is read for as long as it lasts, so it never takes a
-        // bounded client's overall timeout ([`HostClient::bounded`]); its
-        // reader bounds the silence instead (`sse::TimedReader`).
-        let mut request = agent_with(None, self.tls.as_deref())
+        // Phase 3B (PR 3.5): set a per-read socket receive timeout slightly
+        // above `sse::SILENCE_LIMIT` (45s) so a dead half-open TCP socket
+        // unblocks and exits `TimedReader`'s background OS thread instead of
+        // leaking it for the process lifetime.
+        let mut config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .timeout_connect(Some(if self.tls.is_some() {
+                REMOTE_CONNECT_BOUND
+            } else {
+                CONNECT_BOUND
+            }))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_recv_body(Some(Duration::from_secs(50)));
+        if let Some(tls) = self.tls.as_deref() {
+            config = config.tls_config(tls.clone());
+        }
+        let stream_agent: ureq::Agent = config.build().into();
+        let mut request = stream_agent
             .get(format!("{}{path}", self.base))
             .header("Authorization", format!("Bearer {}", self.token))
             .header("Accept", "text/event-stream");
@@ -1412,6 +1452,7 @@ mod tests {
             url: format!("http://{addr}"),
             token: std::sync::Arc::new(hekma_engine::SecretString::new("t")),
             ca_certs: Vec::new(),
+            bearer_secret_ref: None,
         };
         let refused = fake_host(|_, _| Some((401, r#"{"error":{"code":"unauthorized"}}"#)));
         match HostClient::remote(&spec(refused)) {

@@ -59,6 +59,9 @@ pub(crate) struct RecordPump {
     pub diagnostics: Arc<dyn Fn(String) + Send + Sync>,
     /// Story 23-2: the Lease knobs (a close renews its Run's Lease).
     pub leases: crate::domain::runs::lease::LeaseOptions,
+    /// Engine-owned runtime handle for off-writer exponential-backoff close
+    /// retries (Phase 3B / PR 3.4 — explicit handle, zero ambient runtime).
+    pub retry_rt: Option<tokio::runtime::Handle>,
     /// cfg(test) seam: fail the next N close jobs before they write.
     #[cfg(test)]
     pub fail_closes: Arc<AtomicU64>,
@@ -138,7 +141,7 @@ impl RecordPump {
         unscented: bool,
         permit: Option<OwnedSemaphorePermit>,
     ) {
-        let rt = tokio::runtime::Handle::try_current().ok();
+        let rt = self.retry_rt.clone();
         submit_close(
             Arc::clone(self),
             ProxiedClose {
@@ -272,12 +275,16 @@ fn submit_close(
     match sent {
         Ok(()) => {}
         Err(StoreError::Busy { .. }) => {
-            let permit = permit_slot
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take();
+            let permit = permit_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
             pump.stats.retried.fetch_add(1, Ordering::Relaxed);
-            schedule_close_retry(Arc::clone(&pump), close_for_busy, permit, attempts, true, rt);
+            schedule_close_retry(
+                Arc::clone(&pump),
+                close_for_busy,
+                permit,
+                attempts,
+                true,
+                rt,
+            );
         }
         Err(_) => {
             // The writer is gone: nothing more can be recorded, loudly.

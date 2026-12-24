@@ -164,7 +164,7 @@ fn remote_host(
     let secrets = hekma_engine::paths::EnginePaths::new(Some(root.to_path_buf()))
         .map_err(|err| usage(err.to_string()))?
         .secrets_file();
-    let token = hekma_engine::ports::CompositeSecretResolver::env_then_file(secrets)
+    let token = hekma_engine::ports::CompositeSecretResolver::env_then_file(secrets.clone())
         .require(name)
         .map_err(|err| usage(format!("--bearer-secret {name}: {err}")))?;
     let ca_certs = match &args.ca_cert {
@@ -180,6 +180,7 @@ fn remote_host(
         url,
         token: std::sync::Arc::new(token),
         ca_certs,
+        bearer_secret_ref: Some((name.to_string(), secrets)),
     }))
 }
 

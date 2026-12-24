@@ -251,6 +251,10 @@ pub enum RemoveDisposition {
     Delete,
 }
 
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+type ConfigCacheMap = std::collections::HashMap<InstanceName, (FileStamp, String, EffectiveConfig)>;
+type MeteringSourceCacheMap = std::collections::HashMap<InstanceName, (FileStamp, String)>;
+
 /// The registry service: the engine's registration capability.
 ///
 /// Owns a resolved [`EnginePaths`] (path authority) and a [`StateStore`]. Open
@@ -300,17 +304,10 @@ pub struct Registry {
     /// Phase 3B (PR 3.3): per-instance resolved-config cache validated against
     /// `config.toml`'s `(modified, len)` + kind, eliminating redundant TOML
     /// reads/parses on every `fleet()` call. Zero globals (`embed_clean`).
-    config_cache: std::sync::Mutex<
-        std::collections::HashMap<
-            InstanceName,
-            (Option<(std::time::SystemTime, u64)>, String, EffectiveConfig),
-        >,
-    >,
+    config_cache: std::sync::Mutex<ConfigCacheMap>,
     /// Phase 3B (PR 3.3): per-instance `metering_source` cache validated
     /// against `adapter.json`'s `(modified, len)`.
-    metering_source_cache: std::sync::Mutex<
-        std::collections::HashMap<InstanceName, (Option<(std::time::SystemTime, u64)>, String)>,
-    >,
+    metering_source_cache: std::sync::Mutex<MeteringSourceCacheMap>,
 }
 
 impl Registry {
@@ -2095,7 +2092,7 @@ impl Registry {
     /// the Fleet read surfaces it (AC-C). A corrupt/missing snapshot surfaces the same
     /// [`RegistryError::Io`] as the other snapshot reads.
     pub(crate) fn metering_source(&self, name: &InstanceName) -> Result<String, RegistryError> {
-        let path = self.paths.adapter_snapshot(name);
+        let path = self.adapter_snapshot_path(name);
         let stamp = Self::file_stamp(&path);
         if let Some(cached) = self
             .metering_source_cache

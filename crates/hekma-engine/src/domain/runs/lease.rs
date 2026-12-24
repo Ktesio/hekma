@@ -653,7 +653,8 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
         for run_id in swept(store.silent_runs_past(&silent_before, read)?) {
             // Re-read: skip a Run that changed since the index read.
             let current = store.run_record(&run_id)?;
-            let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Silent)
+            let Some(record) =
+                current.filter(|r| !r.process_owner && r.status == RunStatus::Silent)
             else {
                 continue;
             };
@@ -674,7 +675,8 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
         for run_id in swept(store.runs_going_silent(&at, &inactive_before, scope, read)?) {
             // Re-read: skip a Run that changed since the index read.
             let current = store.run_record(&run_id)?;
-            let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Active)
+            let Some(record) =
+                current.filter(|r| !r.process_owner && r.status == RunStatus::Active)
             else {
                 continue;
             };

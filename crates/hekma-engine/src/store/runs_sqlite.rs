@@ -2349,8 +2349,10 @@ impl RunRecords for SqliteStore {
                             .collect(),
                     },
                 );
-                out.held
-                    .insert(run_id, (held_count.max(0) as u64, oldest_held, last_hold_end));
+                out.held.insert(
+                    run_id,
+                    (held_count.max(0) as u64, oldest_held, last_hold_end),
+                );
             }
         }
 

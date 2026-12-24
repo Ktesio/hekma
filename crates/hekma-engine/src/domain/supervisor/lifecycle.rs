@@ -90,6 +90,54 @@ impl Supervisor {
             .map(|entry| std::sync::Arc::clone(&entry.done))
             .collect()
     }
+
+    /// Cancel a pending backoff restart for a `failed` instance and settle it
+    /// to `stopped` (Phase 3B / PR 3.5).
+    pub(crate) fn cancel_pending_restart_to_stopped(
+        &mut self,
+        registry: &Registry,
+        name: &str,
+    ) -> Result<AgentInstance, EngineError> {
+        let name = InstanceName::new(name).map_err(|reason| EngineError::InvalidName {
+            name: name.to_string(),
+            reason,
+        })?;
+        let instance = registry.lookup(&name).map_err(registry_to_engine)?;
+        if instance.state != LifecycleState::Failed {
+            return Err(EngineError::InvalidTransition(
+                crate::domain::LifecycleError::InvalidTransition {
+                    from: instance.state,
+                    command: LifecycleCommand::Stop,
+                },
+            ));
+        }
+        self.instances.requested_restart_streaks.remove(&name);
+        self.instances.requested_recycle_timestamps.remove(&name);
+        let _ = registry.settle_spawn_record(&name);
+        self.transition(
+            registry,
+            &name,
+            LifecycleState::Failed,
+            LifecycleState::Stopped,
+            TransitionCause::StopGraceful,
+        )?;
+        registry.lookup(&name).map_err(registry_to_engine)
+    }
+
+    /// Apply ±20% jitter for production backoff schedules (`base >= 1s`) while
+    /// keeping fast scaled test schedules deterministic.
+    pub(super) fn backoff_delay_with_production_jitter(&self, attempt: u32) -> Duration {
+        if self.shared.backoff.base() >= Duration::from_secs(1) {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+                ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            self.shared.backoff.delay_for_jittered(attempt, seed)
+        } else {
+            self.shared.backoff.delay_for(attempt)
+        }
+    }
     /// Perform ONE Restart Policy restart of a crashed instance (story 1-6, AC4).
     ///
     /// Called by the engine cadence AFTER it has waited the backoff

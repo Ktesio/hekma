@@ -275,14 +275,15 @@ impl StoreWriter {
         if self.read_only {
             return Err(read_only_refusal());
         }
-        let tx = self.tx.as_ref().ok_or_else(writer_gone)?;
-        match tx.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(StoreError::Busy {
-                waited_ms: ACK_BOUND.as_millis() as u64,
-            }),
-            Err(TrySendError::Disconnected(_)) => Err(writer_gone()),
-        }
+        // External callers on `StoreWriter` block for backpressure when the
+        // bounded channel (`WRITER_QUEUE_CAP = 8192`) is full, whereas
+        // `WriterHandle::submit_coalesced` uses `try_send` so async proxy
+        // tasks and writer-thread callbacks never stall or deadlock.
+        self.tx
+            .as_ref()
+            .ok_or_else(writer_gone)?
+            .send(job)
+            .map_err(|_| writer_gone())
     }
 }
 

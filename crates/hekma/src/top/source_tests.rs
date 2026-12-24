@@ -226,6 +226,7 @@ fn a_remote_host_that_refuses_the_bearer_says_so() {
         url: format!("http://{addr}"),
         token: std::sync::Arc::new(hekma_engine::SecretString::new("t")),
         ca_certs: Vec::new(),
+        bearer_secret_ref: None,
     }));
     std::thread::spawn(move || feeder.run());
     match feed.recv_timeout(Duration::from_secs(10)).unwrap() {

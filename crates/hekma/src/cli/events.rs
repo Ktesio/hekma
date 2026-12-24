@@ -53,6 +53,7 @@ pub struct EventsArgs {
     pub kinds: Option<String>,
     pub since: Option<u64>,
     pub json: bool,
+    pub no_reconnect: bool,
 }
 
 /// `hekma events`.
@@ -70,7 +71,7 @@ pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
     let kinds = args.kinds.as_deref().map(parse_kinds).transpose()?;
     let root = state_root()?;
-    let host = HostClient::find(&root).ok_or_else(|| {
+    let mut host = HostClient::find(&root).ok_or_else(|| {
         CallError::host_diagnostic(
             format!(
                 "no Service Host serves the state root {}; `hekma events` never starts one. \
@@ -81,65 +82,137 @@ pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
     host.note_version_skew();
-    let host_filters_kinds = kinds.is_none() || host_has_feature(&host, "events-kinds");
-    if !host_filters_kinds {
-        ui::note(format!(
-            "the Service Host (hekma {}) does not filter by kind, so every event is read and \
-             only the --kinds ones are printed",
-            host.hekma_version()
-        ));
-    }
-    let path = stream_path(selector.as_deref(), kinds.as_deref(), host_filters_kinds);
-    let body = host
-        .open_stream(&path, args.since)
-        .map_err(|err| stream_refusal(err, args.since))?;
-    let mut reader = TimedReader::spawn(BufReader::new(body), SILENCE_LIMIT);
+    let mut last_seq = args.since;
+    let mut attempt: u32 = 0;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+
     loop {
-        let item = match reader.next() {
-            Timed::Item(item) => item,
-            Timed::End => break,
-            // A reset or a dropped connection: the host went away.
-            Timed::Broken(err) => {
-                ui::note(format!("the event stream broke off: {err}"));
-                return Ok(());
-            }
-            // Not even a keep-alive: a half-open connection, read as a
-            // host that went away.
-            Timed::Silent(limit) => {
-                ui::note(silent_note(limit));
-                return Ok(());
-            }
-        };
-        let SseItem::Frame(frame) = item else {
-            continue;
-        };
-        let record = Record::parse(frame.id.as_deref(), &frame.data);
-        if !record.is_marker() && !kinds_pass(kinds.as_deref(), record.kind()) {
-            continue;
+        let host_filters_kinds = kinds.is_none() || host_has_feature(&host, "events-kinds");
+        if attempt == 0 && !host_filters_kinds {
+            ui::note(format!(
+                "the Service Host (hekma {}) does not filter by kind, so every event is read and \
+                 only the --kinds ones are printed",
+                host.hekma_version()
+            ));
         }
-        let line = if args.json {
-            record.ndjson()
-        } else {
-            record.human()
+        let path = stream_path(selector.as_deref(), kinds.as_deref(), host_filters_kinds);
+        let body = match host.open_stream(&path, last_seq) {
+            Ok(body) => {
+                if attempt > 0 {
+                    ui::note("reconnected to the Service Host event stream");
+                }
+                attempt = 0;
+                body
+            }
+            Err(err) => {
+                // On first connect or explicit `--no-reconnect` or typed cursor
+                // refusal, surface the error directly.
+                if attempt == 0 || args.no_reconnect || matches!(err, CallError::Coded { .. }) {
+                    return Err(stream_refusal(err, last_seq));
+                }
+                if !try_reconnect(&root, &mut host, &mut attempt, false) {
+                    ui::note("the Service Host closed the event stream (it has stopped)");
+                    return Ok(());
+                }
+                continue;
+            }
         };
-        if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
-            // The reader went away (a closed pipe): nothing more to say.
+        let mut reader = TimedReader::spawn(BufReader::new(body), SILENCE_LIMIT);
+        let disconnect_reason: Option<String> = loop {
+            let item = match reader.next() {
+                Timed::Item(item) => item,
+                Timed::End => break None,
+                // A reset or a dropped connection: the host went away or restarted.
+                Timed::Broken(err) => break Some(format!("the event stream broke off: {err}")),
+                // Not even a keep-alive: a half-open connection, read as a
+                // host that went away.
+                Timed::Silent(limit) => break Some(silent_note(limit)),
+            };
+            let SseItem::Frame(frame) = item else {
+                continue;
+            };
+            if let Some(id_str) = frame.id.as_deref() {
+                if let Ok(seq) = id_str.parse::<u64>() {
+                    last_seq = Some(seq);
+                }
+            }
+            let record = Record::parse(frame.id.as_deref(), &frame.data);
+            if !record.is_marker() && !kinds_pass(kinds.as_deref(), record.kind()) {
+                continue;
+            }
+            let line = if args.json {
+                record.ndjson()
+            } else {
+                record.human()
+            };
+            if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+                // The reader went away (a closed pipe): nothing more to say.
+                return Ok(());
+            }
+            if record.kind() == "replay-error" {
+                return Err(invalid(format!(
+                    "the replay after --since {} could not continue: {}; the outbox no longer \
+                     holds those events. Start again without --since, or read the durable record \
+                     with GET /v0/export",
+                    last_seq.unwrap_or_default(),
+                    record.detail()
+                )));
+            }
+        };
+
+        if args.no_reconnect {
+            match disconnect_reason {
+                Some(note) => ui::note(note),
+                None => ui::note("the Service Host closed the event stream (it has stopped)"),
+            }
             return Ok(());
         }
-        if record.kind() == "replay-error" {
-            return Err(invalid(format!(
-                "the replay after --since {} could not continue: {}; the outbox no longer \
-                 holds those events. Start again without --since, or read the durable record \
-                 with GET /v0/export",
-                args.since.unwrap_or_default(),
-                record.detail()
-            )));
+
+        let clean_eof = disconnect_reason.is_none();
+        if let Some(note) = &disconnect_reason {
+            ui::note(format!("{note}; attempting to reconnect ..."));
+        }
+        if !try_reconnect(&root, &mut host, &mut attempt, clean_eof) {
+            if clean_eof {
+                ui::note("the Service Host closed the event stream (it has stopped)");
+            }
+            return Ok(());
         }
     }
-    ui::note("the Service Host closed the event stream (it has stopped)");
-    Ok(())
+}
+
+/// Attempt to re-discover a live Service Host with exponential backoff
+/// (`250ms` → `5s`). On a clean EOF where `control.json` was removed (normal
+/// host stop), waits briefly (up to ~1.25s) to catch an in-place upgrade
+/// successor before returning `false` so `hekma events` exits `0` promptly
+/// when the host truly stopped.
+fn try_reconnect(
+    root: &std::path::Path,
+    host: &mut HostClient,
+    attempt: &mut u32,
+    clean_eof: bool,
+) -> bool {
+    let max_wait = if clean_eof {
+        std::time::Duration::from_millis(1_250)
+    } else {
+        std::time::Duration::from_secs(15)
+    };
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        let shift = (*attempt).min(5);
+        let delay = std::time::Duration::from_millis((250u64 << shift).min(5_000));
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(delay.min(deadline.saturating_duration_since(now)));
+        *attempt = attempt.saturating_add(1);
+        if let Some(found) = HostClient::find(root) {
+            *host = found;
+            return true;
+        }
+    }
 }
 
 /// The note for a stream that went silent: the host sends a keep-alive

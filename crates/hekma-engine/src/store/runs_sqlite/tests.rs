@@ -1867,8 +1867,27 @@ fn the_parked_runs_read_walks_small_tables_and_partial_indexes() {
         "{plan:?}"
     );
     assert!(
-        plan.iter().any(|line| line.contains("idx_runs_open_parent")),
+        plan.iter()
+            .any(|line| line.contains("idx_runs_open_parent")),
         "expected partial index idx_runs_open_parent in PARKED_RUNS_SQL: {plan:?}"
+    );
+    let mut silent_stmt = store
+        .conn()
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::store::runs_sqlite::SWEEP_HAS_SILENT_SQL
+        ))
+        .unwrap();
+    let silent_plan: Vec<String> = silent_stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        silent_plan
+            .iter()
+            .any(|line| line.contains("idx_runs_open_silent")),
+        "SWEEP_HAS_SILENT_SQL should ride idx_runs_open_silent: {silent_plan:?}"
     );
     // Every scan is of a small table (`d`, `l`), a CTE, or the open-owner
     // index; the `runs` rows (`r`, `c`, `runs`) are only ever searched.

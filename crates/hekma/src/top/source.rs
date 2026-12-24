@@ -422,9 +422,14 @@ impl Feeder {
                         }
                     }
                     Err(Pull::Unauthorized) if !reauthed => {
-                        // A new serve mints a new token: read control.json
-                        // once and try again.
+                        // Local host: re-read control.json once; remote host:
+                        // re-resolve `--bearer-secret` from env / secrets.toml
+                        // so live server-side bearer rotation works seamlessly
+                        // (Phase 3B / PR 3.5).
                         reauthed = true;
+                        if let Some(spec) = self.remote.as_mut() {
+                            let _ = spec.refresh_token();
+                        }
                         match self.locate() {
                             Some(found) => {
                                 host = found;

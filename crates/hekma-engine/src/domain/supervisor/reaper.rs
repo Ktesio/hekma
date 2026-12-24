@@ -801,10 +801,27 @@ impl Supervisor {
                         Some((_, depth)) => {
                             format!("declared class `restart_requested`; requested-recycle {depth}")
                         }
-                        None => "declared class `restart_requested`; restart policy is \
+                        None => {
+                            let policy = registry
+                                .spawn_record(&name)
+                                .ok()
+                                .flatten()
+                                .map(|r| r.restart_policy)
+                                .unwrap_or_default();
+                            if policy.restarts_on_crash() {
+                                format!(
+                                    "declared class `restart_requested`; recycle-rate breaker \
+                                     tripped (>{} requested recycles in {}s) — not restarting",
+                                    crate::domain::restart::MAX_REQUESTED_RECYCLES_PER_WINDOW,
+                                    crate::domain::restart::REQUESTED_RECYCLE_WINDOW.as_secs()
+                                )
+                            } else {
+                                "declared class `restart_requested`; restart policy is \
                                  'never' — not restarting (the operator's policy outranks \
                                  the adapter's ask)"
-                            .to_string(),
+                                    .to_string()
+                            }
+                        }
                     };
                     (
                         TransitionCause::restart_requested_with_detail(code, detail),
@@ -1434,7 +1451,7 @@ impl Supervisor {
         // Schedule a restart: persist the incremented count + the crash cause,
         // and return the plan with the backoff delay for this attempt.
         let _ = registry.set_restart_count(name, next, Some(&crash_detail));
-        let delay = self.shared.backoff.delay_for(next);
+        let delay = self.backoff_delay_with_production_jitter(next);
         RestartDecision {
             crash_cause: crash_detail,
             plan: Some(RestartPlan {
@@ -1496,6 +1513,25 @@ impl Supervisor {
             // policy verdict are the caller's). 18-3 review: terminal ends
             // the chain — drop its streak (no leak).
             self.instances.requested_restart_streaks.remove(name);
+            self.instances.requested_recycle_timestamps.remove(name);
+            self.settle_terminal_record(registry, name, policy);
+            return None;
+        }
+        // Phase 3B (PR 3.5): sliding-window recycle-rate breaker (>10
+        // requested recycles within 60s trips terminal `failed`).
+        let timestamps = self
+            .instances
+            .requested_recycle_timestamps
+            .entry(name.clone())
+            .or_default();
+        if crate::domain::restart::record_requested_recycle(
+            timestamps,
+            std::time::Instant::now(),
+            crate::domain::restart::REQUESTED_RECYCLE_WINDOW,
+            crate::domain::restart::MAX_REQUESTED_RECYCLES_PER_WINDOW,
+        ) {
+            self.instances.requested_restart_streaks.remove(name);
+            self.instances.requested_recycle_timestamps.remove(name);
             self.settle_terminal_record(registry, name, policy);
             return None;
         }
@@ -1510,7 +1546,7 @@ impl Supervisor {
             .get(name)
             .copied()
             .unwrap_or(0);
-        let delay = self.shared.backoff.delay_for(current + streak + 1);
+        let delay = self.backoff_delay_with_production_jitter(current + streak + 1);
         // The POST-increment depth rides back to the caller so the cause
         // can surface `requested-recycle N` — the pacing is visible, not
         // silent (18-3 review).

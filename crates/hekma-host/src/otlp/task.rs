@@ -66,7 +66,12 @@ pub struct ExporterConfig {
     pub ca_file: Option<std::path::PathBuf>,
     /// Story 24-5: the engine's counters, sampled at each flush (v2).
     pub counters: Option<std::sync::Arc<dyn Fn() -> hekma_engine::ExportCounters + Send + Sync>>,
+    /// Phase 3B (PR 3.5): optional shared live-reloaded headers handle.
+    pub shared_headers: Option<SharedHeaders>,
 }
+
+/// Shared live-reloaded OTLP header table.
+pub type SharedHeaders = std::sync::Arc<std::sync::RwLock<Vec<(String, String)>>>;
 
 impl OtlpExporter {
     /// Subscribe-side handle is the caller's business (the host subscribes
@@ -111,19 +116,24 @@ async fn run(
     mut shutdown: watch::Receiver<bool>,
     notifier: Notifier,
 ) -> u64 {
-    let client =
-        match OtlpClient::with_ca(&config.endpoint, config.headers, config.ca_file.as_deref()) {
-            Ok(client) => client,
-            Err(message) => {
-                // Unreachable in practice (the endpoint is validated at option
-                // parse time) — but a surfaced diagnostic beats a silent export
-                // stop (AI-18), and the task ends without touching supervision.
-                notifier.note(&format!(
-                    "otlp export DOWN before it started ({message}) — supervision continues"
-                ));
-                return 0;
-            }
-        };
+    let client = match config.shared_headers {
+        Some(shared) => {
+            OtlpClient::with_shared_headers(&config.endpoint, shared, config.ca_file.as_deref())
+        }
+        None => OtlpClient::with_ca(&config.endpoint, config.headers, config.ca_file.as_deref()),
+    };
+    let client = match client {
+        Ok(client) => client,
+        Err(message) => {
+            // Unreachable in practice (the endpoint is validated at option
+            // parse time) — but a surfaced diagnostic beats a silent export
+            // stop (AI-18), and the task ends without touching supervision.
+            notifier.note(&format!(
+                "otlp export DOWN before it started ({message}) — supervision continues"
+            ));
+            return 0;
+        }
+    };
     let mut state = ExporterState::new(
         config.exposition,
         unix_nanos_now(),

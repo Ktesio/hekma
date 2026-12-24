@@ -135,6 +135,29 @@ pub(crate) async fn ignore_hangup() -> Result<(), String> {
     Ok(())
 }
 
+/// Phase 3B (PR 3.5): arm a `SIGHUP` listener on explicit (non-autostart)
+/// Unix hosts so `kill -HUP <pid>` triggers immediate live reload of TLS
+/// certs, `--bearer-secret`, and OTLP secret headers without restarting the
+/// host. Returns `None` on Windows or if signal registration fails.
+pub(crate) async fn arm_reload() -> Option<tokio::sync::mpsc::Receiver<()>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut hangup = signal(SignalKind::hangup()).ok()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            while hangup.recv().await.is_some() {
+                let _ = tx.try_send(());
+            }
+        });
+        Some(rx)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 fn note_repeat(sink: &DiagnosticSink, name: &'static str) {
     // Via the Notifier so the line is byte-identical with every other host
     // notice (`[hekma] `-prefixed, one line, best-effort).

@@ -23,7 +23,8 @@
 //! cadence owns the actual timer; a clean run RESETS the consecutive count (the
 //! reset is the supervisor's bookkeeping, not this module's).
 
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +32,14 @@ use serde::{Deserialize, Serialize};
 /// an `on-failure` instance stops retrying and is left `failed` with the
 /// crash-loop reason stated. Exactly 5, per the spine — never weakened.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+
+/// Sliding-window cap for `ExitClass::RestartRequested` recycles (Phase 3B /
+/// PR 3.5): more than 10 requested recycles inside 60 seconds trips the
+/// recycle-rate breaker so a misbehaving adapter cannot spin forever.
+pub const MAX_REQUESTED_RECYCLES_PER_WINDOW: usize = 10;
+
+/// Sliding window duration for the requested-recycle rate breaker (60 seconds).
+pub const REQUESTED_RECYCLE_WINDOW: Duration = Duration::from_secs(60);
 
 /// The production backoff base (spine AD-15): the first restart waits this long.
 const PRODUCTION_BASE: Duration = Duration::from_secs(1);
@@ -169,6 +178,42 @@ impl BackoffSchedule {
         // clamped <= cap_nanos which fits in u64 nanos for any sane cap.
         Duration::from_nanos(clamped.min(u64::MAX as u128) as u64)
     }
+
+    /// [`Self::delay_for`] with ±20% jitter (Phase 3B / PR 3.5) to prevent
+    /// thundering-herd restarts after a shared upstream or host fault. Clamped
+    /// to `[1ms, self.cap]`. Deterministic given `jitter_seed` for unit tests.
+    pub fn delay_for_jittered(&self, consecutive_failures: u32, jitter_seed: u64) -> Duration {
+        let base = self.delay_for(consecutive_failures);
+        let base_ms = base.as_millis() as u64;
+        if base_ms == 0 {
+            return base;
+        }
+        // Spread in [-20%, +20%]: map seed % 41 -> -20..=+20 percent.
+        let pct_offset = (jitter_seed % 41) as i64 - 20;
+        let delta = (base_ms as i128 * pct_offset as i128) / 100;
+        let jittered_ms = (base_ms as i128 + delta).max(1) as u64;
+        let cap_ms = (self.cap.as_millis() as u64).max(1);
+        Duration::from_millis(jittered_ms.min(cap_ms))
+    }
+}
+
+/// Record a `RestartRequested` event at `now` inside the sliding window and
+/// return `true` if the recycle-rate breaker tripped (`timestamps.len() > cap`).
+pub(crate) fn record_requested_recycle(
+    timestamps: &mut VecDeque<Instant>,
+    now: Instant,
+    window: Duration,
+    cap: usize,
+) -> bool {
+    while let Some(&front) = timestamps.front() {
+        if now.saturating_duration_since(front) >= window {
+            timestamps.pop_front();
+        } else {
+            break;
+        }
+    }
+    timestamps.push_back(now);
+    timestamps.len() > cap
 }
 
 impl Default for BackoffSchedule {
@@ -435,5 +480,53 @@ mod tests {
             (3, false)
         );
         assert_eq!(next_consecutive_failures(2, None, window), (3, false));
+    }
+
+    #[test]
+    fn jittered_backoff_stays_within_20_percent_and_cap() {
+        let sched = BackoffSchedule::production();
+        for seed in 0..50u64 {
+            let d1 = sched.delay_for_jittered(1, seed);
+            assert!(
+                d1 >= Duration::from_millis(800) && d1 <= Duration::from_millis(1200),
+                "attempt 1 jitter out of bounds: {d1:?}"
+            );
+            let d_cap = sched.delay_for_jittered(20, seed);
+            assert!(
+                d_cap >= Duration::from_secs(48) && d_cap <= Duration::from_secs(60),
+                "capped jitter out of bounds: {d_cap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn requested_recycle_rate_breaker_trips_over_cap_and_prunes_expired_window() {
+        let mut ts = VecDeque::new();
+        let t0 = Instant::now();
+        for i in 0..MAX_REQUESTED_RECYCLES_PER_WINDOW {
+            assert!(
+                !record_requested_recycle(
+                    &mut ts,
+                    t0 + Duration::from_secs(i as u64),
+                    REQUESTED_RECYCLE_WINDOW,
+                    MAX_REQUESTED_RECYCLES_PER_WINDOW,
+                ),
+                "attempt {i} should remain below cap"
+            );
+        }
+        // 11th recycle within 60s trips the breaker.
+        assert!(record_requested_recycle(
+            &mut ts,
+            t0 + Duration::from_secs(20),
+            REQUESTED_RECYCLE_WINDOW,
+            MAX_REQUESTED_RECYCLES_PER_WINDOW,
+        ));
+        // Advancing past the window prunes old timestamps so a quiet agent recovers.
+        assert!(!record_requested_recycle(
+            &mut ts,
+            t0 + REQUESTED_RECYCLE_WINDOW + Duration::from_secs(30),
+            REQUESTED_RECYCLE_WINDOW,
+            MAX_REQUESTED_RECYCLES_PER_WINDOW,
+        ));
     }
 }

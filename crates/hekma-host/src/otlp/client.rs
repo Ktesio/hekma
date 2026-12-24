@@ -177,10 +177,11 @@ pub enum PostOutcome {
 pub struct OtlpClient {
     /// The full POST URL (`<endpoint>/v1/metrics`).
     post_url: String,
-    /// The startup-resolved headers (secret references already resolved —
-    /// the resolved VALUES live here, behind no Debug: this struct's Debug
-    /// is manually redacted below).
-    headers: Vec<(String, String)>,
+    /// Hot-reloadable resolved headers (secret references already resolved —
+    /// wrapped in a shared `RwLock` so the host's live secret rotation refreshes
+    /// OTLP auth headers in place without recreating the HTTP pool; Debug is
+    /// manually redacted below).
+    headers: std::sync::Arc<std::sync::RwLock<Vec<(String, String)>>>,
     /// The shared legacy client (connection pooling on the host runtime).
     client: Client<Connector, Full<Bytes>>,
 }
@@ -193,6 +194,19 @@ impl OtlpClient {
     pub fn with_ca(
         endpoint: &str,
         headers: Vec<(String, String)>,
+        ca_file: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        Self::with_shared_headers(
+            endpoint,
+            std::sync::Arc::new(std::sync::RwLock::new(headers)),
+            ca_file,
+        )
+    }
+
+    /// [`Self::with_ca`] sharing a live-reloaded header table (Phase 3B / PR 3.5).
+    pub fn with_shared_headers(
+        endpoint: &str,
+        headers: std::sync::Arc<std::sync::RwLock<Vec<(String, String)>>>,
         ca_file: Option<&std::path::Path>,
     ) -> Result<Self, String> {
         let post_url = build_post_url(endpoint)?;
@@ -224,28 +238,31 @@ impl OtlpClient {
     /// the same shape).
     #[cfg_attr(not(test), allow(dead_code))]
     pub async fn post_once(&self, body: String) -> PostOutcome {
-        let (outcome, _) = self.post_once_with_hint(body).await;
+        let (outcome, _) = self.post_once_with_hint(Bytes::from(body)).await;
         outcome
     }
 
-    /// Internal single POST attempt returning an optional `Retry-After` delay
-    /// alongside the classified [`PostOutcome`].
-    async fn post_once_with_hint(
-        &self,
-        body: String,
-    ) -> (PostOutcome, Option<std::time::Duration>) {
+    /// Internal single POST attempt taking a refcounted [`Bytes`] body (zero
+    /// buffer clones across retries) and returning an optional `Retry-After`
+    /// delay alongside the classified [`PostOutcome`].
+    async fn post_once_with_hint(&self, body: Bytes) -> (PostOutcome, Option<std::time::Duration>) {
         let mut builder = http::Request::builder()
             .method(http::Method::POST)
             .uri(&self.post_url)
             .header(http::header::CONTENT_TYPE, "application/json");
-        for (name, value) in &self.headers {
+        let headers_snapshot = self
+            .headers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for (name, value) in &headers_snapshot {
             // `Builder::header` is infallible for well-formed values and
             // returns the builder; an INVALID header value flips the
             // builder's error state, surfaced at `body()` below — so the
             // loop carries the builder straight through.
             builder = builder.header(name.as_str(), value.as_str());
         }
-        let request = match builder.body(Full::new(Bytes::from(body))) {
+        let request = match builder.body(Full::new(body)) {
             Ok(request) => request,
             Err(err) => {
                 return (
@@ -346,7 +363,8 @@ fn parse_partial_success(body: &[u8]) -> Option<(u64, String)> {
 /// when the budget runs out (the task surfaces it and counts the batch).
 /// A `200` — clean or with rejections — and a terminal failure both return
 /// immediately: only the RETRYABLE class consumes budget.
-pub async fn deliver(client: &OtlpClient, body: String) -> PostOutcome {
+pub async fn deliver(client: &OtlpClient, body: impl Into<Bytes>) -> PostOutcome {
+    let body: Bytes = body.into();
     let (mut outcome, mut hint) = client.post_once_with_hint(body.clone()).await;
     for attempt in 1..RETRY_ATTEMPTS {
         match outcome {

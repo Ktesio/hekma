@@ -85,6 +85,7 @@ fn fake(
         url: format!("http://{addr}"),
         token: Arc::new(hekma_engine::SecretString::new("t")),
         ca_certs: Vec::new(),
+        bearer_secret_ref: None,
     });
     (connector, seen)
 }

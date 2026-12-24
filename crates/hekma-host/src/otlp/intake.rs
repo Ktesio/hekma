@@ -555,44 +555,51 @@ pub(crate) async fn metrics_intake(
         .iter()
         .map(|identity| identity.points.len() as u64)
         .sum();
-    for identity in identities {
-        let report = TelemetryReport {
+    let reports: Vec<TelemetryReport> = identities
+        .into_iter()
+        .map(|identity| TelemetryReport {
             credential: credential.clone(),
             external_id: identity.external_id,
             labels: identity.labels,
             points: identity.points,
-        };
-        match state.engine.ingest_telemetry(report).await {
-            Ok(TelemetryOutcome::Committed {
-                rebased: reset,
-                skipped_labels: labels,
-                ..
-            }) => {
-                rebased += u64::from(reset);
-                skipped_labels += labels as u64;
+        })
+        .collect();
+    match state.engine.ingest_telemetry_batch(reports).await {
+        Ok(outcomes) => {
+            for outcome in outcomes {
+                match outcome {
+                    TelemetryOutcome::Committed {
+                        rebased: reset,
+                        skipped_labels: labels,
+                        ..
+                    } => {
+                        rebased += u64::from(reset);
+                        skipped_labels += labels as u64;
+                    }
+                    TelemetryOutcome::NoDelta {
+                        skipped_labels: labels,
+                        ..
+                    } => skipped_labels += labels as u64,
+                    TelemetryOutcome::SkippedWireRun { points, .. } => {
+                        batch.skip(SkipReason::WireRun, points);
+                        accepted = accepted.saturating_sub(points as u64);
+                    }
+                }
             }
-            Ok(TelemetryOutcome::NoDelta {
-                skipped_labels: labels,
-                ..
-            }) => skipped_labels += labels as u64,
-            Ok(TelemetryOutcome::SkippedWireRun { points, .. }) => {
-                batch.skip(SkipReason::WireRun, points);
-                accepted = accepted.saturating_sub(points as u64);
-            }
-            Err(RunError::Store(hekma_engine::ports::StoreError::Busy { .. })) => {
-                let mut response = ApiError::new(
-                    ApiErrorKind::Unavailable,
-                    "the state store did not take the batch in time; retry it (a retry never \
-                     counts the same tokens twice)",
-                )
-                .into_response();
-                response
-                    .headers_mut()
-                    .insert("x-should-retry", HeaderValue::from_static("true"));
-                return response;
-            }
-            Err(err) => return ApiError::for_authority(&authority, err).into_response(),
         }
+        Err(RunError::Store(hekma_engine::ports::StoreError::Busy { .. })) => {
+            let mut response = ApiError::new(
+                ApiErrorKind::Unavailable,
+                "the state store did not take the batch in time; retry it (a retry never \
+                 counts the same tokens twice)",
+            )
+            .into_response();
+            response
+                .headers_mut()
+                .insert("x-should-retry", HeaderValue::from_static("true"));
+            return response;
+        }
+        Err(err) => return ApiError::for_authority(&authority, err).into_response(),
     }
     let skipped: u64 = batch.skipped.values().sum();
     state.engine.note_telemetry_points(accepted, skipped);
