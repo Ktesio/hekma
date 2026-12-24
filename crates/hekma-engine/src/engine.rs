@@ -8299,4 +8299,41 @@ mod tests {
         assert!(text.contains("End the host's process"), "{text}");
         drop(engine);
     }
+
+    #[test]
+    fn open_with_options_and_upstream_ca_and_blocking_leased_child_run() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bad_ca = tmp.path().join("missing-ca.pem");
+        let err = Engine::open_with_options_and_upstream_ca(
+            Some(tmp.path().to_path_buf()),
+            EngineOptions::default(),
+            Some(bad_ca),
+        )
+        .err()
+        .expect("missing upstream CA file must fail");
+        assert!(matches!(err, RegistryError::Io { .. }), "{err:?}");
+
+        drop(Engine::open(Some(tmp.path().to_path_buf())).unwrap());
+        rusqlite::Connection::open(tmp.path().join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 process_owner, created_at, updated_at) \
+                 VALUES ('run_LEASED_ROOT', 'announced', 0, 'active', '', 0, 't', 't');",
+            )
+            .unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let child = engine
+            .blocking()
+            .open_child_run_leased_as(
+                crate::domain::RunActor::Operator,
+                ChildRunRequest::under(RunParent::Run(RunId::from_wire("run_LEASED_ROOT"))),
+                Some(60),
+            )
+            .unwrap();
+        assert_eq!(
+            child.view.record.parent_run_id.as_ref().map(|r| r.as_str()),
+            Some("run_LEASED_ROOT")
+        );
+    }
 }

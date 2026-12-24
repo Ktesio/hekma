@@ -2256,4 +2256,37 @@ mod proxy_public_host_tests {
         assert_eq!(ip_for_display("::".parse().unwrap()), "[::]");
         assert_eq!(ip_for_display("192.0.2.7".parse().unwrap()), "192.0.2.7");
     }
+
+    #[test]
+    fn proxy_upstream_ca_file_rejects_missing_and_invalid_pem_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let missing = tmp.path().join("missing.pem");
+        let opts = super::ServeOptions {
+            state_base: Some(tmp.path().to_path_buf()),
+            proxy_upstream_ca_file: Some(missing),
+            ..super::ServeOptions::default()
+        };
+        let err = super::serve_with_signal(opts, |_| async { Ok("test") }).unwrap_err();
+        assert!(
+            matches!(&err, super::ServeError::InvalidOptions { message } if message.contains("--proxy-upstream-ca-file")),
+            "expected InvalidOptions naming --proxy-upstream-ca-file, got: {err:?}"
+        );
+
+        let bogus = tmp.path().join("bogus.pem");
+        std::fs::write(
+            &bogus,
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let opts = super::ServeOptions {
+            state_base: Some(tmp.path().to_path_buf()),
+            proxy_upstream_ca_file: Some(bogus),
+            ..super::ServeOptions::default()
+        };
+        let err = super::serve_with_signal(opts, |_| async { Ok("test") }).unwrap_err();
+        assert!(
+            matches!(&err, super::ServeError::InvalidOptions { message } if message.contains("--proxy-upstream-ca-file")),
+            "expected unusable cert InvalidOptions, got: {err:?}"
+        );
+    }
 }
