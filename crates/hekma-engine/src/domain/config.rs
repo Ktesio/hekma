@@ -2135,6 +2135,7 @@ mod tests {
             KNOWN_KEYS,
             &[
                 "model",
+                "cwd",
                 "budget.tokens.per_run",
                 "budget.tokens.cumulative",
                 "budget.breach_action",
