@@ -8327,7 +8327,9 @@ mod tests {
             .blocking()
             .open_child_run_leased_as(
                 crate::domain::RunActor::Operator,
-                ChildRunRequest::under(RunParent::Run(RunId::from_wire("run_LEASED_ROOT"))),
+                ChildRunRequest::under(crate::domain::RunParent::Run(
+                    crate::domain::RunId::from_wire("run_LEASED_ROOT"),
+                )),
                 Some(60),
             )
             .unwrap();
