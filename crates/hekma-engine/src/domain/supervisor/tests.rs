@@ -13072,7 +13072,7 @@ fn start_validates_configured_cwd_and_launches_inside_valid_directory() {
     let err = sup.start(&registry, "cwdcheck").unwrap_err();
     assert!(
         matches!(&err, EngineError::LaunchFailed { detail, .. } if detail.contains("could not be accessed")),
-        "expected missing cwd error, got: {err:?}"
+        "expected missing cwd LaunchFailed error"
     );
     assert_eq!(state_of(&registry, "cwdcheck"), LifecycleState::Registered);
 
@@ -13085,7 +13085,7 @@ fn start_validates_configured_cwd_and_launches_inside_valid_directory() {
     let err = sup.start(&registry, "cwdcheck").unwrap_err();
     assert!(
         matches!(&err, EngineError::LaunchFailed { detail, .. } if detail.contains("not a directory")),
-        "expected file-not-dir error, got: {err:?}"
+        "expected file-not-dir LaunchFailed error"
     );
     assert_eq!(state_of(&registry, "cwdcheck"), LifecycleState::Registered);
 
