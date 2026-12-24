@@ -19,13 +19,53 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, watch};
 
-use hekma_engine::{DiagnosticSink, EngineEvent};
+use hekma_engine::{DiagnosticSink, EngineEvent, MetricObservation};
 
 use super::client::{self, OtlpClient, PostOutcome};
 use super::payload::{unix_nanos_now, EXPOSITION_NAME};
+use super::spool::{DiskSpool, DEFAULT_SPOOL_MAX_BYTES};
 use super::v2::ExporterState;
 use super::Exposition;
 use crate::Notifier;
+
+/// Exporter runtime health returned by `GET /v0/telemetry` (Phase 4A / PR 4.3).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct OtlpHealthSnapshot {
+    pub configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exposition: Option<String>,
+    pub queue_depth: usize,
+    pub queue_capacity: usize,
+    pub exported_batches: u64,
+    pub dropped_events: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub spool_pending_bytes: u64,
+}
+
+impl Default for OtlpHealthSnapshot {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            endpoint: None,
+            exposition: None,
+            queue_depth: 0,
+            queue_capacity: QUEUE_CAPACITY,
+            exported_batches: 0,
+            dropped_events: 0,
+            last_success_at: None,
+            last_error: None,
+            spool_pending_bytes: 0,
+        }
+    }
+}
+
+/// Shared OTLP exporter health handle readable by Control API `GET /v0/telemetry`.
+pub type SharedOtlpHealth = std::sync::Arc<std::sync::RwLock<OtlpHealthSnapshot>>;
 
 /// The bounded queue capacity: the engine bus's own
 /// [`EVENT_BUS_CAPACITY`](hekma_engine::EVENT_BUS_CAPACITY) shape — a flat,
@@ -68,6 +108,10 @@ pub struct ExporterConfig {
     pub counters: Option<std::sync::Arc<dyn Fn() -> hekma_engine::ExportCounters + Send + Sync>>,
     /// Phase 3B (PR 3.5): optional shared live-reloaded headers handle.
     pub shared_headers: Option<SharedHeaders>,
+    /// Phase 4A (PR 4.3): optional bounded on-disk ring-spool directory.
+    pub spool_dir: Option<std::path::PathBuf>,
+    /// Phase 4A (PR 4.3): optional shared health snapshot for `GET /v0/telemetry`.
+    pub health: Option<SharedOtlpHealth>,
 }
 
 /// Shared live-reloaded OTLP header table.
@@ -83,9 +127,20 @@ impl OtlpExporter {
         config: ExporterConfig,
         sink: DiagnosticSink,
     ) -> Self {
+        Self::start_with_metrics(rx, None, config, sink)
+    }
+
+    /// Start the exporter subscribing to BOTH the engine event bus and the rich
+    /// [`MetricObservation`] stream (Phase 4A / PR 4.3).
+    pub fn start_with_metrics(
+        rx: broadcast::Receiver<EngineEvent>,
+        metrics_rx: Option<broadcast::Receiver<MetricObservation>>,
+        config: ExporterConfig,
+        sink: DiagnosticSink,
+    ) -> Self {
         let notifier = Notifier::over(sink);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(run(rx, config, shutdown_rx, notifier));
+        let task = tokio::spawn(run(rx, metrics_rx, config, shutdown_rx, notifier));
         OtlpExporter { shutdown_tx, task }
     }
 
@@ -112,10 +167,23 @@ impl OtlpExporter {
 /// the shutdown path reports honestly.
 async fn run(
     mut rx: broadcast::Receiver<EngineEvent>,
+    mut metrics_rx: Option<broadcast::Receiver<MetricObservation>>,
     config: ExporterConfig,
     mut shutdown: watch::Receiver<bool>,
     notifier: Notifier,
 ) -> u64 {
+    let health = config.health.clone();
+    let spool = config.spool_dir.clone().and_then(|dir| {
+        match DiskSpool::open(dir, DEFAULT_SPOOL_MAX_BYTES) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                notifier.note(&format!(
+                    "otlp export: could not open spool dir ({err}); continuing without disk spool"
+                ));
+                None
+            }
+        }
+    });
     let client = match config.shared_headers {
         Some(shared) => {
             OtlpClient::with_shared_headers(&config.endpoint, shared, config.ca_file.as_deref())
@@ -128,12 +196,23 @@ async fn run(
             // Unreachable in practice (the endpoint is validated at option
             // parse time) — but a surfaced diagnostic beats a silent export
             // stop (AI-18), and the task ends without touching supervision.
+            if let Some(slot) = &health {
+                let mut h = slot.write().unwrap_or_else(|p| p.into_inner());
+                h.last_error = Some(message.clone());
+            }
             notifier.note(&format!(
                 "otlp export DOWN before it started ({message}) — supervision continues"
             ));
             return 0;
         }
     };
+    if let Some(slot) = &health {
+        let mut h = slot.write().unwrap_or_else(|p| p.into_inner());
+        h.configured = true;
+        h.endpoint = Some(client.post_url().to_string());
+        h.exposition = Some(config.exposition.as_str().to_string());
+        h.spool_pending_bytes = spool.as_ref().map_or(0, DiskSpool::pending_bytes);
+    }
     let mut state = ExporterState::new(
         config.exposition,
         unix_nanos_now(),
@@ -155,10 +234,8 @@ async fn run(
         config.flush_interval.as_secs()
     ));
     let mut queue: VecDeque<EngineEvent> = VecDeque::with_capacity(QUEUE_CAPACITY);
-    // The overflow note's per-flush-cycle flag (P2b): true once the queue-full
-    // note has fired this cycle; the flush below resets it — one line per
-    // cycle, an exact counter always.
     let mut overflow_noted = false;
+    let mut exported_batches: u64 = 0;
 
     loop {
         tokio::select! {
@@ -187,12 +264,36 @@ async fn run(
                     break;
                 }
             },
+            metric = async {
+                match metrics_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match metric {
+                Ok(obs) => state.observe_metric(&obs),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    state.note_dropped_events(n);
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    metrics_rx = None;
+                }
+            },
             _ = interval.tick() => {
                 drain_bus(&mut rx, &mut queue, &mut state, &notifier, &mut overflow_noted);
+                drain_metrics(metrics_rx.as_mut(), &mut state);
                 if let Some(sample) = &counters {
                     state.sample(sample());
                 }
-                flush(&client, &mut queue, &mut state, &notifier).await;
+                flush(
+                    &client,
+                    &mut queue,
+                    &mut state,
+                    &notifier,
+                    spool.as_ref(),
+                    health.as_ref(),
+                    &mut exported_batches,
+                )
+                .await;
                 // A new flush cycle opens: the next overflow may note again.
                 overflow_noted = false;
             }
@@ -210,6 +311,7 @@ async fn run(
         &notifier,
         &mut overflow_noted,
     );
+    drain_metrics(metrics_rx.as_mut(), &mut state);
     // Fold the drained tail BEFORE the bound starts (P2a): the fold is pure
     // CPU over a flat queue, and the in-flight count the timeout note
     // reports must INCLUDE the tail — capturing it before the fold would
@@ -223,7 +325,15 @@ async fn run(
     let in_flight_at_stop = state.in_flight();
     let flush = tokio::time::timeout(
         FINAL_FLUSH_BOUND,
-        flush(&client, &mut queue, &mut state, &notifier),
+        flush(
+            &client,
+            &mut queue,
+            &mut state,
+            &notifier,
+            spool.as_ref(),
+            health.as_ref(),
+            &mut exported_batches,
+        ),
     );
     if flush.await.is_err() {
         notifier.note(&format!(
@@ -309,16 +419,52 @@ fn drain_bus(
     }
 }
 
+fn drain_metrics(
+    metrics_rx: Option<&mut broadcast::Receiver<MetricObservation>>,
+    state: &mut ExporterState,
+) {
+    let Some(rx) = metrics_rx else { return };
+    loop {
+        match rx.try_recv() {
+            Ok(obs) => state.observe_metric(&obs),
+            Err(broadcast::error::TryRecvError::Lagged(n)) => state.note_dropped_events(n),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                return;
+            }
+        }
+    }
+}
+
 /// Fold the queued events into the cumulative state and deliver ONE batch:
 /// observe → snapshot → bounded POST with the bounded retry budget. A
 /// delivered batch clears the in-flight count; a failed batch surfaces a
-/// diagnostic and counts itself; supervision is never touched.
+/// diagnostic, optionally spools to disk, and counts itself; supervision is
+/// never touched.
 async fn flush(
     client: &OtlpClient,
     queue: &mut VecDeque<EngineEvent>,
     state: &mut ExporterState,
     notifier: &Notifier,
+    spool: Option<&DiskSpool>,
+    health: Option<&SharedOtlpHealth>,
+    exported_batches: &mut u64,
 ) {
+    // Replay up to 8 spooled batches before flushing the fresh snapshot.
+    if let Some(disk) = spool {
+        for (path, spooled_payload) in disk.peek(8) {
+            match client::deliver(client, spooled_payload).await {
+                PostOutcome::Delivered | PostOutcome::DeliveredWithRejections { .. } => {
+                    disk.ack(&path);
+                    *exported_batches = exported_batches.saturating_add(1);
+                }
+                PostOutcome::Retryable(_) | PostOutcome::Terminal(_) => {
+                    break;
+                }
+            }
+        }
+    }
+
+    let queue_depth = queue.len();
     for event in queue.drain(..) {
         state.observe(&event);
     }
@@ -335,18 +481,25 @@ async fn flush(
     if payload.is_empty() {
         return;
     }
-    match client::deliver(client, payload).await {
-        PostOutcome::Delivered => state.mark_delivered(),
+    let mut last_err: Option<String> = None;
+    let mut delivered_now = false;
+    match client::deliver(client, payload.clone()).await {
+        PostOutcome::Delivered => {
+            state.mark_delivered();
+            *exported_batches = exported_batches.saturating_add(1);
+            delivered_now = true;
+        }
         PostOutcome::DeliveredWithRejections {
             rejected_points,
             error_message,
         } => {
-            // A 200 whose partialSuccess REJECTED points (P3b): the batch
-            // itself landed, so in-flight clears — but the rejected points
-            // are counted in the self-metric and named in a note, never
-            // silent (a collector that silently loses points is a drop).
             state.mark_delivered();
             state.note_rejected_points(rejected_points);
+            *exported_batches = exported_batches.saturating_add(1);
+            delivered_now = true;
+            last_err = Some(format!(
+                "partialSuccess rejected {rejected_points} point(s): {error_message}"
+            ));
             notifier.note(&format!(
                 "otlp export: the collector accepted the batch but REJECTED \
                  {rejected_points} point(s) (partialSuccess: {error_message}) — the \
@@ -355,15 +508,29 @@ async fn flush(
             ));
         }
         PostOutcome::Retryable(reason) | PostOutcome::Terminal(reason) => {
-            // Terminal-for-the-batch AND exhausted-retryable both land here:
-            // the batch is dropped THIS flush; the cumulative state is NOT
-            // lost (the next flush re-exports it); the drop is visible.
             state.note_dropped_batch();
+            last_err = Some(reason.clone());
+            if let Some(disk) = spool {
+                let _ = disk.push(&payload);
+            }
             notifier.note(&format!(
                 "otlp export: the metrics batch was NOT delivered ({reason}) — the \
                  next flush re-exports the cumulative state; the \
                  hekma.otlp.dropped counter grew; supervision is unaffected"
             ));
+        }
+    }
+    if let Some(slot) = health {
+        let mut h = slot.write().unwrap_or_else(|p| p.into_inner());
+        h.queue_depth = queue_depth;
+        h.exported_batches = *exported_batches;
+        h.dropped_events = state.dropped();
+        h.spool_pending_bytes = spool.map_or(0, DiskSpool::pending_bytes);
+        if delivered_now {
+            h.last_success_at = Some(hekma_engine::format_rfc3339(hekma_engine::now_unix_secs()));
+            h.last_error = last_err;
+        } else if last_err.is_some() {
+            h.last_error = last_err;
         }
     }
 }

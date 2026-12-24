@@ -67,6 +67,20 @@ pub const BUDGET_TOKENS_PER_RUN_KEY: &str = "budget.tokens.per_run";
 /// cumulative scope is unset.
 pub const BUDGET_TOKENS_CUMULATIVE_KEY: &str = "budget.tokens.cumulative";
 
+/// Rolling/calendar UTC hourly token ceiling (Phase 4A / PR 4.1).
+pub const BUDGET_TOKENS_HOURLY_KEY: &str = "budget.tokens.hourly";
+
+/// Rolling/calendar UTC daily token ceiling (Phase 4A / PR 4.1).
+pub const BUDGET_TOKENS_DAILY_KEY: &str = "budget.tokens.daily";
+
+/// Rolling/calendar UTC monthly token ceiling (Phase 4A / PR 4.1).
+pub const BUDGET_TOKENS_MONTHLY_KEY: &str = "budget.tokens.monthly";
+
+/// Opt-in pre-flight spend reservation (`"true"` / `"false"` / `"on"` / `"off"`,
+/// default off) preventing parallel-burst overshoot past hard dollar caps
+/// (Phase 4A / PR 4.2).
+pub const BUDGET_STRICT_RESERVATION_KEY: &str = "budget.strict_reservation";
+
 /// The engine-namespace config key for the Breach Action (story 3-2, AC-C). A
 /// validated key; its value parses as a [`BreachAction`] (`pause`/`stop`/`warn`/`block`)
 /// at write time. Absent → [`BreachAction::default`] (`pause`, the ratified
@@ -97,6 +111,12 @@ pub const COST_RATE_OUTPUT_KEY: &str = "cost.rate.output";
 /// cached price with no Rate is inert with the rest of the dollar features.
 pub const COST_RATE_CACHED_KEY: &str = "cost.rate.cached";
 
+/// Optional cache-write (creation) price in dollars per 1M tokens (Phase 4A / PR 4.2).
+pub const COST_RATE_CACHE_WRITE_KEY: &str = "cost.rate.cache_write";
+
+/// Optional reasoning/thinking output token price in dollars per 1M tokens (Phase 4A / PR 4.2).
+pub const COST_RATE_REASONING_KEY: &str = "cost.rate.reasoning";
+
 /// The engine-namespace config key for the PER-RUN dollar Cost Cap (story 3-3,
 /// FR-21). A dollar-string leaf parsed to micros at write time. Absent → the
 /// per-run dollar scope is unset (never breaches). A cap set with no Rate is inert
@@ -107,6 +127,15 @@ pub const BUDGET_DOLLARS_PER_RUN_KEY: &str = "budget.dollars.per_run";
 /// FR-21). A dollar-string leaf parsed to micros at write time. Absent → the
 /// cumulative dollar scope is unset.
 pub const BUDGET_DOLLARS_CUMULATIVE_KEY: &str = "budget.dollars.cumulative";
+
+/// Rolling/calendar UTC hourly dollar Cost Cap (Phase 4A / PR 4.1).
+pub const BUDGET_DOLLARS_HOURLY_KEY: &str = "budget.dollars.hourly";
+
+/// Rolling/calendar UTC daily dollar Cost Cap (Phase 4A / PR 4.1).
+pub const BUDGET_DOLLARS_DAILY_KEY: &str = "budget.dollars.daily";
+
+/// Rolling/calendar UTC monthly dollar Cost Cap (Phase 4A / PR 4.1).
+pub const BUDGET_DOLLARS_MONTHLY_KEY: &str = "budget.dollars.monthly";
 
 /// The engine-namespace config key for the ENGINE-OBSERVED upstream provider base
 /// URL (story 3-4, FR-19/AD-7). The OPERATOR sets it to the agent's REAL
@@ -847,12 +876,21 @@ const KNOWN_KEYS: &[&str] = &[
     "model",
     BUDGET_TOKENS_PER_RUN_KEY,
     BUDGET_TOKENS_CUMULATIVE_KEY,
+    BUDGET_TOKENS_HOURLY_KEY,
+    BUDGET_TOKENS_DAILY_KEY,
+    BUDGET_TOKENS_MONTHLY_KEY,
     BUDGET_BREACH_ACTION_KEY,
+    BUDGET_STRICT_RESERVATION_KEY,
     COST_RATE_INPUT_KEY,
     COST_RATE_OUTPUT_KEY,
     COST_RATE_CACHED_KEY,
+    COST_RATE_CACHE_WRITE_KEY,
+    COST_RATE_REASONING_KEY,
     BUDGET_DOLLARS_PER_RUN_KEY,
     BUDGET_DOLLARS_CUMULATIVE_KEY,
+    BUDGET_DOLLARS_HOURLY_KEY,
+    BUDGET_DOLLARS_DAILY_KEY,
+    BUDGET_DOLLARS_MONTHLY_KEY,
     // Story 3-4 (engine-observed metering): the operator-set real-upstream URL, and
     // the engine-injected loopback base_url the adapter's mapping delivers. Both are
     // engine-namespace keys (NOT `agent.*` pass-through); neither touches the Adapter
@@ -1129,15 +1167,33 @@ fn validate_provider_value(key: &str, value: &str) -> Result<(), ConfigError> {
 /// BEFORE any persistence — the "validate then persist" atomicity).
 fn validate_budget_value(key: &str, value: &str) -> Result<(), ConfigError> {
     match key {
-        BUDGET_TOKENS_PER_RUN_KEY | BUDGET_TOKENS_CUMULATIVE_KEY => value
-            .trim()
-            .parse::<u64>()
-            .map(|_| ())
-            .map_err(|_| ConfigError::InvalidValue {
-                key: key.to_string(),
-                value: value.to_string(),
-                reason: "expected a non-negative whole number of tokens (u64)".to_string(),
-            }),
+        BUDGET_TOKENS_PER_RUN_KEY
+        | BUDGET_TOKENS_CUMULATIVE_KEY
+        | BUDGET_TOKENS_HOURLY_KEY
+        | BUDGET_TOKENS_DAILY_KEY
+        | BUDGET_TOKENS_MONTHLY_KEY => {
+            value
+                .trim()
+                .parse::<u64>()
+                .map(|_| ())
+                .map_err(|_| ConfigError::InvalidValue {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    reason: "expected a non-negative whole number of tokens (u64)".to_string(),
+                })
+        }
+        BUDGET_STRICT_RESERVATION_KEY => {
+            let norm = value.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "true" | "false" | "on" | "off") {
+                Ok(())
+            } else {
+                Err(ConfigError::InvalidValue {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    reason: "expected one of: true, false, on, off".to_string(),
+                })
+            }
+        }
         BUDGET_BREACH_ACTION_KEY => value
             .trim()
             .parse::<BreachAction>()
@@ -1163,8 +1219,13 @@ fn validate_cost_value(key: &str, value: &str) -> Result<(), ConfigError> {
         COST_RATE_INPUT_KEY
         | COST_RATE_OUTPUT_KEY
         | COST_RATE_CACHED_KEY
+        | COST_RATE_CACHE_WRITE_KEY
+        | COST_RATE_REASONING_KEY
         | BUDGET_DOLLARS_PER_RUN_KEY
-        | BUDGET_DOLLARS_CUMULATIVE_KEY => {
+        | BUDGET_DOLLARS_CUMULATIVE_KEY
+        | BUDGET_DOLLARS_HOURLY_KEY
+        | BUDGET_DOLLARS_DAILY_KEY
+        | BUDGET_DOLLARS_MONTHLY_KEY => {
             parse_dollars_to_micros(value)
                 .map(|_| ())
                 .map_err(|reason| ConfigError::InvalidValue {
@@ -1465,6 +1526,44 @@ pub(crate) fn explicit_limits(effective: &EffectiveConfig) -> crate::domain::run
         malformed_action: malformed,
         model,
     }
+}
+
+/// Resolve rolling UTC window budget ceilings from an instance's effective config.
+pub fn resolve_window_budget(effective: &EffectiveConfig) -> crate::domain::WindowBudget {
+    let mut wb = crate::domain::WindowBudget::none();
+    wb.hourly_tokens = budget_u64(effective, BUDGET_TOKENS_HOURLY_KEY);
+    wb.daily_tokens = budget_u64(effective, BUDGET_TOKENS_DAILY_KEY);
+    wb.monthly_tokens = budget_u64(effective, BUDGET_TOKENS_MONTHLY_KEY);
+    wb.hourly_dollars_micros = cost_micros_leaf(effective, BUDGET_DOLLARS_HOURLY_KEY);
+    wb.daily_dollars_micros = cost_micros_leaf(effective, BUDGET_DOLLARS_DAILY_KEY);
+    wb.monthly_dollars_micros = cost_micros_leaf(effective, BUDGET_DOLLARS_MONTHLY_KEY);
+    wb
+}
+
+/// Resolve whether `budget.strict_reservation` is enabled for this instance.
+pub fn resolve_strict_reservation(effective: &EffectiveConfig) -> bool {
+    match effective.value(BUDGET_STRICT_RESERVATION_KEY) {
+        Some(Value::Boolean(b)) => *b,
+        Some(Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "on")
+        }
+        _ => false,
+    }
+}
+
+/// Resolve extended [`RateTiers`] from an instance's effective config when
+/// both base input/output rates are configured.
+pub fn resolve_rate_tiers(effective: &EffectiveConfig) -> Option<crate::domain::RateTiers> {
+    let (rate, _, _) = resolve_cost(effective);
+    let base = rate?;
+    let mut tiers = crate::domain::RateTiers::from_rate(base);
+    if let Some(cw) = cost_micros_leaf(effective, COST_RATE_CACHE_WRITE_KEY) {
+        tiers = tiers.with_cache_write(micros_to_u64(cw));
+    }
+    if let Some(r) = cost_micros_leaf(effective, COST_RATE_REASONING_KEY) {
+        tiers = tiers.with_reasoning(micros_to_u64(r));
+    }
+    Some(tiers)
 }
 
 /// Resolve the ENGINE-OBSERVED upstream provider base URL from an already-resolved
@@ -2267,12 +2366,21 @@ mod tests {
                 "model",
                 "budget.tokens.per_run",
                 "budget.tokens.cumulative",
+                "budget.tokens.hourly",
+                "budget.tokens.daily",
+                "budget.tokens.monthly",
                 "budget.breach_action",
+                "budget.strict_reservation",
                 "cost.rate.input",
                 "cost.rate.output",
                 "cost.rate.cached",
+                "cost.rate.cache_write",
+                "cost.rate.reasoning",
                 "budget.dollars.per_run",
                 "budget.dollars.cumulative",
+                "budget.dollars.hourly",
+                "budget.dollars.daily",
+                "budget.dollars.monthly",
                 "metering.upstream_base_url",
                 "metering.base_url",
                 "memory.dir",

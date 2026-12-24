@@ -448,6 +448,9 @@ pub(crate) struct EngineInner {
     /// [`Engine::subscribe`] hands out receivers without ever contending on
     /// the supervisor lock. Both clones share one broadcast channel.
     events: EventBus,
+    /// Phase 4A (PR 4.3): rich telemetry observation broadcast channel held
+    /// outside engine locks so OTLP exporters subscribe lock-free.
+    metrics: tokio::sync::broadcast::Sender<crate::domain::MetricObservation>,
     /// The registry's published Run snapshot, held OUTSIDE the registry
     /// mutex (story 21-5): the SSE Selector filter resolves a snapshot-
     /// resident subject Run's labels lock-free, so a filtered stream never
@@ -972,6 +975,7 @@ impl Engine {
             supervisor.emit_open_note(&note);
         }
         let events = supervisor.event_bus();
+        let metrics = supervisor.metrics_bus();
         let approvals = supervisor.approvals();
         let run_snapshot = Arc::clone(registry.run_publisher());
         let credential_reader = Mutex::new(registry.open_credential_reader(false)?);
@@ -1005,6 +1009,7 @@ impl Engine {
             lock_timing,
             approvals,
             events,
+            metrics,
             run_snapshot,
             credential_reader,
             calls_dir,
@@ -1122,6 +1127,7 @@ impl Engine {
         let rt = Self::build_read_only_runtime()?;
         let supervisor = Supervisor::with_runtime(rt.handle().clone());
         let events = supervisor.event_bus();
+        let metrics = supervisor.metrics_bus();
         let approvals = supervisor.approvals();
         let run_snapshot = Arc::clone(registry.run_publisher());
         let credential_reader = Mutex::new(registry.open_credential_reader(true)?);
@@ -1153,6 +1159,7 @@ impl Engine {
             lock_timing,
             approvals,
             events,
+            metrics,
             run_snapshot,
             credential_reader,
             calls_dir,
@@ -2041,6 +2048,15 @@ impl Engine {
     /// blocking `recv` bridged through the engine runtime).
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// Subscribe to rich telemetry observations (ordinary-usage cost, proxy
+    /// operation duration, reconciled cost, call dispositions, and rolling
+    /// window breaches — Phase 4A / PR 4.3). Lock-free and additive.
+    pub fn subscribe_metrics(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::domain::MetricObservation> {
+        self.inner.metrics.subscribe()
     }
 
     /// The SEQUENCED subscription (story 21-5): `(outbox seq, EngineEvent)`
@@ -3777,6 +3793,23 @@ impl Engine {
             let supervisor = inner.supervisor.after(&registry);
             let (outcome, events) = registry.reconcile_run(&run_id, request, submitted_by)?;
             supervisor.publish_run_events(events);
+            // Phase 4A (PR 4.3): emit reconciled cost observation for OTLP
+            // (`estimate_state="reconciled"`).
+            if let Some(cost_micros) = outcome.reconciliation.figures.cost_micros {
+                let record = registry.run_record(&run_id).ok().flatten();
+                let labels = registry
+                    .run_view(&run_id)
+                    .ok()
+                    .map(|view| view.labels.into_iter().map(|l| (l.key, l.value)).collect())
+                    .unwrap_or_default();
+                supervisor.publish_metric(crate::domain::MetricObservation::ReconciledCost {
+                    run_id: run_id.as_str().to_string(),
+                    instance: record.as_ref().and_then(|r| r.instance.clone()),
+                    control_depth: record.as_ref().map(|r| r.control_depth),
+                    labels,
+                    cost_micros,
+                });
+            }
             Ok(outcome)
         })
         .await
@@ -5032,6 +5065,167 @@ impl Engine {
             }
             let mut supervisor = inner.supervisor.after(&registry);
             supervisor.change_policy(&registry, change, dry_run)
+        })
+        .await
+    }
+
+    /// Opt-in load of the versioned built-in model pricing catalog into a
+    /// Policy (Ruling A3 / Phase 4A PR 4.2). The `default` Policy remains empty
+    /// by default (AD-8); this one-command opt-in writes catalog entries with
+    /// [`PriceProvenance::Catalog`] and skips existing operator-configured
+    /// models unless `overwrite` is `true`.
+    pub async fn load_pricing_catalog(
+        &self,
+        policy_name: &str,
+        catalog: &str,
+        overwrite: bool,
+        dry_run: bool,
+    ) -> Result<crate::domain::CatalogLoadOutcome, RunError> {
+        if !dry_run {
+            self.refuse_if_read_only().map_err(RunError::Store)?;
+        }
+        if catalog != crate::domain::BUILTIN_CATALOG_NAME {
+            return Err(RunError::Invalid {
+                field: "catalog".to_string(),
+                reason: format!(
+                    "unknown pricing catalog `{catalog}` (supported: `{}`)",
+                    crate::domain::BUILTIN_CATALOG_NAME
+                ),
+            });
+        }
+        let inner = Arc::clone(&self.inner);
+        let policy_name = policy_name.to_string();
+        let catalog = catalog.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let Some(existing) = registry.policy(&policy_name).map_err(RunError::Store)? else {
+                return Err(RunError::PolicyNotFound { name: policy_name });
+            };
+            let entries = crate::domain::builtin_catalog();
+            let mut rates_patch = std::collections::BTreeMap::new();
+            let mut tiers_to_write = Vec::new();
+            let mut added = 0usize;
+            let mut updated = 0usize;
+            let mut skipped = 0usize;
+            for entry in entries {
+                if existing.rates.contains_key(entry.model) {
+                    if overwrite {
+                        updated += 1;
+                        rates_patch.insert(entry.model.to_string(), Some(entry.rate));
+                        tiers_to_write.push((entry.model.to_string(), entry.to_tiers()));
+                    } else {
+                        skipped += 1;
+                    }
+                } else {
+                    added += 1;
+                    rates_patch.insert(entry.model.to_string(), Some(entry.rate));
+                    tiers_to_write.push((entry.model.to_string(), entry.to_tiers()));
+                }
+            }
+            if !dry_run && !rates_patch.is_empty() {
+                let change = PolicyChange {
+                    name: policy_name.clone(),
+                    selector: None,
+                    set: crate::PolicyLimits::default(),
+                    clear: Vec::new(),
+                    rates: rates_patch,
+                };
+                let mut supervisor = inner.supervisor.after(&registry);
+                supervisor.change_policy(&registry, change, false)?;
+                drop(supervisor);
+                for (model, tiers) in tiers_to_write {
+                    registry.set_policy_rate_tier(&policy_name, &model, tiers)?;
+                }
+            }
+            Ok(crate::domain::CatalogLoadOutcome {
+                policy: policy_name,
+                catalog,
+                catalog_version: crate::domain::BUILTIN_CATALOG_VERSION.to_string(),
+                added,
+                updated,
+                skipped,
+                dry_run,
+            })
+        })
+        .await
+    }
+
+    /// Persist rolling UTC window and binding-cumulative ceilings on a Policy
+    /// (Phase 4A / PR 4.1).
+    pub async fn set_policy_window_limits(
+        &self,
+        policy_name: &str,
+        budget: crate::domain::WindowBudget,
+    ) -> Result<(), RunError> {
+        self.refuse_if_read_only().map_err(RunError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        let policy_name = policy_name.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.set_policy_window_limits(&policy_name, budget)
+        })
+        .await
+    }
+
+    /// Read rolling UTC window and binding-cumulative ceilings on a Policy.
+    pub async fn get_policy_window_limits(
+        &self,
+        policy_name: &str,
+    ) -> Result<crate::domain::WindowBudget, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let policy_name = policy_name.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.get_policy_window_limits(&policy_name)
+        })
+        .await
+    }
+
+    /// Persist extended rate tiers (`cache_write`, `reasoning`) and provenance
+    /// for `(policy_name, model)` (Phase 4A / PR 4.2).
+    pub async fn set_policy_rate_tier(
+        &self,
+        policy_name: &str,
+        model: &str,
+        tiers: crate::domain::RateTiers,
+    ) -> Result<(), RunError> {
+        self.refuse_if_read_only().map_err(RunError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        let policy_name = policy_name.to_string();
+        let model = model.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.set_policy_rate_tier(&policy_name, &model, tiers)
+        })
+        .await
+    }
+
+    /// Read extended rate tiers and provenance stored for `policy_name`.
+    pub async fn get_policy_rate_tiers(
+        &self,
+        policy_name: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::domain::RateTiers>, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let policy_name = policy_name.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.get_policy_rate_tiers(&policy_name)
+        })
+        .await
+    }
+
+    /// Read current UTC hourly/daily/monthly and cumulative usage totals for
+    /// an Instance or Binding scope (Phase 4A / PR 4.1).
+    pub async fn window_usage(
+        &self,
+        scope_kind: crate::domain::WindowScopeKind,
+        scope_key: &str,
+    ) -> Result<crate::domain::WindowTotals, RunError> {
+        let inner = Arc::clone(&self.inner);
+        let scope_key = scope_key.to_string();
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            registry.window_usage(scope_kind, &scope_key)
         })
         .await
     }
@@ -6384,6 +6578,76 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.change_policy(change, dry_run))
+    }
+
+    /// Blocking twin of [`Engine::load_pricing_catalog`].
+    pub fn load_pricing_catalog(
+        &self,
+        policy_name: &str,
+        catalog: &str,
+        overwrite: bool,
+        dry_run: bool,
+    ) -> Result<crate::domain::CatalogLoadOutcome, RunError> {
+        self.engine.rt.block_on(self.engine.load_pricing_catalog(
+            policy_name,
+            catalog,
+            overwrite,
+            dry_run,
+        ))
+    }
+
+    /// Blocking twin of [`Engine::set_policy_window_limits`].
+    pub fn set_policy_window_limits(
+        &self,
+        policy_name: &str,
+        budget: crate::domain::WindowBudget,
+    ) -> Result<(), RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.set_policy_window_limits(policy_name, budget))
+    }
+
+    /// Blocking twin of [`Engine::get_policy_window_limits`].
+    pub fn get_policy_window_limits(
+        &self,
+        policy_name: &str,
+    ) -> Result<crate::domain::WindowBudget, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.get_policy_window_limits(policy_name))
+    }
+
+    /// Blocking twin of [`Engine::set_policy_rate_tier`].
+    pub fn set_policy_rate_tier(
+        &self,
+        policy_name: &str,
+        model: &str,
+        tiers: crate::domain::RateTiers,
+    ) -> Result<(), RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.set_policy_rate_tier(policy_name, model, tiers))
+    }
+
+    /// Blocking twin of [`Engine::get_policy_rate_tiers`].
+    pub fn get_policy_rate_tiers(
+        &self,
+        policy_name: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::domain::RateTiers>, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.get_policy_rate_tiers(policy_name))
+    }
+
+    /// Blocking twin of [`Engine::window_usage`].
+    pub fn window_usage(
+        &self,
+        scope_kind: crate::domain::WindowScopeKind,
+        scope_key: &str,
+    ) -> Result<crate::domain::WindowTotals, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.window_usage(scope_kind, scope_key))
     }
 
     /// Blocking twin of [`Engine::plan_policy_breaches`].

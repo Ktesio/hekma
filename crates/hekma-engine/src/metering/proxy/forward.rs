@@ -166,6 +166,9 @@ pub(crate) struct ProxyShared {
     pub beyond_loopback: bool,
     /// Story 23-4: the per-Run hold queues.
     pub holds: Arc<super::hold::HoldQueues>,
+    /// Phase 4A (PR 4.2): opt-in pre-flight spend reservations preventing
+    /// parallel-burst overshoot past hard dollar Cost Caps.
+    pub reservations: Arc<super::reservation::SpendReservations>,
     /// cfg(test) seam: slow each Run creation down inside the writer, so a
     /// creation queued behind it is not taken within the ack bound.
     #[cfg(test)]
@@ -1606,6 +1609,32 @@ async fn serve_resolved(
                 .insert(HeaderName::from_static(wire::LABELS_HEADER), value);
         }
     }
+    // Phase 4A (PR 4.2): opt-in pre-flight spend reservation (`budget.strict_reservation`)
+    // prevents parallel bursts on the same Run from collectively overshooting a
+    // hard dollar Cost Cap before upstream responses return.
+    let _reservation_guard = match shared
+        .reservations
+        .try_reserve_for_run(run_id.as_str(), &req_bytes)
+    {
+        Ok(guard) => guard,
+        Err((_cap_micros, _projected_micros)) => {
+            guard.close(
+                disposition_now.clone(),
+                CallOutcome::Refused,
+                Some(crate::domain::FENCE_REFUSAL_STATUS),
+                StatusClass::Refused,
+                None,
+                None,
+            );
+            let reasons = [crate::domain::LatchKey::new(
+                crate::domain::BreachDimension::Dollars,
+                crate::domain::BreachScope::PerRun,
+            )];
+            let refusal = crate::domain::fence_refusal(&reasons)
+                .expect("non-empty reasons always produce a FenceRefusal");
+            return full_response(wire::block_response(&refusal));
+        }
+    };
     let mut builder = Request::builder().method(parts.method.clone()).uri(uri);
     if let Some(headers) = builder.headers_mut() {
         *headers = parts.headers;
@@ -1701,10 +1730,15 @@ async fn serve_resolved(
             idle_timeout,
             slot,
             Box::new(move |outcome| {
+                // Keep any pre-flight spend reservation alive until the
+                // streaming response completes or disconnects.
+                let _hold_reservation = _reservation_guard;
                 let usage = outcome.usage.map(|(input, output, cached)| ProxiedUsage {
                     input,
                     output,
                     cached,
+                    cache_write: None,
+                    reasoning: None,
                 });
                 let model = outcome
                     .model
@@ -1766,10 +1800,13 @@ async fn serve_resolved(
     };
     let (parsed_usage, response_model) =
         crate::metering::parse::parse_response_usage_and_model(&res_bytes, false);
+    let (cache_write, reasoning) = crate::metering::parse::parse_extended_usage_tiers(&res_bytes);
     let usage = parsed_usage.map(|(input, output, cached)| ProxiedUsage {
         input,
         output,
         cached,
+        cache_write,
+        reasoning,
     });
     let model = response_model
         .or(request_model)

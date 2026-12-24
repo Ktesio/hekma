@@ -880,6 +880,11 @@ enum Commands {
         /// the built-in public roots. Requires --otlp-endpoint
         #[arg(long, value_name = "PEM", requires = "otlp_endpoint")]
         otlp_ca_file: Option<String>,
+        /// Optional bounded disk ring-spool directory (16 MiB cap) so undelivered
+        /// OTLP batches survive collector outages and host restarts. Requires
+        /// --otlp-endpoint
+        #[arg(long, value_name = "DIR", requires = "otlp_endpoint")]
+        otlp_spool_dir: Option<String>,
         /// Serve --listen over HTTPS with this PEM certificate chain (with
         /// --tls-key). Required for a non-loopback --listen.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "listen"])]
@@ -1089,6 +1094,36 @@ struct PolicyLimitArgs {
     /// Cached-input price in dollars per 1M tokens (defaults to the input price)
     #[arg(long, value_name = "DOLLARS")]
     rate_cached: Option<String>,
+    /// Cache-write (creation) price in dollars per 1M tokens (optional tier)
+    #[arg(long, value_name = "DOLLARS")]
+    rate_cache_write: Option<String>,
+    /// Reasoning/thinking output token price in dollars per 1M tokens (optional tier)
+    #[arg(long, value_name = "DOLLARS")]
+    rate_reasoning: Option<String>,
+    /// Rolling UTC hourly token ceiling
+    #[arg(long, value_name = "N")]
+    tokens_hourly: Option<u64>,
+    /// Rolling UTC daily token ceiling
+    #[arg(long, value_name = "N")]
+    tokens_daily: Option<u64>,
+    /// Rolling UTC monthly token ceiling
+    #[arg(long, value_name = "N")]
+    tokens_monthly: Option<u64>,
+    /// Rolling UTC hourly Cost Cap in dollars
+    #[arg(long, value_name = "DOLLARS")]
+    dollars_hourly: Option<String>,
+    /// Rolling UTC daily Cost Cap in dollars
+    #[arg(long, value_name = "DOLLARS")]
+    dollars_daily: Option<String>,
+    /// Rolling UTC monthly Cost Cap in dollars
+    #[arg(long, value_name = "DOLLARS")]
+    dollars_monthly: Option<String>,
+    /// Cumulative token cap across all Runs sharing a Binding
+    #[arg(long, value_name = "N")]
+    binding_tokens_cumulative: Option<u64>,
+    /// Cumulative Cost Cap in dollars across all Runs sharing a Binding
+    #[arg(long, value_name = "DOLLARS")]
+    binding_dollars_cumulative: Option<String>,
 }
 
 impl From<PolicyLimitArgs> for cli::policy::LimitFlags {
@@ -1103,6 +1138,16 @@ impl From<PolicyLimitArgs> for cli::policy::LimitFlags {
             rate_input: args.rate_input,
             rate_output: args.rate_output,
             rate_cached: args.rate_cached,
+            rate_cache_write: args.rate_cache_write,
+            rate_reasoning: args.rate_reasoning,
+            tokens_hourly: args.tokens_hourly,
+            tokens_daily: args.tokens_daily,
+            tokens_monthly: args.tokens_monthly,
+            dollars_hourly: args.dollars_hourly,
+            dollars_daily: args.dollars_daily,
+            dollars_monthly: args.dollars_monthly,
+            binding_tokens_cumulative: args.binding_tokens_cumulative,
+            binding_dollars_cumulative: args.binding_dollars_cumulative,
         }
     }
 }
@@ -1443,6 +1488,22 @@ enum PolicyCommands {
         #[arg(long)]
         yes: bool,
         /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Opt-in load of the versioned built-in model pricing catalog into a Policy
+    LoadCatalog {
+        /// The Policy's name (typically `default`)
+        name: String,
+        /// The catalog to load (`builtin`)
+        catalog: String,
+        /// Overwrite existing operator-configured model rates
+        #[arg(long)]
+        overwrite: bool,
+        /// Preview what would be added/updated/skipped without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the outcome as JSON
         #[arg(long)]
         json: bool,
     },
@@ -1986,6 +2047,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             otlp_label_keys,
             otlp_label_cardinality,
             otlp_ca_file,
+            otlp_spool_dir,
             tls_cert,
             tls_key,
             autostart,
@@ -2021,6 +2083,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             otlp_label_keys,
             otlp_label_cardinality,
             otlp_ca_file,
+            otlp_spool_dir,
             tls_cert,
             tls_key,
             autostart,
@@ -2388,6 +2451,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 yes,
                 json,
             } => cli::policy::delete(&name, dry_run, yes, json),
+            PolicyCommands::LoadCatalog {
+                name,
+                catalog,
+                overwrite,
+                dry_run,
+                json,
+            } => cli::policy::load_catalog(&name, &catalog, overwrite, dry_run, json),
         },
         Some(Commands::Hold {
             target,

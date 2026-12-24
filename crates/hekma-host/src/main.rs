@@ -60,6 +60,7 @@ fn main() {
     let mut otlp_label_keys: Option<String> = None;
     let mut otlp_label_cardinality: Option<u64> = None;
     let mut otlp_ca_file: Option<std::path::PathBuf> = None;
+    let mut otlp_spool_dir: Option<std::path::PathBuf> = None;
     let mut tls_cert: Option<std::path::PathBuf> = None;
     let mut tls_key: Option<std::path::PathBuf> = None;
     let mut handoff_from: Option<std::path::PathBuf> = None;
@@ -228,13 +229,16 @@ fn main() {
                     None => usage_error("--otlp-flush-interval needs a whole number of seconds"),
                 }
             }
-            "--otlp-exposition" | "--otlp-label-keys" | "--otlp-ca-file" => {
+            "--otlp-exposition" | "--otlp-label-keys" | "--otlp-ca-file" | "--otlp-spool-dir" => {
                 let flag = args[i].clone();
                 i += 1;
                 match args.get(i) {
                     Some(value) if !value.starts_with('-') => match flag.as_str() {
                         "--otlp-exposition" => otlp_exposition = Some(value.clone()),
                         "--otlp-label-keys" => otlp_label_keys = Some(value.clone()),
+                        "--otlp-spool-dir" => {
+                            otlp_spool_dir = Some(std::path::PathBuf::from(value))
+                        }
                         _ => otlp_ca_file = Some(std::path::PathBuf::from(value)),
                     },
                     _ => usage_error(&format!("{flag} needs a value")),
@@ -272,7 +276,7 @@ fn main() {
     // The OTLP flags parse through the ONE site both surfaces share; a
     // malformed combination (bad scheme, out-of-bounds interval, headers
     // without an endpoint) is the same usage refusal as any bad flag value.
-    let otlp = match hekma_host::OtlpOptions::from_flags(
+    let mut otlp = match hekma_host::OtlpOptions::from_flags(
         otlp_endpoint,
         otlp_headers.as_deref(),
         otlp_flush_interval,
@@ -288,6 +292,7 @@ fn main() {
         Ok(options) => options,
         Err(message) => usage_error(&message),
     };
+    otlp.spool_dir = otlp_spool_dir;
     // The same resolution as `hekma serve`: the flag, then HEKMA_HANDOFF,
     // then off (not chosen).
     let chosen_handoff = match hekma_host::handoff_mode(
@@ -417,6 +422,7 @@ fn usage_text() -> String {
                                   Each key's distinct-value cap, 2..=10000\n    \
                                   (default: 200)\n    \
          --otlp-ca-file <pem>     A root to trust for an https collector\n    \
+         --otlp-spool-dir <dir>   Optional bounded disk ring-spool (16 MiB) for OTLP batches\n    \
          -h, --help               Print this help\n    \
          -V, --version            Print the version\n\
      \n\

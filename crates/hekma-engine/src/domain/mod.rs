@@ -34,6 +34,7 @@ mod name;
 mod outbox;
 pub(crate) mod pipeline;
 mod policy_breach_plan;
+pub mod pricing_catalog;
 /// The shared per-attempt probe evaluators (contract `1.1.0`): the exact
 /// `http-get` / file-fresh code BOTH declared polls run — the readiness gate
 /// and the liveness check. Private to the crate.
@@ -56,9 +57,11 @@ mod resync;
 pub(crate) mod runs;
 mod secret;
 mod supervisor;
+pub mod telemetry_metrics;
 pub(crate) mod timed_mutex;
 mod transition;
 mod usage;
+pub mod window_budget;
 pub(crate) use usage::mint_ulid;
 pub(crate) use usage::ulid_floor;
 pub(crate) use usage::CROCKFORD;
@@ -70,8 +73,9 @@ pub(crate) use bus::EventBus;
 pub use bus::{broadcast, EngineEvent, ENGINE_EVENT_KINDS, EVENT_BUS_CAPACITY};
 pub use config::{
     is_pass_through, is_secret_ref, parse_dollars_to_micros, pass_through_tail, resolve,
-    resolve_cost, resolve_token_budget, resolve_upstream_base_url, secret_name, ConfigError,
-    ConfigLayer, EffectiveConfig, ResolvedValue, SourceLayer, ACP_ARGS_KEY, ACP_COMMAND_KEY,
+    resolve_cost, resolve_rate_tiers, resolve_strict_reservation, resolve_token_budget,
+    resolve_upstream_base_url, resolve_window_budget, secret_name, ConfigError, ConfigLayer,
+    EffectiveConfig, ResolvedValue, SourceLayer, ACP_ARGS_KEY, ACP_COMMAND_KEY,
     BUDGET_BREACH_ACTION_KEY, BUDGET_DOLLARS_CUMULATIVE_KEY, BUDGET_DOLLARS_PER_RUN_KEY,
     BUDGET_TOKENS_CUMULATIVE_KEY, BUDGET_TOKENS_PER_RUN_KEY, COST_RATE_INPUT_KEY,
     COST_RATE_OUTPUT_KEY, MEMORY_DIR_KEY, METERING_BASE_URL_KEY, METERING_UPSTREAM_BASE_URL_KEY,
@@ -166,10 +170,20 @@ pub use supervisor::{DiagnosticSink, DrainOutcome, RestartPlan, Supervisor, DEFA
 // cfg(test) only (epic 20-1 coverage seam): the stop-fault vocabulary the
 // engine-level test arming (`Engine::arm_test_stop_fault`) names — never
 // compiled into production binaries.
+pub use pricing_catalog::{
+    builtin_catalog, cost_micros_tiered, resolve_model_rate, resolve_model_rate_tiers,
+    CatalogEntry, CatalogLoadOutcome, PriceProvenance, RateTiers, BUILTIN_CATALOG_NAME,
+    BUILTIN_CATALOG_VERSION,
+};
 pub(crate) use supervisor::proc::ShimLauncher;
 #[cfg(test)]
 pub(crate) use supervisor::StopFault;
+pub use telemetry_metrics::MetricObservation;
 pub use transition::{next_state, LifecycleCommand, LifecycleError};
 pub use usage::{
     RecordOutcome, RunId, UsageEvent, UsageTotals, UsageUpdateEvent, USAGE_SCHEMA_VERSION,
+};
+pub use window_budget::{
+    TimeWindow, UtcBuckets, WindowBreach, WindowBudget, WindowBudgetEvaluator, WindowScopeKind,
+    WindowTotals,
 };

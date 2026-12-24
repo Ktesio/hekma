@@ -81,6 +81,7 @@ pub struct ServeFlags {
     pub otlp_label_keys: Option<String>,
     pub otlp_label_cardinality: Option<u64>,
     pub otlp_ca_file: Option<String>,
+    pub otlp_spool_dir: Option<String>,
     /// `--tls-cert <pem>` (story 21-4).
     pub tls_cert: Option<String>,
     /// `--tls-key <pem>` (story 21-4).
@@ -115,7 +116,7 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
     // without an endpoint) is the Usage-class refusal, same as any bad flag
     // value. Header VALUES never enter an error or a log (the redacting
     // newtype holds them).
-    let otlp = hekma_host::OtlpOptions::from_flags(
+    let mut otlp = hekma_host::OtlpOptions::from_flags(
         flags.otlp_endpoint,
         flags.otlp_headers.as_deref(),
         flags.otlp_flush_interval,
@@ -132,6 +133,7 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         message,
         ..Default::default()
     })?;
+    otlp.spool_dir = flags.otlp_spool_dir.map(PathBuf::from);
     // Story 24-3: whether the Operator chose a mode, and which.
     let chosen_handoff = hekma_host::handoff_mode(
         flags.handoff,

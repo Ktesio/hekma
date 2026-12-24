@@ -726,6 +726,11 @@ impl Supervisor {
         for item in self.shared.inbox.drain() {
             match item {
                 pipeline::InboxItem::RunEvents(events) => self.publish_run_events(events),
+                pipeline::InboxItem::Metrics(observations) => {
+                    for obs in observations {
+                        self.publish_metric(obs);
+                    }
+                }
                 pipeline::InboxItem::Proxied(commit) => {
                     let commit = *commit;
                     let (update, append) = commit.update;

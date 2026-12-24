@@ -282,6 +282,8 @@ fn loop_config(endpoint: String) -> ExporterConfig {
         ca_file: None,
         counters: None,
         shared_headers: None,
+        spool_dir: None,
+        health: None,
     }
 }
 

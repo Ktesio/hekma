@@ -628,3 +628,118 @@ fn a_series_the_instance_window_evicts_and_recreates_opens_a_new_cumulative_wind
         .clone();
     assert_eq!(point["count"], "1");
 }
+
+#[test]
+fn v2_emits_ordinary_usage_cost_duration_histogram_reconciled_and_call_dispositions() {
+    use hekma_engine::{
+        BreachAction, BreachDimension, MetricObservation, Micros, PriceProvenance, TimeWindow,
+        WindowBreach, WindowScopeKind,
+    };
+    let mut state = MetricStateV2::new(10, "svc".into(), vec!["team".into()], 200);
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("team".into(), "finops".into());
+
+    // Ordinary priced usage delta (catalog provenance)
+    state.observe_metric_at(
+        &MetricObservation::UsageCost {
+            run_id: "run_1".into(),
+            instance: Some("coder".into()),
+            control_depth: Some(ControlDepth::Supervised),
+            labels: labels.clone(),
+            model: Some("claude-sonnet-4".into()),
+            cost_micros: Micros(1_250_000),
+            provenance: PriceProvenance::Catalog,
+        },
+        100,
+    );
+    // Reconciled actual cost
+    state.observe_metric_at(
+        &MetricObservation::ReconciledCost {
+            run_id: "run_1".into(),
+            instance: Some("coder".into()),
+            control_depth: Some(ControlDepth::Supervised),
+            labels: labels.clone(),
+            cost_micros: Micros(1_200_000),
+        },
+        110,
+    );
+    // Proxy operation duration histogram
+    state.observe_metric_at(
+        &MetricObservation::OperationDuration {
+            run_id: "run_1".into(),
+            instance: Some("coder".into()),
+            control_depth: Some(ControlDepth::Supervised),
+            labels: labels.clone(),
+            model: Some("claude-sonnet-4".into()),
+            duration_secs: 0.42,
+        },
+        120,
+    );
+    // Held call & disposition counter
+    state.observe_metric_at(
+        &MetricObservation::CallDisposition {
+            run_id: "run_1".into(),
+            instance: Some("coder".into()),
+            control_depth: Some(ControlDepth::Supervised),
+            labels: labels.clone(),
+            disposition: "hold".into(),
+            held: true,
+        },
+        130,
+    );
+    // Rolling window breach
+    state.observe_metric_at(
+        &MetricObservation::WindowBreach {
+            run_id: "run_1".into(),
+            instance: Some("coder".into()),
+            control_depth: Some(ControlDepth::Supervised),
+            labels,
+            breach: WindowBreach::new(
+                WindowScopeKind::Instance,
+                "coder",
+                Some(TimeWindow::Daily),
+                BreachDimension::Dollars,
+                BreachAction::Block,
+                1_000_000,
+                1_250_000,
+                "2026-12-24",
+            ),
+        },
+        140,
+    );
+
+    let doc = json(&state);
+    // Cost has both `catalog` ($1.25) and `reconciled` ($1.20) series.
+    let cost_points = metric(&doc, "hekma.usage.cost").unwrap()["sum"]["dataPoints"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cost_points.len(), 2);
+    assert!(cost_points.iter().any(|p| {
+        attrs(p).contains(&("hekma.estimate_state".into(), "catalog".into()))
+            && (p["asDouble"].as_f64().unwrap() - 1.25).abs() < 1e-6
+    }));
+    assert!(cost_points.iter().any(|p| {
+        attrs(p).contains(&("hekma.estimate_state".into(), "reconciled".into()))
+            && (p["asDouble"].as_f64().unwrap() - 1.20).abs() < 1e-6
+    }));
+
+    // Operation duration histogram emitted with unit `s` and count `1`.
+    let dur = metric(&doc, "gen_ai.client.operation_duration").unwrap();
+    assert_eq!(dur["unit"], "s");
+    let dur_pt = &dur["histogram"]["dataPoints"][0];
+    assert_eq!(dur_pt["count"], "1");
+    assert!((dur_pt["sum"].as_f64().unwrap() - 0.42).abs() < 1e-6);
+
+    // Held calls & disposition counters emitted.
+    assert_eq!(
+        metric(&doc, "hekma.calls.held").unwrap()["sum"]["dataPoints"][0]["asInt"],
+        "1"
+    );
+    assert_eq!(
+        metric(&doc, "hekma.calls.disposition").unwrap()["sum"]["dataPoints"][0]["asInt"],
+        "1"
+    );
+    // Window breach counter emitted with `daily` scope.
+    let breach_pt = &metric(&doc, "hekma.budget.breaches").unwrap()["sum"]["dataPoints"][0];
+    assert!(attrs(breach_pt).contains(&("hekma.budget.scope".into(), "daily".into())));
+}

@@ -819,6 +819,11 @@ pub(crate) struct SupervisorShared {
     /// engine holds its own clone ([`Supervisor::event_bus`]) so
     /// `subscribe()` never takes the supervisor lock.
     pub(crate) events: EventBus,
+    /// Phase 4A (PR 4.3): rich telemetry metric observations (ordinary-usage
+    /// cost, proxy operation duration, reconciled cost, call dispositions, and
+    /// rolling window breaches) streamed to OTLP exporters without changing the
+    /// frozen `EngineEvent` enum.
+    pub(crate) metrics: tokio::sync::broadcast::Sender<crate::domain::MetricObservation>,
     /// Story 23-1 — the proxy's evaluation inbox: committed proxied closes
     /// wait here for the reaper tick to publish them and act.
     pub(crate) inbox: Arc<crate::domain::pipeline::EvaluationInbox>,
@@ -1363,6 +1368,7 @@ impl Supervisor {
                 usage_source: SelfReportedUsageSource::new(),
                 backoff: BackoffSchedule::production(),
                 events: EventBus::new(),
+                metrics: tokio::sync::broadcast::channel(crate::domain::EVENT_BUS_CAPACITY).0,
                 inbox: Arc::default(),
                 stable_run_window: STABLE_RUN_WINDOW,
                 pause_command_cap: PAUSE_COMMAND_CAP,
@@ -1430,6 +1436,7 @@ impl Supervisor {
                 usage_source: SelfReportedUsageSource::new(),
                 backoff: BackoffSchedule::production(),
                 events: EventBus::new(),
+                metrics: tokio::sync::broadcast::channel(crate::domain::EVENT_BUS_CAPACITY).0,
                 inbox: Arc::default(),
                 stable_run_window: STABLE_RUN_WINDOW,
                 pause_command_cap: PAUSE_COMMAND_CAP,
@@ -1496,6 +1503,7 @@ impl Supervisor {
                 usage_source: SelfReportedUsageSource::new(),
                 backoff,
                 events: EventBus::new(),
+                metrics: tokio::sync::broadcast::channel(crate::domain::EVENT_BUS_CAPACITY).0,
                 inbox: Arc::default(),
                 stable_run_window: STABLE_RUN_WINDOW,
                 pause_command_cap: PAUSE_COMMAND_CAP,
@@ -1561,6 +1569,18 @@ impl Supervisor {
     /// receiver.
     pub(crate) fn event_bus(&self) -> EventBus {
         self.shared.events.clone()
+    }
+
+    /// A clone of the rich telemetry observation broadcast channel (Phase 4A / PR 4.3).
+    pub(crate) fn metrics_bus(
+        &self,
+    ) -> tokio::sync::broadcast::Sender<crate::domain::MetricObservation> {
+        self.shared.metrics.clone()
+    }
+
+    /// Publish one rich telemetry observation (best-effort; ignored if no subscribers).
+    pub(crate) fn publish_metric(&self, obs: crate::domain::MetricObservation) {
+        let _ = self.shared.metrics.send(obs);
     }
 
     /// Publish one committed event — with its outbox `seq` — onto the bus

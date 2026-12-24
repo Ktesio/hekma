@@ -630,13 +630,15 @@ pub(crate) fn record_breach(
 // Story 23-1: the shared Metering Proxy's per-call jobs.
 // ---------------------------------------------------------------------------
 
-/// The usage a proxied call's response reported (the OpenAI / Anthropic
-/// JSON and SSE parse seams).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The usage a proxied call's response reported (the OpenAI / Anthropic /
+/// Gemini JSON and SSE parse seams).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProxiedUsage {
     pub input: u64,
     pub output: u64,
     pub cached: u64,
+    pub cache_write: Option<u64>,
+    pub reasoning: Option<u64>,
 }
 
 /// A proxied call's close: its record and, when it reported one, its usage.
@@ -677,6 +679,8 @@ pub(crate) enum InboxItem {
     Proxied(Box<ProxiedCommit>),
     /// Run events a proxy job committed (a wire Run's `created`).
     RunEvents(Vec<runs::ops::CommittedRunEvent>),
+    /// Rich telemetry metric observations emitted by proxy/usage jobs (Phase 4A / PR 4.3).
+    Metrics(Vec<super::MetricObservation>),
 }
 
 impl Default for EvaluationInbox {
@@ -705,6 +709,15 @@ impl EvaluationInbox {
         let _ = tx.send(InboxItem::RunEvents(events));
     }
 
+    /// Push rich telemetry metric observations (Phase 4A / PR 4.3).
+    pub(crate) fn push_metrics(&self, observations: Vec<super::MetricObservation>) {
+        if observations.is_empty() {
+            return;
+        }
+        let tx = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = tx.send(InboxItem::Metrics(observations));
+    }
+
     /// Take everything queued, in push (commit) order.
     pub(crate) fn drain(&self) -> Vec<InboxItem> {
         let rx = self.rx.lock().unwrap_or_else(|p| p.into_inner());
@@ -726,27 +739,70 @@ pub(crate) fn record_call_start(
 /// process owner prices at its own resolution's Rate (a Policy flat Rate)
 /// if one resolves, else the default Policy's model-keyed entry for the
 /// call's model; neither → unpriced.
-fn proxied_row_rate(
+/// Resolve extended [`RateTiers`] (base rate + optional cache-write / reasoning
+/// tiers + [`PriceProvenance`]) for a proxied usage row (Phase 4A / PR 4.2).
+fn proxied_row_rate_tiers(
     store: &crate::store::SqliteStore,
     own: Option<&crate::domain::PolicyResolution>,
     owner: Option<&crate::domain::PolicyResolution>,
     model: Option<&str>,
-) -> Result<Option<Rate>, StoreError> {
+) -> Result<Option<super::RateTiers>, StoreError> {
     use crate::ports::PolicyRecords as _;
     if let Some(owner) = owner {
-        // A child of a supervised Run prices at its own Policy Rate when
-        // one resolves, as `commit_usage`'s `row_rate` does.
-        return Ok(own.and_then(|own| own.rate).or(owner.rate));
+        if let Some(rate) = own.and_then(|own| own.rate).or(owner.rate) {
+            return Ok(Some(super::RateTiers::from_rate(rate)));
+        }
+        return Ok(None);
     }
     if let Some(rate) = own.and_then(|own| own.rate) {
-        return Ok(Some(rate));
+        return Ok(Some(super::RateTiers::from_rate(rate)));
     }
     let Some(model) = model else {
         return Ok(None);
     };
-    Ok(store
-        .policy(super::runs::DEFAULT_POLICY_NAME)?
-        .and_then(|policy| policy.rates.get(model).copied()))
+    let Some(policy) = store.policy(super::runs::DEFAULT_POLICY_NAME)? else {
+        return Ok(None);
+    };
+    let tiers_map = store.get_policy_rate_tiers(super::runs::DEFAULT_POLICY_NAME, &policy.rates)?;
+    Ok(super::resolve_model_rate_tiers(&policy.rates, &tiers_map, model).map(|(_, tiers)| tiers))
+}
+
+/// Resolve the effective [`WindowBudget`] from all stored policy window limits
+/// matching `bound_labels` (most specific / tightest on ties, falling back to
+/// `default`).
+fn resolve_policy_window_budget(
+    store: &crate::store::SqliteStore,
+    bound_labels: &[(String, String)],
+) -> Result<super::WindowBudget, StoreError> {
+    use crate::ports::PolicyRecords as _;
+    let all_windows = store.all_policy_window_limits()?;
+    if all_windows.is_empty() {
+        return Ok(super::WindowBudget::none());
+    }
+    let policies = store.policies()?;
+    let mut matched = super::WindowBudget::none();
+    for policy in &policies {
+        if policy.is_default() {
+            continue;
+        }
+        let Some(wb) = all_windows.get(&policy.name) else {
+            continue;
+        };
+        if !wb.is_set() {
+            continue;
+        }
+        if policy
+            .selector
+            .as_ref()
+            .is_some_and(|sel| sel.matches_pairs(bound_labels))
+        {
+            matched = matched.tighten(wb);
+        }
+    }
+    if let Some(default_wb) = all_windows.get(super::runs::DEFAULT_POLICY_NAME) {
+        matched = matched.merge_fallback(default_wb);
+    }
+    Ok(matched)
 }
 
 /// The proxied close job (unacked): the calls-store record and the
@@ -818,6 +874,41 @@ pub(crate) fn commit_proxied_call(
             let inbox = Arc::clone(inbox);
             ctx.after_commit(move || inbox.push_run_events(events));
         }
+    }
+    // Phase 4A (PR 4.3): emit proxy operation duration and call disposition
+    // observations for OTLP export (after commit, zero impact on frozen EngineEvent).
+    {
+        let context = runs::RunContext::read(ctx.store(), &close.record.run_id).ok();
+        let instance = ctx
+            .store()
+            .run_chain(&close.record.run_id)
+            .ok()
+            .and_then(|chain| chain.first().and_then(|r| r.instance.clone()));
+        let control_depth = context.as_ref().and_then(|c| c.control_depth);
+        let labels: std::collections::BTreeMap<String, String> = context
+            .as_ref()
+            .map(|c| c.labels.iter().cloned().collect())
+            .unwrap_or_default();
+        let obs = vec![
+            super::MetricObservation::OperationDuration {
+                run_id: close.record.run_id.as_str().to_string(),
+                instance: instance.clone(),
+                control_depth,
+                labels: labels.clone(),
+                model: close.record.model.clone(),
+                duration_secs: close.record.latency_us as f64 / 1_000_000.0,
+            },
+            super::MetricObservation::CallDisposition {
+                run_id: close.record.run_id.as_str().to_string(),
+                instance,
+                control_depth,
+                labels,
+                disposition: close.record.disposition.as_str().to_string(),
+                held: close.record.hold_end.is_some(),
+            },
+        ];
+        let inbox = Arc::clone(inbox);
+        ctx.after_commit(move || inbox.push_metrics(obs));
     }
     let Some(usage) = close.usage else {
         return Ok(());
@@ -894,12 +985,23 @@ pub(crate) fn commit_run_usage(
     } else {
         store.run_policy(&run_id)?.map(|row| row.resolution)
     };
-    let rate = proxied_row_rate(
+    let rate_tiers = proxied_row_rate_tiers(
         store,
         own_resolution.as_ref(),
         owner_resolution.as_ref().filter(|_| owner.is_some()),
         row.model.as_deref(),
     )?;
+    let rate = rate_tiers.map(|t| t.base);
+    let row_cost = rate_tiers.map(|t| {
+        super::cost_micros_tiered(
+            usage.input,
+            usage.output,
+            Some(usage.cached.min(usage.input)),
+            usage.cache_write,
+            usage.reasoning,
+            &t,
+        )
+    });
     let generation = match &instance {
         Some(name) => store.launch_generation(name).unwrap_or(0),
         None => 0,
@@ -920,9 +1022,110 @@ pub(crate) fn commit_run_usage(
         return Ok(());
     }
     let context = runs::RunContext::read(store, &event.run_id)?;
-    let update = UsageUpdateEvent::new(event).with_context(&context);
+    let update = UsageUpdateEvent::new(event.clone()).with_context(&context);
     let append =
         store.append_outbox(&EngineEvent::UsageUpdate(update.clone()), OUTBOX_MAX_BYTES)?;
+
+    // Phase 4A (PR 4.1 + 4.3): fold rolling UTC window & binding-cumulative
+    // rollups, evaluate window/binding ceilings, and emit ordinary-usage cost
+    // observations for OTLP export.
+    let mut metrics_obs: Vec<super::MetricObservation> = Vec::new();
+    let instance_name_str = instance.as_ref().map(|i| i.as_str().to_string());
+    let labels_map: std::collections::BTreeMap<String, String> =
+        context.labels.iter().cloned().collect();
+    if let (Some(cost), Some(tiers)) = (row_cost, rate_tiers) {
+        metrics_obs.push(super::MetricObservation::UsageCost {
+            run_id: run_id.as_str().to_string(),
+            instance: instance_name_str.clone(),
+            control_depth: context.control_depth,
+            labels: labels_map.clone(),
+            model: row.model.clone(),
+            cost_micros: cost,
+            provenance: tiers.provenance,
+        });
+    }
+    if let Some(buckets) = super::UtcBuckets::from_rfc3339(&row.occurred_at) {
+        let bound_pairs: Vec<(String, String)> = context
+            .labels
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let policy_window = resolve_policy_window_budget(store, &bound_pairs)?;
+        let cost_delta = row_cost.unwrap_or(Micros::ZERO);
+        let action_for_window = owner_resolution
+            .as_ref()
+            .or(own_resolution.as_ref())
+            .map(|r| r.effective_action)
+            .unwrap_or(BreachAction::Warn);
+
+        let mut scope_checks: Vec<(super::WindowScopeKind, String, super::WindowTotals)> =
+            Vec::new();
+        if let Some(inst) = &instance {
+            let inst_totals = store.fold_window_usage(
+                super::WindowScopeKind::Instance,
+                inst.as_str(),
+                &buckets,
+                usage.input,
+                usage.output,
+                usage.cached.min(usage.input),
+                cost_delta,
+            )?;
+            scope_checks.push((
+                super::WindowScopeKind::Instance,
+                inst.as_str().to_string(),
+                inst_totals,
+            ));
+        }
+        if let Some(binding_name) = store.run_binding_name(&run_id)? {
+            let bind_totals = store.fold_window_usage(
+                super::WindowScopeKind::Binding,
+                &binding_name,
+                &buckets,
+                usage.input,
+                usage.output,
+                usage.cached.min(usage.input),
+                cost_delta,
+            )?;
+            scope_checks.push((super::WindowScopeKind::Binding, binding_name, bind_totals));
+        }
+        if policy_window.is_set() {
+            for (scope_kind, scope_key, totals) in scope_checks {
+                let breaches = super::WindowBudgetEvaluator::evaluate(
+                    scope_kind,
+                    &scope_key,
+                    &buckets,
+                    &totals,
+                    &policy_window,
+                    action_for_window,
+                    action_for_window,
+                    row_cost.is_some(),
+                );
+                for wb in breaches {
+                    let latch_key = wb.latch_scope_key();
+                    if !store.has_window_latch(&run_id, wb.dimension, &latch_key, wb.action)? {
+                        store.insert_window_latch(
+                            &run_id,
+                            wb.dimension,
+                            &latch_key,
+                            wb.action,
+                            &row.occurred_at,
+                        )?;
+                        metrics_obs.push(super::MetricObservation::WindowBreach {
+                            run_id: run_id.as_str().to_string(),
+                            instance: instance_name_str.clone(),
+                            control_depth: context.control_depth,
+                            labels: labels_map.clone(),
+                            breach: wb,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !metrics_obs.is_empty() {
+        let inbox_metrics = Arc::clone(inbox);
+        ctx.after_commit(move || inbox_metrics.push_metrics(metrics_obs));
+    }
     // The process level's arms: the process-owning ancestor's stored
     // resolution (none for an instance-less chain — its levels arm from
     // their own resolutions).

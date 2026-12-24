@@ -24,6 +24,7 @@ pub(crate) mod forward;
 pub(crate) mod hold;
 pub(crate) mod identify;
 pub(crate) mod records;
+pub(crate) mod reservation;
 #[cfg(test)]
 mod tests;
 pub(crate) mod wire;
@@ -556,6 +557,7 @@ impl MeteringProxy {
             allowed_hosts: options.allowed_hosts.clone().into(),
             allowed_origins: options.allowed_origins.clone().into(),
             holds: Arc::new(hold::HoldQueues::new(options.max_held_per_run)),
+            reservations: Arc::new(reservation::SpendReservations::new()),
             beyond_loopback,
             #[cfg(test)]
             ensure_delay: std::sync::Mutex::new(None),

@@ -4,6 +4,14 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — rolling time-window & binding caps (schema v34), opt-in pricing catalog, tiered rates, pre-flight spend reservation, and complete OTLP observability.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Rolling Budgets & Binding Caps (Schema v34):** UTC `hourly` / `daily` / `monthly` token and dollar budget scopes plus binding-level cumulative ceilings (`usage_window_rollups`, `policy_window_limits`), exposed via `budget.tokens.{hourly,daily,monthly}`, `budget.dollars.{hourly,daily,monthly}`, `hekma policy create|change --tokens-{hourly,daily,monthly} --dollars-{hourly,daily,monthly} --binding-{tokens,dollars}-cumulative`, and Control API `/v0/policies/{name}/window-limits` + `/v0/window-usage`.
+> - **Opt-In Pricing Catalog & Rate Tiers:** Versioned built-in pricing catalog (`2026-12`) loaded explicitly via `hekma policy load-catalog default builtin [--overwrite] [--dry-run]` (`POST /v0/policies/{name}/load-catalog`, `estimate_label = "catalog"`; default Policy stays empty per AD-8), prefix/family model resolution (`claude-sonnet-4-5-20260901` → `claude-sonnet-4`), optional `cache_write` and `reasoning` rate tiers (`--rate-cache-write`, `--rate-reasoning`), and opt-in `budget.strict_reservation` pre-flight spend reservation.
+> - **OTLP & `/v0/telemetry`:** Live ordinary-usage `hekma.usage.cost` deltas (with `hekma.estimate_state`), `gen_ai.client.operation_duration` histogram from proxy latency, reconciled cost export (`estimate_state="reconciled"`), `hekma.calls.held` and `hekma.calls.disposition` counters, `GET /v0/telemetry` exporter health endpoint, and optional `--otlp-spool-dir <DIR>` bounded 16 MiB disk ring-spool.
+
 > **Unreleased — store-scale optimizations (schema v33, in-memory fold→eval, batched reads, LRU calls cache, bounded writer) and zero-downtime control plane resilience.**
 >
 > Announced ahead of the release that ships it:

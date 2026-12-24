@@ -48,6 +48,16 @@ pub struct LimitFlags {
     pub rate_input: Option<String>,
     pub rate_output: Option<String>,
     pub rate_cached: Option<String>,
+    pub rate_cache_write: Option<String>,
+    pub rate_reasoning: Option<String>,
+    pub tokens_hourly: Option<u64>,
+    pub tokens_daily: Option<u64>,
+    pub tokens_monthly: Option<u64>,
+    pub dollars_hourly: Option<String>,
+    pub dollars_daily: Option<String>,
+    pub dollars_monthly: Option<String>,
+    pub binding_tokens_cumulative: Option<u64>,
+    pub binding_dollars_cumulative: Option<String>,
 }
 
 /// `hekma policy create|change` arguments.
@@ -635,6 +645,7 @@ pub fn create(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(routed_error)?
                 .value,
         );
+        apply_window_and_tier_flags(&args.name, args.rate_for.as_deref(), &args.limits)?;
         (outcome, Vec::new())
     };
     print_outcome(
@@ -707,6 +718,7 @@ pub fn change(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(routed_error)?
             .value,
         );
+        apply_window_and_tier_flags(&args.name, args.rate_for.as_deref(), &args.limits)?;
         (outcome, Vec::new())
     };
     print_outcome(
@@ -750,6 +762,131 @@ pub fn delete(
         return Ok(());
     }
     print_outcome("delete", name, &outcome, &breaches, dry_run, json)
+}
+
+/// Persist any optional rolling UTC window / binding-cumulative ceilings and
+/// extended rate tiers (`--rate-cache-write`, `--rate-reasoning`) onto `name`.
+fn apply_window_and_tier_flags(
+    name: &str,
+    rate_for: Option<&str>,
+    flags: &LimitFlags,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut window = hekma_engine::WindowBudget::none();
+    window.hourly_tokens = flags.tokens_hourly;
+    window.daily_tokens = flags.tokens_daily;
+    window.monthly_tokens = flags.tokens_monthly;
+    window.hourly_dollars_micros = flags
+        .dollars_hourly
+        .as_deref()
+        .map(|v| dollars("dollars-hourly", v).map(|m| Micros(m as i64)))
+        .transpose()?;
+    window.daily_dollars_micros = flags
+        .dollars_daily
+        .as_deref()
+        .map(|v| dollars("dollars-daily", v).map(|m| Micros(m as i64)))
+        .transpose()?;
+    window.monthly_dollars_micros = flags
+        .dollars_monthly
+        .as_deref()
+        .map(|v| dollars("dollars-monthly", v).map(|m| Micros(m as i64)))
+        .transpose()?;
+    window.binding_cumulative_tokens = flags.binding_tokens_cumulative;
+    window.binding_cumulative_dollars_micros = flags
+        .binding_dollars_cumulative
+        .as_deref()
+        .map(|v| dollars("binding-dollars-cumulative", v).map(|m| Micros(m as i64)))
+        .transpose()?;
+    if window.is_set() {
+        route(
+            "PUT",
+            &format!("/v0/policies/{}/window-limits", segment(name)),
+            Some(serde_json::to_value(window)?),
+        )
+        .map_err(routed_error)?;
+    }
+    if flags.rate_cache_write.is_some() || flags.rate_reasoning.is_some() {
+        let Some(model) = rate_for else {
+            return Err(invalid(
+                "--rate-cache-write and --rate-reasoning require --rate-for <MODEL>",
+            ));
+        };
+        let base = rate_from(flags)?.unwrap_or_default();
+        let mut tiers = hekma_engine::RateTiers::from_rate(base);
+        if let Some(cw) = &flags.rate_cache_write {
+            tiers = tiers.with_cache_write(dollars("rate-cache-write", cw)?);
+        }
+        if let Some(r) = &flags.rate_reasoning {
+            tiers = tiers.with_reasoning(dollars("rate-reasoning", r)?);
+        }
+        route(
+            "PUT",
+            &format!(
+                "/v0/policies/{}/rate-tiers/{}",
+                segment(name),
+                segment(model)
+            ),
+            Some(serde_json::to_value(tiers)?),
+        )
+        .map_err(routed_error)?;
+    }
+    Ok(())
+}
+
+/// `hekma policy load-catalog <name> <catalog> [--overwrite] [--dry-run] [--json]`
+/// (Phase 4A / PR 4.2, Ruling A3).
+pub fn load_catalog(
+    name: &str,
+    catalog: &str,
+    overwrite: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let outcome: hekma_engine::CatalogLoadOutcome = if dry_run {
+        let engine = open_read_only_engine()?;
+        engine
+            .blocking()
+            .load_pricing_catalog(name, catalog, overwrite, true)
+            .map_err(engine_error)?
+    } else {
+        let val = route(
+            "POST",
+            &format!("/v0/policies/{}/load-catalog", segment(name)),
+            Some(json!({
+                "catalog": catalog,
+                "overwrite": overwrite,
+                "dry_run": false,
+            })),
+        )
+        .map_err(routed_error)?
+        .value
+        .ok_or_else(|| invalid("empty response from Service Host"))?;
+        serde_json::from_value(val)?
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema_version": POLICY_DOCUMENT_SCHEMA_VERSION,
+                "outcome": outcome,
+            }))?
+        );
+        return Ok(());
+    }
+    let verb = if outcome.dry_run {
+        "would load"
+    } else {
+        "loaded"
+    };
+    println!(
+        "{verb} pricing catalog `{}` ({}) into Policy `{}`: {} added, {} updated, {} skipped",
+        outcome.catalog,
+        outcome.catalog_version,
+        outcome.policy,
+        outcome.added,
+        outcome.updated,
+        outcome.skipped,
+    );
+    Ok(())
 }
 
 #[cfg(test)]
