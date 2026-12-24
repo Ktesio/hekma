@@ -304,13 +304,6 @@ pub fn isolated_home_env_vars() -> &'static [&'static str] {
     &["USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME"]
 }
 
-impl WindowsBackend {
-    /// Construct the backend.
-    pub fn new() -> Self {
-        WindowsBackend
-    }
-}
-
 impl ProcessBackend for WindowsBackend {
     type Handle = WindowsProcess;
 

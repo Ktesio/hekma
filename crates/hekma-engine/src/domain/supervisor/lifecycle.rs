@@ -18,6 +18,8 @@ pub(crate) struct StopWork {
     log_capture: Option<crate::ports::LogCapture>,
     #[cfg(test)]
     injected_fault: Option<Result<crate::ports::StopOutcome, BackendError>>,
+    #[cfg(test)]
+    test_delay: Option<Duration>,
 }
 
 /// Result of [`Supervisor::prepare_stop`].
@@ -29,21 +31,43 @@ pub(crate) enum StopPrep {
 }
 
 /// Execute the potentially multi-second `backend.stop` ladder OFF-LOCK
-/// (neither `registry` nor `supervisor` mutex is held).
+/// (neither `registry` nor `supervisor` mutex is held). Wrapped in
+/// `catch_unwind` so a backend panic still returns `work` to `finish_stop`
+/// and never leaks `stopping_in_flight`.
 pub(crate) fn execute_stop_off_lock(
     mut work: StopWork,
 ) -> (StopWork, Result<crate::ports::StopOutcome, BackendError>) {
+    #[cfg(test)]
+    if let Some(delay) = work.test_delay.take() {
+        std::thread::sleep(delay);
+    }
     let raw_stop = match work.supervised.as_mut() {
         Some(supervised) => {
             #[cfg(test)]
             if let Some(faulted) = work.injected_fault.take() {
                 faulted
             } else {
-                proc::ProcBackend::new().stop(&mut supervised.handle, work.window)
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    proc::ProcBackend::new().stop(&mut supervised.handle, work.window)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => Err(BackendError::Control {
+                        op: "stop",
+                        detail: "backend stop panicked while running off-lock".to_string(),
+                    }),
+                }
             }
             #[cfg(not(test))]
             {
-                proc::ProcBackend::new().stop(&mut supervised.handle, work.window)
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    proc::ProcBackend::new().stop(&mut supervised.handle, work.window)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => Err(BackendError::Control {
+                        op: "stop",
+                        detail: "backend stop panicked while running off-lock".to_string(),
+                    }),
+                }
             }
         }
         None => Ok(crate::ports::StopOutcome { forced: false }),
@@ -54,7 +78,17 @@ pub(crate) fn execute_stop_off_lock(
 impl Supervisor {
     /// Whether an off-lock `stop` is currently running for `name`.
     pub(crate) fn is_stopping_in_flight(&self, name: &InstanceName) -> bool {
-        self.instances.stopping_in_flight.contains(name)
+        self.instances.stopping_in_flight.contains_key(name)
+    }
+
+    /// Completion notifiers for all currently in-flight off-lock stops so
+    /// `Engine::shutdown` can wait for concurrent operator stops to finish.
+    pub(crate) fn stopping_in_flight_waiters(&self) -> Vec<std::sync::Arc<tokio::sync::Notify>> {
+        self.instances
+            .stopping_in_flight
+            .values()
+            .map(|entry| std::sync::Arc::clone(&entry.done))
+            .collect()
     }
     /// Perform ONE Restart Policy restart of a crashed instance (story 1-6, AC4).
     ///
@@ -205,7 +239,7 @@ impl Supervisor {
             name: name.to_string(),
             reason,
         })?;
-        if self.instances.stopping_in_flight.contains(&name) {
+        if self.instances.stopping_in_flight.contains_key(&name) {
             return Err(EngineError::InvalidTransition(
                 crate::domain::LifecycleError::InvalidTransition {
                     from: LifecycleState::Stopping,
@@ -606,7 +640,20 @@ impl Supervisor {
             let pid = self.shared.backend.pid(&s.handle);
             Self::injected_zero_stop(&self.stop_fault_pids, pid)
         });
-        self.instances.stopping_in_flight.insert(name.clone());
+        #[cfg(test)]
+        let test_delay = {
+            let ms = self
+                .stop_delay_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            (ms > 0).then(|| Duration::from_millis(ms))
+        };
+        self.instances.stopping_in_flight.insert(
+            name.clone(),
+            StoppingInFlight {
+                run_id: supervised.as_ref().map(|s| s.run_id.clone()),
+                done: std::sync::Arc::new(tokio::sync::Notify::new()),
+            },
+        );
         Ok(StopPrep::RunOffLock(Box::new(StopWork {
             name,
             stopping,
@@ -616,6 +663,8 @@ impl Supervisor {
             log_capture,
             #[cfg(test)]
             injected_fault,
+            #[cfg(test)]
+            test_delay,
         })))
     }
 
@@ -637,10 +686,36 @@ impl Supervisor {
             log_capture,
             ..
         } = work;
-        self.instances.stopping_in_flight.remove(&name);
+        let in_flight = self.instances.stopping_in_flight.remove(&name);
         if let Some(sup) = supervised {
             self.instances.running.insert(name.clone(), sup);
         }
+        let result = self.finish_stop_inner(
+            registry,
+            name,
+            stopping,
+            window,
+            terminal_drain,
+            log_capture,
+            raw_stop,
+        );
+        if let Some(entry) = in_flight {
+            entry.done.notify_waiters();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_stop_inner(
+        &mut self,
+        registry: &Registry,
+        name: InstanceName,
+        stopping: LifecycleState,
+        window: Duration,
+        terminal_drain: Option<(bool, u64)>,
+        log_capture: Option<crate::ports::LogCapture>,
+        raw_stop: Result<crate::ports::StopOutcome, BackendError>,
+    ) -> Result<AgentInstance, EngineError> {
         let outcome = raw_stop.map_err(|source| match source {
             BackendError::StopUnconfirmed { timeout_secs } => {
                 if let Some(sup) = self.instances.running.get_mut(&name) {

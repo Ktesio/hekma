@@ -985,10 +985,6 @@ struct TailCursors {
     stdout: u64,
     /// Bytes of [`LogCapture::stderr_raw`] already tailed.
     stderr: u64,
-    /// Cached read-only handle to `stdout_raw` (re-opened on truncate/error).
-    stdout_file: Option<std::fs::File>,
-    /// Cached read-only handle to `stderr_raw` (re-opened on truncate/error).
-    stderr_file: Option<std::fs::File>,
 }
 
 /// The schema version stamped on every [`MetadataLogRecord`] story 17-4
@@ -1071,8 +1067,10 @@ pub struct LogCapture {
     /// leaking a thread per stop/restart for the remainder of the engine's
     /// life.
     stop: Arc<AtomicBool>,
-    /// Optional wake handle for the owning engine's [`SharedLogTailer`].
-    tailer_wake: Option<std::sync::Weak<std::sync::Condvar>>,
+    /// Optional handle to the owning engine's [`SharedLogTailerInner`] so
+    /// `signal_stop` notifies the condvar under the tailer's state lock (no
+    /// lost wakeups).
+    tailer: Option<std::sync::Weak<SharedLogTailerInner>>,
     /// This capture's posture (story 17-4): Full writes attributed line
     /// content; Metadata writes hashed metadata records only.
     mode: LogCaptureMode,
@@ -1086,19 +1084,17 @@ impl LogCapture {
     /// mirrors [`crate::domain::supervisor`]'s `plan_follow`'s "only
     /// complete lines" rule.
     fn catch_up_locked(&self, cursors: &mut TailCursors) -> bool {
-        let out_progressed = tail_new_lines_cached(
+        let out_progressed = tail_new_lines_if_grown(
             &self.stdout_raw,
             &mut cursors.stdout,
-            &mut cursors.stdout_file,
             LogStream::AgentOut,
             &self.instance,
             &self.attributed_log_path,
             self.mode,
         );
-        let err_progressed = tail_new_lines_cached(
+        let err_progressed = tail_new_lines_if_grown(
             &self.stderr_raw,
             &mut cursors.stderr,
-            &mut cursors.stderr_file,
             LogStream::AgentErr,
             &self.instance,
             &self.attributed_log_path,
@@ -1205,10 +1201,8 @@ impl LogCapture {
         file.set_len(0).ok()?;
         if stdout {
             cursors.stdout = 0;
-            cursors.stdout_file = None;
         } else {
             cursors.stderr = 0;
-            cursors.stderr_file = None;
         }
         Some(())
     }
@@ -1223,11 +1217,17 @@ impl LogCapture {
     }
 
     /// Signal the shared adaptive tailer to perform one final catch-up pass
-    /// and unregister this capture (never outlives its instance).
+    /// and unregister this capture (never outlives its instance). Acquires
+    /// the tailer state lock before notifying the condvar so a wakeup can
+    /// never be lost between the worker checking `stop` and sleeping.
     pub(crate) fn signal_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(wake) = self.tailer_wake.as_ref().and_then(std::sync::Weak::upgrade) {
-            wake.notify_one();
+        self.stop.store(true, Ordering::Release);
+        if let Some(inner) = self.tailer.as_ref().and_then(std::sync::Weak::upgrade) {
+            let _guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.wake.notify_one();
         }
     }
 }
@@ -1268,49 +1268,35 @@ fn tail_new_lines(
     attributed_log_path: &Path,
     mode: LogCaptureMode,
 ) {
-    let mut cached = None;
-    let _ = tail_new_lines_cached(
-        path,
-        cursor,
-        &mut cached,
-        stream,
-        instance,
-        attributed_log_path,
-        mode,
-    );
+    let _ = tail_new_lines_if_grown(path, cursor, stream, instance, attributed_log_path, mode);
 }
 
-fn tail_new_lines_cached(
+/// Stat `path` first (zero held FDs across polls — handles file replacement,
+/// avoids Windows sharing violations on unlink/delete, and keeps FD usage O(1)
+/// at 1,000+ agents), opening the file only when bytes have arrived.
+fn tail_new_lines_if_grown(
     path: &Path,
     cursor: &mut u64,
-    cached_file: &mut Option<std::fs::File>,
     stream: LogStream,
     instance: &str,
     attributed_log_path: &Path,
     mode: LogCaptureMode,
 ) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    if cached_file.is_none() {
-        let Ok(file) = std::fs::File::open(path) else {
-            return false;
-        };
-        *cached_file = Some(file);
-    }
-    let file = cached_file.as_mut().expect("cached_file populated above");
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        *cached_file = None;
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
         return false;
     };
     if len <= *cursor {
         if len < *cursor {
             *cursor = len; // shrink guard — never re-read from the start.
-            *cached_file = None;
             return true;
         }
         return false;
     }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
     if file.seek(SeekFrom::Start(*cursor)).is_err() {
-        *cached_file = None;
         return false;
     }
     // Cap this pass's read to MAX_TAIL_BYTES_PER_PASS — a large backlog is
@@ -1318,7 +1304,6 @@ fn tail_new_lines_cached(
     let want = (len - *cursor).min(MAX_TAIL_BYTES_PER_PASS);
     let mut buf = vec![0u8; want as usize];
     if file.read_exact(&mut buf).is_err() {
-        *cached_file = None;
         return false;
     }
     // Only whole, COMPLETE lines: up to the last '\n' WITHIN this bounded
@@ -1412,19 +1397,47 @@ struct SharedTailerState {
     shutdown: bool,
 }
 
+#[derive(Debug)]
 struct SharedLogTailerInner {
     state: Mutex<SharedTailerState>,
-    wake: Arc<std::sync::Condvar>,
+    wake: std::sync::Condvar,
+}
+
+impl std::fmt::Debug for SharedTailerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTailerState")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+/// Owner-side drop guard: when the last owning [`SharedLogTailer`] handle
+/// drops, immediately mark shutdown and wake the sleeping multiplexer thread
+/// (instead of waiting for a timeout or holding a strong cycle).
+struct SharedLogTailerGuard {
+    inner: Arc<SharedLogTailerInner>,
+}
+
+impl Drop for SharedLogTailerGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.shutdown = true;
+        self.inner.wake.notify_all();
+    }
 }
 
 /// Engine-owned, portable, OS-cfg-free O(1) shared adaptive log tailer
 /// (Phase 3A / PR 3.2). Zero global/static state (`embed_clean` compliant):
 /// each backend instance owns its own tailer, starts the single multiplexer
-/// thread lazily on the first spawned agent, and shuts it down cleanly on
-/// drop.
+/// thread lazily on the first spawned agent, and wakes + shuts it down
+/// immediately on drop.
 #[derive(Clone)]
 pub(crate) struct SharedLogTailer {
-    inner: Arc<SharedLogTailerInner>,
+    guard: Arc<SharedLogTailerGuard>,
 }
 
 impl std::fmt::Debug for SharedLogTailer {
@@ -1439,27 +1452,18 @@ impl Default for SharedLogTailer {
     }
 }
 
-impl Drop for SharedLogTailerInner {
-    fn drop(&mut self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.shutdown = true;
-        self.wake.notify_all();
-    }
-}
-
 impl SharedLogTailer {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new(SharedLogTailerInner {
-                state: Mutex::new(SharedTailerState {
-                    entries: Vec::new(),
-                    started: false,
-                    shutdown: false,
+            guard: Arc::new(SharedLogTailerGuard {
+                inner: Arc::new(SharedLogTailerInner {
+                    state: Mutex::new(SharedTailerState {
+                        entries: Vec::new(),
+                        started: false,
+                        shutdown: false,
+                    }),
+                    wake: std::sync::Condvar::new(),
                 }),
-                wake: Arc::new(std::sync::Condvar::new()),
             }),
         }
     }
@@ -1479,8 +1483,6 @@ impl SharedLogTailer {
             stderr: std::fs::metadata(&stderr_raw_path)
                 .map(|m| m.len())
                 .unwrap_or(0),
-            stdout_file: None,
-            stderr_file: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let capture = LogCapture {
@@ -1490,7 +1492,7 @@ impl SharedLogTailer {
             attributed_log_path,
             cursors,
             stop,
-            tailer_wake: Some(Arc::downgrade(&self.inner.wake)),
+            tailer: Some(Arc::downgrade(&self.guard.inner)),
             mode,
         };
         self.register(capture.clone());
@@ -1498,32 +1500,33 @@ impl SharedLogTailer {
     }
 
     fn register(&self, capture: LogCapture) {
-        let mut state = self
-            .inner
+        let inner = &self.guard.inner;
+        let mut state = inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.shutdown {
-            return;
-        }
         state.entries.push(SharedTailEntry {
             capture,
             next_poll: Instant::now() + LOG_TAIL_POLL_INTERVAL,
             backoff_ms: LOG_TAIL_POLL_INTERVAL.as_millis() as u64,
         });
         if !state.started {
-            state.started = true;
-            let weak = Arc::downgrade(&self.inner);
-            let _ = thread::Builder::new()
+            let worker_inner = Arc::clone(inner);
+            if thread::Builder::new()
                 .name("hekma-log-tailer".to_string())
-                .spawn(move || run_shared_log_tailer(weak));
+                .spawn(move || run_shared_log_tailer(worker_inner))
+                .is_ok()
+            {
+                state.started = true;
+            }
         }
-        self.inner.wake.notify_one();
+        inner.wake.notify_one();
     }
 
     #[cfg(test)]
     fn active_count(&self) -> usize {
-        self.inner
+        self.guard
+            .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1532,41 +1535,29 @@ impl SharedLogTailer {
     }
 }
 
-fn run_shared_log_tailer(weak: std::sync::Weak<SharedLogTailerInner>) {
+fn run_shared_log_tailer(inner: Arc<SharedLogTailerInner>) {
     let min_ms = LOG_TAIL_POLL_INTERVAL.as_millis() as u64;
     loop {
-        let Some(inner) = weak.upgrade() else {
-            break;
-        };
         let (due, shutting_down): (Vec<SharedTailEntry>, bool) = {
             let mut state = inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while state.entries.is_empty() && !state.shutdown {
-                // Avoid holding a strong Arc across an indefinite idle wait so
-                // dropping the owning backend drops `SharedLogTailerInner` cleanly
-                // once all handles drop.
-                let (guard, _) = inner
+                state = inner
                     .wake
-                    .wait_timeout(state, Duration::from_millis(250))
+                    .wait(state)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state = guard;
-                if Arc::strong_count(&inner) == 1 {
-                    state.shutdown = true;
-                    break;
-                }
             }
             if state.shutdown {
-                let drained = std::mem::take(&mut state.entries);
-                (drained, true)
+                (std::mem::take(&mut state.entries), true)
             } else {
                 let now = Instant::now();
                 let mut due = Vec::new();
                 let mut remaining = Vec::with_capacity(state.entries.len());
                 let mut earliest: Option<Instant> = None;
                 for entry in state.entries.drain(..) {
-                    if entry.capture.stop.load(Ordering::Relaxed) || entry.next_poll <= now {
+                    if entry.capture.stop.load(Ordering::Acquire) || entry.next_poll <= now {
                         due.push(entry);
                     } else {
                         earliest = Some(match earliest {
@@ -1581,7 +1572,7 @@ fn run_shared_log_tailer(weak: std::sync::Weak<SharedLogTailerInner>) {
                     if let Some(deadline) = earliest {
                         let wait = deadline
                             .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(250));
+                            .min(Duration::from_millis(LOG_TAIL_MAX_BACKOFF_MS));
                         if !wait.is_zero() {
                             let _ = inner
                                 .wake
@@ -1597,7 +1588,7 @@ fn run_shared_log_tailer(weak: std::sync::Weak<SharedLogTailerInner>) {
 
         let mut requeue = Vec::with_capacity(due.len());
         for mut entry in due {
-            let should_stop = shutting_down || entry.capture.stop.load(Ordering::Relaxed);
+            let should_stop = shutting_down || entry.capture.stop.load(Ordering::Acquire);
             let progressed = entry.capture.catch_up();
             if !should_stop {
                 entry.backoff_ms = if progressed {
@@ -1657,8 +1648,6 @@ pub(crate) fn spawn_output_capture(
         stderr: std::fs::metadata(&stderr_raw_path)
             .map(|m| m.len())
             .unwrap_or(0),
-        stdout_file: None,
-        stderr_file: None,
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let capture = LogCapture {
@@ -1668,7 +1657,7 @@ pub(crate) fn spawn_output_capture(
         attributed_log_path,
         cursors,
         stop,
-        tailer_wake: None,
+        tailer: None,
         mode,
     };
     let _tailer_handle = spawn_tailer_thread(capture.clone());
@@ -2610,7 +2599,7 @@ mod tests {
             attributed_log_path: dir.path().join("output.log"),
             cursors: Arc::new(Mutex::new(TailCursors::default())),
             stop: Arc::clone(&stop),
-            tailer_wake: None,
+            tailer: None,
             mode: LogCaptureMode::default(),
         };
         let handle = spawn_tailer_thread(capture);
