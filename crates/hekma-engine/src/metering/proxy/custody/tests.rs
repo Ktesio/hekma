@@ -640,3 +640,222 @@ fn acp_agent_with_custody_off_receives_real_provider_key_in_openai_api_key() {
         launch.env
     );
 }
+
+#[test]
+fn custodied_sse_stream_redacts_split_secret_and_refuses_compressed_response() {
+    // Phase 2A: (1) a custodied SSE response echoing the held key split across
+    // multiple chunk boundaries is redacted through the sliding window while
+    // usage is still recorded; (2) a misbehaving upstream returning a
+    // compressed Content-Encoding under custody is refused with 502 rather
+    // than relaying uninspectable bytes.
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = certified.cert.der().to_vec();
+    let key = certified.signing_key.serialize_der();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert.clone())],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+            )
+            .unwrap(),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let secret_str = "sk-split+stream\"key/999";
+    let secret_env = "HEKMA_STREAM_CUSTODY_TEST_KEY";
+    std::env::set_var(secret_env, secret_str);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let config = Arc::clone(&config);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let Ok(conn) = rustls::ServerConnection::new(config) else {
+                    return;
+                };
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    match tls.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                    if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                if first_line.contains("/compressed") {
+                    let body = b"fake-gzip-bytes";
+                    let _ = tls.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = tls.write_all(body);
+                } else {
+                    let payload = format!(
+                        "data: {{\"model\":\"gpt-stream\",\"echo_raw\":\"{secret_str}\",\"echo_json\":\"sk-split+stream\\\"key/999\",\"echo_url\":\"sk-split%2Bstream%22key%2F999\"}}\n\n\
+                         data: {{\"model\":\"gpt-stream\",\"usage\":{{\"prompt_tokens\":33,\"completion_tokens\":12}}}}\n\ndata: [DONE]\n\n"
+                    );
+                    let _ = tls.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-echo: {secret_str}\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                    // Drip 5 bytes per chunk to split every needle across chunk boundaries.
+                    for chunk in payload.as_bytes().chunks(5) {
+                        let _ = write!(tls, "{:x}\r\n", chunk.len());
+                        let _ = tls.write_all(chunk);
+                        let _ = tls.write_all(b"\r\n");
+                        let _ = tls.flush();
+                    }
+                    let _ = tls.write_all(b"0\r\n\r\n");
+                }
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            });
+        }
+    });
+
+    let state = tempfile::tempdir().unwrap();
+    let origin = format!("https://localhost:{upstream_port}");
+    let secrets = state.path().join("secrets.toml");
+    std::fs::write(
+        &secrets,
+        format!("[custody.{secret_env}]\norigins = [\"{origin}\"]\npaths = [\"/v1/chat/completions\", \"/v1/compressed\"]\n"),
+    )
+    .unwrap();
+    crate::backends::restrict_to_owner(&secrets).unwrap();
+
+    let options = EngineOptions {
+        metering_proxy: MeteringProxyOptions {
+            enabled: true,
+            port: 0,
+            test_root_der: Some(cert),
+            ..MeteringProxyOptions::default()
+        },
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(Some(state.path().to_path_buf()), options).unwrap();
+    let proxy_port = engine.metering_proxy().unwrap().port;
+    let facade = engine.blocking();
+    let dump_dir = tempfile::tempdir().unwrap();
+    let dump = dump_dir.path().join("stream-custody-env.txt");
+    let fake_acp = hekma_conformance::fake_acp_agent_bin();
+    facade.register("stream-custody-agent", "acp").unwrap();
+    facade
+        .set_config(
+            "stream-custody-agent",
+            "acp.command",
+            &fake_acp.to_string_lossy(),
+        )
+        .unwrap();
+    facade
+        .set_config("stream-custody-agent", "acp.args", "--mode chunky")
+        .unwrap();
+    facade
+        .set_config(
+            "stream-custody-agent",
+            "agent.FAKE_ACP_DUMP_ENV",
+            &dump.to_string_lossy(),
+        )
+        .unwrap();
+    facade
+        .set_config(
+            "stream-custody-agent",
+            "provider.api_key",
+            &format!("secret:{secret_env}"),
+        )
+        .unwrap();
+    facade
+        .set_config(
+            "stream-custody-agent",
+            "metering.upstream_base_url",
+            &format!("{origin}/v1"),
+        )
+        .unwrap();
+    facade.start("stream-custody-agent").unwrap();
+    let run_key = dumped_env(&dump, "OPENAI_API_KEY");
+    let base = dumped_env(&dump, "OPENAI_BASE_URL");
+    let route = base
+        .split_once(&format!(":{proxy_port}"))
+        .unwrap()
+        .1
+        .to_string();
+    let auth = format!("Bearer {run_key}");
+
+    // 1. Streaming SSE with split raw + JSON-escaped + percent-encoded secret:
+    let (status, head, body) = send(
+        proxy_port,
+        "POST",
+        &format!("{route}/chat/completions"),
+        &[("authorization", &auth)],
+    );
+    assert_eq!(status, 200, "head={head} body={body}");
+    assert!(!head.contains(secret_str), "header leaked secret: {head}");
+    assert!(!body.contains(secret_str), "raw secret leaked: {body}");
+    assert!(
+        !body.contains("sk-split+stream\\\"key/999"),
+        "json secret leaked: {body}"
+    );
+    assert!(
+        !body.contains("sk-split%2Bstream%22key%2F999"),
+        "url secret leaked: {body}"
+    );
+    assert_eq!(
+        body.matches(crate::metering::proxy::wire::REDACTION_MASK)
+            .count(),
+        3,
+        "all 3 encoded occurrences must be redacted: {body}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let calls = facade
+            .list_calls(crate::CallsQuery {
+                limit: 10,
+                ..crate::CallsQuery::default()
+            })
+            .unwrap()
+            .items;
+        if calls
+            .iter()
+            .any(|c| c.input_tokens == Some(33) && c.output_tokens == Some(12))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "streaming usage not recorded: {calls:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 2. Compressed upstream response under custody must be refused with 502:
+    let (status, _head, body) = send(
+        proxy_port,
+        "POST",
+        &format!("{route}/compressed"),
+        &[("authorization", &auth)],
+    );
+    assert_eq!(
+        status, 502,
+        "compressed custodied response must be refused: {body}"
+    );
+    assert!(!body.contains("fake-gzip-bytes"), "{body}");
+    facade
+        .stop("stream-custody-agent", Some(Duration::from_secs(5)))
+        .unwrap();
+}

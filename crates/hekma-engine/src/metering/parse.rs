@@ -141,50 +141,34 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 struct ResponseEnvelope {
     #[serde(default)]
     model: Option<serde_json::Value>,
+    #[serde(rename = "modelVersion", default)]
+    model_version: Option<serde_json::Value>,
     #[serde(default)]
     usage: Option<serde_json::Value>,
+    #[serde(rename = "usageMetadata", default)]
+    usage_metadata: Option<serde_json::Value>,
 }
 
 /// Extract BOTH `(usage, model)` from a completion response (SSE or JSON) in a
 /// single pass without allocating a full `serde_json::Value` DOM for the body.
+/// Supports OpenAI Chat Completions, OpenAI Responses (`/v1/responses`),
+/// Anthropic Messages (`/v1/messages`), and Google Gemini (`usageMetadata`).
 pub(crate) fn parse_response_usage_and_model(
     body: &[u8],
     is_sse: bool,
 ) -> (Option<(u64, u64, u64)>, Option<String>) {
     if is_sse {
-        let mut last_usage: Option<(u64, u64, u64)> = None;
-        let mut model: Option<String> = None;
-        for raw_line in body.split(|b| *b == b'\n') {
-            let line = strip_cr(raw_line);
-            let Some(rest) = line.strip_prefix(b"data:".as_slice()) else {
-                continue;
-            };
-            let payload = rest.strip_prefix(b" ".as_slice()).unwrap_or(rest);
-            let has_usage = contains_bytes(payload, b"\"usage\"");
-            let want_model = model.is_none() && contains_bytes(payload, b"\"model\"");
-            if !has_usage && !want_model {
-                continue;
-            }
-            let Ok(env) = serde_json::from_slice::<ResponseEnvelope>(payload) else {
-                continue;
-            };
-            if want_model {
-                if let Some(m) = env.model.as_ref().and_then(serde_json::Value::as_str) {
-                    model = Some(m.to_string());
-                }
-            }
-            if has_usage {
-                if let Some(usage) = env.usage.as_ref() {
-                    if let Some(parsed) = read_openai_shape(usage) {
-                        last_usage = Some(parsed);
-                    }
-                }
-            }
-        }
-        return (last_usage, model);
+        let mut tap = SseUsageTap::new();
+        tap.feed(body);
+        tap.finish();
+        return (tap.usage(), tap.model().map(str::to_string));
     }
 
-    if !contains_bytes(body, b"\"usage\"") && !contains_bytes(body, b"\"model\"") {
+    if !contains_bytes(body, b"\"usage\"")
+        && !contains_bytes(body, b"\"usageMetadata\"")
+        && !contains_bytes(body, b"\"model\"")
+        && !contains_bytes(body, b"\"modelVersion\"")
+    {
         return (None, None);
     }
     let Ok(env) = serde_json::from_slice::<ResponseEnvelope>(body) else {
@@ -194,33 +178,453 @@ pub(crate) fn parse_response_usage_and_model(
         .model
         .as_ref()
         .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env.model_version
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .map(str::to_string);
-    let usage = env.usage.as_ref().and_then(|usage| {
-        if usage.get("prompt_tokens").is_some() {
-            read_openai_shape(usage)
-        } else {
-            read_anthropic_shape(usage)
-        }
-    });
+    let usage = env
+        .usage
+        .as_ref()
+        .and_then(read_usage_object)
+        .or_else(|| env.usage_metadata.as_ref().and_then(read_gemini_shape));
     (usage, model)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_openai_usage(body: &[u8]) -> Option<(u64, u64, u64)> {
-    if !contains_bytes(body, b"\"usage\"") {
+    if !contains_bytes(body, b"\"usage\"") && !contains_bytes(body, b"\"usageMetadata\"") {
         return None;
     }
     let env: ResponseEnvelope = serde_json::from_slice(body).ok()?;
-    let usage = env.usage.as_ref()?;
-    // The 12-2 named seam dispatches on the usage object's SHAPE (14-6): the
-    // OpenAI shape (a `prompt_tokens` field) is primary; the Anthropic shape
-    // (`input_tokens` + the cache counters) is the documented second shape. A
-    // usage object carrying BOTH (a translating gateway) reads as OpenAI — the
-    // primary shape wins. Anything else is `None` (skipped), as before.
+    if let Some(usage) = env.usage.as_ref() {
+        return read_usage_object(usage);
+    }
+    env.usage_metadata.as_ref().and_then(read_gemini_shape)
+}
+
+/// Dispatch a JSON `usage` object across OpenAI Chat (`prompt_tokens`),
+/// OpenAI Responses (`input_tokens` + `input_tokens_details`), and Anthropic
+/// Messages (`input_tokens` + optional `cache_*_input_tokens`).
+fn read_usage_object(usage: &serde_json::Value) -> Option<(u64, u64, u64)> {
     if usage.get("prompt_tokens").is_some() {
         read_openai_shape(usage)
+    } else if usage.get("input_tokens_details").is_some() {
+        read_openai_responses_shape(usage)
     } else {
         read_anthropic_shape(usage)
+    }
+}
+
+/// Read the OPENAI RESPONSES API shape (`/v1/responses`): `input_tokens`
+/// (input-inclusive), `output_tokens`, and optional
+/// `input_tokens_details.cached_tokens`. Enforces `cached <= input`.
+fn read_openai_responses_shape(usage: &serde_json::Value) -> Option<(u64, u64, u64)> {
+    let input = usage_field(usage, "input_tokens")?;
+    let output = usage_field(usage, "output_tokens")?;
+    let cached = match usage.get("input_tokens_details") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(serde_json::Value::Object(map)) => match map.get("cached_tokens") {
+            None | Some(serde_json::Value::Null) => 0,
+            Some(value) => value.as_u64()?,
+        },
+        Some(_) => return None,
+    };
+    if cached > input {
+        return None;
+    }
+    Some((input, output, cached))
+}
+
+/// Read the GOOGLE GEMINI `usageMetadata` shape:
+/// `promptTokenCount` (input-inclusive), `candidatesTokenCount` + optional
+/// `thoughtsTokenCount` (combined output), and optional
+/// `cachedContentTokenCount` (cached subset). Enforces `cached <= input`.
+fn read_gemini_shape(meta: &serde_json::Value) -> Option<(u64, u64, u64)> {
+    let input = usage_field(meta, "promptTokenCount")?;
+    let has_candidates = meta
+        .get("candidatesTokenCount")
+        .is_some_and(|v| !v.is_null());
+    let has_thoughts = meta.get("thoughtsTokenCount").is_some_and(|v| !v.is_null());
+    if !has_candidates && !has_thoughts {
+        return None;
+    }
+    let candidates = optional_usage_field(meta, "candidatesTokenCount")?;
+    let thoughts = optional_usage_field(meta, "thoughtsTokenCount")?;
+    let cached = optional_usage_field(meta, "cachedContentTokenCount")?;
+    if cached > input {
+        return None;
+    }
+    let output = candidates.checked_add(thoughts)?;
+    Some((input, output, cached))
+}
+
+/// Maximum buffered bytes for one SSE line or assembled multi-line event in
+/// [`SseUsageTap`]. Events exceeding this cap are skipped for metering (never
+/// blocking or truncating the relayed stream) so pathological lines cannot
+/// cause unbounded memory growth.
+const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+/// Maximum byte length of an SSE `event:` name we retain (all known provider
+/// event names are < 40 bytes).
+const MAX_SSE_EVENT_NAME_BYTES: usize = 128;
+
+#[derive(serde::Deserialize)]
+struct NestedModelUsage {
+    #[serde(default)]
+    model: Option<serde_json::Value>,
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct SseEnvelope {
+    #[serde(rename = "type", default)]
+    event_type: Option<String>,
+    #[serde(default)]
+    model: Option<serde_json::Value>,
+    #[serde(rename = "modelVersion", default)]
+    model_version: Option<serde_json::Value>,
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
+    #[serde(rename = "usageMetadata", default)]
+    usage_metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    message: Option<NestedModelUsage>,
+    #[serde(default)]
+    response: Option<NestedModelUsage>,
+}
+
+/// Stateful accumulator for Anthropic SSE streams where input/cache tokens
+/// arrive on `message_start` and cumulative `output_tokens` arrive on
+/// `message_delta`.
+#[derive(Clone, Copy, Default)]
+struct AnthropicStreamState {
+    base_input: u64,
+    cache_creation: u64,
+    cache_read: u64,
+    output: u64,
+}
+
+impl AnthropicStreamState {
+    fn as_inclusive_triple(self) -> Option<(u64, u64, u64)> {
+        let input = self
+            .base_input
+            .checked_add(self.cache_creation)?
+            .checked_add(self.cache_read)?;
+        Some((input, self.output, self.cache_read))
+    }
+}
+
+/// Incremental, bounded-memory multi-provider SSE usage & model tap (Phase 2A).
+///
+/// Assembles RFC/WHATWG SSE events incrementally across arbitrary TCP chunk
+/// boundaries (supporting `\n`, `\r\n`, and standalone `\r` line endings,
+/// multi-line `data:` payloads joined with `\n`, and `event:` names) and
+/// extracts usage + model for:
+/// * **OpenAI Chat Completions** (`usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`),
+/// * **OpenAI Responses API** (`response.created` / `response.completed` / `response.incomplete` / `response.failed`),
+/// * **Anthropic Messages API** (`message_start` + `message_delta` cumulative accumulation),
+/// * **Google Gemini** (`usageMetadata` + `modelVersion`).
+pub(crate) struct SseUsageTap {
+    line_buf: Vec<u8>,
+    line_overflow: bool,
+    prev_was_cr: bool,
+    event_name: Option<String>,
+    data_buf: Vec<u8>,
+    has_data: bool,
+    event_overflow: bool,
+    anthropic: Option<AnthropicStreamState>,
+    usage: Option<(u64, u64, u64)>,
+    model: Option<String>,
+}
+
+impl SseUsageTap {
+    pub(crate) fn new() -> Self {
+        Self {
+            line_buf: Vec::new(),
+            line_overflow: false,
+            prev_was_cr: false,
+            event_name: None,
+            data_buf: Vec::new(),
+            has_data: false,
+            event_overflow: false,
+            anthropic: None,
+            usage: None,
+            model: None,
+        }
+    }
+
+    pub(crate) fn usage(&self) -> Option<(u64, u64, u64)> {
+        self.usage
+    }
+
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// Feed an arbitrary upstream byte chunk into the SSE parser.
+    /// Supports WHATWG SSE line endings (`\r\n`, `\n`, and standalone `\r`).
+    pub(crate) fn feed(&mut self, mut chunk: &[u8]) {
+        if self.prev_was_cr {
+            self.prev_was_cr = false;
+            if let Some(rest) = chunk.strip_prefix(b"\n") {
+                chunk = rest;
+            }
+        }
+        while let Some(pos) = chunk.iter().position(|&b| b == b'\n' || b == b'\r') {
+            let segment = &chunk[..pos];
+            let delim = chunk[pos];
+            if self.line_buf.is_empty() && !self.line_overflow {
+                if segment.len() > MAX_SSE_EVENT_BYTES {
+                    self.event_overflow = true;
+                } else {
+                    self.process_line(segment);
+                }
+            } else {
+                self.append_line_bytes(segment);
+                if self.line_overflow {
+                    self.line_buf.clear();
+                    self.line_overflow = false;
+                    self.event_overflow = true;
+                } else {
+                    let line = std::mem::take(&mut self.line_buf);
+                    self.process_line(&line);
+                }
+            }
+            chunk = &chunk[pos + 1..];
+            if delim == b'\r' {
+                if let Some(rest) = chunk.strip_prefix(b"\n") {
+                    chunk = rest;
+                } else if chunk.is_empty() {
+                    self.prev_was_cr = true;
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            self.append_line_bytes(chunk);
+        }
+    }
+
+    /// Flush any trailing unterminated line or event at stream EOF.
+    pub(crate) fn finish(&mut self) {
+        self.prev_was_cr = false;
+        if self.line_overflow {
+            self.line_buf.clear();
+            self.line_overflow = false;
+            self.event_overflow = true;
+        } else if !self.line_buf.is_empty() {
+            let line = std::mem::take(&mut self.line_buf);
+            self.process_line(&line);
+        }
+        self.dispatch_event();
+    }
+
+    fn append_line_bytes(&mut self, bytes: &[u8]) {
+        if self.line_overflow {
+            return;
+        }
+        if self.line_buf.len().saturating_add(bytes.len()) > MAX_SSE_EVENT_BYTES {
+            self.line_buf.clear();
+            self.line_overflow = true;
+            return;
+        }
+        self.line_buf.extend_from_slice(bytes);
+    }
+
+    fn process_line(&mut self, line: &[u8]) {
+        if line.is_empty() {
+            self.dispatch_event();
+            return;
+        }
+        if line[0] == b':' {
+            return;
+        }
+        if let Some(rest) = line.strip_prefix(b"event:".as_slice()) {
+            let name = rest.strip_prefix(b" ".as_slice()).unwrap_or(rest);
+            if name.len() <= MAX_SSE_EVENT_NAME_BYTES {
+                if let Ok(s) = std::str::from_utf8(name) {
+                    self.event_name = Some(s.trim().to_string());
+                }
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix(b"data:".as_slice()) {
+            let payload = rest.strip_prefix(b" ".as_slice()).unwrap_or(rest);
+            if self.event_overflow {
+                return;
+            }
+            let extra = payload.len() + usize::from(self.has_data);
+            if self.data_buf.len().saturating_add(extra) > MAX_SSE_EVENT_BYTES {
+                self.data_buf.clear();
+                self.event_overflow = true;
+                return;
+            }
+            if self.has_data {
+                self.data_buf.push(b'\n');
+            }
+            self.data_buf.extend_from_slice(payload);
+            self.has_data = true;
+        }
+    }
+
+    fn dispatch_event(&mut self) {
+        let event_name = self.event_name.take();
+        let overflowed = std::mem::replace(&mut self.event_overflow, false);
+        let has_data = std::mem::replace(&mut self.has_data, false);
+        let payload = std::mem::take(&mut self.data_buf);
+        if overflowed || !has_data || payload.is_empty() || payload.as_slice() == b"[DONE]" {
+            return;
+        }
+        let need_model = self.model.is_none()
+            && (contains_bytes(&payload, b"\"model\"")
+                || contains_bytes(&payload, b"\"modelVersion\""));
+        let has_usage = contains_bytes(&payload, b"\"usage\"")
+            || contains_bytes(&payload, b"\"usageMetadata\"");
+        if !need_model && !has_usage {
+            return;
+        }
+        let Ok(env) = serde_json::from_slice::<SseEnvelope>(&payload) else {
+            return;
+        };
+
+        // 1. Model extraction (first non-empty model seen wins).
+        if self.model.is_none() {
+            let candidate = env
+                .model
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    env.model_version
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    env.message
+                        .as_ref()
+                        .and_then(|m| m.model.as_ref())
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    env.response
+                        .as_ref()
+                        .and_then(|r| r.model.as_ref())
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(m) = candidate {
+                self.model = Some(m.to_string());
+            }
+        }
+
+        if !has_usage {
+            return;
+        }
+
+        let kind = env
+            .event_type
+            .as_deref()
+            .or(event_name.as_deref())
+            .unwrap_or("");
+
+        // 2. Anthropic Messages SSE (`message_start` + `message_delta`).
+        if kind == "message_start" {
+            if let Some(usage) = env.message.as_ref().and_then(|m| m.usage.as_ref()) {
+                if let (Some(base_input), Some(cache_creation), Some(cache_read), Some(output)) = (
+                    usage_field(usage, "input_tokens"),
+                    optional_usage_field(usage, "cache_creation_input_tokens"),
+                    optional_usage_field(usage, "cache_read_input_tokens"),
+                    optional_usage_field(usage, "output_tokens"),
+                ) {
+                    let state = AnthropicStreamState {
+                        base_input,
+                        cache_creation,
+                        cache_read,
+                        output,
+                    };
+                    if let Some(triple) = state.as_inclusive_triple() {
+                        self.anthropic = Some(state);
+                        self.usage = Some(triple);
+                    }
+                }
+            }
+            return;
+        }
+        if kind == "message_delta" {
+            if let Some(usage) = env.usage.as_ref() {
+                let Some(output) = usage_field(usage, "output_tokens") else {
+                    return;
+                };
+                // Never fabricate `input_tokens = 0` when `message_start` was
+                // missing/malformed and `message_delta` carries no input count.
+                let has_explicit_input = usage.get("input_tokens").is_some_and(|v| !v.is_null());
+                let Some(mut state) = (match self.anthropic {
+                    Some(prev) => Some(prev),
+                    None if has_explicit_input => Some(AnthropicStreamState::default()),
+                    None => None,
+                }) else {
+                    return;
+                };
+                if has_explicit_input {
+                    let Some(base) = usage_field(usage, "input_tokens") else {
+                        return;
+                    };
+                    state.base_input = base;
+                }
+                if usage
+                    .get("cache_creation_input_tokens")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    let Some(cc) = usage_field(usage, "cache_creation_input_tokens") else {
+                        return;
+                    };
+                    state.cache_creation = cc;
+                }
+                if usage
+                    .get("cache_read_input_tokens")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    let Some(cr) = usage_field(usage, "cache_read_input_tokens") else {
+                        return;
+                    };
+                    state.cache_read = cr;
+                }
+                state.output = output;
+                if let Some(triple) = state.as_inclusive_triple() {
+                    self.anthropic = Some(state);
+                    self.usage = Some(triple);
+                }
+            }
+            return;
+        }
+
+        // 3. OpenAI Responses SSE (`response.completed` / `response.incomplete` / `response.failed`).
+        if let Some(usage) = env.response.as_ref().and_then(|r| r.usage.as_ref()) {
+            if let Some(parsed) = read_usage_object(usage) {
+                self.usage = Some(parsed);
+            }
+            return;
+        }
+
+        // 4. OpenAI Chat Completions SSE (and any top-level `usage` object).
+        if let Some(usage) = env.usage.as_ref() {
+            if let Some(parsed) = read_usage_object(usage) {
+                self.usage = Some(parsed);
+            }
+            return;
+        }
+
+        // 5. Google Gemini SSE (`usageMetadata`).
+        if let Some(meta) = env.usage_metadata.as_ref() {
+            if let Some(parsed) = read_gemini_shape(meta) {
+                self.usage = Some(parsed);
+            }
+        }
     }
 }
 
@@ -257,24 +661,26 @@ fn read_anthropic_shape(usage: &serde_json::Value) -> Option<(u64, u64, u64)> {
     let output = usage_field(usage, "output_tokens")?;
     let creation = optional_usage_field(usage, "cache_creation_input_tokens")?;
     let read = optional_usage_field(usage, "cache_read_input_tokens")?;
-    let input = base.saturating_add(creation).saturating_add(read);
+    let input = base.checked_add(creation)?.checked_add(read)?;
     Some((input, output, read))
 }
 
 /// Read the OpenAI cached subset: `usage.prompt_tokens_details.cached_tokens`.
 ///
 /// ABSENCE semantics (the honest lower bound): the `prompt_tokens_details`
-/// object absent, or `cached_tokens` absent inside it → known-ZERO (the
-/// provider claimed no cached tokens). A PRESENT but malformed value
-/// (negative / float / string) → `None` (the whole parse skips — a token count
-/// is a non-negative whole number, the same rule as the two primary counts).
+/// object absent or `null`, or `cached_tokens` absent or `null` inside it →
+/// known-ZERO (the provider claimed no cached tokens). A non-object details
+/// field or a PRESENT but malformed value (negative / float / string) →
+/// `None` (the whole parse skips — a token count is a non-negative whole
+/// number, the same rule as the two primary counts).
 fn openai_cached_tokens(usage: &serde_json::Value) -> Option<u64> {
     match usage.get("prompt_tokens_details") {
-        None => Some(0),
-        Some(details) => match details.get("cached_tokens") {
-            None => Some(0),
+        None | Some(serde_json::Value::Null) => Some(0),
+        Some(serde_json::Value::Object(details)) => match details.get("cached_tokens") {
+            None | Some(serde_json::Value::Null) => Some(0),
             Some(value) => value.as_u64(),
         },
+        Some(_) => None,
     }
 }
 
@@ -292,12 +698,13 @@ fn usage_field(usage: &serde_json::Value, key: &str) -> Option<u64> {
 }
 
 /// Read an OPTIONAL non-negative integer cache-counter field (the Anthropic
-/// shape's `cache_*_input_tokens`). ABSENT → known-ZERO (the honest lower
-/// bound — the provider claimed none); PRESENT but malformed (negative /
-/// float / string) → `None` (the whole parse skips).
+/// shape's `cache_*_input_tokens`, Gemini optional counters). ABSENT or JSON
+/// `null` → known-ZERO (the honest lower bound — the provider claimed none);
+/// PRESENT but malformed (negative / float / string) → `None` (the whole parse
+/// skips).
 fn optional_usage_field(usage: &serde_json::Value, key: &str) -> Option<u64> {
     match usage.get(key) {
-        None => Some(0),
+        None | Some(serde_json::Value::Null) => Some(0),
         Some(field) => field.as_u64(),
     }
 }
@@ -814,5 +1221,178 @@ mod tests {
             parse_response_usage_and_model(b"not json", false),
             (None, None)
         );
+    }
+
+    #[test]
+    fn openai_responses_json_and_sse_parse_inclusive_cached_tokens() {
+        let json = br#"{
+            "id": "resp_1",
+            "model": "gpt-4o",
+            "usage": {
+                "input_tokens": 128,
+                "input_tokens_details": {"cached_tokens": 100},
+                "output_tokens": 64
+            }
+        }"#;
+        assert_eq!(
+            parse_response_usage_and_model(json, false),
+            (Some((128, 64, 100)), Some("gpt-4o".to_string()))
+        );
+        // Inclusive invariant enforced: cached > input -> skipped.
+        let invalid = br#"{"usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":51},"output_tokens":10}}"#;
+        assert_eq!(parse_response_usage_and_model(invalid, false).0, None);
+
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-4.1\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-4.1\",\"usage\":{\"input_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":150},\"output_tokens\":45}}}\n\n"
+        );
+        let mut tap = SseUsageTap::new();
+        for chunk in sse.as_bytes().chunks(13) {
+            tap.feed(chunk);
+        }
+        tap.finish();
+        assert_eq!(tap.usage(), Some((200, 45, 150)));
+        assert_eq!(tap.model(), Some("gpt-4.1"));
+    }
+
+    #[test]
+    fn anthropic_sse_combines_message_start_and_message_delta_across_chunks() {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":25,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":15,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":142}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let mut tap = SseUsageTap::new();
+        // Feed in small chunks to verify incremental line + event assembly.
+        for chunk in sse.as_bytes().chunks(7) {
+            tap.feed(chunk);
+        }
+        tap.finish();
+        // Inclusive input = 25 + 10 + 15 = 50, cached = 15, cumulative output = 142.
+        assert_eq!(tap.usage(), Some((50, 142, 15)));
+        assert_eq!(tap.model(), Some("claude-sonnet-4-6"));
+
+        // Mid-stream disconnect after message_start still preserves input tokens.
+        let partial = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40,\"output_tokens\":2}}}\n\n"
+        );
+        let mut partial_tap = SseUsageTap::new();
+        partial_tap.feed(partial.as_bytes());
+        partial_tap.finish();
+        assert_eq!(partial_tap.usage(), Some((140, 2, 40)));
+        assert_eq!(partial_tap.model(), Some("claude-opus-4-6"));
+    }
+
+    #[test]
+    fn gemini_json_and_sse_parse_usage_metadata_thoughts_and_model_version() {
+        let json = br#"{
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 300,
+                "candidatesTokenCount": 80,
+                "thoughtsTokenCount": 20,
+                "cachedContentTokenCount": 120,
+                "totalTokenCount": 400
+            },
+            "modelVersion": "gemini-2.5-pro"
+        }"#;
+        assert_eq!(
+            parse_response_usage_and_model(json, false),
+            (Some((300, 100, 120)), Some("gemini-2.5-pro".to_string()))
+        );
+        // Inclusive invariant enforced: cached > prompt -> skipped.
+        let invalid = br#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"cachedContentTokenCount":11}}"#;
+        assert_eq!(parse_response_usage_and_model(invalid, false).0, None);
+
+        let sse = concat!(
+            "data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":10},\"modelVersion\":\"gemini-2.5-flash\"}\r\n\r\n",
+            "data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":75,\"thoughtsTokenCount\":25,\"cachedContentTokenCount\":50},\"modelVersion\":\"gemini-2.5-flash\"}\r\n\r\n"
+        );
+        let (usage, model) = parse_response_usage_and_model(sse.as_bytes(), true);
+        assert_eq!(usage, Some((300, 100, 50)));
+        assert_eq!(model.as_deref(), Some("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn sse_tap_joins_multiline_data_events_and_skips_oversized_events_without_blocking() {
+        let multiline = concat!(
+            "data: {\"model\":\"gpt-4o\",\n",
+            "data: \"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34}}\n\n"
+        );
+        let (usage, model) = parse_response_usage_and_model(multiline.as_bytes(), true);
+        assert_eq!(usage, Some((12, 34, 0)));
+        assert_eq!(model.as_deref(), Some("gpt-4o"));
+
+        // Oversized event (> MAX_SSE_EVENT_BYTES) is skipped cleanly; following event still parses.
+        let mut tap = SseUsageTap::new();
+        tap.feed(b"data: ");
+        let big = vec![b'a'; MAX_SSE_EVENT_BYTES + 64];
+        tap.feed(&big);
+        tap.feed(b"\n\ndata: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":8}}\n\n");
+        tap.finish();
+        assert_eq!(tap.usage(), Some((7, 8, 0)));
+    }
+
+    #[test]
+    fn sse_tap_adversarial_edge_cases_cr_empty_model_orphan_delta_and_eof_overflow() {
+        // 1. Standalone CR line endings (WHATWG SSE).
+        let cr_only = "data: {\"model\":\"gpt-cr\",\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":5}}\r\r";
+        let (usage, model) = parse_response_usage_and_model(cr_only.as_bytes(), true);
+        assert_eq!(usage, Some((4, 5, 0)));
+        assert_eq!(model.as_deref(), Some("gpt-cr"));
+
+        // 2. Empty model string does not shadow a real model in a later frame.
+        let empty_then_real = concat!(
+            "data: {\"model\":\"\",\"choices\":[]}\n\n",
+            "data: {\"model\":\"gpt-real\",\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n"
+        );
+        let (usage, model) = parse_response_usage_and_model(empty_then_real.as_bytes(), true);
+        assert_eq!(usage, Some((2, 3, 0)));
+        assert_eq!(model.as_deref(), Some("gpt-real"));
+
+        // 3. Orphan Anthropic message_delta without message_start must not fabricate input=0.
+        let orphan_delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":99}}\n\n";
+        assert_eq!(
+            parse_response_usage_and_model(orphan_delta.as_bytes(), true).0,
+            None
+        );
+
+        // 4. Malformed optional field in message_delta discards the frame (preserves message_start).
+        let bad_delta = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-x\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":50,\"cache_read_input_tokens\":-1}}\n\n"
+        );
+        assert_eq!(
+            parse_response_usage_and_model(bad_delta.as_bytes(), true),
+            (Some((10, 1, 0)), Some("claude-x".to_string()))
+        );
+
+        // 5. EOF overflow on trailing unterminated line invalidates the whole event.
+        let mut tap = SseUsageTap::new();
+        tap.feed(b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\ndata: ");
+        tap.feed(&vec![b'x'; MAX_SSE_EVENT_BYTES + 16]);
+        tap.finish();
+        assert_eq!(tap.usage(), None);
+
+        // 6. Null optional details parse as 0; non-object details reject the frame.
+        let null_details =
+            br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":null}}"#;
+        assert_eq!(
+            parse_response_usage_and_model(null_details, false).0,
+            Some((10, 5, 0))
+        );
+        let bad_details =
+            br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":"bad"}}"#;
+        assert_eq!(parse_response_usage_and_model(bad_details, false).0, None);
     }
 }

@@ -110,6 +110,10 @@ pub(crate) const HOP_BY_HOP_HEADERS: &[HeaderName] = &[
     hyper::header::CONTENT_LENGTH,
 ];
 
+/// Additional RFC 7230 / RFC 9113 §8.2.2 connection-specific headers that must
+/// be stripped before forwarding over HTTP/2 (`keep-alive`, `proxy-connection`).
+const EXTRA_HOP_BY_HOP_NAMES: &[&str] = &["keep-alive", "proxy-connection"];
+
 /// Read a REFUSED request's body to its end, discarding every frame, so a
 /// keep-alive client that is still uploading receives the refusal instead of a
 /// connection reset (which SDKs retry as a transport error). Nothing is kept,
@@ -138,8 +142,8 @@ pub(crate) fn is_sse(headers: &HeaderMap) -> bool {
     headers
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
-        .unwrap_or(false)
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 /// The story-12-2 REQUEST INJECTION: on a forwarded STREAMING completion request,
@@ -202,6 +206,7 @@ pub(crate) fn inspect_and_prepare_request(
         .model
         .as_ref()
         .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
     let wants_stream = env
         .stream
@@ -293,6 +298,9 @@ pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     for name in HOP_BY_HOP_HEADERS {
         headers.remove(name);
     }
+    for name in EXTRA_HOP_BY_HOP_NAMES {
+        headers.remove(*name);
+    }
 }
 
 /// The shared proxy's forward client: a 10 s upstream connect timeout
@@ -309,6 +317,7 @@ pub(crate) fn proxy_client(tls: Arc<rustls::ClientConfig>) -> ForwardClient {
         .with_tls_config((*tls).clone())
         .https_or_http()
         .enable_http1()
+        .enable_http2()
         .wrap_connector(http);
     Client::builder(TokioExecutor::new()).build(https)
 }

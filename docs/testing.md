@@ -477,9 +477,9 @@ to 8 000: the proxy's record permits then run dry and calls wait for batch
 commits, so a full-speed closed loop measures writer back-pressure, not
 the proxy.
 
-Responses through the proxy are buffered whole, so the added latency of a
-large or streamed response grows with its size; the scenario measures the
-proxy, not the provider.
+Non-streaming JSON responses through the proxy are buffered whole, while
+`text/event-stream` SSE responses stream incrementally chunk by chunk; the
+scenario measures the proxy, not the provider.
 
 | Date | Platform | calls / clients / open Runs | direct p50/p99 (ms) | proxied p50/p99 (ms) | added p50/p99 (ms) | Verdict |
 |---|---|---|---|---|---|---|

@@ -417,8 +417,8 @@ pub(crate) fn labels_header_value(labels: &[(String, String)]) -> Option<HeaderV
 /// `Debug` path prints them), and `cache-control: no-store` — a one-time
 /// credential must not sit in a cache. Their only cleartext crossing on
 /// this channel.
-pub(crate) fn set_announce_headers(
-    response: &mut hyper::Response<http_body_util::Full<bytes::Bytes>>,
+pub(crate) fn set_announce_headers<B>(
+    response: &mut hyper::Response<B>,
     issued: &crate::domain::credential::IssuedCredentials,
 ) {
     use hyper::header::{HeaderValue, CACHE_CONTROL};
