@@ -2222,10 +2222,7 @@ impl Supervisor {
             for inst in instances {
                 if !matches!(
                     inst.state,
-                    LifecycleState::Starting
-                        | LifecycleState::Stopping
-                        | LifecycleState::Running
-                        | LifecycleState::Paused
+                    LifecycleState::Starting | LifecycleState::Stopping
                 ) {
                     continue;
                 }

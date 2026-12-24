@@ -135,14 +135,16 @@ fn retry_delay(attempt: u32, hint: Option<std::time::Duration>) -> std::time::Du
     }
     let shift = attempt.saturating_sub(1).min(4);
     let base_ms = (RETRY_BACKOFF.as_millis() as u64).saturating_mul(1u64 << shift);
-    // Cheap ±20% jitter from sub-second monotonic nanos (no extra RNG dep).
+    // Cheap +0..25% additive jitter from sub-second nanos (no extra RNG dep),
+    // keeping attempt 1 in [200ms, 250ms] and attempt 2 in [400ms, 500ms] so
+    // backoff stays strictly monotonic and never drops below RETRY_BACKOFF.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
-    let spread = (base_ms / 5).max(1);
-    let jitter = nanos % (spread * 2 + 1);
-    let ms = base_ms.saturating_sub(spread).saturating_add(jitter);
+    let spread = (base_ms / 4).max(1);
+    let jitter = nanos % (spread + 1);
+    let ms = base_ms.saturating_add(jitter);
     std::time::Duration::from_millis(ms).min(MAX_RETRY_AFTER)
 }
 
