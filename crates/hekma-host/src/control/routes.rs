@@ -219,8 +219,7 @@ pub(crate) async fn approval_decide(
     let result = state
         .engine
         .decide_approval(&id, allow, request.always)
-        .await
-        .map_err(|err| ApiError::new(super::error::ApiErrorKind::NotFound, err.to_string()))?;
+        .await?;
     Ok(Json(dto::ApprovalDecideDocument {
         schema_version: dto::CONTROL_API_SCHEMA_VERSION,
         id: result.id,

@@ -19,6 +19,20 @@ use super::{client, codec};
 
 /// Maximum concurrent pending permission approvals across the engine (DoS cap).
 const MAX_PENDING_APPROVALS: usize = 256;
+/// Maximum concurrent pending permission approvals for a single instance
+/// (prevents one runaway agent from starving other instances).
+const MAX_PENDING_APPROVALS_PER_INSTANCE: usize = 32;
+
+/// Typed error from [`ApprovalRegistry::decide`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalError {
+    /// Unknown or already-resolved approval id.
+    NotFound(String),
+    /// The agent's reply channel is temporarily full (entry retained; retryable).
+    TransportFull(String),
+    /// The agent's reply transport has already closed.
+    TransportClosed(String),
+}
 
 /// One permission option offered by the ACP agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,17 +105,6 @@ impl ApprovalRegistry {
         let created_at = crate::time::now_rfc3339();
         let expires_at = crate::time::format_rfc3339(now_secs.saturating_add(timeout.as_secs()));
 
-        let timeout_handle = runtime_handle.map(|handle| {
-            let registry = Arc::clone(self);
-            let expired_id = id.clone();
-            handle
-                .spawn(async move {
-                    tokio::time::sleep(timeout).await;
-                    registry.expire(&expired_id);
-                })
-                .abort_handle()
-        });
-
         let view = PendingApprovalView {
             id: id.clone(),
             instance: instance.to_string(),
@@ -116,11 +119,17 @@ impl ApprovalRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if map.len() >= MAX_PENDING_APPROVALS {
-            if let Some(h) = timeout_handle {
-                h.abort();
-            }
             return None;
         }
+        let per_instance = map
+            .values()
+            .filter(|entry| entry.view.instance == instance)
+            .count();
+        if per_instance >= MAX_PENDING_APPROVALS_PER_INSTANCE {
+            return None;
+        }
+        // Insert BEFORE spawning the timeout task so `expire()` can never
+        // outrun insertion and leak an immortal entry.
         map.insert(
             id.clone(),
             PendingApproval {
@@ -128,9 +137,22 @@ impl ApprovalRegistry {
                 rpc_id,
                 params,
                 reply_tx,
-                timeout_handle,
+                timeout_handle: None,
             },
         );
+        if let Some(handle) = runtime_handle {
+            let registry = Arc::clone(self);
+            let expired_id = id.clone();
+            let abort = handle
+                .spawn(async move {
+                    tokio::time::sleep(timeout).await;
+                    registry.expire(&expired_id);
+                })
+                .abort_handle();
+            if let Some(entry) = map.get_mut(&id) {
+                entry.timeout_handle = Some(abort);
+            }
+        }
         Some(id)
     }
 
@@ -153,7 +175,7 @@ impl ApprovalRegistry {
         id: &str,
         allow: bool,
         always: bool,
-    ) -> Result<ApprovalDecisionResult, String> {
+    ) -> Result<ApprovalDecisionResult, ApprovalError> {
         let entry = {
             let mut map = self
                 .pending
@@ -162,37 +184,54 @@ impl ApprovalRegistry {
             map.remove(id)
         };
         let Some(entry) = entry else {
-            return Err(format!(
+            return Err(ApprovalError::NotFound(format!(
                 "pending approval '{id}' was not found or already resolved"
-            ));
+            )));
         };
-        if let Some(h) = entry.timeout_handle {
-            h.abort();
-        }
-        let result = if allow {
+        let (result, decision) = if allow {
             permission_allow_result(&entry.params, always)
         } else {
             permission_deny_result(&entry.params, always)
         };
         let option_id = result["outcome"]["optionId"].as_str().map(str::to_string);
         let line = codec::encode_response(entry.rpc_id, result);
-        let _ = entry.reply_tx.try_send(line);
-        let decision = match (allow, always) {
-            (true, true) => "allow_always",
-            (true, false) => "allow_once",
-            (false, true) => "deny_always",
-            (false, false) => "deny_once",
-        };
-        Ok(ApprovalDecisionResult {
-            id: entry.view.id,
-            instance: entry.view.instance,
-            decision: decision.to_string(),
-            option_id,
-        })
+        match entry.reply_tx.try_send(line) {
+            Ok(()) => {
+                if let Some(h) = entry.timeout_handle {
+                    h.abort();
+                }
+                Ok(ApprovalDecisionResult {
+                    id: entry.view.id,
+                    instance: entry.view.instance,
+                    decision: decision.to_string(),
+                    option_id,
+                })
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                let id_str = entry.view.id.clone();
+                let mut map = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.insert(id_str.clone(), entry);
+                Err(ApprovalError::TransportFull(format!(
+                    "agent reply queue for approval '{id_str}' is full; retry shortly"
+                )))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                if let Some(h) = entry.timeout_handle {
+                    h.abort();
+                }
+                Err(ApprovalError::TransportClosed(format!(
+                    "agent transport for '{}' closed before approval '{id}' could be delivered",
+                    entry.view.instance
+                )))
+            }
+        }
     }
 
     /// Expire a single pending approval on timeout by sending the standard denial.
-    fn expire(&self, id: &str) {
+    pub(crate) fn expire(&self, id: &str) -> bool {
         let entry = {
             let mut map = self
                 .pending
@@ -204,7 +243,9 @@ impl ApprovalRegistry {
             let denial = client::permission_denial_result(&entry.params);
             let line = codec::encode_response(entry.rpc_id, denial);
             let _ = entry.reply_tx.try_send(line);
+            return true;
         }
+        false
     }
 
     /// Drop and cancel any pending approvals belonging to `instance` (on stop/EOF).
@@ -277,41 +318,72 @@ fn extract_options(params: &Value) -> Vec<ApprovalOptionView> {
         .unwrap_or_default()
 }
 
-fn select_option(params: &Value, preferred_kind: &str, fallback_prefix: &str) -> Option<Value> {
+fn select_option_by_kinds(params: &Value, kinds: &[&str]) -> Option<(Value, &'static str)> {
     let options = params.get("options").and_then(Value::as_array)?;
-    let chosen = options
-        .iter()
-        .find(|opt| opt.get("kind").and_then(Value::as_str) == Some(preferred_kind))
-        .or_else(|| {
-            options.iter().find(|opt| {
-                opt.get("kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|k| k.starts_with(fallback_prefix))
-            })
-        })?;
-    let identity = chosen
-        .get("optionId")
-        .or_else(|| chosen.get("id"))
-        .or_else(|| chosen.get("name"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    Some(json!({ "outcome": { "outcome": "selected", "optionId": identity } }))
+    for &wanted in kinds {
+        if let Some(chosen) = options
+            .iter()
+            .find(|opt| opt.get("kind").and_then(Value::as_str) == Some(wanted))
+        {
+            let identity = chosen
+                .get("optionId")
+                .or_else(|| chosen.get("id"))
+                .or_else(|| chosen.get("name"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let decision = match wanted {
+                "allow_always" => "allow_always",
+                "allow_once" => "allow_once",
+                "reject_always" => "deny_always",
+                "reject_once" => "deny_once",
+                _ => "selected",
+            };
+            return Some((
+                json!({ "outcome": { "outcome": "selected", "optionId": identity } }),
+                decision,
+            ));
+        }
+    }
+    None
 }
 
-pub(crate) fn permission_allow_result(params: &Value, always: bool) -> Value {
-    let preferred = if always { "allow_always" } else { "allow_once" };
-    select_option(params, preferred, "allow")
-        .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }))
-}
-
-pub(crate) fn permission_deny_result(params: &Value, always: bool) -> Value {
-    let preferred = if always {
-        "reject_always"
+/// Select an allow option without ever silently escalating scope:
+/// - `always = false` selects ONLY `allow_once` (never escalates to `allow_always`);
+/// - `always = true` selects `allow_always`, or narrows safely to `allow_once`.
+pub(crate) fn permission_allow_result(params: &Value, always: bool) -> (Value, &'static str) {
+    let candidates: &[&str] = if always {
+        &["allow_always", "allow_once"]
     } else {
-        "reject_once"
+        &["allow_once"]
     };
-    select_option(params, preferred, "reject")
-        .unwrap_or_else(|| client::permission_denial_result(params))
+    select_option_by_kinds(params, candidates).unwrap_or_else(|| {
+        (
+            json!({ "outcome": { "outcome": "cancelled" } }),
+            "cancelled",
+        )
+    })
+}
+
+pub(crate) fn permission_deny_result(params: &Value, always: bool) -> (Value, &'static str) {
+    let candidates: &[&str] = if always {
+        &["reject_always", "reject_once"]
+    } else {
+        &["reject_once"]
+    };
+    if let Some(selected) = select_option_by_kinds(params, candidates) {
+        return selected;
+    }
+    let fallback = client::permission_denial_result(params);
+    let decision = if fallback["outcome"]["outcome"].as_str() == Some("selected") {
+        if always {
+            "deny_always"
+        } else {
+            "deny_once"
+        }
+    } else {
+        "cancelled"
+    };
+    (fallback, decision)
 }
 
 #[cfg(test)]
@@ -345,7 +417,125 @@ mod tests {
         assert_eq!(sent["id"], 42);
         assert_eq!(sent["result"]["outcome"]["optionId"], "allow-all");
         assert!(reg.list(None).is_empty());
-        assert!(reg.decide(&id, false, false).is_err());
+        assert!(matches!(
+            reg.decide(&id, false, false),
+            Err(ApprovalError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn allow_once_never_escalates_to_allow_always_and_transport_errors_surface() {
+        let reg = Arc::new(ApprovalRegistry::new());
+        let (tx, rx) = mpsc::sync_channel::<String>(1);
+        let only_always = json!({
+            "toolCall": { "title": "x".repeat(150) },
+            "options": [
+                { "kind": "allow_always", "name": "Always", "optionId": "always-1" },
+                { "kind": "reject_once", "name": "No", "optionId": "no-1" }
+            ]
+        });
+        assert!(summarize_tool_request(&only_always).ends_with('…'));
+
+        // Explicit allow_once must NOT escalate to allow_always -> cancels safely.
+        let id = reg
+            .register(
+                "a",
+                1,
+                only_always.clone(),
+                tx.clone(),
+                Duration::from_secs(30),
+                None,
+            )
+            .unwrap();
+        let res = reg.decide(&id, true, false).unwrap();
+        assert_eq!(res.decision, "cancelled");
+        assert_eq!(res.option_id, None);
+        let sent: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        assert_eq!(sent["result"]["outcome"]["outcome"], "cancelled");
+
+        // Full channel retains the entry and returns TransportFull.
+        tx.try_send("fill".to_string()).unwrap();
+        let id2 = reg
+            .register(
+                "a",
+                2,
+                only_always.clone(),
+                tx.clone(),
+                Duration::from_secs(30),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            reg.decide(&id2, false, false),
+            Err(ApprovalError::TransportFull(_))
+        ));
+        assert_eq!(reg.list(Some("a")).len(), 1);
+        let _ = rx.recv();
+        let res2 = reg.decide(&id2, false, false).unwrap();
+        assert_eq!(res2.decision, "deny_once");
+        assert_eq!(res2.option_id.as_deref(), Some("no-1"));
+
+        // Disconnected receiver returns TransportClosed.
+        drop(rx);
+        let id3 = reg
+            .register(
+                "a",
+                3,
+                only_always.clone(),
+                tx,
+                Duration::from_secs(30),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            reg.decide(&id3, false, true),
+            Err(ApprovalError::TransportClosed(_))
+        ));
+
+        // Per-instance cap blocks 33rd approval for same instance while allowing another.
+        let (tx2, _rx2) = mpsc::sync_channel::<String>(64);
+        for i in 0..MAX_PENDING_APPROVALS_PER_INSTANCE {
+            assert!(reg
+                .register(
+                    "flood",
+                    i as u64,
+                    only_always.clone(),
+                    tx2.clone(),
+                    Duration::from_secs(30),
+                    None
+                )
+                .is_some());
+        }
+        assert!(reg
+            .register(
+                "flood",
+                999,
+                only_always.clone(),
+                tx2.clone(),
+                Duration::from_secs(30),
+                None
+            )
+            .is_none());
+        assert!(reg
+            .register(
+                "other",
+                1,
+                only_always.clone(),
+                tx2,
+                Duration::from_secs(30),
+                None
+            )
+            .is_some());
+
+        // Expire sends standard denial.
+        let (tx3, rx3) = mpsc::sync_channel::<String>(2);
+        let exp_id = reg
+            .register("exp", 7, only_always, tx3, Duration::from_secs(30), None)
+            .unwrap();
+        assert!(reg.expire(&exp_id));
+        let denied: Value = serde_json::from_str(&rx3.recv().unwrap()).unwrap();
+        assert_eq!(denied["result"]["outcome"]["optionId"], "no-1");
+        assert!(!reg.expire(&exp_id));
     }
 
     #[test]

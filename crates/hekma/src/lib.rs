@@ -1577,7 +1577,7 @@ enum AgentCommands {
     Register {
         /// Fleet-unique instance name (`^[a-z0-9][a-z0-9_-]*$`)
         name: String,
-        /// Built-in kind: acp, hermes or mock (see below). Not needed with
+        /// Built-in kind: acp, claude, hermes or mock (see below). Not needed with
         /// --command, which means acp
         #[arg(long, conflicts_with = "manifest")]
         kind: Option<String>,

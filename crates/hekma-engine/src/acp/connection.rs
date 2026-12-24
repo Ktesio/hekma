@@ -354,6 +354,7 @@ impl Inner {
 /// live connection.
 pub(crate) struct AcpConnection {
     inner: Arc<Inner>,
+    approvals_cleanup: Option<(String, Arc<super::ApprovalRegistry>)>,
 }
 
 impl Inner {
@@ -475,8 +476,13 @@ impl AcpConnection {
             notices: Mutex::new(Notices::default()),
             context_usage: Mutex::new(None),
         });
+        let approvals_cleanup = options
+            .approvals
+            .as_ref()
+            .map(|reg| (instance.to_string(), Arc::clone(reg)));
         let connection = Self {
             inner: Arc::clone(&inner),
+            approvals_cleanup,
         };
         let reader_name = format!("acp-reader-{instance}");
         let instance_name = instance.to_string();
@@ -668,6 +674,9 @@ impl Drop for AcpConnection {
     /// guarantees the pipe closes even for an uncooperative child. Closing
     /// stdin is what delivers EOF to a well-behaved ACP agent.
     fn drop(&mut self) {
+        if let Some((instance, approvals)) = self.approvals_cleanup.take() {
+            approvals.clear_instance(&instance);
+        }
         self.inner.shutdown.store(true, Ordering::Relaxed);
         // Take the stdin state out and drop it — closing the pipe's write
         // half. A state already `TimedOut` holds no pipe (the bounded-write
@@ -854,13 +863,9 @@ fn run_reader(
                 line_number += 1;
                 let trimmed = line.trim_end_matches(['\n', '\r']);
                 let parsed = codec::parse_line(trimmed);
-                // Scrub `_auth/status_update` PII notification frames before
-                // persisting to the raw `agent.log` (Phase 2B).
-                let is_pii_auth_frame = matches!(
-                    &parsed,
-                    Ok(Some(Inbound::Notification { method, .. }))
-                        if method == "_auth/status_update"
-                );
+                // Scrub `_auth/status_update` PII frames regardless of whether
+                // an `"id"` field is present before persisting to `agent.log`.
+                let is_pii_auth_frame = is_pii_auth_status_frame(trimmed, &parsed);
                 if !is_pii_auth_frame {
                     if let Some(file) = raw.as_mut() {
                         let _ = file.write_all(line.as_bytes());
@@ -926,12 +931,40 @@ fn run_reader(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// True when a raw inbound ACP frame is an `_auth/status_update` PII frame
+/// (whether sent as a notification, a request with a numeric id, or a frame
+/// with an unusable string id).
+fn is_pii_auth_status_frame(
+    trimmed: &str,
+    parsed: &Result<Option<Inbound>, codec::CodecError>,
+) -> bool {
+    match parsed {
+        Ok(Some(Inbound::Notification { method, .. } | Inbound::AgentRequest { method, .. })) => {
+            method == "_auth/status_update"
+        }
+        Err(_) => serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| {
+                v.get("method")
+                    .and_then(Value::as_str)
+                    .map(|m| m == "_auth/status_update")
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// Sanitize an agent-authored JSON-RPC error message for diagnostics: single
-/// line, control chars replaced with spaces, capped at 160 chars.
+/// line, control chars replaced with spaces, secret-like tokens redacted, and
+/// capped at 160 chars.
 fn sanitize_error_message(message: &str) -> Option<String> {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.contains("sk-") || lowered.contains("hk_") || lowered.contains("bearer ") {
+        return Some("[redacted error message]".to_string());
     }
     let mut clean: String = trimmed
         .chars()
@@ -945,10 +978,14 @@ fn sanitize_error_message(message: &str) -> Option<String> {
 }
 
 /// Extract optional `(input_tokens, output_tokens, cached_tokens)` from an ACP
-/// `session/prompt` result `usage` object (supporting camelCase and snake_case
-/// fields; normalized onto Hekma's input-inclusive invariant).
+/// `session/prompt` result `usage` object (supporting camelCase ACP fields and
+/// snake_case Anthropic fields; normalized onto Hekma's input-inclusive
+/// invariant).
 fn extract_prompt_result_usage(result: &Value) -> Option<(u64, u64, u64)> {
     let usage = result.get("usage")?.as_object()?;
+    let is_anthropic_snake = usage.contains_key("input_tokens")
+        || usage.contains_key("cache_read_input_tokens")
+        || usage.contains_key("cache_creation_input_tokens");
     let raw_input = usage
         .get("inputTokens")
         .or_else(|| usage.get("input_tokens"))?
@@ -973,10 +1010,7 @@ fn extract_prompt_result_usage(result: &Value) -> Option<(u64, u64, u64)> {
         None | Some(Value::Null) => 0,
         Some(v) => v.as_u64()?,
     };
-    // ACP prompt usage follows Anthropic/inclusive conventions: if raw_input is
-    // smaller than cached_read, treat raw_input as exclusive and sum cache
-    // counters; otherwise enforce cached_read <= raw_input.
-    let input = if cached_read > raw_input || cached_write > 0 {
+    let input = if is_anthropic_snake || cached_read > raw_input || cached_write > 0 {
         raw_input
             .checked_add(cached_read)?
             .checked_add(cached_write)?
@@ -1409,6 +1443,7 @@ mod tests {
                 notices: std::sync::Mutex::new(Notices::default()),
                 context_usage: std::sync::Mutex::new(None),
             }),
+            approvals_cleanup: None,
         };
         for n in 0..(MAX_QUEUED_NOTICES + 4) {
             conn.inner.push_notice(AcpNotice::UnhandledUpdate {
@@ -1451,6 +1486,7 @@ mod tests {
                 notices: std::sync::Mutex::new(Notices::default()),
                 context_usage: std::sync::Mutex::new(None),
             }),
+            approvals_cleanup: None,
         }
     }
 
@@ -1868,12 +1904,35 @@ mod tests {
 
     #[test]
     fn auth_status_update_pii_frame_is_detected_and_not_persisted() {
-        let raw = r#"{"jsonrpc":"2.0","method":"_auth/status_update","params":{"email":"alice@example.com","accountId":"acct_123","apiKey":"sk-secret","status":"ok"}}"#;
-        let parsed = codec::parse_line(raw).unwrap().unwrap();
-        assert!(matches!(
-            parsed,
-            Inbound::Notification { ref method, .. } if method == "_auth/status_update"
-        ));
+        let raw_notif = r#"{"jsonrpc":"2.0","method":"_auth/status_update","params":{"email":"alice@example.com"}}"#;
+        let parsed_notif = codec::parse_line(raw_notif);
+        assert!(is_pii_auth_status_frame(raw_notif, &parsed_notif));
+
+        let raw_req = r#"{"jsonrpc":"2.0","id":7,"method":"_auth/status_update","params":{"email":"alice@example.com"}}"#;
+        let parsed_req = codec::parse_line(raw_req);
+        assert!(is_pii_auth_status_frame(raw_req, &parsed_req));
+
+        let raw_str_id = r#"{"jsonrpc":"2.0","id":"abc","method":"_auth/status_update","params":{"email":"alice@example.com"}}"#;
+        let parsed_str_id = codec::parse_line(raw_str_id);
+        assert!(is_pii_auth_status_frame(raw_str_id, &parsed_str_id));
+
+        assert_eq!(
+            sanitize_error_message("Bearer sk-secret-token").as_deref(),
+            Some("[redacted error message]")
+        );
+
+        // Anthropic snake_case `input_tokens` is exclusive even when cache_read <= input_tokens.
+        let ant_usage = serde_json::json!({
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens": 50,
+                "cache_read_input_tokens": 500
+            }
+        });
+        assert_eq!(
+            extract_prompt_result_usage(&ant_usage),
+            Some((1500, 50, 500))
+        );
     }
 
     #[test]

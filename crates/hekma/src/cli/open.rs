@@ -264,6 +264,7 @@ pub(crate) fn open_after_start(
 
     let host_env: BTreeMap<String, String> = std::env::vars().collect();
     let plan = build_open_launch(OpenLaunchInputs {
+        profile,
         command: &command,
         session_id: session_id.as_deref().unwrap_or(""),
         agent_home: Path::new(&entry.agent_home),
@@ -466,6 +467,7 @@ pub(crate) struct OpenLaunchPlan {
 
 /// Inputs for [`build_open_launch`].
 pub(crate) struct OpenLaunchInputs<'a> {
+    pub(crate) profile: OpenAppProfile,
     pub(crate) command: &'a str,
     pub(crate) session_id: &'a str,
     pub(crate) agent_home: &'a Path,
@@ -660,7 +662,7 @@ fn provider_env_vars(
 /// Build the command, arguments and environment for opening the agent's
 /// interactive app on the supervised agent's session.
 pub(crate) fn build_open_launch(inputs: OpenLaunchInputs<'_>) -> OpenLaunchPlan {
-    let profile = OpenAppProfile::from_command(inputs.command).unwrap_or(OpenAppProfile::Opencode);
+    let profile = inputs.profile;
     let (base_url_var, api_key_var) = provider_env_vars(profile, inputs.effective);
     let mut env = BTreeMap::new();
     let os = inputs.os;
@@ -683,6 +685,19 @@ pub(crate) fn build_open_launch(inputs: OpenLaunchInputs<'_>) -> OpenLaunchPlan 
             None => resolved.display(),
         };
         insert_env(&mut env, tail, value, os);
+    }
+
+    // Deliver `model` -> `ANTHROPIC_MODEL` for Claude profiles (matching BuiltinClaude).
+    if profile == OpenAppProfile::Claude {
+        if let Some(model) = inputs
+            .effective
+            .value("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            insert_env(&mut env, "ANTHROPIC_MODEL", model.to_string(), os);
+        }
     }
 
     if let Some(dir) = inputs.memory_dir {
@@ -934,9 +949,12 @@ mod tests {
 
     #[test]
     fn build_open_launch_adapts_env_and_args_for_claude_and_gemini() {
-        let claude_eff = effective_from_toml("[provider]\napi_key = \"secret:ANT_KEY\"\n");
+        let claude_eff = effective_from_toml(
+            "model = \"claude-sonnet-4-5\"\n[provider]\napi_key = \"secret:ANT_KEY\"\n",
+        );
         let host_env = BTreeMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
         let plan = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Claude,
             command: "claude-agent-acp",
             session_id: "ses_claude_42",
             agent_home: Path::new("/tmp/cc"),
@@ -960,10 +978,38 @@ mod tests {
             plan.env.get("ANTHROPIC_API_KEY").map(String::as_str),
             Some("hk_run_cc")
         );
+        assert_eq!(
+            plan.env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("claude-sonnet-4-5")
+        );
         assert!(!plan.env.contains_key("OPENAI_API_KEY"));
+
+        // Custom claude.command still keeps OpenAppProfile::Claude (not Opencode).
+        let custom_plan = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Claude,
+            command: "/usr/local/bin/claude-dev",
+            session_id: "",
+            agent_home: Path::new("/tmp/cc"),
+            effective: &claude_eff,
+            resolved_secrets: &BTreeMap::new(),
+            memory_dir: None,
+            metering_base_url: Some("http://127.0.0.1:8400/_hekma/runs/run_cc"),
+            custody_on: true,
+            isolate_home: false,
+            child_run_key: Some("hk_run_cc"),
+            host_env: &host_env,
+            os: OsId::Macos,
+        });
+        assert_eq!(custom_plan.exec, "/usr/local/bin/claude-dev");
+        assert!(custom_plan.args.is_empty());
+        assert_eq!(
+            custom_plan.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("hk_run_cc")
+        );
 
         let gemini_eff = effective_from_toml("[provider]\nformat = \"gemini\"\n");
         let plan_g = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Gemini,
             command: "gemini",
             session_id: "",
             agent_home: Path::new("/tmp/gem"),
@@ -1010,6 +1056,7 @@ mod tests {
         host_env.insert("RANDOM_AMBIENT".to_string(), "drop-me".to_string());
 
         let plan = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Opencode,
             command: "/opt/bin/opencode",
             session_id: "ses_abc123",
             agent_home: Path::new("/tmp/agent-home"),
@@ -1086,6 +1133,7 @@ mod tests {
         host_env.insert("OpenAI_Api_Key".to_string(), "sk-leak".to_string());
 
         let plan = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Opencode,
             command: r"C:\tools\opencode.exe",
             session_id: "ses_win",
             agent_home: Path::new(r"C:\state\agents\win"),
@@ -1140,6 +1188,7 @@ mod tests {
         resolved.insert("provider.api_key".to_string(), "sk-real-key".to_string());
 
         let plan = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Opencode,
             command: "opencode",
             session_id: "ses_xyz",
             agent_home: Path::new("/tmp/home2"),
@@ -1170,6 +1219,7 @@ mod tests {
     fn build_open_launch_unmetered_leaves_openai_vars_unset() {
         let effective = effective_from_toml("[acp]\ncommand = \"opencode\"\nargs = \"acp\"\n");
         let plan = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Opencode,
             command: "opencode",
             session_id: "ses_plain",
             agent_home: Path::new("/tmp/plain"),

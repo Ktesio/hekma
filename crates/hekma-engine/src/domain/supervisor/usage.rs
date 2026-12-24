@@ -323,6 +323,12 @@ impl Supervisor {
                 } else {
                     self.shared.usage_source.drain(&block)
                 };
+                let mut next_claude_seq = self
+                    .instances
+                    .running
+                    .get(name)
+                    .map(|s| s.claude_usage_seq)
+                    .unwrap_or(0);
                 if is_claude_stdout {
                     let mut latest_session: Option<String> = None;
                     for raw_line in block.lines() {
@@ -333,16 +339,14 @@ impl Supervisor {
                             if metering_source != "engine-observed" {
                                 if let Some((input_tokens, output_tokens, cached_tokens)) = ev.usage
                                 {
-                                    if let Some(s) = self.instances.running.get_mut(name) {
-                                        let sequence = s.claude_usage_seq;
-                                        s.claude_usage_seq = s.claude_usage_seq.saturating_add(1);
-                                        parsed.push(crate::ports::ParsedUsage {
-                                            sequence,
-                                            input_tokens,
-                                            output_tokens,
-                                            cached_tokens,
-                                        });
-                                    }
+                                    let sequence = next_claude_seq;
+                                    next_claude_seq = next_claude_seq.saturating_add(1);
+                                    parsed.push(crate::ports::ParsedUsage {
+                                        sequence,
+                                        input_tokens,
+                                        output_tokens,
+                                        cached_tokens,
+                                    });
                                 }
                             }
                         }
@@ -403,6 +407,9 @@ impl Supervisor {
                     if let Some(s) = self.instances.running.get_mut(name) {
                         channel.set_cursor(s, cursor + consumed);
                         channel.set_park(s, None);
+                        if is_claude_stdout {
+                            s.claude_usage_seq = next_claude_seq;
+                        }
                     }
                 } else if mode == DrainMode::Terminal {
                     // AI-41 (loop 1): on the TERMINAL drain there IS no next
@@ -453,6 +460,9 @@ impl Supervisor {
                         if let Some(s) = self.instances.running.get_mut(name) {
                             channel.set_cursor(s, cursor + consumed);
                             channel.set_park(s, None);
+                            if is_claude_stdout {
+                                s.claude_usage_seq = next_claude_seq;
+                            }
                         }
                         let skip = format!(
                             "{}: {lost} usage event(s) at byte offset {cursor} failed to \

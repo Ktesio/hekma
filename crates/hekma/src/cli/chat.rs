@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use hekma_engine::{Engine, LifecycleState, LogStream};
 use serde_json::{json, Value};
 
-use super::agent::{route, state_root};
+use super::agent::{host_holds_live_capture, route, state_root};
 use super::host_client::{segment, HostClient};
+use crate::error::AgentNotRunning;
 use crate::ui;
 
 /// Result of decoding one `agent-out` log line for human display.
@@ -97,6 +98,18 @@ pub(crate) fn decode_agent_line(raw: &str) -> DecodedLog {
                                     let t = t.trim();
                                     if !t.is_empty() {
                                         parts.push(t.to_string());
+                                    }
+                                }
+                            }
+                            Some("thinking") => {
+                                if let Some(t) = block
+                                    .get("thinking")
+                                    .or_else(|| block.get("text"))
+                                    .and_then(Value::as_str)
+                                {
+                                    let t = t.trim();
+                                    if !t.is_empty() {
+                                        parts.push(format!("[thought] {t}"));
                                     }
                                 }
                             }
@@ -247,6 +260,34 @@ pub fn approvals(instance: Option<&str>, json_out: bool) -> Result<(), Box<dyn E
     Ok(())
 }
 
+/// Parse an interactive approval answer line (`y`/`yes`, `a`/`always`, or deny).
+/// Returns `None` on EOF (`bytes_read == 0`) so EOF never silently denies.
+fn parse_approval_answer(bytes_read: usize, line: &str) -> Option<(&'static str, bool)> {
+    if bytes_read == 0 {
+        return None;
+    }
+    Some(match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => ("allow", false),
+        "a" | "always" => ("allow", true),
+        _ => ("deny", false),
+    })
+}
+
+fn format_approval_decision_line(id: &str, inst: &str, allow: bool, always: bool) -> String {
+    let verb = if allow {
+        if always {
+            "allowed (always)"
+        } else {
+            "allowed"
+        }
+    } else if always {
+        "denied (always)"
+    } else {
+        "denied"
+    };
+    format!("Approval {id} for '{inst}' {verb}.")
+}
+
 /// `hekma agent approve <id> (--allow | --deny) [--always] [--json]`.
 pub fn approve(id: &str, allow: bool, always: bool, json_out: bool) -> Result<(), Box<dyn Error>> {
     let decision = if allow { "allow" } else { "deny" };
@@ -269,39 +310,35 @@ pub fn approve(id: &str, allow: bool, always: bool, json_out: bool) -> Result<()
         .get("instance")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let verb = if allow {
-        if always {
-            "allowed (always)"
-        } else {
-            "allowed"
-        }
-    } else if always {
-        "denied (always)"
-    } else {
-        "denied"
-    };
-    println!("Approval {id} for '{inst}' {verb}.");
+    println!("{}", format_approval_decision_line(id, inst, allow, always));
     Ok(())
 }
 
 /// `hekma agent chat <name>`: interactive turn-by-turn REPL over
 /// `POST /v0/instances/{name}/send`, decoded output streaming, and inline
-/// ACP permission prompts (`[y/N]`).
+/// ACP permission prompts (`[y/N/a]`).
 pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
     let root = state_root()?;
     let engine = Engine::open_read_only(Some(root.clone()))?;
     let facade = engine.blocking();
     let status = facade.instance_status(name)?;
     if status.instance.state != LifecycleState::Running {
-        ui::note(format!(
-            "'{name}' is currently '{}'; start it first with: hekma agent start {name}",
-            status.instance.state
-        ));
-        return Ok(());
+        return Err(Box::new(AgentNotRunning::split_why(
+            format!("cannot chat with '{name}'"),
+            ": ",
+            format!("'{name}' is currently '{}'", status.instance.state),
+            "; start it first with ",
+            format!("hekma agent start {name}"),
+        )));
     }
 
     let (_, mut cursor) = facade.read_agent_log(name)?;
-    let (mut raw_cursor, _) = facade.prime_raw_backlog(name, 0)?;
+    let raw_fallback = !host_holds_live_capture(name);
+    let (mut raw_cursor, _) = if raw_fallback {
+        facade.prime_raw_backlog(name, 0)?
+    } else {
+        (0, 0)
+    };
 
     println!("Chatting with '{name}'. Type a message, /approvals, or /quit to exit.");
     let stdin = std::io::stdin();
@@ -309,7 +346,6 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
     let mut stdout = std::io::stdout();
 
     loop {
-        // Surface any pending approvals for this agent inline before prompting.
         if let Some(client) = HostClient::find(&root) {
             prompt_pending_approvals(&client, name, &mut stdin_lock, &mut stdout)?;
         }
@@ -338,35 +374,34 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
         route("POST", &path, Some(json!({ "text": prompt })))
             .map_err(|err| err.into_diagnostic())?;
 
-        // Drain decoded replies until quiet for 400ms (bounded at 30s per turn)
-        // while answering any pending tool approvals inline.
-        let turn_deadline = Instant::now() + Duration::from_secs(30);
+        // Drain decoded replies until quiet for 400ms (bounded at 30s per turn;
+        // extended whenever an inline approval prompt is answered).
+        let mut turn_deadline = Instant::now() + Duration::from_secs(30);
         let mut last_activity = Instant::now();
         let mut saw_output = false;
         while Instant::now() < turn_deadline {
             std::thread::sleep(Duration::from_millis(80));
             let mut batch_any = false;
 
-            if let Ok((new_lines, next_cursor)) = facade.read_agent_log_since(name, cursor) {
-                cursor = next_cursor;
-                for l in new_lines {
-                    if l.stream == LogStream::AgentOut {
-                        match decode_agent_line(&l.text) {
-                            DecodedLog::Text(t) => {
-                                println!("{t}");
-                                batch_any = true;
-                            }
-                            DecodedLog::Passthrough => {
-                                println!("{}", l.text);
-                                batch_any = true;
-                            }
-                            DecodedLog::Silent => {}
+            let (new_lines, next_cursor) = facade.read_agent_log_since(name, cursor)?;
+            cursor = next_cursor;
+            for l in new_lines {
+                if l.stream == LogStream::AgentOut {
+                    match decode_agent_line(&l.text) {
+                        DecodedLog::Text(t) => {
+                            println!("{t}");
+                            batch_any = true;
                         }
+                        DecodedLog::Passthrough => {
+                            println!("{}", l.text);
+                            batch_any = true;
+                        }
+                        DecodedLog::Silent => {}
                     }
                 }
             }
-            if let Ok((raw_lines, next_raw)) = facade.read_raw_output_since(name, Some(raw_cursor))
-            {
+            if raw_fallback {
+                let (raw_lines, next_raw) = facade.read_raw_output_since(name, Some(raw_cursor))?;
                 raw_cursor = next_raw;
                 for l in raw_lines {
                     match decode_agent_line(&l.text) {
@@ -386,6 +421,7 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
             if let Some(client) = HostClient::find(&root) {
                 if prompt_pending_approvals(&client, name, &mut stdin_lock, &mut stdout)? {
                     batch_any = true;
+                    turn_deadline = Instant::now() + Duration::from_secs(30);
                 }
             }
 
@@ -427,15 +463,19 @@ fn prompt_pending_approvals(
         write!(stdout, "[approval {id}] {tool} — allow? [y/N/a(lways)]: ")?;
         stdout.flush()?;
         let mut answer = String::new();
-        let _ = stdin.read_line(&mut answer);
-        let (decision, always) = match answer.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => ("allow", false),
-            "a" | "always" => ("allow", true),
-            _ => ("deny", false),
+        let n = stdin.read_line(&mut answer)?;
+        let Some((decision, always)) = parse_approval_answer(n, &answer) else {
+            ui::note(format!("stdin closed; leaving approval {id} pending."));
+            break;
         };
         let decide_path = format!("/v0/approvals/{}/decide", segment(id));
         let body = json!({ "decision": decision, "always": always });
-        let _ = client.call("POST", &decide_path, Some(&body));
+        if let Err(err) = client.call("POST", &decide_path, Some(&body)) {
+            ui::warning(format!(
+                "could not record decision for approval {id}: {}",
+                super::agent::RoutedError::Call(err).into_diagnostic()
+            ));
+        }
     }
     Ok(true)
 }
@@ -522,6 +562,33 @@ mod tests {
         assert_eq!(
             decode_agent_line(r#"{"type":"user","message":{"role":"user"}}"#),
             DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"step 1"}]}}"#
+            ),
+            DecodedLog::Text("[thought] step 1".to_string())
+        );
+
+        assert_eq!(parse_approval_answer(0, ""), None);
+        assert_eq!(parse_approval_answer(2, "y\n"), Some(("allow", false)));
+        assert_eq!(parse_approval_answer(2, "a\n"), Some(("allow", true)));
+        assert_eq!(parse_approval_answer(2, "n\n"), Some(("deny", false)));
+        assert_eq!(
+            format_approval_decision_line("apr_1", "coder", true, false),
+            "Approval apr_1 for 'coder' allowed."
+        );
+        assert_eq!(
+            format_approval_decision_line("apr_1", "coder", true, true),
+            "Approval apr_1 for 'coder' allowed (always)."
+        );
+        assert_eq!(
+            format_approval_decision_line("apr_1", "coder", false, false),
+            "Approval apr_1 for 'coder' denied."
+        );
+        assert_eq!(
+            format_approval_decision_line("apr_1", "coder", false, true),
+            "Approval apr_1 for 'coder' denied (always)."
         );
     }
 }

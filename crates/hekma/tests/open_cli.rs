@@ -55,7 +55,13 @@ fn open_flag_conflicts_and_preflight_refusals_start_nothing() {
     // plus supported profiles (`claude-agent-acp` and `opencode`).
     let run = hekma(&["agent", "register", "m1", "--kind", "mock"]);
     assert_eq!(run.code, Some(0), "{}", both(&run));
-    let run = hekma(&["agent", "register", "custom", "--command", "my-custom-acp-bot"]);
+    let run = hekma(&[
+        "agent",
+        "register",
+        "custom",
+        "--command",
+        "my-custom-acp-bot",
+    ]);
     assert_eq!(run.code, Some(0), "{}", both(&run));
     let run = hekma(&["agent", "register", "cc", "--command", "claude-agent-acp"]);
     assert_eq!(run.code, Some(0), "{}", both(&run));

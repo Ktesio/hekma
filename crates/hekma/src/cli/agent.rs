@@ -2366,7 +2366,13 @@ pub fn logs(name: &str, args: LogsArgs) -> Result<(), Box<dyn std::error::Error>
     } = args;
     let engine = open_read_only_engine()?;
     let facade = engine.blocking();
-    let mut view = LogView::new(name, json, stream, raw);
+    let decode_protocol = !raw
+        && !json
+        && facade
+            .fleet_entry(name)
+            .map(|entry| matches!(entry.kind.as_str(), "acp" | "claude"))
+            .unwrap_or(false);
+    let mut view = LogView::new(name, json, stream, decode_protocol);
 
     // Fix pass (M1, review of #80): `read_agent_log` returns the byte-cursor
     // it reached ALONGSIDE its one-shot dump — this primes the follow loop's
@@ -2585,7 +2591,7 @@ struct LogView {
     name: String,
     json: bool,
     stream: Option<LogStreamArg>,
-    raw: bool,
+    decode_protocol: bool,
     /// The `(at, text)` of every engine line a budget breach wrote, read
     /// from the instance's recorded transitions (`None` until an engine line
     /// first needs it).
@@ -2597,19 +2603,31 @@ struct LogView {
 }
 
 impl LogView {
-    fn new(name: &str, json: bool, stream: Option<LogStreamArg>, raw: bool) -> Self {
+    fn new(name: &str, json: bool, stream: Option<LogStreamArg>, decode_protocol: bool) -> Self {
         Self {
             name: name.to_string(),
             json,
             stream,
-            raw,
+            decode_protocol,
             breaches: None,
             reread: false,
         }
     }
 
     fn keeps(&self, line: &LogLine) -> bool {
-        self.stream.is_none_or(|stream| stream.matches(line.stream))
+        if !self.stream.is_none_or(|stream| stream.matches(line.stream)) {
+            return false;
+        }
+        if self.decode_protocol
+            && line.stream == hekma_engine::LogStream::AgentOut
+            && matches!(
+                super::chat::decode_agent_line(&line.text),
+                super::chat::DecodedLog::Silent
+            )
+        {
+            return false;
+        }
+        true
     }
 
     /// The lines this view keeps, the last `tail` of them when given.
@@ -2827,7 +2845,7 @@ fn emit_log_lines(
         } else {
             let breach =
                 view.is_breach(line, || facade.transition_events(&name).unwrap_or_default());
-            if !view.raw && line.stream == hekma_engine::LogStream::AgentOut {
+            if view.decode_protocol && line.stream == hekma_engine::LogStream::AgentOut {
                 match super::chat::decode_agent_line(&line.text) {
                     super::chat::DecodedLog::Text(decoded) => {
                         let mut display = line.clone();
@@ -3887,7 +3905,7 @@ pub(crate) fn open_read_only_engine() -> Result<Engine, Box<dyn std::error::Erro
 /// here) holds a live attributed capture for `name` (story 21-4). Any doubt
 /// — no host, an older host without the field, a failed read — is `false`,
 /// which keeps the raw fallback on (a duplicate line beats a silent follow).
-fn host_holds_live_capture(name: &str) -> bool {
+pub(crate) fn host_holds_live_capture(name: &str) -> bool {
     let Ok(root) = state_root() else {
         return false;
     };

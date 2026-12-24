@@ -983,6 +983,14 @@ impl Supervisor {
             // (`fail_launch_detail` transitions `starting → failed` and closes
             // the Run).
             self.settle_terminal_record(registry, &name, policy);
+            if is_claude && resume_session.is_some() {
+                let _ = registry.set_acp_session_id(&name, None);
+                self.emit_diagnostic(&format!(
+                    "{}: cleared persisted Claude session id after immediate startup exit so \
+                     the next start opens a fresh session instead of retrying --resume",
+                    name.as_str(),
+                ));
+            }
             return Err(self.fail_launch_detail(registry, &name, detail));
         }
 

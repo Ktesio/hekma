@@ -2975,12 +2975,21 @@ impl Engine {
         allow: bool,
         always: bool,
     ) -> Result<crate::acp::ApprovalDecisionResult, EngineError> {
+        self.refuse_if_read_only().map_err(EngineError::Store)?;
         self.inner
             .approvals
             .decide(id, allow, always)
-            .map_err(|detail| EngineError::InteractionUnavailable {
-                name: id.to_string(),
-                detail,
+            .map_err(|err| match err {
+                crate::acp::ApprovalError::NotFound(_) => EngineError::NotFound {
+                    name: id.to_string(),
+                },
+                crate::acp::ApprovalError::TransportFull(detail)
+                | crate::acp::ApprovalError::TransportClosed(detail) => {
+                    EngineError::InteractionUnavailable {
+                        name: id.to_string(),
+                        detail,
+                    }
+                }
             })
     }
 

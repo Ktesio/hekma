@@ -44,8 +44,8 @@ mod updates;
 use crate::domain::{EffectiveConfig, EngineError, InstanceName};
 use crate::domain::{ACP_ARGS_KEY, ACP_COMMAND_KEY};
 
-pub(crate) use approvals::ApprovalRegistry;
 pub use approvals::{ApprovalDecisionResult, ApprovalOptionView, PendingApprovalView};
+pub(crate) use approvals::{ApprovalError, ApprovalRegistry};
 pub(crate) use client::handshake_with_timeout;
 pub(crate) use connection::{AcpConnection, AcpConnectionOptions, AcpContextUsage, PromptError};
 
