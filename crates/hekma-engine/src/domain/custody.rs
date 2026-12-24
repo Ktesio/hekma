@@ -52,6 +52,11 @@ pub struct CustodyPin {
     /// `paths = ["/v1/…"]` — the outbound path prefixes the key may reach.
     /// `None` → the built-in provider's synchronous-inference prefixes.
     pub paths: Option<Vec<String>>,
+    /// Explicit per-secret opt-in (`allow_insecure_http = true`) allowing key
+    /// custody over plain `http://` strictly for loopback, RFC 1918 private
+    /// IPs, Tailscale CGNAT (`100.64.0.0/10`), and IPv6 ULA/link-local hosts.
+    /// Public IPs and external hostnames are always refused over HTTP.
+    pub allow_insecure_http: bool,
 }
 
 /// The credential header scheme a provider expects its key in.
@@ -247,6 +252,51 @@ pub(crate) fn path_allowed(prefixes: &[String], path: &str) -> bool {
         .any(|prefix| path == prefix || path.starts_with(&format!("{prefix}/")))
 }
 
+/// Whether `host` is a private/loopback network literal eligible for explicit
+/// `allow_insecure_http = true` custody opt-in: `localhost`, IPv4/IPv6
+/// loopback, RFC 1918 private IPv4 (`10/8`, `172.16/12`, `192.168/16`),
+/// Tailscale / RFC 6598 CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`), or
+/// IPv6 link-local (`fe80::/10`). Public IPs and external hostnames are
+/// strictly refused.
+pub(crate) fn is_private_network_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if trimmed == "localhost" {
+        return true;
+    }
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let octets = v4.octets();
+            let cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_loopback() || v4.is_private() || cgnat
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let seg0 = v6.segments()[0];
+            let ula = (seg0 & 0xfe00) == 0xfc00;
+            let link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback() || ula || link_local
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether `url`'s scheme is permitted under key custody: `https` always;
+/// `http` ONLY when `allow_insecure_http` is opted in AND the host is a
+/// private/loopback/Tailscale-CGNAT literal ([`is_private_network_host`]).
+pub(crate) fn origin_scheme_allowed(url: &str, allow_insecure_http: bool) -> bool {
+    let Some((scheme, host, _)) = canonical_origin(url) else {
+        return false;
+    };
+    if scheme == "https" {
+        return true;
+    }
+    scheme == "http" && allow_insecure_http && is_private_network_host(&host)
+}
+
 /// The built-in paths for `origin`'s host, when one is tabled.
 pub(crate) fn builtin_paths(origin: &str) -> Option<&'static [&'static str]> {
     canonical_origin(origin)
@@ -290,6 +340,13 @@ pub enum CustodyError {
         /// The secret NAME.
         name: String,
     },
+    /// Key custody requires HTTPS unless explicitly opted into
+    /// `allow_insecure_http = true` for a private/loopback/tailnet IP.
+    #[error("{detail}")]
+    InsecureHttpOrigin {
+        /// Actionable explanation naming the origin and remediation (never a secret value).
+        detail: String,
+    },
 }
 
 /// The start-time custody resolution: what gets frozen on the Run.
@@ -301,6 +358,47 @@ pub(crate) struct ResolvedCustody {
     pub key_ref: String,
     /// The secret NAME (the cache's lookup key).
     pub name: String,
+    /// `true` when this custodied Run uses explicit `allow_insecure_http = true`
+    /// over a private/loopback/tailnet HTTP origin (surfaced on `agent show`
+    /// and Run custody reason as `insecure-http-custody`).
+    pub insecure_http: bool,
+}
+
+fn validate_resolved_scheme(
+    name: &str,
+    origin: &str,
+    declared: Option<&CustodyPin>,
+) -> Result<bool, CustodyError> {
+    let allow_http = declared.is_some_and(|pin| pin.allow_insecure_http);
+    let Some((scheme, host, _)) = canonical_origin(origin) else {
+        return Err(CustodyError::InsecureHttpOrigin {
+            detail: format!(
+                "The custody origin '{origin}' for secret '{name}' is not a valid http/https URL."
+            ),
+        });
+    };
+    if scheme == "https" {
+        return Ok(false);
+    }
+    if allow_http && is_private_network_host(&host) {
+        return Ok(true);
+    }
+    let detail = if is_private_network_host(&host) {
+        format!(
+            "Key custody refuses plain HTTP origin '{origin}' for secret '{name}' by default. \
+             Switch the gateway to HTTPS (with --proxy-upstream-ca-file for a private CA), \
+             or explicitly opt in under [custody.{name}] with allow_insecure_http = true \
+             (permitted only for loopback, RFC 1918, and Tailscale 100.64.0.0/10 hosts), \
+             or set provider.custody off."
+        )
+    } else {
+        format!(
+            "Key custody refuses plain HTTP origin '{origin}' for secret '{name}': '{host}' \
+             is not a loopback, RFC 1918 private, or Tailscale 100.64.0.0/10 host. Use \
+             https:// so the provider key never crosses a public network in cleartext."
+        )
+    };
+    Err(CustodyError::InsecureHttpOrigin { detail })
 }
 
 /// Resolve the custody origin for a key at operator start.
@@ -318,11 +416,15 @@ pub(crate) fn resolve_origin(
     frozen: Option<&str>,
 ) -> Result<ResolvedCustody, CustodyError> {
     if let Some(frozen) = frozen {
-        // The pin is frozen on the Run: relaunches keep it verbatim.
+        // The pin is frozen on the Run: relaunches keep it verbatim, while
+        // still re-checking the current scheme/opt-in rule so removing
+        // `allow_insecure_http = true` from secrets.toml takes effect.
+        let insecure_http = validate_resolved_scheme(name, frozen, declared)?;
         return Ok(ResolvedCustody {
             origin: frozen.to_string(),
             key_ref: key_ref.to_string(),
             name: name.to_string(),
+            insecure_http,
         });
     }
     // Declared origins: the upstream must be one of them (the frozen pin is
@@ -343,10 +445,12 @@ pub(crate) fn resolve_origin(
                 })?
                 .trim_end_matches('/')
                 .to_string();
+            let insecure_http = validate_resolved_scheme(name, &origin, declared)?;
             return Ok(ResolvedCustody {
                 origin,
                 key_ref: key_ref.to_string(),
                 name: name.to_string(),
+                insecure_http,
             });
         };
         let chosen = origins
@@ -356,24 +460,30 @@ pub(crate) fn resolve_origin(
                 origin: upstream.to_string(),
                 name: name.to_string(),
             })?;
+        let origin = chosen.trim_end_matches('/').to_string();
+        let insecure_http = validate_resolved_scheme(name, &origin, declared)?;
         return Ok(ResolvedCustody {
-            origin: chosen.trim_end_matches('/').to_string(),
+            origin,
             key_ref: key_ref.to_string(),
             name: name.to_string(),
+            insecure_http,
         });
     }
     // No declared origins: the built-in table entry matching the configured
-    // upstream's host.
-    let upstream_host = upstream_base
+    // upstream's host. Validate the configured upstream's scheme BEFORE
+    // substituting the built-in `https://` origin so `http://api.openai.com`
+    // fails fast at start instead of silently starting and returning 400 later.
+    let upstream_trimmed = upstream_base
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .and_then(canonical_origin)
-        .map(|(_, host, _)| host);
-    let Some(host) = upstream_host else {
+        .filter(|value| !value.is_empty());
+    let Some((upstream_scheme, host, _)) = upstream_trimmed.and_then(canonical_origin) else {
         return Err(CustodyError::NoPinnableOrigin {
             name: name.to_string(),
         });
     };
+    if upstream_scheme != "https" {
+        validate_resolved_scheme(name, upstream_trimmed.unwrap_or_default(), declared)?;
+    }
     let Some(builtin) = builtin_by_host(&host) else {
         return Err(CustodyError::NoPinnableOrigin {
             name: name.to_string(),
@@ -387,10 +497,12 @@ pub(crate) fn resolve_origin(
     } else {
         builtin.origin.to_string()
     };
+    let insecure_http = validate_resolved_scheme(name, &origin, declared)?;
     Ok(ResolvedCustody {
         origin,
         key_ref: key_ref.to_string(),
         name: name.to_string(),
+        insecure_http,
     })
 }
 
@@ -607,7 +719,124 @@ mod tests {
                 .then(|| origins.iter().map(|o| o.to_string()).collect::<Vec<_>>()),
             paths: (!paths.is_empty())
                 .then(|| paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()),
+            allow_insecure_http: false,
         }
+    }
+
+    #[test]
+    fn private_network_host_covers_loopback_rfc1918_and_tailscale_cgnat_only() {
+        for ok in [
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.50",
+            "100.64.0.1",
+            "100.120.130.51",
+            "100.127.255.254",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+        ] {
+            assert!(is_private_network_host(ok), "expected private: {ok}");
+        }
+        for bad in [
+            "api.openai.com",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "litellm.tailnet.ts.net",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(!is_private_network_host(bad), "expected non-private: {bad}");
+        }
+    }
+
+    #[test]
+    fn resolve_origin_enforces_https_unless_explicit_private_http_opt_in() {
+        let http_tailnet = CustodyPin {
+            origins: Some(vec!["http://100.120.130.51:4000".to_string()]),
+            paths: None,
+            allow_insecure_http: false,
+        };
+        let err = resolve_origin(
+            "LITELLM_KEY",
+            "secret:LITELLM_KEY",
+            Some(&http_tailnet),
+            Some("http://100.120.130.51:4000/v1"),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CustodyError::InsecureHttpOrigin { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("allow_insecure_http = true"));
+
+        let mut opted_in = http_tailnet;
+        opted_in.allow_insecure_http = true;
+        let ok = resolve_origin(
+            "LITELLM_KEY",
+            "secret:LITELLM_KEY",
+            Some(&opted_in),
+            Some("http://100.120.130.51:4000/v1"),
+            None,
+        )
+        .unwrap();
+        assert!(ok.insecure_http);
+        assert_eq!(ok.origin, "http://100.120.130.51:4000");
+
+        // Even with allow_insecure_http = true, public IPs/domains are refused!
+        let public_http = CustodyPin {
+            origins: Some(vec!["http://8.8.8.8:4000".to_string()]),
+            paths: None,
+            allow_insecure_http: true,
+        };
+        let err = resolve_origin(
+            "PUBLIC_KEY",
+            "secret:PUBLIC_KEY",
+            Some(&public_http),
+            Some("http://8.8.8.8:4000/v1"),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CustodyError::InsecureHttpOrigin { .. }));
+        assert!(!origin_scheme_allowed("http://8.8.8.8:4000/v1", true));
+        assert!(origin_scheme_allowed("http://100.120.130.51:4000/v1", true));
+        assert!(!origin_scheme_allowed(
+            "http://100.120.130.51:4000/v1",
+            false
+        ));
+        assert!(origin_scheme_allowed("https://api.openai.com/v1", false));
+
+        // Built-in host over plain HTTP fails fast at start instead of
+        // substituting https:// and failing at proxy runtime.
+        let err = resolve_origin(
+            "OPENAI_API_KEY",
+            "secret:OPENAI_API_KEY",
+            None,
+            Some("http://api.openai.com/v1"),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CustodyError::InsecureHttpOrigin { .. }));
+
+        // Frozen plain-HTTP origin re-checks allow_insecure_http on relaunch.
+        assert!(resolve_origin(
+            "LITELLM_KEY",
+            "secret:LITELLM_KEY",
+            None,
+            None,
+            Some("http://100.120.130.51:4000"),
+        )
+        .is_err());
+
+        // Malformed URL scheme fails cleanly in validate_resolved_scheme.
+        assert!(matches!(
+            validate_resolved_scheme("K", "ftp://example.com", None),
+            Err(CustodyError::InsecureHttpOrigin { .. })
+        ));
     }
 
     #[test]

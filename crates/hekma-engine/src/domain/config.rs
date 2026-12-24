@@ -57,6 +57,12 @@ use toml::Value;
 use super::budget::{BreachAction, TokenBudget};
 use super::cost::{CostCap, Micros, Rate, MICROS_PER_DOLLAR};
 
+/// The engine-namespace config key for the agent's working directory (`cwd`).
+/// When unset, the agent launches in its managed Agent Home; when set, the
+/// engine validates at start time that the directory exists and forwards it to
+/// the spawned child process, ACP `session/new` / `session/load`, and `--open`.
+pub const CWD_KEY: &str = "cwd";
+
 /// The engine-namespace config key for the PER-RUN token ceiling (story 3-2,
 /// AD-9). A validated key (NOT `agent.*` pass-through): its value parses as a
 /// `u64` at write time. Absent → the per-run scope is unset (never breaches).
@@ -719,6 +725,7 @@ fn merge_table_into(
 /// price, validated identically; unset → cached tokens price at the input rate.
 const KNOWN_KEYS: &[&str] = &[
     "model",
+    CWD_KEY,
     BUDGET_TOKENS_PER_RUN_KEY,
     BUDGET_TOKENS_CUMULATIVE_KEY,
     BUDGET_BREACH_ACTION_KEY,
@@ -887,6 +894,7 @@ pub fn validate_write(key: &str, value: &str) -> Result<(), ConfigError> {
         validate_budget_value(key, value)?;
         validate_cost_value(key, value)?;
         validate_provider_value(key, value)?;
+        validate_cwd_value(key, value)?;
         return Ok(());
     }
     if is_pass_through(key) {
@@ -896,6 +904,43 @@ pub fn validate_write(key: &str, value: &str) -> Result<(), ConfigError> {
         key: key.to_string(),
         suggestion: nearest_known_key(key),
     })
+}
+
+/// Type-check the VALUE of `cwd` at write time: non-empty absolute path and
+/// never a `secret:` reference. Requiring an absolute path guarantees the
+/// Service Host, ACP `session/new`, and `hekma agent start --open` always
+/// agree on the exact directory regardless of the host's own working dir.
+/// Existence on disk is checked at start time (the directory may be created or
+/// mounted between `register` and `start`).
+fn validate_cwd_value(key: &str, value: &str) -> Result<(), ConfigError> {
+    if key != CWD_KEY {
+        return Ok(());
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: "(empty)".to_string(),
+            reason: "cwd must be a non-empty absolute directory path".to_string(),
+        });
+    }
+    if is_secret_ref(trimmed) {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: value.to_string(),
+            reason: "cwd cannot be a secret reference; pass an absolute directory path".to_string(),
+        });
+    }
+    if !std::path::Path::new(trimmed).is_absolute() {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: value.to_string(),
+            reason: "cwd must be an absolute directory path (or pass a relative path via --cwd, \
+                     which resolves against your current directory)"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Type-check the VALUE of a key-custody key at write time. The provider
@@ -2798,5 +2843,23 @@ mod tests {
             resolve_cost(&eff2).0,
             Some(Rate::new(6_000_000, 30_000_000))
         );
+    }
+
+    #[test]
+    fn cwd_key_accepts_absolute_paths_and_refuses_relative_empty_or_secret_refs() {
+        let abs = std::env::temp_dir().join("hekma-cwd-test");
+        assert!(validate_write(CWD_KEY, &abs.to_string_lossy()).is_ok());
+        assert!(matches!(
+            validate_write(CWD_KEY, "   "),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            validate_write(CWD_KEY, "./relative/path"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            validate_write(CWD_KEY, "secret:MY_DIR"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
     }
 }

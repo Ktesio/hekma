@@ -550,6 +550,11 @@ pub(crate) struct RunOpenRequest {
     /// Story 22-1: whether to issue the child's Run Key and refresh
     /// credential (default `true`); they come back once in the 201.
     pub issue_credentials: Option<bool>,
+    /// Optional durable Lease term in seconds (15..=3600). When supplied, the
+    /// child Run carries a Lease from creation so its Run Key is automatically
+    /// revoked if the caller exits without heartbeating or closing it.
+    #[serde(default)]
+    pub lease_secs: Option<u64>,
 }
 
 /// `POST /v0/runs`'s 201 (story 22-1): the Run, and — when issued — its
