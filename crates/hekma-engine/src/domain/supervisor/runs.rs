@@ -840,20 +840,36 @@ impl Supervisor {
         let weight = reports.len();
         let run_ids: Vec<RunId> = (0..reports.len()).map(|_| RunId::mint()).collect();
         let now = crate::time::now_unix_secs();
-        let batch_ingested = registry
-            .writer()
-            .call_weighted(weight, move |ctx| {
-                let mut results = Vec::with_capacity(reports.len());
-                for (report, run_id) in reports.into_iter().zip(run_ids) {
-                    match ingest(ctx, &report, run_id, &leases, now, &publisher, &inbox) {
-                        Ok(Ok(ingested)) => results.push(ingested),
-                        Ok(Err(run_err)) => return Ok(Err(run_err)),
-                        Err(store_err) => return Err(store_err),
+        let domain_error: std::sync::Arc<std::sync::Mutex<Option<RunError>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let err_slot = std::sync::Arc::clone(&domain_error);
+        let batch_result = registry.writer().call_weighted(weight, move |ctx| {
+            let mut results = Vec::with_capacity(reports.len());
+            for (report, run_id) in reports.into_iter().zip(run_ids) {
+                match ingest(ctx, &report, run_id, &leases, now, &publisher, &inbox) {
+                    Ok(Ok(ingested)) => results.push(ingested),
+                    Ok(Err(run_err)) => {
+                        // Phase 3B AI-55 fix (H1): stash domain RunError and return
+                        // `Err(StoreError)` so StoreWriter rolls back the ENTIRE batch
+                        // SAVEPOINT and drops all preceding `after_commit` hooks.
+                        *err_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(run_err);
+                        return Err(crate::ports::StoreError::Backend(
+                            "telemetry batch rolled back on domain refusal".to_string(),
+                        ));
                     }
+                    Err(store_err) => return Err(store_err),
                 }
-                Ok(Ok(results))
-            })
-            .map_err(RunError::Store)??;
+            }
+            Ok(results)
+        });
+        if let Some(run_err) = domain_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            return Err(run_err);
+        }
+        let batch_ingested = batch_result.map_err(RunError::Store)?;
         let mut outcomes = Vec::with_capacity(batch_ingested.len());
         for ingested in batch_ingested {
             outcomes.push(match ingested {

@@ -217,7 +217,7 @@ impl StoreWriter {
                 let _ = reply_tx.send(result);
             }),
         };
-        self.send(job)?;
+        self.try_send_acked(job)?;
         match reply_rx.recv_timeout(ACK_BOUND) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => {
@@ -269,6 +269,23 @@ impl StoreWriter {
     #[allow(dead_code)]
     pub(crate) fn stats(&self) -> &WriterStats {
         &self.stats
+    }
+
+    /// Non-blocking bounded enqueue for acked writes (`call`/`call_weighted`)
+    /// so callers holding engine mutexes never block indefinitely behind a
+    /// saturated channel and always honor [`ACK_BOUND`] → [`StoreError::Busy`]
+    /// (Phase 3B AI-55 fix M2).
+    fn try_send_acked(&self, job: Job) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(read_only_refusal());
+        }
+        match self.tx.as_ref().ok_or_else(writer_gone)?.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(StoreError::Busy {
+                waited_ms: ACK_BOUND.as_millis() as u64,
+            }),
+            Err(TrySendError::Disconnected(_)) => Err(writer_gone()),
+        }
     }
 
     fn send(&self, job: Job) -> Result<(), StoreError> {
@@ -535,16 +552,21 @@ fn commit_batch(store: &SqliteStore, batch: Vec<Job>, stats: &WriterStats) {
         return;
     }
     let mut ran: Vec<(Finish, Result<(), StoreError>, Vec<Hook>)> = Vec::with_capacity(batch.len());
+    let mut deferred_starts: std::collections::HashMap<String, Job> =
+        std::collections::HashMap::new();
     let mut lost: Option<String> = None;
     for job in batch {
         if !take(&job) {
             // Abandoned: the caller already returned `Busy`; never apply it.
             continue;
         }
+        // Phase 3B AI-55 fix (H2): hold a coalescable `Start(id)` until its
+        // matching `Close(id)` commits its SAVEPOINT cleanly; if `Close(id)`
+        // fails and rolls back, run the deferred `Start(id)` so the `open_calls`
+        // crash-recovery row is NEVER lost.
         if let Some(CallCoalesce::Start(ref call_id)) = job.coalesce {
             if closed_ids.contains(call_id) && !held_ids.contains(call_id) {
-                stats.coalesced_open_calls.fetch_add(1, Ordering::Relaxed);
-                ran.push((job.finish, Ok(()), Vec::new()));
+                deferred_starts.insert(call_id.clone(), job);
                 continue;
             }
         }
@@ -554,6 +576,10 @@ fn commit_batch(store: &SqliteStore, batch: Vec<Job>, stats: &WriterStats) {
             (job.finish)(Err(StoreError::Backend(reason.clone())));
             continue;
         }
+        let close_call_id = match &job.coalesce {
+            Some(CallCoalesce::Close(id)) => Some(id.clone()),
+            _ => None,
+        };
         let mut ctx = WriterCtx {
             store,
             hooks: Vec::new(),
@@ -566,16 +592,84 @@ fn commit_batch(store: &SqliteStore, batch: Vec<Job>, stats: &WriterStats) {
                 ))
             })
         });
-        let hooks = if result.is_ok() {
-            ctx.hooks
-        } else {
-            Vec::new()
-        };
+        let close_ok = result.is_ok();
+        let hooks = if close_ok { ctx.hooks } else { Vec::new() };
         ran.push((job.finish, result, hooks));
         if conn.is_autocommit() {
             // SQLite rolled the whole transaction back on its own (a full
             // disk, an I/O error): every job that ran in it is undone, and
             // nothing may run until the next batch opens a new one.
+            lost = Some(
+                "the store writer's batch transaction was rolled back by SQLite (a full disk \
+                 or an I/O error), so this write was not applied"
+                    .to_string(),
+            );
+        }
+        if let Some(id) = close_call_id {
+            if let Some(start_job) = deferred_starts.remove(&id) {
+                if close_ok && lost.is_none() {
+                    stats.coalesced_open_calls.fetch_add(1, Ordering::Relaxed);
+                    ran.push((start_job.finish, Ok(()), Vec::new()));
+                } else if let Some(reason) = &lost {
+                    (start_job.finish)(Err(StoreError::Backend(reason.clone())));
+                } else {
+                    let mut start_ctx = WriterCtx {
+                        store,
+                        hooks: Vec::new(),
+                    };
+                    let start_work = start_job.work;
+                    let start_res = in_savepoint(conn, "job", || {
+                        std::panic::catch_unwind(AssertUnwindSafe(|| start_work(&mut start_ctx)))
+                            .unwrap_or_else(|_| {
+                                Err(StoreError::Backend(
+                                    "a store writer job panicked; its write was rolled back"
+                                        .to_string(),
+                                ))
+                            })
+                    });
+                    let start_hooks = if start_res.is_ok() {
+                        start_ctx.hooks
+                    } else {
+                        Vec::new()
+                    };
+                    ran.push((start_job.finish, start_res, start_hooks));
+                    if conn.is_autocommit() {
+                        lost = Some(
+                            "the store writer's batch transaction was rolled back by SQLite (a full disk \
+                             or an I/O error), so this write was not applied"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Any deferred `Start` whose matching `Close` was abandoned or missing still runs.
+    for (_id, start_job) in deferred_starts {
+        if let Some(reason) = &lost {
+            (start_job.finish)(Err(StoreError::Backend(reason.clone())));
+            continue;
+        }
+        let mut start_ctx = WriterCtx {
+            store,
+            hooks: Vec::new(),
+        };
+        let start_work = start_job.work;
+        let start_res = in_savepoint(conn, "job", || {
+            std::panic::catch_unwind(AssertUnwindSafe(|| start_work(&mut start_ctx)))
+                .unwrap_or_else(|_| {
+                    Err(StoreError::Backend(
+                        "a store writer job panicked; its write was rolled back".to_string(),
+                    ))
+                })
+        });
+        let start_hooks = if start_res.is_ok() {
+            start_ctx.hooks
+        } else {
+            Vec::new()
+        };
+        ran.push((start_job.finish, start_res, start_hooks));
+        if conn.is_autocommit() {
             lost = Some(
                 "the store writer's batch transaction was rolled back by SQLite (a full disk \
                  or an I/O error), so this write was not applied"

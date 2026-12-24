@@ -99,13 +99,14 @@ pub fn run(args: TopArgs) -> Result<(), Box<dyn Error>> {
     let theme = Theme::from_env();
     let (feed_tx, feed_rx) = mpsc::channel();
     let (inbox_tx, inbox_rx) = mpsc::channel();
-    let connector = match &remote {
-        Some(spec) => Connector::Remote(spec.clone()),
+    let remote_shared = remote.map(|spec| std::sync::Arc::new(std::sync::Mutex::new(spec)));
+    let connector = match &remote_shared {
+        Some(spec) => Connector::Remote(std::sync::Arc::clone(spec)),
         None => Connector::Local(root.clone()),
     };
     let mut model = Model::new(args.read_only, args.mouse, selector.clone());
-    model = match &remote {
-        Some(spec) => model.with_remote(spec.url.clone()),
+    model = match &remote_shared {
+        Some(spec) => model.with_remote(spec.lock().unwrap_or_else(|p| p.into_inner()).url.clone()),
         None => model.with_state_dir(root.display().to_string()),
     };
     spawn_feeder(
@@ -113,7 +114,7 @@ pub fn run(args: TopArgs) -> Result<(), Box<dyn Error>> {
         args.read_only,
         limit,
         selector,
-        remote,
+        remote_shared,
         feed_tx.clone(),
         inbox_rx,
         inbox_tx.clone(),
@@ -198,7 +199,7 @@ fn spawn_feeder(
     read_only: bool,
     limit: usize,
     selector: Option<String>,
-    remote: Option<RemoteHost>,
+    remote: Option<std::sync::Arc<std::sync::Mutex<RemoteHost>>>,
     out: Sender<Feed>,
     inbox: Receiver<Inbox>,
     inbox_tx: Sender<Inbox>,

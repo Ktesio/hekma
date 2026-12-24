@@ -1293,9 +1293,17 @@ where
                         Ok(_) => errors.push(format!(
                             "bearer secret {name:?} resolved empty; keeping previous credential"
                         )),
-                        Err(err) => errors.push(format!(
-                            "could not reload bearer secret {name:?} ({err}); keeping previous credential"
-                        )),
+                        Err(err) => {
+                            let reason = match err {
+                                hekma_engine::ports::SecretError::FileUnreadable { .. } => {
+                                    "secrets file could not be read or parsed".to_string()
+                                }
+                                other => other.to_string(),
+                            };
+                            errors.push(format!(
+                                "could not reload bearer secret {name:?} ({reason}); keeping previous credential"
+                            ));
+                        }
                     }
                 }
                 if let Some(cert_res) = &control_cert_resolver {
@@ -1322,9 +1330,13 @@ where
                             let mut guard = slot.write().unwrap_or_else(|p| p.into_inner());
                             *guard = next;
                         }
-                        Err(err) => errors.push(format!(
-                            "could not reload OTLP secret headers ({err}); keeping previous headers"
-                        )),
+                        Err(_) => {
+                            errors.push(
+                                "could not reload OTLP secret headers (secrets file or referenced \
+                                 header secret could not be resolved); keeping previous headers"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
                 if !errors.is_empty()
@@ -1563,7 +1575,17 @@ where
     }
     // Story 24-2: in Handoff Mode, agents held through a Shim are released
     // (they keep running; the next host reconnects), the rest drain.
-    if handoff {
+    // Phase 3B AI-55 fix (C2): if the engine itself tripped `fatal_health`
+    // (e.g., poisoned registry/supervisor mutex), skip the lock-taking drain
+    // so shutdown logs cleanly and returns a typed fatal error instead of
+    // panicking on the poisoned lock.
+    let engine_fatal = engine.fatal_health().borrow().is_some();
+    if engine_fatal {
+        notifier.note(
+            "skipping graceful agent drain because the engine entered a fatal state \
+             (Shims remain intact for restart recovery)",
+        );
+    } else if handoff {
         let handed = engine
             .blocking()
             .shutdown_for_handoff(window, Some(&notifier.sink));

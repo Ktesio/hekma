@@ -411,6 +411,16 @@ impl CallsSegmentCache {
         }
         guard.push(CachedSegment { path, stamp, conn });
     }
+
+    /// Drop every cached segment connection (called before retention deletes
+    /// expired segment files so open SQLite handles never block unlinking on
+    /// Windows or hold deleted FDs open on Unix — Phase 3B AI-55 fix H3).
+    pub(crate) fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
 }
 
 /// Decode the 48-bit millisecond UTC timestamp embedded in a `call_<ULID>` id
@@ -643,6 +653,7 @@ fn read_page_with_budget_and_cache(
                         path,
                         rows: Some(rows),
                         head: None,
+                        had_error: false,
                     };
                     walk.advance(&mut skipped_files);
                     walks.push(walk);
@@ -691,6 +702,11 @@ fn read_page_with_budget_and_cache(
             last_examined = Some((record.call_id.clone(), record.started_at.clone()));
             if residual_matches(&resolved, &record) {
                 found.push(record);
+            }
+        }
+        for walk in &walks {
+            if walk.had_error {
+                bad_segments.push(walk.path.to_path_buf());
             }
         }
         let skipped_segments = skipped_files.len() as u64;
@@ -747,6 +763,9 @@ struct SegmentWalk<'s> {
     /// `None` once the segment is read to its end or failed mid-walk.
     rows: Option<rusqlite::Rows<'s>>,
     head: Option<CallRecord>,
+    /// True when a SQLite error terminated the walk mid-stream so the
+    /// connection is evicted rather than returned to [`CallsSegmentCache`].
+    had_error: bool,
 }
 
 impl SegmentWalk<'_> {
@@ -768,6 +787,7 @@ impl SegmentWalk<'_> {
             Err(err) => {
                 skipped.push(unreadable_segment(self.path, &err));
                 self.rows = None;
+                self.had_error = true;
             }
         }
     }

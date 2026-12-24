@@ -187,6 +187,21 @@ impl RemoteHost {
             _ => false,
         }
     }
+
+    /// Connect to this remote host, re-resolving `--bearer-secret` once if
+    /// the host answers `401 unauthorized` (Phase 3B AI-55 fix H4).
+    #[cfg(feature = "top")]
+    pub(crate) fn connect_with_refresh(&mut self) -> Result<HostClient, CallError> {
+        match HostClient::remote(self) {
+            Ok(client) => Ok(client),
+            Err(CallError::Coded { code, .. })
+                if code == "unauthorized" && self.refresh_token() =>
+            {
+                HostClient::remote(self)
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl std::fmt::Debug for RemoteHost {
@@ -466,7 +481,7 @@ impl HostClient {
                 CONNECT_BOUND
             }))
             .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_recv_body(Some(Duration::from_secs(50)));
+            .timeout_per_read(Some(Duration::from_secs(50)));
         if let Some(tls) = self.tls.as_deref() {
             config = config.tls_config(tls.clone());
         }

@@ -642,4 +642,53 @@ fn same_batch_open_call_start_and_close_coalesces_unless_held() {
         writer.stats().coalesced_open_calls.load(Ordering::Relaxed),
         1
     );
+
+    // Phase 3B AI-55 fix (H2): if Close fails its SAVEPOINT, the deferred Start
+    // MUST still run so crash-recovery `open_calls` is never lost.
+    let start_fallback_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (gate2_tx, gate2_rx) = std::sync::mpsc::channel::<()>();
+    let (entered2_tx, entered2_rx) = std::sync::mpsc::channel::<()>();
+    let gate2_handle = handle.clone();
+    let blocker2 = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(gate2_handle.call_async(move |_ctx| {
+            let _ = entered2_tx.send(());
+            let _ = gate2_rx.recv();
+            Ok(())
+        }));
+    });
+    entered2_rx.recv().unwrap();
+
+    let sfb = Arc::clone(&start_fallback_ran);
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Start("call-close-fails".to_string())),
+            move |_ctx| {
+                sfb.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Close("call-close-fails".to_string())),
+            |_ctx| Err(StoreError::Backend("transient close failure".to_string())),
+            |_| {},
+        )
+        .unwrap();
+    let _ = gate2_tx.send(());
+    blocker2.join().unwrap();
+    writer.call(|_ctx| Ok(())).unwrap();
+    assert!(
+        start_fallback_ran.load(Ordering::SeqCst),
+        "deferred Start MUST run when matching Close fails its savepoint"
+    );
+    assert_eq!(
+        writer.stats().coalesced_open_calls.load(Ordering::Relaxed),
+        1
+    );
 }

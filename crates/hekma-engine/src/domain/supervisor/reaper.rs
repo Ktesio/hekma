@@ -566,6 +566,7 @@ impl Supervisor {
                     // 18-3 review: the row's chain is over with the row —
                     // drop its requested-recycle streak too (no leak).
                     self.instances.requested_restart_streaks.remove(&name);
+                    self.instances.requested_recycle_timestamps.remove(&name);
                     self.instances.running.remove(&name);
                     continue;
                 }
@@ -612,6 +613,7 @@ impl Supervisor {
                     // drop its streak too (no leak; the next start paces
                     // from the base).
                     self.instances.requested_restart_streaks.remove(&name);
+                    self.instances.requested_recycle_timestamps.remove(&name);
                     self.instances.running.remove(&name);
                     // Story 14-2: the settle retains an acp session id (see
                     // the ordinary stop path); identical to a clear otherwise.
@@ -641,6 +643,7 @@ impl Supervisor {
                 // drop its streak too (no leak; the next start paces
                 // from the base).
                 self.instances.requested_restart_streaks.remove(&name);
+                self.instances.requested_recycle_timestamps.remove(&name);
                 self.instances.running.remove(&name);
                 continue;
             }
@@ -701,6 +704,7 @@ impl Supervisor {
                 // fresh start is the counter reset, exactly as it has always
                 // been.
                 self.instances.requested_restart_streaks.remove(&name);
+                self.instances.requested_recycle_timestamps.remove(&name);
                 self.instances.running.remove(&name);
                 // Story 14-2: the settle retains an acp session id (see the
                 // ordinary stop path); identical to a clear otherwise. A
@@ -1399,6 +1403,7 @@ impl Supervisor {
         // that proved stability forgives the pacing history, so the next
         // requested chain paces from the base, not the old depth.
         self.instances.requested_restart_streaks.remove(name);
+        self.instances.requested_recycle_timestamps.remove(name);
         let record = registry.spawn_record(name).ok().flatten();
         let policy = record
             .as_ref()
@@ -1514,6 +1519,7 @@ impl Supervisor {
             // the chain — drop its streak (no leak).
             self.instances.requested_restart_streaks.remove(name);
             self.instances.requested_recycle_timestamps.remove(name);
+            self.instances.requested_recycle_timestamps.remove(name);
             self.settle_terminal_record(registry, name, policy);
             return None;
         }
@@ -1531,6 +1537,7 @@ impl Supervisor {
             crate::domain::restart::MAX_REQUESTED_RECYCLES_PER_WINDOW,
         ) {
             self.instances.requested_restart_streaks.remove(name);
+            self.instances.requested_recycle_timestamps.remove(name);
             self.instances.requested_recycle_timestamps.remove(name);
             self.settle_terminal_record(registry, name, policy);
             return None;
@@ -2086,6 +2093,7 @@ impl Supervisor {
                     // "waits the base backoff again" wording misstated the
                     // formula `plan_requested_restart` actually computes).
                     self.instances.requested_restart_streaks.remove(&name);
+                    self.instances.requested_recycle_timestamps.remove(&name);
                     self.instances.running.insert(
                         name.clone(),
                         Supervised {

@@ -85,6 +85,7 @@ pub(crate) fn spawn(
     handle: &tokio::runtime::Handle,
     writer: WriterHandle,
     calls_dir: Option<std::path::PathBuf>,
+    calls_cache: Option<Arc<crate::store::calls_read::CallsSegmentCache>>,
     diagnostics: Arc<dyn Fn(String) + Send + Sync>,
 ) -> RetentionTask {
     let current: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
@@ -95,10 +96,20 @@ pub(crate) fn spawn(
             // The pass runs as its own task so a panic in it is caught,
             // reported and survived: the next pass still runs.
             let pass = {
-                let (writer, calls_dir, diagnostics) =
-                    (writer.clone(), calls_dir.clone(), Arc::clone(&diagnostics));
+                let (writer, calls_dir, calls_cache, diagnostics) = (
+                    writer.clone(),
+                    calls_dir.clone(),
+                    calls_cache.clone(),
+                    Arc::clone(&diagnostics),
+                );
                 tokio::spawn(async move {
-                    retention_pass(&writer, calls_dir.as_deref(), &diagnostics).await
+                    retention_pass(
+                        &writer,
+                        calls_dir.as_deref(),
+                        calls_cache.as_deref(),
+                        &diagnostics,
+                    )
+                    .await
                 })
             };
             *slot
@@ -131,6 +142,7 @@ pub(crate) fn spawn(
 pub(crate) async fn retention_pass(
     writer: &WriterHandle,
     calls_dir: Option<&std::path::Path>,
+    calls_cache: Option<&crate::store::calls_read::CallsSegmentCache>,
     diagnostics: &Arc<dyn Fn(String) + Send + Sync>,
 ) {
     use crate::domain::runs::retention;
@@ -209,6 +221,9 @@ pub(crate) async fn retention_pass(
                 let cutoff_date = cutoff.get(..10).unwrap_or("").to_string();
                 let dir = dir.to_path_buf();
                 let listed = dir.clone();
+                if let Some(cache) = calls_cache {
+                    cache.clear();
+                }
                 let dropped = tokio::task::spawn_blocking(move || {
                     crate::store::calls_sqlite::drop_expired_segments(
                         &dir,
@@ -308,7 +323,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(super::retention_pass(&handle, calls, &diagnostics));
+            .block_on(super::retention_pass(&handle, calls, None, &diagnostics));
         let lines = lines.lock().unwrap().clone();
         lines
     }
@@ -486,7 +501,7 @@ mod tests {
                 .build()
                 .unwrap();
             let diagnostics: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
-            let task = super::spawn(rt.handle(), handle, None, diagnostics);
+            let task = super::spawn(rt.handle(), handle, None, None, diagnostics);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while task.current_pass().is_none() {
                 assert!(std::time::Instant::now() < deadline, "no pass started");

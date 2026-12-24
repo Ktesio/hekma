@@ -465,7 +465,7 @@ pub(crate) struct EngineInner {
     /// slow supervision or the proxy's hot path.
     calls_dir: std::path::PathBuf,
     /// Engine-owned LRU cache of read-only calls segment connections (Phase 3B).
-    calls_cache: crate::store::calls_read::CallsSegmentCache,
+    calls_cache: Arc<crate::store::calls_read::CallsSegmentCache>,
     /// Story 23-2: the Lease and window knobs (the proxy's sweeper and the
     /// announce and heartbeat jobs read the same values).
     leases: crate::domain::runs::lease::LeaseOptions,
@@ -925,11 +925,13 @@ impl Engine {
         // The retention pass belongs to the engine, not to the proxy: it runs
         // once now and then daily wherever this engine owns the writer, with
         // the proxy on, off or failed to bind.
+        let calls_cache = Arc::new(crate::store::calls_read::CallsSegmentCache::default());
         let retention = registry.writer().handle().map(|writer| {
             crate::store::retention_task::spawn(
                 rt.handle(),
                 writer,
                 Some(registry.calls_dir()),
+                Some(Arc::clone(&calls_cache)),
                 supervisor.diagnostic_fn(),
             )
         });
@@ -1006,7 +1008,7 @@ impl Engine {
             run_snapshot,
             credential_reader,
             calls_dir,
-            calls_cache: crate::store::calls_read::CallsSegmentCache::default(),
+            calls_cache,
             leases,
             identity_headers_flag,
             telemetry_points: Default::default(),
@@ -1154,7 +1156,7 @@ impl Engine {
             run_snapshot,
             credential_reader,
             calls_dir,
-            calls_cache: crate::store::calls_read::CallsSegmentCache::default(),
+            calls_cache: Arc::new(crate::store::calls_read::CallsSegmentCache::default()),
             leases: crate::domain::runs::lease::LeaseOptions::default(),
             identity_headers_flag: None,
             telemetry_points: Default::default(),
@@ -1838,10 +1840,11 @@ impl Engine {
                     break;
                 }
 
-                // Time each restart's backoff, then perform it. Spawned as
-                // independent tasks tracked in `inner.pending_restarts` so
-                // `stop`, `remove`, `shutdown`, and `restart.policy` edits can
-                // cancel scheduled backoff restarts cleanly (Phase 3B / PR 3.5).
+                // Time each restart's backoff, then perform it. Spawned while
+                // holding `pending_restarts` so neither early exit nor a
+                // concurrent `stop`/`remove`/`start` can race the insert; the
+                // spawned task consumes its `(name, gen)` slot only AFTER
+                // acquiring `registry` + `supervisor` (Phase 3B AI-55 fix M1).
                 for plan in seen.value.unwrap_or_default() {
                     let restart_inner = Arc::clone(&inner);
                     let lost_said = Arc::clone(&lost_said);
@@ -1849,41 +1852,55 @@ impl Engine {
                     let gen = inner
                         .pending_restart_gen
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let task = tokio::spawn(async move {
-                        tokio::time::sleep(plan.delay).await;
-                        // Remove our own tracking slot if we weren't replaced.
-                        crate::domain::bounded::cell_scope(
-                            &restart_inner.pending_restarts,
-                            "pending_restarts",
-                            |map| {
-                                if map.get(&plan.name).is_some_and(|(g, _)| *g == gen) {
-                                    map.remove(&plan.name);
-                                }
-                            },
-                        );
-                        // A lost engine cannot restart anything, and the
-                        // panic is not this agent's: the loop says it.
-                        if restart_inner.state_poisoned() {
-                            return;
-                        }
-                        let name = plan.name.as_str().to_string();
-                        let blocking_inner = Arc::clone(&restart_inner);
-                        let restarted = tokio::task::spawn_blocking(move || {
-                            let registry = blocking_inner.registry.critical();
-                            let mut supervisor = blocking_inner.supervisor.after(&registry);
-                            let _ = supervisor.restart(&registry, &name, plan.attempt, plan.delay);
-                        })
-                        .await;
-                        if let Err(err) = restarted {
-                            let lost = restart_inner.state_poisoned();
-                            let note = restart_panicked(plan.name.as_str(), err, lost);
-                            Self::reaper_said(&restart_inner, &lost_said, note, lost).await;
-                        }
-                    });
                     crate::domain::bounded::cell_scope(
                         &inner.pending_restarts,
                         "pending_restarts",
                         |map| {
+                            let task = tokio::spawn(async move {
+                                tokio::time::sleep(plan.delay).await;
+                                // A lost engine cannot restart anything, and the
+                                // panic is not this agent's: the loop says it.
+                                if restart_inner.state_poisoned() {
+                                    return;
+                                }
+                                let name = plan.name.as_str().to_string();
+                                let plan_iname = plan.name.clone();
+                                let blocking_inner = Arc::clone(&restart_inner);
+                                let restarted = tokio::task::spawn_blocking(move || {
+                                    let registry = blocking_inner.registry.critical();
+                                    let mut supervisor = blocking_inner.supervisor.after(&registry);
+                                    // Consume our slot atomically under registry+supervisor.
+                                    // If `stop`/`remove`/`start`/`set_restart_policy` already
+                                    // cancelled or replaced us, bail out cleanly.
+                                    let still_ours = crate::domain::bounded::cell_scope(
+                                        &blocking_inner.pending_restarts,
+                                        "pending_restarts",
+                                        |m| {
+                                            if m.get(&plan_iname).is_some_and(|(g, _)| *g == gen) {
+                                                m.remove(&plan_iname);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        },
+                                    );
+                                    if !still_ours {
+                                        return;
+                                    }
+                                    let _ = supervisor.restart(
+                                        &registry,
+                                        &name,
+                                        plan.attempt,
+                                        plan.delay,
+                                    );
+                                })
+                                .await;
+                                if let Err(err) = restarted {
+                                    let lost = restart_inner.state_poisoned();
+                                    let note = restart_panicked(plan.name.as_str(), err, lost);
+                                    Self::reaper_said(&restart_inner, &lost_said, note, lost).await;
+                                }
+                            });
                             if let Some((_, prev)) =
                                 map.insert(plan_name, (gen, task.abort_handle()))
                             {
@@ -2769,6 +2786,9 @@ impl Engine {
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             let mut supervisor = inner.supervisor.after(&registry);
+            if let Ok(iname) = InstanceName::new(&name) {
+                inner.cancel_pending_restart(&iname);
+            }
             supervisor.start(&registry, &name)
         })
         .await
@@ -2790,6 +2810,9 @@ impl Engine {
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             let mut supervisor = inner.supervisor.after(&registry);
+            if let Ok(iname) = InstanceName::new(&name) {
+                inner.cancel_pending_restart(&iname);
+            }
             supervisor.start_detached(&registry, &name)
         })
         .await
@@ -2832,11 +2855,14 @@ impl Engine {
         let prep_name = name.clone();
         let prep = rt
             .spawn_blocking(move || {
+                let registry = prep_inner.registry.critical();
+                let mut supervisor = prep_inner.supervisor.after(&registry);
+                // Cancel any armed backoff restart WHILE holding registry +
+                // supervisor so a waking restart task cannot race between
+                // cancellation and `prepare_stop` (Phase 3B AI-55 fix M1).
                 let cancelled_pending = InstanceName::new(&prep_name)
                     .ok()
                     .is_some_and(|iname| prep_inner.cancel_pending_restart(&iname));
-                let registry = prep_inner.registry.critical();
-                let mut supervisor = prep_inner.supervisor.after(&registry);
                 if cancelled_pending {
                     if let Ok(instance) =
                         supervisor.cancel_pending_restart_to_stopped(&registry, &prep_name)
@@ -3437,6 +3463,7 @@ impl Engine {
                 name: name.clone(),
                 reason,
             })?;
+            inner.cancel_pending_restart(&iname);
             registry
                 .set_restart_policy(&iname, policy)
                 .map_err(crate::domain::registry_error_to_engine)
@@ -4123,9 +4150,21 @@ impl Engine {
                     })?;
                 refuse_resume_under_held_ancestor(&registry, RunLifecycleVerb::Stop, &record)?;
                 let instance = registry.lifecycle_target(RunLifecycleVerb::Stop, &record)?;
-                let prep = supervisor
-                    .prepare_stop(&registry, &instance, window, None, None)
-                    .map_err(RunVerbError::Engine)?;
+                let cancelled_pending = InstanceName::new(&instance)
+                    .ok()
+                    .is_some_and(|iname| inner.cancel_pending_restart(&iname));
+                let prep = if cancelled_pending {
+                    match supervisor.cancel_pending_restart_to_stopped(&registry, &instance) {
+                        Ok(settled) => crate::domain::StopPrep::Settled(settled),
+                        Err(_) => supervisor
+                            .prepare_stop(&registry, &instance, window, None, None)
+                            .map_err(RunVerbError::Engine)?,
+                    }
+                } else {
+                    supervisor
+                        .prepare_stop(&registry, &instance, window, None, None)
+                        .map_err(RunVerbError::Engine)?
+                };
                 Ok::<_, RunVerbError>((instance, prep))
             })
             .await?

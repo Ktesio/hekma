@@ -138,8 +138,8 @@ pub(crate) struct Feeder {
     live_stream: Arc<AtomicU64>,
     /// The last generation handed out (never reused, across hosts too).
     last_stream: u64,
-    /// `--host`: the remote host to read, instead of the state root's own.
-    remote: Option<RemoteHost>,
+    /// `--host`: the shared remote host to read, instead of the state root's own.
+    remote: Option<Arc<std::sync::Mutex<RemoteHost>>>,
 }
 
 impl Feeder {
@@ -175,7 +175,7 @@ impl Feeder {
 
     /// The same data thread reading the remote host `remote` (`--host`)
     /// instead of the state root's own.
-    pub(crate) fn remote(mut self, remote: Option<RemoteHost>) -> Self {
+    pub(crate) fn remote(mut self, remote: Option<Arc<std::sync::Mutex<RemoteHost>>>) -> Self {
         self.remote = remote;
         self
     }
@@ -205,8 +205,13 @@ impl Feeder {
             };
             // The host's own words for why not (a refused bearer says to
             // check --bearer-secret; an unknown issuer names the trust), never
-            // a generic line in their place.
-            let reason = match HostClient::remote(&spec) {
+            // a generic line in their place. Re-resolves `--bearer-secret` on
+            // 401 so rotated secrets recover seamlessly (Phase 3B AI-55 fix H4).
+            let connected = {
+                let mut guard = spec.lock().unwrap_or_else(|p| p.into_inner());
+                guard.connect_with_refresh()
+            };
+            let reason = match connected {
                 Ok(host) => {
                     attempt = 0;
                     self.serve_host(host.passive().planning(READ_BOUND));
@@ -236,9 +241,13 @@ impl Feeder {
     /// through `control.json` (never started).
     fn locate(&self) -> Option<HostClient> {
         match &self.remote {
-            Some(spec) => HostClient::remote(spec)
-                .ok()
-                .map(|host| host.passive().planning(READ_BOUND)),
+            Some(spec) => {
+                let mut guard = spec.lock().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .connect_with_refresh()
+                    .ok()
+                    .map(|host| host.passive().planning(READ_BOUND))
+            }
             None => find_host(&self.root),
         }
     }
@@ -427,8 +436,9 @@ impl Feeder {
                         // so live server-side bearer rotation works seamlessly
                         // (Phase 3B / PR 3.5).
                         reauthed = true;
-                        if let Some(spec) = self.remote.as_mut() {
-                            let _ = spec.refresh_token();
+                        if let Some(spec) = &self.remote {
+                            let mut guard = spec.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = guard.refresh_token();
                         }
                         match self.locate() {
                             Some(found) => {

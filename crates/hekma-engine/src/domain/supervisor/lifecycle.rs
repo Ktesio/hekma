@@ -113,6 +113,7 @@ impl Supervisor {
         }
         self.instances.requested_restart_streaks.remove(&name);
         self.instances.requested_recycle_timestamps.remove(&name);
+        self.instances.requested_recycle_timestamps.remove(&name);
         let _ = registry.settle_spawn_record(&name);
         self.transition(
             registry,
@@ -368,6 +369,7 @@ impl Supervisor {
                 // drop its streak too (no leak; the next start paces
                 // from the base).
                 self.instances.requested_restart_streaks.remove(&name);
+                self.instances.requested_recycle_timestamps.remove(&name);
                 self.instances.running.remove(&name);
                 // Story 14-2: the settle retains an acp session id (see the
                 // ordinary stop path); identical to a clear otherwise.
@@ -824,6 +826,7 @@ impl Supervisor {
         // 18-3 review: a stop ends any requested-recycle chain — drop its
         // streak too (no leak; the next start paces from the base).
         self.instances.requested_restart_streaks.remove(&name);
+        self.instances.requested_recycle_timestamps.remove(&name);
         self.instances.running.remove(&name);
 
         // Settle the write-ahead spawn record (AD-5): a cleanly-stopped instance

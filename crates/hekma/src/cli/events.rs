@@ -84,6 +84,7 @@ pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
     host.note_version_skew();
     let mut last_seq = args.since;
     let mut attempt: u32 = 0;
+    let mut reconnect_deadline: Option<std::time::Instant> = None;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
@@ -111,7 +112,10 @@ pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
                 if attempt == 0 || args.no_reconnect || matches!(err, CallError::Coded { .. }) {
                     return Err(stream_refusal(err, last_seq));
                 }
-                if !try_reconnect(&root, &mut host, &mut attempt, false) {
+                let deadline = *reconnect_deadline.get_or_insert_with(|| {
+                    std::time::Instant::now() + std::time::Duration::from_secs(15)
+                });
+                if !try_reconnect_until(&root, &mut host, &mut attempt, deadline) {
                     ui::note("the Service Host closed the event stream (it has stopped)");
                     return Ok(());
                 }
@@ -173,7 +177,14 @@ pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(note) = &disconnect_reason {
             ui::note(format!("{note}; attempting to reconnect ..."));
         }
-        if !try_reconnect(&root, &mut host, &mut attempt, clean_eof) {
+        let budget = if clean_eof {
+            std::time::Duration::from_millis(1_250)
+        } else {
+            std::time::Duration::from_secs(15)
+        };
+        let deadline = std::time::Instant::now() + budget;
+        reconnect_deadline = Some(deadline);
+        if !try_reconnect_until(&root, &mut host, &mut attempt, deadline) {
             if clean_eof {
                 ui::note("the Service Host closed the event stream (it has stopped)");
             }
@@ -183,22 +194,14 @@ pub fn run(args: EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Attempt to re-discover a live Service Host with exponential backoff
-/// (`250ms` → `5s`). On a clean EOF where `control.json` was removed (normal
-/// host stop), waits briefly (up to ~1.25s) to catch an in-place upgrade
-/// successor before returning `false` so `hekma events` exits `0` promptly
-/// when the host truly stopped.
-fn try_reconnect(
+/// (`250ms` → `5s`) until `deadline` expires. Shared across consecutive
+/// stream-open retries so a broken host cannot spin indefinitely.
+fn try_reconnect_until(
     root: &std::path::Path,
     host: &mut HostClient,
     attempt: &mut u32,
-    clean_eof: bool,
+    deadline: std::time::Instant,
 ) -> bool {
-    let max_wait = if clean_eof {
-        std::time::Duration::from_millis(1_250)
-    } else {
-        std::time::Duration::from_secs(15)
-    };
-    let deadline = std::time::Instant::now() + max_wait;
     loop {
         let shift = (*attempt).min(5);
         let delay = std::time::Duration::from_millis((250u64 << shift).min(5_000));

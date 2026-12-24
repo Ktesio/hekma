@@ -47,15 +47,19 @@ pub(crate) enum Connector {
     /// The state root's own host, found through `control.json` (started
     /// only when the screen asked and was answered yes).
     Local(PathBuf),
-    /// A remote host (`--host`): never started.
-    Remote(RemoteHost),
+    /// A remote host (`--host`): never started. Shared with `Feeder` so live
+    /// bearer-secret rotation refreshes operator actions too (Phase 3B AI-55 fix H4).
+    Remote(std::sync::Arc<std::sync::Mutex<RemoteHost>>),
 }
 
 impl Connector {
     /// A client for the host, or why there is none.
     fn client(&self, start_host: bool) -> Result<HostClient, Refused> {
         match self {
-            Connector::Remote(spec) => HostClient::remote(spec).map_err(refused_of),
+            Connector::Remote(spec) => {
+                let mut guard = spec.lock().unwrap_or_else(|p| p.into_inner());
+                guard.connect_with_refresh().map_err(refused_of)
+            }
             Connector::Local(root) => {
                 if let Some(client) = HostClient::find(root) {
                     return Ok(client);
