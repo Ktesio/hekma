@@ -171,6 +171,49 @@ pub(crate) fn is_sse(headers: &HeaderMap) -> bool {
 /// `req_bytes` in place when the injection lands; returns nothing (the
 /// injection is silent — the observable fact is documented upstream-visible,
 /// not logged traffic).
+/// Lightweight envelope for fast single-pass request inspection (`model`,
+/// `stream`, `stream_options`) without allocating a full `serde_json::Value`
+/// DOM for large prompt histories unless `stream_options` must be injected.
+#[derive(serde::Deserialize)]
+struct RequestEnvelope {
+    #[serde(default)]
+    model: Option<serde_json::Value>,
+    #[serde(default)]
+    stream: Option<serde_json::Value>,
+    #[serde(default)]
+    stream_options: Option<serde_json::Value>,
+}
+
+/// Extract the request's `model` field and, when forwarding a streaming JSON
+/// `/chat/completions` request without `stream_options`, inject
+/// `stream_options: { include_usage: true }` in one pass. Non-streaming
+/// requests (and requests that already carry `stream_options`) never build a
+/// `serde_json::Value` DOM or re-serialize the body.
+pub(crate) fn inspect_and_prepare_request(
+    method: &hyper::Method,
+    path: &str,
+    headers: &HeaderMap,
+    req_bytes: &mut Bytes,
+) -> Option<String> {
+    let Ok(env) = serde_json::from_slice::<RequestEnvelope>(req_bytes) else {
+        return None;
+    };
+    let model = env
+        .model
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let wants_stream = env
+        .stream
+        .as_ref()
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if wants_stream && env.stream_options.is_none() {
+        inject_include_usage(method, path, headers, req_bytes);
+    }
+    model
+}
+
 pub(crate) fn inject_include_usage(
     method: &hyper::Method,
     path: &str,
@@ -268,4 +311,70 @@ pub(crate) fn proxy_client(tls: Arc<rustls::ClientConfig>) -> ForwardClient {
         .enable_http1()
         .wrap_connector(http);
     Client::builder(TokioExecutor::new()).build(https)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_and_prepare_request_skips_rewrite_for_non_streaming_and_already_opted_in() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/json"),
+        );
+
+        let orig = Bytes::from_static(
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let mut body = orig.clone();
+        let model = inspect_and_prepare_request(
+            &hyper::Method::POST,
+            "/v1/chat/completions",
+            &headers,
+            &mut body,
+        );
+        assert_eq!(model.as_deref(), Some("gpt-4o"));
+        assert_eq!(body, orig, "non-streaming body must not be re-serialized");
+
+        let mut stream_missing =
+            Bytes::from_static(br#"{"model":"gpt-4o","stream":true,"messages":[]}"#);
+        let model = inspect_and_prepare_request(
+            &hyper::Method::POST,
+            "/v1/chat/completions",
+            &headers,
+            &mut stream_missing,
+        );
+        assert_eq!(model.as_deref(), Some("gpt-4o"));
+        let parsed: serde_json::Value = serde_json::from_slice(&stream_missing).unwrap();
+        assert_eq!(parsed["stream_options"]["include_usage"], true);
+
+        let stream_present_orig = Bytes::from_static(
+            br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true}}"#,
+        );
+        let mut stream_present = stream_present_orig.clone();
+        let model = inspect_and_prepare_request(
+            &hyper::Method::POST,
+            "/v1/chat/completions",
+            &headers,
+            &mut stream_present,
+        );
+        assert_eq!(model.as_deref(), Some("gpt-4o"));
+        assert_eq!(
+            stream_present, stream_present_orig,
+            "streaming body already opting into include_usage must not be rewritten"
+        );
+
+        let mut invalid = Bytes::from_static(b"not json");
+        assert_eq!(
+            inspect_and_prepare_request(
+                &hyper::Method::POST,
+                "/v1/chat/completions",
+                &headers,
+                &mut invalid,
+            ),
+            None
+        );
+    }
 }

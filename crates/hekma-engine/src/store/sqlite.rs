@@ -599,6 +599,9 @@ impl SqliteStore {
             .map_err(backend)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(backend)?;
+        // Keep temporary B-trees (sorting/GROUP BY) in memory instead of
+        // spilling temp files to disk.
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
         Ok(())
     }
 

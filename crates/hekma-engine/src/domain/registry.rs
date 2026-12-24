@@ -289,6 +289,9 @@ pub struct Registry {
     /// foreign commit from this engine's own (the reader's counter moves
     /// for both); `None` until the first check anchors it.
     pub(crate) writer_data_version: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+    /// Last SQLite `PRAGMA data_version` observed by `refresh_policy_cache` so
+    /// idle 250 ms reaper ticks skip `policies_fingerprint` `group_concat` scans.
+    pub(crate) policy_data_version: std::sync::Mutex<Option<i64>>,
     /// The engine's own Lease and window options, which the read surfaces
     /// fall back to where no Operator setting is stored (`silent_ends_at`
     /// agrees with the sweeper). The library default until the engine sets
@@ -417,6 +420,7 @@ impl Registry {
             open_events: std::sync::Mutex::new(Vec::new()),
             data_version: std::sync::Mutex::new(0),
             writer_data_version: std::sync::Arc::default(),
+            policy_data_version: std::sync::Mutex::new(None),
             leases: crate::domain::runs::lease::LeaseOptions::default(),
         };
         // Story 23-1: anchor the reader's change counter so the engine's own
@@ -1129,6 +1133,7 @@ impl Registry {
             open_events: std::sync::Mutex::new(Vec::new()),
             data_version: std::sync::Mutex::new(0),
             writer_data_version: std::sync::Arc::default(),
+            policy_data_version: std::sync::Mutex::new(None),
             leases: crate::domain::runs::lease::LeaseOptions::default(),
         };
         // Fingerprint first, then load (see the writer open above).

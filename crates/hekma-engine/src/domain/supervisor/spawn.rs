@@ -839,20 +839,11 @@ impl Supervisor {
             Err(err) => return Err(self.fail_launch(registry, &name, &err)),
         };
 
-        // (5) Readiness watch: a process that dies immediately (especially
-        // non-zero) during startup is a launch failure (AC2). Watch briefly;
-        // `watch_startup` returns the exit code (if it died) or `None` (ready).
-        if let Some(exit_code) = self.watch_startup(&mut handle) {
-            let detail = match exit_code {
-                Some(c) => format!("exited immediately during startup with code {c}"),
-                None => "exited immediately during startup".to_string(),
-            };
-            // Reap already done by poll; nothing survives.
-            return Err(self.fail_launch_detail(registry, &name, detail));
-        }
-
-        // (6) Commit the write-ahead spawn record (AD-5) BEFORE the instance is
-        // treated as supervised — "no spawn without its record committed first".
+        // (5) Commit the write-ahead spawn record (AD-5) IMMEDIATELY after
+        // spawn — BEFORE the 300ms `watch_startup` window — so a crash/SIGKILL
+        // during startup never leaves an unrecorded orphan or a wedged
+        // `starting` row. If `watch_startup` observes an immediate exit below,
+        // the record and its Run are settled cleanly.
         // A fresh start resets the restart count to 0; a restart keeps its
         // attempt count. The fingerprint is the PID-reuse guard for later
         // orphan adoption. A record-commit failure fails the start (leaving the
@@ -883,13 +874,12 @@ impl Supervisor {
             // is the durable-detach promise across N commands, not just the
             // first.
             detach,
-            // Story 14-2: the fresh record commits WITHOUT a session id — the
-            // resume offer was read above (pre-commit), and the id THIS Run
-            // establishes lands right after the handshake via
-            // `set_acp_session_id`. Committing `None` here is what clears any
-            // settle-retained id: a Run whose handshake has not completed has,
-            // honestly, no session yet.
-            acp_session_id: None,
+            // Story 14-2: preserve any prior settled session id across the
+            // write-ahead record so an immediate (<300ms) startup crash never
+            // wipes a resumable ACP session; once the handshake completes in
+            // step (6b), `set_acp_session_id` overwrites it with the newly
+            // established id.
+            acp_session_id: resume_session.clone(),
             // Story 15-2: the durable Run identity (minted just above, so the
             // id is durable from the first moment the process is supervised).
             run_id: Some(run_id.clone()),
@@ -976,24 +966,6 @@ impl Supervisor {
                 // Persisting the record failed: kill the just-spawned process and
                 // land the instance in `failed` so we never leave an unrecorded
                 // process behind (AD-5 safety).
-                //
-                // Review round 2: `drop(handle)` alone only tears the process down
-                // when the handle is ATTACHED (drop = group/job kill). A DETACHED
-                // handle is DISARMED — its Drop deliberately kills nothing — so a
-                // detached start whose record commit fails would LEAK a live,
-                // unrecorded process. The teardown is therefore explicit on the
-                // detach path: a short graceful window through the backend stop
-                // (which still works on a detached handle — the pgid/job is
-                // unchanged), then the drop releases whatever remains.
-                //
-                // AUDIT of the other post-spawn error paths in this function (why
-                // this is the ONLY fix site): between `spawn` and this commit the
-                // sole fallible step is `watch_startup`, whose failure branch runs
-                // only when the process ALREADY exited (reaped by the poll —
-                // nothing survives, detached or not); every `?` after the commit
-                // happens once the record is DURABLE, so a dropped detached
-                // handle there leaves a recorded (adoptable) process, not an
-                // unrecorded one.
                 if detach {
                     let _ = self
                         .shared
@@ -1008,6 +980,21 @@ impl Supervisor {
                 ));
             }
         };
+
+        // (6) Readiness watch: a process that dies immediately (especially
+        // non-zero) during startup is a launch failure (AC2). Watch briefly;
+        // `watch_startup` returns the exit code (if it died) or `None` (ready).
+        if let Some(exit_code) = self.watch_startup(&mut handle) {
+            let detail = match exit_code {
+                Some(c) => format!("exited immediately during startup with code {c}"),
+                None => "exited immediately during startup".to_string(),
+            };
+            // Reap already done by poll; settle the pre-committed spawn record
+            // (`fail_launch_detail` transitions `starting → failed` and closes
+            // the Run).
+            self.settle_terminal_record(registry, &name, policy);
+            return Err(self.fail_launch_detail(registry, &name, detail));
+        }
 
         // (6b) ACP HANDSHAKE (story 14-1, spine AD-19) — for an `acp` instance,
         // take ownership of the child's pipe halves, start the connection

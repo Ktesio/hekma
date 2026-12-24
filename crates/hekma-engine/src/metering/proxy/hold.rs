@@ -100,9 +100,37 @@ impl HoldQueues {
             .collect()
     }
 
-    /// Wait for a ticket to leave somewhere, or the re-check tick.
+    /// Wait for a ticket to leave somewhere, or the fallback re-check tick.
+    #[cfg(test)]
     pub(crate) async fn wait(&self) {
         let _ = tokio::time::timeout(RECHECK, self.changed.notified()).await;
+    }
+
+    /// Register a notification handle for ticket handoffs / queue changes
+    /// before inspecting `ticket.is_front()` so no handoff wakeup is missed.
+    pub(crate) fn changed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
+    /// Wait for a ticket change, a snapshot publish, or the fallback tick.
+    /// Both `Notified` futures must be pinned and `.enable()`d BEFORE checking
+    /// current state so no wakeup between check and await can be lost.
+    pub(crate) async fn wait_with_snapshot(
+        changed_notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+        snapshot_notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) {
+        let _ = tokio::time::timeout(RECHECK, async {
+            tokio::select! {
+                _ = changed_notified => {}
+                _ = snapshot_notified => {}
+            }
+        })
+        .await;
+    }
+
+    /// Wake all parked callers immediately (e.g., on proxy shutdown).
+    pub(crate) fn notify_all(&self) {
+        self.changed.notify_waiters();
     }
 }
 

@@ -25,7 +25,8 @@
 //! lines the in-process engine used to print.
 //!
 //! Synchronous by design (the CLI carries no async tokens): `ureq` over plain
-//! HTTP to 127.0.0.1, no proxy, no connection pooling.
+//! HTTP to 127.0.0.1 (or HTTPS to a remote `--host`), no proxy, with a small
+//! idle keep-alive connection pool.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -277,19 +278,22 @@ fn remote_trusts(spec: &RemoteHost) -> Vec<ureq::tls::TlsConfig> {
 }
 
 /// The `ureq` agent every call uses: status codes are answers (never
-/// transport errors), no proxy (the host is loopback), no pooled
-/// connections, a bounded connect, and no overall timeout — a `stop` with a
-/// long window legitimately holds its request for the whole ladder.
+/// transport errors), no proxy (the host is loopback), a small keep-alive
+/// connection pool, a bounded connect, and no overall timeout — a `stop` with
+/// a long window legitimately holds its request for the whole ladder.
 fn agent(global: Option<Duration>) -> ureq::Agent {
     agent_with(global, None)
 }
 
-/// [`agent`] under a TLS trust (a remote host).
+/// [`agent`] under a TLS trust (a remote host). Pools a small number of idle
+/// keep-alive connections so `discover()` + `call()` and `hekma top` ticks
+/// reuse TCP/TLS sessions instead of paying a fresh handshake on every request.
 fn agent_with(global: Option<Duration>, tls: Option<&ureq::tls::TlsConfig>) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .proxy(None)
-        .max_idle_connections(0)
+        .max_idle_connections(8)
+        .max_idle_connections_per_host(4)
         .timeout_connect(Some(if tls.is_some() {
             REMOTE_CONNECT_BOUND
         } else {

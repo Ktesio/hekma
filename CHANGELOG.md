@@ -4,6 +4,14 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — proxy hot-path speedups, hard timeouts, ACP & reaper hardening, and live CLI fixes.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Performance (Metering Proxy, Store & CLI):** single-pass JSON/SSE request and response inspection (skipping full DOM re-serialization on non-streaming calls and pre-filtering SSE frames without usage), zero-allocation fast-path in custody secret redaction, event-driven `<1ms` hold release via `SnapshotPublisher` notifications (replacing 50 ms polling), 2-tier `Layered` delta compaction (`O(delta)` instead of cloning the full base map on small seals), `PRAGMA calls.synchronous = NORMAL` + `PRAGMA temp_store = MEMORY` + `prepare_cached` on the calls ledger, `PRAGMA data_version` gating for idle policy cache ticks, current-thread Tokio runtime for `Engine::open_read_only`, HTTP/1.1 keep-alive pooling in `HostClient`, and `O(N)` `HashSet` merge in `hekma top`.
+> - **Resilience (Proxy, ACP, Supervisor & OTLP):** hard request/upstream/response timeouts plus bounded connection semaphore and accept-error backoff on the metering proxy; ACP `route_response` ID matching fix, 16 MiB stdout line cap, decoupled bounded reply writer thread, and 20-denial per-turn permission storm breaker; spawn-record-before-startup-watch durability plus `adopt_orphans` reconciliation of stuck `starting`/`stopping` rows; OTLP HTTP `502` and transient transport retry classification with jittered backoff and `Retry-After` support.
+> - **CLI:** `hekma policy show` and `policy list` now display configured cached-input rates (`cached_micros_per_1m`), and `hekma agent show` / `agent list` passively overlay live `acp_context_usage` (and updated `usage_gap`) from a running local Service Host without auto-starting one. Existing `--json` schemas and exit codes are unchanged.
+
 > **Unreleased — `hekma agent start <name> --open` opens the agent's own app (starting with opencode).**
 >
 > Announced ahead of the release that ships it:

@@ -335,9 +335,50 @@ impl Inner {
 /// shutdown flag rises and the child's stdin is closed, so the reader sees
 /// EOF and exits — the connection teardown on stop/drop/terminal-settle
 /// (spine AD-19).
-#[derive(Clone)]
+///
+/// Intentionally NOT `Clone`: `AcpConnection` is the sole owning handle whose
+/// `Drop` tears down the transport. Background threads (`run_reader` and
+/// `acp-reply-*`) hold `Arc<Inner>` directly so their exit never tears down a
+/// live connection.
 pub(crate) struct AcpConnection {
     inner: Arc<Inner>,
+}
+
+impl Inner {
+    fn write_line(&self, line: &str) -> Result<(), WriteError> {
+        let mut guard = self
+            .stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut payload = line.to_string();
+        payload.push_str(codec::LINE_TERMINATOR);
+        write_stdin_bounded(&mut guard, payload.as_bytes(), STDIN_WRITE_TIMEOUT).map_err(|err| {
+            match err {
+                BackendError::StdinTimedOut { .. } => WriteError::TimedOut,
+                other => WriteError::Failed(other.to_string()),
+            }
+        })
+    }
+
+    fn session_id(&self) -> Option<String> {
+        self.session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_context_usage(
+        &self,
+        used: Option<u64>,
+        size: Option<u64>,
+        cost: Option<(String, String)>,
+    ) {
+        *self
+            .context_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(AcpContextUsage { used, size, cost });
+    }
 }
 
 impl std::fmt::Debug for AcpConnection {
@@ -443,19 +484,7 @@ impl AcpConnection {
     /// on the supervisor's blocking thread or the reader thread, both
     /// off-lock or bounded).
     pub(crate) fn write_line(&self, line: &str) -> Result<(), WriteError> {
-        let mut guard = self
-            .inner
-            .stdin
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut payload = line.to_string();
-        payload.push_str(codec::LINE_TERMINATOR);
-        write_stdin_bounded(&mut guard, payload.as_bytes(), STDIN_WRITE_TIMEOUT).map_err(|err| {
-            match err {
-                BackendError::StdinTimedOut { .. } => WriteError::TimedOut,
-                other => WriteError::Failed(other.to_string()),
-            }
-        })
+        self.inner.write_line(line)
     }
 
     /// Dispatch ONE `session/prompt` (spine AD-19: `send` = one prompt, ONE
@@ -464,25 +493,41 @@ impl AcpConnection {
     /// stopReason arrive asynchronously through the reader.
     pub(crate) fn send_prompt(&self, text: &str) -> Result<(), PromptError> {
         let session_id = self.session_id().ok_or(PromptError::NoSession)?;
-        let mut prompt_id = self
-            .inner
-            .prompt_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if prompt_id.is_some() {
-            return Err(PromptError::InFlight);
-        }
-        let id = self.next_request_id();
+        let id = {
+            let mut prompt_id = self
+                .inner
+                .prompt_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if prompt_id.is_some() {
+                return Err(PromptError::InFlight);
+            }
+            let id = self.next_request_id();
+            // Reserve the in-flight slot before releasing the lock so we never
+            // hold `prompt_id` across blocking stdin I/O (up to 5 s) while still
+            // serializing concurrent `send_prompt` calls.
+            *prompt_id = Some(id);
+            id
+        };
         let line = codec::encode_request(
             id,
             "session/prompt",
             codec::session_prompt_params(&session_id, text),
         );
-        self.write_line(&line).map_err(|err| match err {
-            WriteError::TimedOut => PromptError::TimedOut,
-            WriteError::Failed(detail) => PromptError::Write(detail),
-        })?;
-        *prompt_id = Some(id);
+        if let Err(err) = self.write_line(&line) {
+            let mut prompt_id = self
+                .inner
+                .prompt_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *prompt_id == Some(id) {
+                *prompt_id = None;
+            }
+            return Err(match err {
+                WriteError::TimedOut => PromptError::TimedOut,
+                WriteError::Failed(detail) => PromptError::Write(detail),
+            });
+        }
         Ok(())
     }
 
@@ -507,11 +552,7 @@ impl AcpConnection {
 
     /// The ACP session id, once the handshake has completed.
     pub(crate) fn session_id(&self) -> Option<String> {
-        self.inner
-            .session_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.inner.session_id()
     }
 
     /// Record the handshake's session id (called by the handshake driver).
@@ -528,26 +569,6 @@ impl AcpConnection {
         self.inner
             .load_session
             .store(load_session, Ordering::Relaxed);
-    }
-
-    /// Record the LATEST `usage_update` context figure (story 14-3, T1) —
-    /// called by the reader thread on every `usage_update`, REPLACING any
-    /// earlier figure (the metric is the agent's current context state, not a
-    /// cumulative count — replacing is the honest semantics; the diagnostic
-    /// log keeps every report's history). A short bounded swap, never an
-    /// engine mutex.
-    pub(crate) fn record_context_usage(
-        &self,
-        used: Option<u64>,
-        size: Option<u64>,
-        cost: Option<(String, String)>,
-    ) {
-        *self
-            .inner
-            .context_usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(AcpContextUsage { used, size, cost });
     }
 
     /// The latest recorded context-usage figure, or `None` while the agent
@@ -620,6 +641,84 @@ impl Drop for AcpConnection {
 /// threading + lock discipline). Consumes the child's stdout as pure ACP:
 /// appends every raw line to the instance's agent log (the honest record),
 /// then decodes + routes.
+/// Maximum bytes buffered for a single ndJSON line read from an ACP agent's
+/// stdout (16 MiB). Any line exceeding this cap is drained to the next newline
+/// and surfaced as a `MalformedLine` notice instead of OOM-killing the host.
+const MAX_ACP_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum consecutive `session/request_permission` denials within a single
+/// turn before the engine issues a `session/cancel` to break retry storms.
+const MAX_PERMISSION_DENIALS_PER_TURN: u32 = 20;
+
+/// Bounded capacity of the async reply channel used by `run_reader` to send
+/// permission denials and method-not-found responses without blocking reads.
+const READER_REPLY_QUEUE_CAP: usize = 64;
+
+enum CappedLine {
+    Eof,
+    Complete,
+    Oversize { discarded_bytes: usize },
+}
+
+/// Read up to `max_bytes` into `out` until `\n` or EOF. If a single line
+/// exceeds `max_bytes`, drain the remainder of that line until `\n` or EOF so
+/// the stream stays aligned without unbounded memory growth.
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<CappedLine> {
+    out.clear();
+    let mut raw: Vec<u8> = Vec::new();
+    let mut oversize = false;
+    let mut discarded: usize = 0;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if raw.is_empty() && !oversize {
+                return Ok(CappedLine::Eof);
+            }
+            break;
+        }
+        let nl = available.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(available.len(), |idx| idx + 1);
+        if !oversize {
+            if raw.len().saturating_add(take) <= max_bytes {
+                raw.extend_from_slice(&available[..take]);
+            } else {
+                oversize = true;
+                discarded = raw.len().saturating_add(take);
+                raw.clear();
+            }
+        } else {
+            discarded = discarded.saturating_add(take);
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            break;
+        }
+    }
+    if oversize {
+        return Ok(CappedLine::Oversize {
+            discarded_bytes: discarded,
+        });
+    }
+    match String::from_utf8(raw) {
+        Ok(text) => {
+            *out = text;
+            Ok(CappedLine::Complete)
+        }
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+    }
+}
+
 fn run_reader(
     instance: String,
     stdout: ChildStdout,
@@ -627,11 +726,30 @@ fn run_reader(
     capture: Option<LogCapture>,
     inner: Arc<Inner>,
 ) {
-    // A connection handle over the SAME shared state, for the writer +
-    // notice paths (the reader never touches engine mutexes).
-    let connection = AcpConnection {
-        inner: Arc::clone(&inner),
-    };
+    // Decoupled bounded reply writer holding `Arc<Inner>` directly (never an
+    // owning `AcpConnection`, so exit/spawn failure never tears down stdin)
+    // so `run_reader` never blocks on a full child stdin pipe.
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<String>(READER_REPLY_QUEUE_CAP);
+    let reply_inner = Arc::clone(&inner);
+    let reply_thread_name = format!("acp-reply-{instance}");
+    if let Err(err) = std::thread::Builder::new()
+        .name(reply_thread_name)
+        .spawn(move || {
+            while let Ok(line) = reply_rx.recv() {
+                if reply_inner.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = reply_inner.write_line(&line);
+            }
+        })
+    {
+        inner.push_notice(AcpNotice::Ended {
+            detail: format!(
+                "could not spawn the ACP reply writer thread ({err}); outbound permission denials \
+                 cannot be delivered"
+            ),
+        });
+    }
     // One append handle for the whole Run (agent.log is append-only and
     // never rotated — Epic 4 shipped rotation only for output.log). The
     // reader is the ONLY writer to this file for an acp instance (stdout is
@@ -661,13 +779,13 @@ fn run_reader(
     let mut line_number: u64 = 0;
     let mut malformed_total: u64 = 0;
     let mut unhandled_total: u64 = 0;
+    let mut turn_denials: (Option<u64>, u32) = (None, 0);
     loop {
         if inner.shutdown.load(Ordering::Relaxed) {
             break;
         }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
+        match read_line_capped(&mut reader, &mut line, MAX_ACP_LINE_BYTES) {
+            Ok(CappedLine::Eof) => {
                 // EOF: the child closed its stdout (a stop kills the group;
                 // the agent exited on its own; or stdin closure ended it).
                 inner.push_notice(AcpNotice::Ended {
@@ -675,7 +793,18 @@ fn run_reader(
                 });
                 break;
             }
-            Ok(_) => {
+            Ok(CappedLine::Oversize { discarded_bytes }) => {
+                line_number += 1;
+                malformed_total += 1;
+                inner.push_notice(AcpNotice::MalformedLine {
+                    line_number,
+                    total: malformed_total,
+                    detail: format!(
+                        "line exceeded the {MAX_ACP_LINE_BYTES}-byte limit ({discarded_bytes} bytes discarded)"
+                    ),
+                });
+            }
+            Ok(CappedLine::Complete) => {
                 line_number += 1;
                 // Honest-record append FIRST (the raw line, verbatim, with
                 // its terminator), best-effort — a logging failure never
@@ -689,10 +818,12 @@ fn run_reader(
                     Ok(None) => continue, // blank framing line
                     Ok(Some(inbound)) => route_inbound(
                         &instance,
-                        &connection,
+                        &inner,
                         capture.as_ref(),
+                        &reply_tx,
                         inbound,
                         &mut unhandled_total,
+                        &mut turn_denials,
                     ),
                     Err(err) => {
                         // Surfaced, skipped, COUNTED (never fatal — the
@@ -714,6 +845,7 @@ fn run_reader(
             }
         }
     }
+    drop(reply_tx);
     // Teardown courtesy: fail any still-registered waiter so a bounded
     // handshake never waits out its full timeout after the stream died.
     let pending = {
@@ -741,14 +873,16 @@ fn run_reader(
 /// through so every surfaced notice names the honest total so far.
 fn route_inbound(
     instance: &str,
-    connection: &AcpConnection,
+    inner: &Inner,
     capture: Option<&LogCapture>,
+    reply_tx: &mpsc::SyncSender<String>,
     inbound: Inbound,
     unhandled_total: &mut u64,
+    turn_denials: &mut (Option<u64>, u32),
 ) {
     match inbound {
         Inbound::Response { id, result } => {
-            route_response(instance, connection, capture, id, Ok(result))
+            route_response(instance, inner, capture, id, Ok(result))
         }
         Inbound::ResponseError { id, code, .. } => {
             // Traffic-free: the CODE is surfaced, never the agent-authored
@@ -756,7 +890,7 @@ fn route_inbound(
             // already in the honest agent log.
             route_response(
                 instance,
-                connection,
+                inner,
                 capture,
                 id,
                 Err(format!("error response (code {code})")),
@@ -770,28 +904,64 @@ fn route_inbound(
             // method-not-found and surfaced.
             if method == "session/request_permission" {
                 let denial = client::permission_denial_result(&params);
-                let outcome = match denial["outcome"]["optionId"].as_str() {
+                let mut outcome = match denial["outcome"]["optionId"].as_str() {
                     Some(option) => format!("denied via option '{option}'"),
                     None => "cancelled (no denial option offered)".to_string(),
                 };
                 let line = codec::encode_response(id, denial);
-                let _ = connection.write_line(&line);
-                connection
-                    .inner
-                    .push_notice(AcpNotice::PermissionDenied { outcome });
+                if reply_tx.try_send(line).is_err() {
+                    outcome.push_str(" (reply queue full; denial could not be sent)");
+                }
+                let current_turn = *inner
+                    .prompt_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if current_turn.is_some() {
+                    if turn_denials.0 == current_turn {
+                        turn_denials.1 = turn_denials.1.saturating_add(1);
+                    } else {
+                        *turn_denials = (current_turn, 1);
+                    }
+                    if turn_denials.1 == MAX_PERMISSION_DENIALS_PER_TURN {
+                        if let Some(session_id) = inner.session_id() {
+                            let cancel = codec::encode_notification(
+                                "session/cancel",
+                                serde_json::json!({ "sessionId": session_id }),
+                            );
+                            if reply_tx.try_send(cancel).is_ok() {
+                                outcome.push_str(
+                                    "; permission-denial storm breaker sent session/cancel after 20 denials",
+                                );
+                            } else {
+                                outcome.push_str(
+                                    "; permission-denial storm breaker triggered after 20 denials \
+                                     but reply queue was full",
+                                );
+                            }
+                        }
+                    }
+                }
+                inner.push_notice(AcpNotice::PermissionDenied { outcome });
                 return;
             }
-            let _ = connection.write_line(&agent_request_unsupported_line(id));
-            connection
-                .inner
-                .push_notice(AcpNotice::UnhandledAgentRequest { method });
+            if reply_tx
+                .try_send(agent_request_unsupported_line(id))
+                .is_err()
+            {
+                inner.push_notice(AcpNotice::Ended {
+                    detail: format!(
+                        "reply queue full; method-not-found response for `{method}` could not be sent"
+                    ),
+                });
+            }
+            inner.push_notice(AcpNotice::UnhandledAgentRequest { method });
         }
         Inbound::Notification { method, params } => {
             if method == "session/update" {
                 match parse_session_update(&params) {
                     SessionUpdate::Unhandled { discriminator } => {
                         *unhandled_total += 1;
-                        connection.inner.push_notice(AcpNotice::UnhandledUpdate {
+                        inner.push_notice(AcpNotice::UnhandledUpdate {
                             discriminator,
                             total: *unhandled_total,
                         });
@@ -804,10 +974,8 @@ fn route_inbound(
                         // so `show`/fleet can display the context metric —
                         // labeled context-grain by its field name, never
                         // inside the billing token/cost cells.
-                        connection.record_context_usage(used, size, cost.clone());
-                        connection
-                            .inner
-                            .push_notice(AcpNotice::UsageUpdate { used, size, cost });
+                        inner.record_context_usage(used, size, cost.clone());
+                        inner.push_notice(AcpNotice::UsageUpdate { used, size, cost });
                     }
                     // The turn-content updates (message/thought chunks, tool
                     // calls, plan, mode/command updates) land ONLY in the
@@ -828,7 +996,7 @@ fn route_inbound(
             // Any other (unknown) notification is surfaced + counted —
             // tolerant, the stream continues.
             *unhandled_total += 1;
-            connection.inner.push_notice(AcpNotice::UnhandledUpdate {
+            inner.push_notice(AcpNotice::UnhandledUpdate {
                 discriminator: format!("<notification:{method}>"),
                 total: *unhandled_total,
             });
@@ -842,14 +1010,13 @@ fn route_inbound(
 /// capture machinery).
 fn route_response(
     instance: &str,
-    connection: &AcpConnection,
+    inner: &Inner,
     capture: Option<&LogCapture>,
     id: u64,
     outcome: Result<Value, String>,
 ) {
     // (1) A registered waiter (the handshake's correlation) gets it first.
-    let waiter = connection
-        .inner
+    let waiter = inner
         .pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -858,15 +1025,22 @@ fn route_response(
         let _ = waiter.send(outcome);
         return;
     }
-    // (2) The in-flight prompt's completion: clear the turn state and land
-    // the stopReason in the attributed record.
-    let prompt_id = connection
-        .inner
-        .prompt_id
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if prompt_id == Some(id) {
+    // (2) The in-flight prompt's completion: only clear `prompt_id` when the
+    // response id actually matches the active turn (never clobber an in-flight
+    // turn on a late or mismatched response id).
+    let matched_prompt = {
+        let mut guard = inner
+            .prompt_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == Some(id) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    };
+    if matched_prompt {
         let outcome_value = outcome.ok();
         let stop_reason = outcome_value
             .as_ref()
@@ -884,9 +1058,7 @@ fn route_response(
         return;
     }
     // (3) Neither: a protocol desync — surfaced + skipped.
-    connection
-        .inner
-        .push_notice(AcpNotice::UnexpectedResponse { id });
+    inner.push_notice(AcpNotice::UnexpectedResponse { id });
 }
 
 /// The method-not-found error LINE for an unsupported agent request (built
@@ -1117,12 +1289,23 @@ mod tests {
     #[test]
     fn an_unsupported_agent_request_is_answered_method_not_found_and_surfaced() {
         let conn = routing_connection();
+        let (tx, rx) = mpsc::sync_channel(8);
         let mut total = 0;
+        let mut denials = (None, 0);
         let inbound =
             codec::parse_line(r#"{"jsonrpc":"2.0","id":9,"method":"fs/read","params":{}}"#)
                 .unwrap()
                 .unwrap();
-        route_inbound("cov", &conn, None, inbound, &mut total);
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &tx,
+            inbound,
+            &mut total,
+            &mut denials,
+        );
+        assert!(rx.try_recv().is_ok(), "unsupported reply enqueued");
         let drained = conn.drain_notices();
         assert_eq!(drained.len(), 1, "{drained:?}");
         assert!(drained[0].contains("fs/read"), "{}", drained[0]);
@@ -1134,13 +1317,24 @@ mod tests {
     #[test]
     fn a_permission_request_without_a_denial_option_is_cancelled_and_surfaced() {
         let conn = routing_connection();
+        let (tx, rx) = mpsc::sync_channel(8);
         let mut total = 0;
+        let mut denials = (None, 0);
         let inbound = codec::parse_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"options":[{"kind":"allow_once","name":"Allow","id":"a"}]}}"#,
         )
         .unwrap()
         .unwrap();
-        route_inbound("cov", &conn, None, inbound, &mut total);
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &tx,
+            inbound,
+            &mut total,
+            &mut denials,
+        );
+        assert!(rx.try_recv().is_ok(), "denial reply enqueued");
         let drained = conn.drain_notices();
         assert_eq!(drained.len(), 1, "{drained:?}");
         // No deny option offered → CANCELLED (D3: never an allow), and the
@@ -1154,21 +1348,27 @@ mod tests {
     #[test]
     fn an_unknown_notification_is_surfaced_with_the_running_total() {
         let conn = routing_connection();
+        let (tx, _rx) = mpsc::sync_channel(8);
         let mut total = 0;
+        let mut denials = (None, 0);
         let line = r#"{"jsonrpc":"2.0","method":"session/weird"}"#;
         route_inbound(
             "cov",
-            &conn,
+            &conn.inner,
             None,
+            &tx,
             codec::parse_line(line).unwrap().unwrap(),
             &mut total,
+            &mut denials,
         );
         route_inbound(
             "cov",
-            &conn,
+            &conn.inner,
             None,
+            &tx,
             codec::parse_line(line).unwrap().unwrap(),
             &mut total,
+            &mut denials,
         );
         let drained = conn.drain_notices();
         assert_eq!(drained.len(), 2, "{drained:?}");
@@ -1188,13 +1388,23 @@ mod tests {
     #[test]
     fn a_usage_update_records_context_grain_and_is_surfaced_never_billed() {
         let conn = routing_connection();
+        let (tx, _rx) = mpsc::sync_channel(8);
         let mut total = 0;
+        let mut denials = (None, 0);
         let inbound = codec::parse_line(
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.0034,"currency":"USD"}}}}"#,
         )
         .unwrap()
         .unwrap();
-        route_inbound("cov", &conn, None, inbound, &mut total);
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &tx,
+            inbound,
+            &mut total,
+            &mut denials,
+        );
         // Recorded on the connection for show/fleet (story 14-3)…
         let usage = conn.context_usage().expect("context usage recorded");
         assert_eq!(usage.used, Some(1200));
@@ -1210,16 +1420,131 @@ mod tests {
     #[test]
     fn a_response_with_an_unknown_id_is_a_surfaced_protocol_desync() {
         let conn = routing_connection();
+        let (tx, _rx) = mpsc::sync_channel(8);
         let mut total = 0;
+        let mut denials = (None, 0);
         let inbound =
             codec::parse_line(r#"{"jsonrpc":"2.0","id":999,"result":{"stopReason":"end_turn"}}"#)
                 .unwrap()
                 .unwrap();
-        route_inbound("cov", &conn, None, inbound, &mut total);
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &tx,
+            inbound,
+            &mut total,
+            &mut denials,
+        );
         let drained = conn.drain_notices();
         assert_eq!(drained.len(), 1, "{drained:?}");
         assert!(drained[0].contains("999"), "{}", drained[0]);
         assert!(drained[0].contains("protocol desync"), "{}", drained[0]);
+    }
+
+    #[test]
+    fn a_mismatched_response_id_does_not_clear_an_inflight_prompt() {
+        let conn = routing_connection();
+        *conn.inner.prompt_id.lock().unwrap() = Some(42);
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut total = 0;
+        let mut denials = (None, 0);
+        let stray =
+            codec::parse_line(r#"{"jsonrpc":"2.0","id":999,"result":{"stopReason":"end_turn"}}"#)
+                .unwrap()
+                .unwrap();
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &tx,
+            stray,
+            &mut total,
+            &mut denials,
+        );
+        assert_eq!(
+            *conn.inner.prompt_id.lock().unwrap(),
+            Some(42),
+            "stray response id must not clobber the active turn"
+        );
+        let matching =
+            codec::parse_line(r#"{"jsonrpc":"2.0","id":42,"result":{"stopReason":"end_turn"}}"#)
+                .unwrap()
+                .unwrap();
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &tx,
+            matching,
+            &mut total,
+            &mut denials,
+        );
+        assert_eq!(*conn.inner.prompt_id.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn read_line_capped_discards_oversize_lines_and_keeps_subsequent_lines() {
+        let mut input = b"{\"ok\":1}\n".to_vec();
+        input.extend(std::iter::repeat_n(b'x', 128));
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"ok\":2}\n");
+        let mut reader = std::io::BufReader::new(input.as_slice());
+        let mut buf = String::new();
+        assert!(matches!(
+            read_line_capped(&mut reader, &mut buf, 32).unwrap(),
+            CappedLine::Complete
+        ));
+        assert_eq!(buf, "{\"ok\":1}\n");
+        assert!(matches!(
+            read_line_capped(&mut reader, &mut buf, 32).unwrap(),
+            CappedLine::Oversize { discarded_bytes } if discarded_bytes == 129
+        ));
+        assert!(matches!(
+            read_line_capped(&mut reader, &mut buf, 32).unwrap(),
+            CappedLine::Complete
+        ));
+        assert_eq!(buf, "{\"ok\":2}\n");
+        assert!(matches!(
+            read_line_capped(&mut reader, &mut buf, 32).unwrap(),
+            CappedLine::Eof
+        ));
+    }
+
+    #[test]
+    fn permission_denial_storm_breaker_sends_session_cancel() {
+        let conn = routing_connection();
+        conn.set_session_id("sess-storm".to_string());
+        *conn.inner.prompt_id.lock().unwrap() = Some(7);
+        let (tx, rx) = mpsc::sync_channel(64);
+        let mut total = 0;
+        let mut denials = (None, 0);
+        for id in 1..=MAX_PERMISSION_DENIALS_PER_TURN {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"session/request_permission","params":{{"options":[{{"kind":"reject_once","name":"No","id":"no"}}]}}}}"#
+            );
+            let inbound = codec::parse_line(&line).unwrap().unwrap();
+            route_inbound(
+                "cov",
+                &conn.inner,
+                None,
+                &tx,
+                inbound,
+                &mut total,
+                &mut denials,
+            );
+        }
+        let sent: Vec<String> = rx.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|l| l.contains("session/cancel") && l.contains("sess-storm")),
+            "storm breaker must enqueue session/cancel: {sent:?}"
+        );
+        let notices = conn.drain_notices();
+        assert!(
+            notices.iter().any(|n| n.contains("storm breaker")),
+            "{notices:?}"
+        );
     }
 
     #[test]

@@ -87,7 +87,11 @@ fn listing_items_keep_their_rate_and_merge_once() {
     assert_eq!(rows[0].rate.as_ref().unwrap().tokens_per_sec_milli, 840_000);
     assert!(rows[1].rate.is_none());
     let mut kept = rows.clone();
-    merge(&mut kept, rows);
+    let mut seen: std::collections::HashSet<String> = kept
+        .iter()
+        .map(|row| row.summary.record.run_id.as_str().to_string())
+        .collect();
+    merge(&mut kept, &mut seen, rows);
     assert_eq!(kept.len(), 2);
     assert!(rows_of(&serde_json::json!({"items": [{"run_id": 1}]})).is_err());
 }

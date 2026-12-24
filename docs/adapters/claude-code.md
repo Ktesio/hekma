@@ -63,17 +63,14 @@ actually showed, except the engine-observed tier, which was not run.
 | Metering source | `self-reported` | `contract-validated` |
 | Billing-grade tokens | `—` — no billing-grade usage in the ledger — tiers attempted: observed: not-configured; sentinel: no-lines-seen; context usage reported (ACP usage_update is context-grain, never billed). The adapter wrote no `KTESIO_USAGE` sentinel lines. It reports per-turn token counts inside its `session/prompt` RESULT (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`) — outside the v1 billing tiers, so they bill nothing | `run-verified` |
 | Engine-observed tier | not run. The `acp` kind hands its metering base URL to the agent as `OPENAI_BASE_URL`, while Claude Code reads `ANTHROPIC_BASE_URL`; and an `engine-observed` start of a supervised agent is refused unless Hekma holds its provider key (`provider.api_key` as a `secret:NAME`). A Claude subscription sign-in has no API key to hold, so with one this tier cannot run; with an Anthropic API key and a wrapper that copies `OPENAI_BASE_URL` into `ANTHROPIC_BASE_URL` it is plausible — a hypothesis, unproven here | `characterized` |
-| Context usage | the adapter sends `usage_update` (`used`, `size` and, at the turn's end, an agent-reported `cost` in USD) during each turn, and it surfaces under `acp_context_usage` — context-grain, never billed. The turn smoke asserts it in the engine that holds the connection; `hekma agent show` and `list` cannot show it yet (see below) | `run-verified` |
+| Context usage | the adapter sends `usage_update` (`used`, `size` and, at the turn's end, an agent-reported `cost` in USD) during each turn, and it surfaces under `acp_context_usage` — context-grain, never billed. When the local Service Host is running, `hekma agent show` and `list` passively overlay the live figure from the host | `run-verified` |
 
-**What `hekma agent show` says today.** The CLI's `show` and `list` read
-the state directory with their own engine, while the agent's live ACP
-connection is held by the local Service Host. So, run from the CLI, the
-`ACP context usage` row reads `— (no usage_update reported this session)`
-and the notice says `no context usage reported`, even after the agent has
-reported one. The Service Host's own read (`GET /v0/instances/<name>` on
-the [Control API](../control-api.md)) does carry `acp_context_usage` (for
-example `used` 52896 of `size` 1000000, with its cost) and `context usage
-reported`. This is a known Hekma defect, recorded for a fix.
+**What `hekma agent show` says.** When the local Service Host supervises the
+agent, `hekma agent show` and `list` passively read the live
+`acp_context_usage` (for example `used` 52896 of `size` 1000000, with its
+cost) and updated `usage_gap` notice from the host without auto-starting
+one. When no host is running, the CLI falls back to its read-only state
+directory view.
 
 **The retained log holds the account.** The adapter sends its own
 notifications outside the protocol's session updates (`_auth/status_update`,

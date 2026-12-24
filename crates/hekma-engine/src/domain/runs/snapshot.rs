@@ -924,6 +924,9 @@ pub(crate) struct UnparkMarks {
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotPublisher {
     current: RwLock<Arc<RunSnapshot>>,
+    /// Wakes parked hold-queue waiters immediately on any snapshot publish
+    /// instead of waiting for the 250 ms re-check tick.
+    changed: tokio::sync::Notify,
 }
 
 impl SnapshotPublisher {
@@ -933,6 +936,17 @@ impl SnapshotPublisher {
             Ok(guard) => Arc::clone(&guard),
             Err(poisoned) => Arc::clone(&poisoned.into_inner()),
         }
+    }
+
+    /// Wait for the next snapshot change (register before checking `current()`
+    /// to avoid lost wakeups).
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
+    /// Wake any waiters (used on proxy stop so held calls exit immediately).
+    pub(crate) fn notify_waiters(&self) {
+        self.changed.notify_waiters();
     }
 
     /// Publish the next snapshot with `changes` applied. Called only from a
@@ -954,6 +968,8 @@ impl SnapshotPublisher {
         };
         let next = guard.with(changes, keys);
         *guard = Arc::new(next);
+        drop(guard);
+        self.changed.notify_waiters();
     }
 
     /// Replace the binding table (story 23-1: a binding job's post-commit
@@ -967,6 +983,8 @@ impl SnapshotPublisher {
         next.generation = next.generation.wrapping_add(1);
         next.bindings = Arc::new(table);
         *guard = Arc::new(next);
+        drop(guard);
+        self.changed.notify_waiters();
     }
 
     /// Stop parking the calls of `instance`'s paused state until the
@@ -1003,6 +1021,8 @@ impl SnapshotPublisher {
             all.remove(instance);
         }
         *guard = Arc::new(next);
+        drop(guard);
+        self.changed.notify_waiters();
     }
 
     /// Publish (or retire) a pending Run route (story 23-1).
@@ -1097,6 +1117,8 @@ impl SnapshotPublisher {
         next.keys.fold();
         next.identities.fold();
         *guard = Arc::new(next);
+        drop(guard);
+        self.changed.notify_waiters();
     }
 }
 

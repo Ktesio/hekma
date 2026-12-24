@@ -45,17 +45,13 @@ actually showed.
 | `interaction` | `guaranteed` (all OSes) | `contract-validated` |
 | Metering source | `self-reported` | `contract-validated` |
 | Billing-grade tokens | `—` — no billing-grade usage in the ledger — tiers attempted: observed: not-configured; sentinel: no-lines-seen; context usage reported (ACP usage_update is context-grain, never billed). The agent wrote no `KTESIO_USAGE` sentinel lines (and the upstream documentation, as read on 2026-10-23, names no base-URL override). It reports per-turn token counts inside its `session/prompt` RESULT (`inputTokens`, `outputTokens`, `cachedReadTokens` and others) — outside the v1 billing tiers, so they bill nothing | `run-verified` |
-| Context usage | the agent sends a `usage_update` (`used` and `size`, no cost) during each turn, and it surfaces under `acp_context_usage` — context-grain, never billed. The turn smoke asserts it in the engine that holds the connection; `hekma agent show` and `list` cannot show it yet (see below) | `run-verified` |
+| Context usage | the agent sends a `usage_update` (`used` and `size`, no cost) during each turn, and it surfaces under `acp_context_usage` — context-grain, never billed. When the local Service Host is running, `hekma agent show` and `list` passively overlay the live figure from the host | `run-verified` |
 
-**What `hekma agent show` says today.** The CLI's `show` and `list` read
-the state directory with their own engine, while the agent's live ACP
-connection is held by the local Service Host. So, run from the CLI, the
-`ACP context usage` row reads `— (no usage_update reported this session)`
-and the notice says `no context usage reported`, even after the agent has
-reported one. The Service Host holds the figure: its own read
-(`GET /v0/instances/<name>` on the [Control API](../control-api.md))
-carried `acp_context_usage` and `context usage reported` in the Claude Code
-run of the same day. This is a known Hekma defect, recorded for a fix.
+**What `hekma agent show` says.** When the local Service Host supervises the
+agent, `hekma agent show` and `list` passively read the live
+`acp_context_usage` and updated `usage_gap` notice from the host without
+auto-starting one. When no host is running, the CLI falls back to its
+read-only state directory view.
 
 ## Validation status
 

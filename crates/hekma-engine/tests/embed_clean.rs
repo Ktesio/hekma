@@ -1259,18 +1259,24 @@ fn the_engine_never_reads_stdin_prints_prompts_or_installs_global_process_state(
     });
     assert_eq!(
         runtimes.len(),
-        1,
-        "exactly ONE runtime construction site is permitted (Engine::open's owned \
-         runtime): {}",
+        2,
+        "exactly TWO runtime construction sites are permitted in engine.rs \
+         (Engine::build_runtime multi-thread and Engine::build_read_only_runtime \
+         current-thread): {}",
         runtimes
             .iter()
             .map(Finding::describe)
             .collect::<Vec<_>>()
             .join("; ")
     );
-    assert_eq!(
-        runtimes[0].file, "engine.rs",
-        "the runtime must be built by the Engine itself, per engine"
+    assert!(
+        runtimes.iter().all(|finding| finding.file == "engine.rs"),
+        "every runtime must be built by the Engine itself, per engine: {}",
+        runtimes
+            .iter()
+            .map(Finding::describe)
+            .collect::<Vec<_>>()
+            .join("; ")
     );
     let ambient = scan(&src, &|line| {
         line.contains("Handle::current") || line.contains("Handle::try_current")

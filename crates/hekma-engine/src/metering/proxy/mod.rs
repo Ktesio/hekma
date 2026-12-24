@@ -558,6 +558,8 @@ impl MeteringProxy {
             beyond_loopback,
             #[cfg(test)]
             ensure_delay: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            timeout_override: std::sync::Mutex::new(None),
         });
         let (stop, stop_rx) = tokio::sync::watch::channel(None);
         let acceptor = options
@@ -757,6 +759,10 @@ fn spawn_sweeper(
 /// handshake (story 22-5; the Control API listener's bound).
 const HANDSHAKE_BOUND: Duration = Duration::from_secs(10);
 
+/// Backoff after a transient `listener.accept()` error (e.g. `EMFILE`) so the
+/// accept loop never spins at 100% CPU.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
 /// The first byte of a TLS record carrying a handshake (a ClientHello).
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
@@ -790,6 +796,7 @@ async fn accept_connection(
     peer_loopback: bool,
     shared: Arc<forward::ProxyShared>,
     acceptor: Option<tokio_rustls::TlsAcceptor>,
+    _conn_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let Some(acceptor) = acceptor else {
         return serve_connection(stream, shared, peer_loopback).await;
@@ -817,6 +824,8 @@ async fn accept_loop(
     acceptor: Option<tokio_rustls::TlsAcceptor>,
     peers_as_remote: bool,
 ) -> Option<TcpListener> {
+    let max_connections = shared.max_calls.saturating_mul(2).max(64);
+    let conn_sem = Arc::new(Semaphore::new(max_connections));
     let mut connections = tokio::task::JoinSet::new();
     let (grace, keep) = loop {
         tokio::select! {
@@ -825,7 +834,30 @@ async fn accept_loop(
                 break asked.unwrap_or((Duration::ZERO, false));
             }
             accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else { continue };
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        shared.note_accept_error(&err);
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        continue;
+                    }
+                };
+                // Reap finished connections before checking the cap.
+                while connections.try_join_next().is_some() {}
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    // Connection cap reached: count, surface a rate-limited
+                    // diagnostic, and close the excess socket cleanly instead
+                    // of growing tasks and file descriptors unboundedly.
+                    shared
+                        .counters
+                        .busy
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    shared.note_accept_error(&std::io::Error::other(
+                        "connection cap reached; dropping excess connection",
+                    ));
+                    drop(stream);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 // Story 22-5: each connection's peer scope, stamped once.
                 let peer_loopback = peer_is_loopback(peer.ip()) && !peers_as_remote;
@@ -834,9 +866,8 @@ async fn accept_loop(
                     peer_loopback,
                     Arc::clone(&shared),
                     acceptor.clone(),
+                    permit,
                 ));
-                // Reap finished connections so the set stays small.
-                while connections.try_join_next().is_some() {}
             }
         }
     };
@@ -849,12 +880,13 @@ async fn accept_loop(
         drop(listener);
         None
     };
-    // Story 23-4: stopping from now on — a parked call answers the
-    // retryable `hekma_hold_interrupted` within its re-check tick instead
-    // of waiting out the grace to be aborted unanswered.
+    // Story 23-4: stopping from now on — wake parked calls immediately so
+    // they answer the retryable `hekma_hold_interrupted` at once.
     shared
         .stopping
         .store(true, std::sync::atomic::Ordering::Release);
+    shared.holds.notify_all();
+    shared.snapshot.notify_waiters();
     // In-flight calls finish within the grace; the rest are aborted (their
     // drop guards record `shutdown`).
     let deadline = tokio::time::Instant::now() + grace;

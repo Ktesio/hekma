@@ -1457,7 +1457,7 @@ impl Supervisor {
     /// CAUSE is not kept in the record — it rides in the event log, which
     /// `instance_status` falls back to. Best-effort (a store hiccup here is
     /// never a panic).
-    fn settle_terminal_record(
+    pub(super) fn settle_terminal_record(
         &self,
         registry: &Registry,
         name: &InstanceName,
@@ -2213,6 +2213,43 @@ impl Supervisor {
                 }
             }
         }
+        // Second pass: reconcile any instance left stuck in an active or
+        // transitional state (`starting`/`stopping`/`running`/`paused`) with
+        // no active spawn record (for example, a host killed before its
+        // write-ahead record committed) honestly to `failed` so it is never
+        // wedged.
+        if let Ok(instances) = registry.list() {
+            for inst in instances {
+                if !matches!(
+                    inst.state,
+                    LifecycleState::Starting
+                        | LifecycleState::Stopping
+                        | LifecycleState::Running
+                        | LifecycleState::Paused
+                ) {
+                    continue;
+                }
+                if self.instances.running.contains_key(&inst.name)
+                    || self.skipped_live.contains(&inst.name)
+                {
+                    continue;
+                }
+                let detail = format!(
+                    "previous engine exited while instance was '{}' without an active launch \
+                     record — reconciled to failed on restart",
+                    inst.state.as_str()
+                );
+                let _ = self.ensure_log_dir(registry, &inst.name);
+                let _ = self.transition(
+                    registry,
+                    &inst.name,
+                    inst.state,
+                    LifecycleState::Failed,
+                    TransitionCause::crashed(detail.clone()),
+                );
+                self.emit_diagnostic(&format!("{}: {detail}", inst.name.as_str()));
+            }
+        }
         // Story 21-2: a Run left open by a relaunch that never ran ends now.
         self.end_runs_without_a_process(registry);
         // Story 23-1: decide the legacy root route once per open, after every
@@ -2407,7 +2444,13 @@ impl Supervisor {
                 return;
             }
         };
-        if matches!(state, LifecycleState::Running | LifecycleState::Paused) {
+        if matches!(
+            state,
+            LifecycleState::Starting
+                | LifecycleState::Stopping
+                | LifecycleState::Running
+                | LifecycleState::Paused
+        ) {
             let last = record
                 .last_known_cause
                 .as_deref()
