@@ -442,6 +442,7 @@ struct EngineInner {
     registry: crate::domain::bounded::RegistryCell,
     supervisor: crate::domain::bounded::SupervisorCell,
     lock_timing: Arc<crate::domain::timed_mutex::LockTiming>,
+    approvals: Arc<crate::acp::ApprovalRegistry>,
     /// The supervisor's event bus clone (story 7-2): held OUTSIDE the mutex so
     /// [`Engine::subscribe`] hands out receivers without ever contending on
     /// the supervisor lock. Both clones share one broadcast channel.
@@ -936,6 +937,7 @@ impl Engine {
             supervisor.emit_open_note(&note);
         }
         let events = supervisor.event_bus();
+        let approvals = supervisor.approvals();
         let run_snapshot = Arc::clone(registry.run_publisher());
         let credential_reader = Mutex::new(registry.open_credential_reader(false)?);
         let calls_dir = registry.calls_dir();
@@ -966,6 +968,7 @@ impl Engine {
                 ),
             ),
             lock_timing,
+            approvals,
             events,
             run_snapshot,
             credential_reader,
@@ -1080,6 +1083,7 @@ impl Engine {
         let rt = Self::build_read_only_runtime()?;
         let supervisor = Supervisor::with_runtime(rt.handle().clone());
         let events = supervisor.event_bus();
+        let approvals = supervisor.approvals();
         let run_snapshot = Arc::clone(registry.run_publisher());
         let credential_reader = Mutex::new(registry.open_credential_reader(true)?);
         let calls_dir = registry.calls_dir();
@@ -1108,6 +1112,7 @@ impl Engine {
                 ),
             ),
             lock_timing,
+            approvals,
             events,
             run_snapshot,
             credential_reader,
@@ -2339,7 +2344,8 @@ impl Engine {
         let cost_cap = resolution.dollars;
         let action = resolution.effective_action;
         let is_acp = crate::acp::is_acp_kind(&instance.kind);
-        let metering_source = if is_acp {
+        let is_claude = crate::adapter::claude::is_claude_kind(&instance.kind);
+        let metering_source = if is_acp || is_claude {
             // The active source for the acp kind resolves from the effective
             // config (start + Fleet read agree); a degraded read stays the
             // honest "unknown" fallback (the same posture as the snapshot
@@ -2950,6 +2956,32 @@ impl Engine {
             })
         })
         .await
+    }
+
+    /// List currently pending interactive ACP permission approvals (Phase 2B),
+    /// optionally filtered by instance name. Lock-free on the engine locks.
+    pub async fn list_pending_approvals(
+        &self,
+        instance: Option<&str>,
+    ) -> Vec<crate::acp::PendingApprovalView> {
+        self.inner.approvals.list(instance)
+    }
+
+    /// Approve or deny a pending interactive ACP permission request (Phase 2B).
+    /// Lock-free on the engine locks.
+    pub async fn decide_approval(
+        &self,
+        id: &str,
+        allow: bool,
+        always: bool,
+    ) -> Result<crate::acp::ApprovalDecisionResult, EngineError> {
+        self.inner
+            .approvals
+            .decide(id, allow, always)
+            .map_err(|detail| EngineError::InteractionUnavailable {
+                name: id.to_string(),
+                detail,
+            })
     }
 
     /// The persisted ACP session id for an instance, when its spawn record
@@ -5303,6 +5335,28 @@ impl Blocking<'_> {
     /// Blocking [`Engine::instance_status`] (story 1-6, AC9).
     pub fn instance_status(&self, name: &str) -> Result<InstanceStatus, EngineError> {
         self.engine.rt.block_on(self.engine.instance_status(name))
+    }
+
+    /// Blocking [`Engine::list_pending_approvals`].
+    pub fn list_pending_approvals(
+        &self,
+        instance: Option<&str>,
+    ) -> Vec<crate::acp::PendingApprovalView> {
+        self.engine
+            .rt
+            .block_on(self.engine.list_pending_approvals(instance))
+    }
+
+    /// Blocking [`Engine::decide_approval`].
+    pub fn decide_approval(
+        &self,
+        id: &str,
+        allow: bool,
+        always: bool,
+    ) -> Result<crate::acp::ApprovalDecisionResult, EngineError> {
+        self.engine
+            .rt
+            .block_on(self.engine.decide_approval(id, allow, always))
     }
 
     /// Blocking [`Engine::acp_session_id`].

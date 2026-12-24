@@ -173,14 +173,16 @@ impl Supervisor {
         mode: DrainMode,
     ) {
         // Engine-observed instances report usage through the metering proxy,
-        // not stdout/stderr sentinels — skip unnecessary per-tick log opens.
-        if self
-            .instances
-            .running
-            .get(name)
-            .is_some_and(|s| s.metering_source == "engine-observed")
-        {
-            return;
+        // not stdout/stderr sentinels — skip unnecessary per-tick log opens,
+        // except for `--kind claude` whose stdout also carries its `session_id`
+        // for `--resume` and `--open`.
+        if let Some(s) = self.instances.running.get(name) {
+            if s.metering_source == "engine-observed" {
+                if s.is_claude {
+                    self.drain_usage_for(registry, name, mode);
+                }
+                return;
+            }
         }
         self.drain_usage_for(registry, name, mode);
         if self.instances.running.get(name).is_some_and(|s| s.is_acp) {
@@ -310,7 +312,55 @@ impl Supervisor {
                 new_cursor: consumed,
             } => {
                 let block = String::from_utf8_lossy(&tail[range]);
-                let parsed = self.shared.usage_source.drain(&block);
+                let is_claude_stdout = channel == UsageChannel::Stdout
+                    && self
+                        .instances
+                        .running
+                        .get(name)
+                        .is_some_and(|s| s.is_claude);
+                let mut parsed = if metering_source == "engine-observed" {
+                    Vec::new()
+                } else {
+                    self.shared.usage_source.drain(&block)
+                };
+                if is_claude_stdout {
+                    let mut latest_session: Option<String> = None;
+                    for raw_line in block.lines() {
+                        if let Some(ev) = crate::adapter::claude::parse_stream_json_line(raw_line) {
+                            if let Some(sid) = ev.session_id {
+                                latest_session = Some(sid);
+                            }
+                            if metering_source != "engine-observed" {
+                                if let Some((input_tokens, output_tokens, cached_tokens)) = ev.usage
+                                {
+                                    if let Some(s) = self.instances.running.get_mut(name) {
+                                        let sequence = s.claude_usage_seq;
+                                        s.claude_usage_seq = s.claude_usage_seq.saturating_add(1);
+                                        parsed.push(crate::ports::ParsedUsage {
+                                            sequence,
+                                            input_tokens,
+                                            output_tokens,
+                                            cached_tokens,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(sid) = latest_session {
+                        let changed = self
+                            .instances
+                            .running
+                            .get(name)
+                            .and_then(|s| s.claude_session_id.as_deref())
+                            != Some(sid.as_str());
+                        if changed && registry.set_acp_session_id(name, Some(&sid)).is_ok() {
+                            if let Some(s) = self.instances.running.get_mut(name) {
+                                s.claude_session_id = Some(sid);
+                            }
+                        }
+                    }
+                }
                 // Story 14-3 (T3): a parsed sentinel line on EITHER channel is
                 // the instance's "sentinel: lines seen" state — the honest gap
                 // notice reports it instead of "no lines seen" once any line

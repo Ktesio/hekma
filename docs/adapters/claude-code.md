@@ -5,11 +5,32 @@ description: 'Claude Code under Hekma — through the third-party claude-agent-a
 
 # Claude Code
 
-Anthropic's Claude Code has no native ACP mode; it integrates through a
-third-party ACP adapter that wraps the Claude Agent SDK and speaks the
-protocol on its behalf. Hekma ships no such adapter — treat any third-party
-one as its own supply-chain decision (see
-[Supported Agents](../agents.md#acp-agents---kind-acp)).
+Claude Code can run under Hekma in two ways:
+
+1. **Native first-party `--kind claude` adapter (zero third-party wrapper):**
+   drives the `claude` CLI directly in streaming NDJSON mode
+   (`claude -p --input-format stream-json --output-format stream-json --verbose`),
+   automatically sets `ANTHROPIC_BASE_URL` (and `ANTHROPIC_API_KEY` under key
+   custody), persists the Claude `session_id` across restarts (`--resume`),
+   captures self-reported usage when not proxy-metered, and supports
+   `hekma agent start <name> --open`:
+
+   ```bash
+   hekma agent register my-claude --kind claude \
+     --set provider.upstream=https://api.anthropic.com \
+     --set provider.api_key=secret:ANTHROPIC_API_KEY
+   hekma agent start my-claude
+   ```
+
+   Override the executable path with `claude.command` if `claude` is not on
+   `PATH`, or run with `provider.custody=off` and no `provider.api_key` to
+   meter a Claude subscription sign-in through the proxy without key custody.
+
+2. **Third-party ACP adapter (`--kind acp` via `claude-agent-acp`):**
+   integrates through a third-party ACP adapter that wraps the Claude Agent SDK
+   and speaks ACP v1 on its behalf. Hekma ships no such adapter — treat any
+   third-party one as its own supply-chain decision (see
+   [Supported Agents](../agents.md#acp-agents---kind-acp)).
 
 The adapter run here is the npm package
 `@agentclientprotocol/claude-agent-acp` at `0.117.1`, whose executable is

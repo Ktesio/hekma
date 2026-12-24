@@ -1520,3 +1520,32 @@ pub(crate) struct BindingCredentialRequest {
     /// The credential class as its wire string.
     pub class: String,
 }
+
+/// `GET /v0/approvals` response: pending interactive ACP permission requests.
+#[derive(Serialize)]
+pub(crate) struct ApprovalsDocument {
+    pub schema_version: u32,
+    pub approvals: Vec<hekma_engine::PendingApprovalView>,
+}
+
+/// `POST /v0/approvals/{id}/decide` request body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApprovalDecideRequest {
+    /// `"allow"` or `"deny"`.
+    pub decision: String,
+    /// When `true`, prefer `allow_always` / `reject_always` when offered.
+    #[serde(default)]
+    pub always: bool,
+}
+
+/// `POST /v0/approvals/{id}/decide` response body.
+#[derive(Serialize)]
+pub(crate) struct ApprovalDecideDocument {
+    pub schema_version: u32,
+    pub id: String,
+    pub instance: String,
+    pub decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+}

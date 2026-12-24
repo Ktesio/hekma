@@ -1,14 +1,17 @@
 //! `hekma agent start <name> --open`: launch the agent's own interactive app on
 //! the same session, with its model calls still routed through Hekma.
 //!
-//! Currently supports `opencode` (`--kind acp` with `acp.command` naming
-//! `opencode`). Runs pre-flight checks BEFORE calling `POST /v0/instances/{name}/start`
-//! so an unsupported agent or non-interactive invocation starts nothing.
+//! Supports `opencode`, `claude` (`--kind claude` or `claude-agent-acp`),
+//! `codex`, `gemini`, `aider`, `goose`, and `hermes` (`hermes-acp`) via
+//! [`OpenAppProfile`]. Runs pre-flight checks BEFORE calling
+//! `POST /v0/instances/{name}/start` so an unsupported agent or non-interactive
+//! invocation starts nothing.
 //!
 //! Under key custody (the default when `provider.api_key` is set), opens a
 //! short-lived child Run under the agent's Run (`POST /v0/runs`,
-//! `issue_credentials: true`), hands that child Run Key to the app in
-//! `OPENAI_API_KEY` and `HEKMA_RUN_KEY` (never the real provider key), strips
+//! `issue_credentials: true`), hands that child Run Key to the app in its
+//! provider-format API key env var (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or
+//! `GEMINI_API_KEY`) and `HEKMA_RUN_KEY` (never the real provider key), strips
 //! ambient provider variables from the app's environment, and closes the child
 //! Run as soon as the app exits (revoking the key immediately).
 
@@ -130,19 +133,6 @@ pub(crate) fn open_after_start(
     })?;
     let blocking = engine.blocking();
 
-    let session_id = resolve_session_id(name, start_doc, || {
-        blocking.acp_session_id(name).ok().flatten()
-    })
-    .ok_or_else(|| {
-        open_failed(
-            name,
-            host_pid,
-            "no ACP session id was recorded for this start, so the app cannot be opened on \
-                 the same session"
-                .to_string(),
-        )
-    })?;
-
     let effective = blocking
         .effective_config(name, ConfigLayer::empty())
         .map_err(|err| {
@@ -153,19 +143,28 @@ pub(crate) fn open_after_start(
             )
         })?;
 
-    let command = effective
-        .value("acp.command")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
+    let (profile, command) =
+        resolve_open_profile(&entry.kind, Some(&effective)).ok_or_else(|| {
             open_failed(
                 name,
                 host_pid,
-                "acp.command is unset, so there is no app executable to launch".to_string(),
+                "no supported interactive app profile matched this agent's kind/command"
+                    .to_string(),
             )
         })?;
+
+    let session_id = resolve_session_id(name, start_doc, || {
+        blocking.acp_session_id(name).ok().flatten()
+    });
+    if profile == OpenAppProfile::Opencode && session_id.is_none() {
+        return Err(open_failed(
+            name,
+            host_pid,
+            "no ACP session id was recorded for this start, so opencode cannot be opened on \
+             the same session"
+                .to_string(),
+        ));
+    }
 
     let memory_dir = blocking
         .memory_status(name)
@@ -266,7 +265,7 @@ pub(crate) fn open_after_start(
     let host_env: BTreeMap<String, String> = std::env::vars().collect();
     let plan = build_open_launch(OpenLaunchInputs {
         command: &command,
-        session_id: &session_id,
+        session_id: session_id.as_deref().unwrap_or(""),
         agent_home: Path::new(&entry.agent_home),
         effective: &effective,
         resolved_secrets: &resolved_secrets,
@@ -516,9 +515,153 @@ fn lookup_host_env<'a>(
     }
 }
 
-/// Build the command, arguments and environment for opening `opencode` on the
-/// supervised agent's session.
+/// Interactive CLI app profiles supported by `hekma agent start <name> --open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenAppProfile {
+    Opencode,
+    Claude,
+    Codex,
+    Gemini,
+    Aider,
+    Goose,
+    Hermes,
+}
+
+impl OpenAppProfile {
+    /// Detect the profile from a command name/path (handles Unix/Windows paths
+    /// and `.exe`/`.cmd`/`.bat` suffixes).
+    pub(crate) fn from_command(cmd: &str) -> Option<Self> {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let file_name = trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let stem = file_name
+            .strip_suffix(".exe")
+            .or_else(|| file_name.strip_suffix(".cmd"))
+            .or_else(|| file_name.strip_suffix(".bat"))
+            .unwrap_or(file_name.as_str());
+        match stem {
+            "opencode" => Some(Self::Opencode),
+            "claude" | "claude-agent-acp" => Some(Self::Claude),
+            "codex" | "codex-acp" => Some(Self::Codex),
+            "gemini" => Some(Self::Gemini),
+            "aider" => Some(Self::Aider),
+            "goose" => Some(Self::Goose),
+            "hermes" | "hermes-acp" => Some(Self::Hermes),
+            _ => None,
+        }
+    }
+
+    /// Default provider wire format for this app when `provider.format` is unset.
+    fn default_provider_format(self) -> &'static str {
+        match self {
+            Self::Claude => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Opencode | Self::Codex | Self::Aider | Self::Goose | Self::Hermes => "openai",
+        }
+    }
+
+    /// Interactive executable to launch for this profile. When `configured_cmd`
+    /// is an ACP wrapper (`claude-agent-acp`, `codex-acp`, `hermes-acp`), maps
+    /// to the underlying interactive CLI binary; otherwise keeps the configured
+    /// path verbatim.
+    fn interactive_exec(self, configured_cmd: &str) -> String {
+        let file_name = configured_cmd
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let stem = file_name
+            .strip_suffix(".exe")
+            .or_else(|| file_name.strip_suffix(".cmd"))
+            .or_else(|| file_name.strip_suffix(".bat"))
+            .unwrap_or(file_name.as_str());
+        match (self, stem) {
+            (Self::Claude, "claude-agent-acp") => "claude".to_string(),
+            (Self::Codex, "codex-acp") => "codex".to_string(),
+            (Self::Hermes, "hermes-acp") => "hermes".to_string(),
+            _ => configured_cmd.trim().to_string(),
+        }
+    }
+
+    /// CLI arguments to launch the interactive app.
+    fn launch_args(self, session_id: &str, agent_home: &Path) -> Vec<String> {
+        match self {
+            Self::Opencode => vec![
+                "--standalone".to_string(),
+                "--session".to_string(),
+                session_id.to_string(),
+                agent_home.to_string_lossy().into_owned(),
+            ],
+            Self::Claude => {
+                if !session_id.is_empty() {
+                    vec!["--resume".to_string(), session_id.to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+            Self::Goose => vec!["session".to_string()],
+            Self::Codex | Self::Gemini | Self::Aider | Self::Hermes => Vec::new(),
+        }
+    }
+}
+
+/// Resolve `(profile, command)` for `--open` from `(kind, effective_config)`.
+pub(crate) fn resolve_open_profile(
+    kind: &str,
+    effective: Option<&EffectiveConfig>,
+) -> Option<(OpenAppProfile, String)> {
+    if kind == "claude" {
+        let cmd = effective
+            .and_then(|cfg| cfg.value("claude.command"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("claude")
+            .to_string();
+        return Some((OpenAppProfile::Claude, cmd));
+    }
+    if kind == "acp" {
+        let cmd = effective
+            .and_then(|cfg| cfg.value("acp.command"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let profile = OpenAppProfile::from_command(cmd)?;
+        return Some((profile, cmd.to_string()));
+    }
+    None
+}
+
+/// Resolve `(base_url_env, api_key_env)` from `provider.format` (or profile default).
+fn provider_env_vars(
+    profile: OpenAppProfile,
+    effective: &EffectiveConfig,
+) -> (&'static str, &'static str) {
+    let fmt = effective
+        .value("provider.format")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| profile.default_provider_format());
+    match fmt.to_ascii_lowercase().as_str() {
+        "anthropic" => ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"),
+        "gemini" => ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"),
+        _ => ("OPENAI_BASE_URL", "OPENAI_API_KEY"),
+    }
+}
+
+/// Build the command, arguments and environment for opening the agent's
+/// interactive app on the supervised agent's session.
 pub(crate) fn build_open_launch(inputs: OpenLaunchInputs<'_>) -> OpenLaunchPlan {
+    let profile = OpenAppProfile::from_command(inputs.command).unwrap_or(OpenAppProfile::Opencode);
+    let (base_url_var, api_key_var) = provider_env_vars(profile, inputs.effective);
     let mut env = BTreeMap::new();
     let os = inputs.os;
     if inputs.custody_on {
@@ -552,16 +695,16 @@ pub(crate) fn build_open_launch(inputs: OpenLaunchInputs<'_>) -> OpenLaunchPlan 
     }
 
     if let Some(base_url) = inputs.metering_base_url {
-        insert_env(&mut env, "OPENAI_BASE_URL", base_url.to_string(), os);
+        insert_env(&mut env, base_url_var, base_url.to_string(), os);
     }
 
     if inputs.custody_on {
         if let Some(run_key) = inputs.child_run_key {
-            insert_env(&mut env, "OPENAI_API_KEY", run_key.to_string(), os);
+            insert_env(&mut env, api_key_var, run_key.to_string(), os);
             insert_env(&mut env, "HEKMA_RUN_KEY", run_key.to_string(), os);
         }
     } else if let Some(real_key) = inputs.resolved_secrets.get("provider.api_key") {
-        insert_env(&mut env, "OPENAI_API_KEY", real_key.clone(), os);
+        insert_env(&mut env, api_key_var, real_key.clone(), os);
     }
 
     if inputs.isolate_home {
@@ -573,13 +716,8 @@ pub(crate) fn build_open_launch(inputs: OpenLaunchInputs<'_>) -> OpenLaunchPlan 
     }
 
     OpenLaunchPlan {
-        exec: inputs.command.to_string(),
-        args: vec![
-            "--standalone".to_string(),
-            "--session".to_string(),
-            inputs.session_id.to_string(),
-            inputs.agent_home.to_string_lossy().into_owned(),
-        ],
+        exec: profile.interactive_exec(inputs.command),
+        args: profile.launch_args(inputs.session_id, inputs.agent_home),
         cwd: inputs.agent_home.to_path_buf(),
         clear_env: inputs.custody_on,
         env,
@@ -604,11 +742,17 @@ fn check_supported_app(
     kind: &str,
     effective: Option<&EffectiveConfig>,
 ) -> Result<(), Box<dyn Error>> {
+    if kind == "claude" {
+        return Ok(());
+    }
     if kind != "acp" {
         return Err(Box::new(AgentOpenUnsupported::split_why(
             format!("'{name}' cannot be opened with --open"),
             ": ",
-            format!("'{name}' uses the '{kind}' kind, and --open currently supports opencode only"),
+            format!(
+                "'{name}' uses the '{kind}' kind, and --open supports claude and supported acp \
+                 agents (opencode, claude, codex, gemini, aider, goose, hermes)"
+            ),
             "; start it without --open and use ",
             format!("hekma agent send {name} and hekma agent logs {name} --follow"),
         )));
@@ -623,11 +767,14 @@ fn check_supported_app(
         // missing-command diagnostic runs.
         return Ok(());
     };
-    if !is_opencode_command(cmd) {
+    if OpenAppProfile::from_command(cmd).is_none() {
         return Err(Box::new(AgentOpenUnsupported::split_why(
             format!("'{name}' cannot be opened with --open"),
             ": ",
-            format!("'{name}' runs '{cmd}', and --open currently supports opencode only"),
+            format!(
+                "'{name}' runs '{cmd}', which has no interactive --open profile (supported: \
+                 opencode, claude, codex, gemini, aider, goose, hermes)"
+            ),
             "; start it without --open and use ",
             format!("hekma agent send {name} and hekma agent logs {name} --follow"),
         )));
@@ -637,18 +784,9 @@ fn check_supported_app(
 
 /// Whether `acp.command` points to the `opencode` executable. Handles bare
 /// names, Unix/Windows paths, and Windows `.exe`/`.cmd`/`.bat` extensions.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_opencode_command(cmd: &str) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Split on both `/` and `\` so Windows paths are parsed cleanly on Unix
-    // hosts too (and vice versa).
-    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
-    matches!(
-        file_name.to_ascii_lowercase().as_str(),
-        "opencode" | "opencode.exe" | "opencode.cmd" | "opencode.bat"
-    )
+    OpenAppProfile::from_command(cmd) == Some(OpenAppProfile::Opencode)
 }
 
 fn refuse_without_terminal(
@@ -759,22 +897,92 @@ mod tests {
     }
 
     #[test]
-    fn check_supported_app_accepts_opencode_and_refuses_others() {
+    fn check_supported_app_accepts_known_profiles_and_refuses_others() {
         let oc = effective_from_toml("[acp]\ncommand = \"opencode\"\nargs = \"acp\"\n");
         assert!(check_supported_app("coder", "acp", Some(&oc)).is_ok());
+
+        // Native claude kind and supported ACP profiles are accepted.
+        assert!(check_supported_app("cc", "claude", None).is_ok());
+        for cmd in [
+            "claude-agent-acp",
+            "codex-acp",
+            "gemini",
+            "aider",
+            "goose",
+            "hermes-acp",
+        ] {
+            let cfg = effective_from_toml(&format!("[acp]\ncommand = \"{cmd}\"\n"));
+            assert!(
+                check_supported_app("agent", "acp", Some(&cfg)).is_ok(),
+                "{cmd} should be supported"
+            );
+        }
 
         // Unset acp.command defers to /start.
         let unset = effective_from_toml("");
         assert!(check_supported_app("coder", "acp", Some(&unset)).is_ok());
 
-        // Non-opencode ACP agent refused with exit 5.
-        let claude = effective_from_toml("[acp]\ncommand = \"claude-agent-acp\"\n");
-        let err = check_supported_app("cc", "acp", Some(&claude)).unwrap_err();
+        // Unknown custom ACP agent refused with exit 5.
+        let custom = effective_from_toml("[acp]\ncommand = \"my-custom-acp-bot\"\n");
+        let err = check_supported_app("cc", "acp", Some(&custom)).unwrap_err();
         assert!(err.is::<AgentOpenUnsupported>(), "{err}");
 
-        // Non-ACP kind refused with exit 5.
+        // Non-ACP/claude kind refused with exit 5.
         let err = check_supported_app("h", "hermes", None).unwrap_err();
         assert!(err.is::<AgentOpenUnsupported>(), "{err}");
+    }
+
+    #[test]
+    fn build_open_launch_adapts_env_and_args_for_claude_and_gemini() {
+        let claude_eff = effective_from_toml("[provider]\napi_key = \"secret:ANT_KEY\"\n");
+        let host_env = BTreeMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
+        let plan = build_open_launch(OpenLaunchInputs {
+            command: "claude-agent-acp",
+            session_id: "ses_claude_42",
+            agent_home: Path::new("/tmp/cc"),
+            effective: &claude_eff,
+            resolved_secrets: &BTreeMap::new(),
+            memory_dir: None,
+            metering_base_url: Some("http://127.0.0.1:8400/_hekma/runs/run_cc"),
+            custody_on: true,
+            isolate_home: false,
+            child_run_key: Some("hk_run_cc"),
+            host_env: &host_env,
+            os: OsId::Macos,
+        });
+        assert_eq!(plan.exec, "claude");
+        assert_eq!(plan.args, vec!["--resume", "ses_claude_42"]);
+        assert_eq!(
+            plan.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:8400/_hekma/runs/run_cc")
+        );
+        assert_eq!(
+            plan.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("hk_run_cc")
+        );
+        assert!(!plan.env.contains_key("OPENAI_API_KEY"));
+
+        let gemini_eff = effective_from_toml("[provider]\nformat = \"gemini\"\n");
+        let plan_g = build_open_launch(OpenLaunchInputs {
+            command: "gemini",
+            session_id: "",
+            agent_home: Path::new("/tmp/gem"),
+            effective: &gemini_eff,
+            resolved_secrets: &BTreeMap::new(),
+            memory_dir: None,
+            metering_base_url: Some("http://127.0.0.1:8400/_hekma/runs/run_g"),
+            custody_on: false,
+            isolate_home: false,
+            child_run_key: None,
+            host_env: &host_env,
+            os: OsId::Linux,
+        });
+        assert_eq!(plan_g.exec, "gemini");
+        assert!(plan_g.args.is_empty());
+        assert_eq!(
+            plan_g.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:8400/_hekma/runs/run_g")
+        );
     }
 
     #[test]

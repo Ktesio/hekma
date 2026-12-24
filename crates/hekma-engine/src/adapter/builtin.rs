@@ -90,18 +90,17 @@ pub const ACP_API_KEY_ENV_VAR: &str = "OPENAI_API_KEY";
 /// Every native kind [`native`] resolves, in the order a listing shows them.
 pub const NATIVE_KINDS: &[&str] = &[
     crate::acp::ACP_KIND,
+    crate::adapter::claude::CLAUDE_KIND,
     hekma_adapters_hermes::HERMES_KIND,
     "mock",
 ];
 
 /// Resolve a native `kind` to a boxed builtin adapter, or `None` if unknown.
 ///
-/// The table carries three kinds: the inert `mock` (the conformance
+/// The table carries four kinds: the inert `mock` (the conformance
 /// stand-in), the launchable `hermes` builtin (story 6-2, the first
-/// launchable native adapter), and the launchable `acp` builtin (story 14-1,
-/// spine AD-19 — the transport core; its START launch comes from the
-/// instance's `acp.command`/`acp.args` config keys at start time, so unlike
-/// hermes it declares no code-declared launch here).
+/// launchable native adapter), the launchable `acp` builtin (story 14-1,
+/// spine AD-19), and the first-party native `claude` builtin (Phase 2B).
 pub fn native(kind: &str) -> Option<Box<dyn AgentAdapter>> {
     match kind {
         "mock" => Some(Box::new(BuiltinMock::new())),
@@ -109,6 +108,9 @@ pub fn native(kind: &str) -> Option<Box<dyn AgentAdapter>> {
             Some(Box::new(hekma_adapters_hermes::HermesAdapter::new()))
         }
         crate::acp::ACP_KIND => Some(Box::new(BuiltinAcp::new())),
+        crate::adapter::claude::CLAUDE_KIND => {
+            Some(Box::new(crate::adapter::claude::BuiltinClaude::new()))
+        }
         _ => None,
     }
 }
@@ -140,6 +142,34 @@ pub fn native_launch(kind: &str) -> Option<StartLaunch> {
 /// so the mapping can never drift from the adapter that declares it.
 pub fn native_config_mapping(kind: &str) -> Option<ConfigMapping> {
     native(kind).map(|adapter| adapter.config_mapping())
+}
+
+/// Provider-format-aware variant of [`native_config_mapping`] for built-in
+/// multi-provider adapters: for `acp`, maps `metering.base_url` and
+/// `provider.api_key` to the provider's env vars (`OPENAI_*`, `ANTHROPIC_*`,
+/// or `GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY`).
+pub(crate) fn native_config_mapping_for(
+    kind: &str,
+    format: crate::domain::config::ProviderFormat,
+) -> Option<ConfigMapping> {
+    if kind == crate::acp::ACP_KIND {
+        return Some(
+            ConfigMapping::new()
+                .with(
+                    crate::domain::METERING_BASE_URL_KEY,
+                    ConfigTarget::env(format.base_url_env_var()),
+                )
+                .with(
+                    crate::domain::config::PROVIDER_API_KEY_KEY,
+                    ConfigTarget::env(format.api_key_env_var()),
+                )
+                .with(
+                    crate::domain::MEMORY_DIR_KEY,
+                    ConfigTarget::env(ACP_MEMORY_HOME_ENV_VAR),
+                ),
+        );
+    }
+    native_config_mapping(kind)
 }
 
 /// The engine's builtin `mock` adapter (shipping counterpart of the conformance

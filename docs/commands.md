@@ -276,7 +276,7 @@ running
 The bare state word (`running`) on the last line stays for this release and goes in the next minor; a script should read `--json` instead. On a terminal, a dim `next: hekma agent logs my-agent --follow` line follows on stderr, and a start that takes longer than a second shows a waiting line on stderr until it returns (see [Output and colour](output.md#verb-lines)).
 
 - `--follow` (`-f`) — after the start, follow the agent's output as `hekma agent logs <name> --follow` does, until it stops or pauses. Not with `--open` or `--json`.
-- `--open` — once the agent runs, launch its own interactive app on the same session with its model calls still routed through Hekma's metering proxy (currently supports `opencode`, launched as `<acp.command> --standalone --session <session_id> <agent_home>`). Needs a terminal on stdin and stdout and refuses under `CI` (exit `2`, `hekma::agent::open_needs_terminal`); an agent whose app is not supported is refused before anything starts (exit `5`, `hekma::agent::open_unsupported`). Under [key custody](run-keys.md#key-custody-preview--not-yet-supported) Hekma opens a short-lived child Run for the app, hands it that child's Run Key in `OPENAI_API_KEY` and `HEKMA_RUN_KEY` (never the real provider key), strips ambient provider variables, and closes the child Run as soon as the app exits (revoking the key at once; if `hekma` itself is abruptly killed before cleanup, the child Run stays open until `hekma agent stop <name>` or `hekma run close <id>`). When you close the app, the supervised agent keeps running under the local Service Host; stop it with `hekma agent stop <name>`. Not with `--detach`, `--follow` or `--json`.
+- `--open` — once the agent runs, launch its own interactive app on the same session with its model calls still routed through Hekma's metering proxy (supports `opencode`, `claude` (`--kind claude` or `claude-agent-acp`), `codex`, `gemini`, `aider`, `goose`, and `hermes`, adapting provider env vars to `provider.format`). Needs a terminal on stdin and stdout and refuses under `CI` (exit `2`, `hekma::agent::open_needs_terminal`); an agent whose app is not supported is refused before anything starts (exit `5`, `hekma::agent::open_unsupported`). Under [key custody](run-keys.md#key-custody-preview--not-yet-supported) Hekma opens a short-lived child Run for the app, hands it that child's Run Key in its provider API key variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`) and `HEKMA_RUN_KEY` (never the real provider key), strips ambient provider variables, and closes the child Run as soon as the app exits (revoking the key at once; if `hekma` itself is abruptly killed before cleanup, the child Run stays open until `hekma agent stop <name>` or `hekma run close <id>`). When you close the app, the supervised agent keeps running under the local Service Host; stop it with `hekma agent stop <name>`. Not with `--detach`, `--follow` or `--json`.
 - `--json` — print one versioned document instead of the human lines, and no stderr notes except `--detach`'s warning: `{"schema_version": 1, "verb": "start", "name", "prior_state", "instance", "host_pid", "detached"}`. `prior_state` is the state before the start (`null` when it could not be read) and `instance` the agent's `hekma agent list --json` row after it. Not with `--follow` or `--open`.
 
 A launch failure lands the instance in `failed` with a diagnostic on stderr. Before the process spawns, the start seam can emit one-line engine diagnostics on stderr (or the host sink): a report of every launch environment variable the config mapping **overwrote** (the config value wins), and a warn-only report of config keys whose `secret:` cleartext was delivered into a **flag** target (visible on the process argv) — neither ever rejects the start.
@@ -403,7 +403,7 @@ Stdin is piped only for adapters that declare interaction support (`guaranteed` 
 
 If an agent stops draining its input (a stuck/deadlocked process), `send`'s write is bounded — it fails with a distinct diagnostic naming the timeout rather than hanging, and the instance's interaction channel stays unavailable for the rest of that session until it is stopped and started again.
 
-## `hekma agent logs <name> [--follow] [--json] [--tail <N>] [--stream <out|err|engine>]`
+## `hekma agent logs <name> [--follow] [--json] [--tail <N>] [--stream <out|err|engine>] [--raw]`
 
 Read an Agent Instance's retained output, optionally following live output.
 
@@ -414,9 +414,10 @@ hekma agent logs my-agent --json
 hekma agent logs my-agent --follow --json
 hekma agent logs my-agent --tail 20
 hekma agent logs my-agent --stream err --follow
+hekma agent logs my-agent --raw
 ```
 
-Every currently-retained line is printed to stdout in three columns, `<at>  <stream>  <text>`, in the order it was captured (append order — never re-sorted by timestamp, since same-second lines are common):
+Every currently-retained line is printed to stdout in three columns, `<at>  <stream>  <text>`, in the order it was captured (append order — never re-sorted by timestamp, since same-second lines are common). For ACP JSON-RPC and Claude Code `stream-json` agents, human mode decodes protocol frames into readable text and `[tool]` / `[turn]` summaries by default; pass `--raw` to print raw protocol lines verbatim.
 
 ```text
 2026-12-13T03:12:43Z  err     cache miss on returns.csv, fetching again
@@ -447,6 +448,14 @@ The captured output is bounded: each generation caps at 10MB, with the current g
 ```json
 {"schema_version": 1, "instance": "my-agent", "stream": "agent-out", "at": "2026-07-20T12:00:00Z", "text": "hello"}
 ```
+
+## `hekma agent chat <name>`
+
+Open an interactive turn-by-turn terminal REPL with a running agent: sends typed prompts through `POST /v0/instances/<name>/send`, streams decoded assistant output, and prompts inline `[y/N/a]` for pending interactive ACP tool approvals. Type `/approvals` to list pending approvals or `/quit` to exit.
+
+## `hekma agent approvals [--instance <name>] [--json]` and `hekma agent approve <id> --allow|--deny [--always] [--json]`
+
+When an ACP agent sets `acp.permission_mode=ask` (with optional `acp.permission_timeout_secs`, default `120`), incoming `session/request_permission` tool calls park in the Service Host instead of being auto-denied. List pending requests with `hekma agent approvals` and answer them with `hekma agent approve <id> --allow` (or `--deny`, with optional `--always` to select the agent's persistent option when offered). Unanswered requests auto-deny when their timeout expires.
 
 Lines are emitted in on-disk append order (never re-sorted by `at`, whose whole-second resolution makes ties common). An empty log emits nothing at all — zero lines, not `[]`. Under `--json`, stdout is pure NDJSON: the rotation notice and the follow-exit note go to stderr like every other diagnostic.
 

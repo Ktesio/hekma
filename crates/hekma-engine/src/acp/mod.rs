@@ -35,6 +35,7 @@
 //! availability only). OS-uniform (AD-4): everything here is cfg-free —
 //! ndJSON framing is identical on every platform.
 
+pub mod approvals;
 mod client;
 mod codec;
 mod connection;
@@ -43,8 +44,10 @@ mod updates;
 use crate::domain::{EffectiveConfig, EngineError, InstanceName};
 use crate::domain::{ACP_ARGS_KEY, ACP_COMMAND_KEY};
 
-pub(crate) use client::handshake;
-pub(crate) use connection::{AcpConnection, AcpContextUsage, PromptError};
+pub(crate) use approvals::ApprovalRegistry;
+pub use approvals::{ApprovalDecisionResult, ApprovalOptionView, PendingApprovalView};
+pub(crate) use client::handshake_with_timeout;
+pub(crate) use connection::{AcpConnection, AcpConnectionOptions, AcpContextUsage, PromptError};
 
 /// The builtin `acp` kind (spine AD-19) — the native-adapter table key the
 /// `--kind acp` registration resolves through. The same `^[a-z0-9][a-z0-9_-]*$`

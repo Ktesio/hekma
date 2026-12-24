@@ -2362,10 +2362,11 @@ pub fn logs(name: &str, args: LogsArgs) -> Result<(), Box<dyn std::error::Error>
         json,
         tail,
         stream,
+        raw,
     } = args;
     let engine = open_read_only_engine()?;
     let facade = engine.blocking();
-    let mut view = LogView::new(name, json, stream);
+    let mut view = LogView::new(name, json, stream, raw);
 
     // Fix pass (M1, review of #80): `read_agent_log` returns the byte-cursor
     // it reached ALONGSIDE its one-shot dump — this primes the follow loop's
@@ -2540,6 +2541,8 @@ pub struct LogsArgs {
     pub tail: Option<usize>,
     /// `--stream`: one stream only.
     pub stream: Option<LogStreamArg>,
+    /// `--raw`: print raw protocol lines without ACP/Claude human decoding.
+    pub raw: bool,
 }
 
 impl LogsArgs {
@@ -2582,6 +2585,7 @@ struct LogView {
     name: String,
     json: bool,
     stream: Option<LogStreamArg>,
+    raw: bool,
     /// The `(at, text)` of every engine line a budget breach wrote, read
     /// from the instance's recorded transitions (`None` until an engine line
     /// first needs it).
@@ -2593,11 +2597,12 @@ struct LogView {
 }
 
 impl LogView {
-    fn new(name: &str, json: bool, stream: Option<LogStreamArg>) -> Self {
+    fn new(name: &str, json: bool, stream: Option<LogStreamArg>, raw: bool) -> Self {
         Self {
             name: name.to_string(),
             json,
             stream,
+            raw,
             breaches: None,
             reread: false,
         }
@@ -2822,7 +2827,19 @@ fn emit_log_lines(
         } else {
             let breach =
                 view.is_breach(line, || facade.transition_events(&name).unwrap_or_default());
-            human_log_line(look, line, breach)
+            if !view.raw && line.stream == hekma_engine::LogStream::AgentOut {
+                match super::chat::decode_agent_line(&line.text) {
+                    super::chat::DecodedLog::Text(decoded) => {
+                        let mut display = line.clone();
+                        display.text = decoded;
+                        human_log_line(look, &display, breach)
+                    }
+                    super::chat::DecodedLog::Silent => continue,
+                    super::chat::DecodedLog::Passthrough => human_log_line(look, line, breach),
+                }
+            } else {
+                human_log_line(look, line, breach)
+            }
         };
         if let Err(err) = writeln!(out, "{rendered}") {
             return classify_stdout_write(err);
@@ -7530,7 +7547,7 @@ mod tests {
             log_line(LogStream::AgentOut, "o3", "t5"),
         ];
         let texts = |kept: Vec<LogLine>| kept.into_iter().map(|l| l.text).collect::<Vec<_>>();
-        let all = LogView::new("logsy", false, None);
+        let all = LogView::new("logsy", false, None, false);
         assert_eq!(texts(all.last(lines.clone(), None)).len(), 5);
         assert_eq!(texts(all.last(lines.clone(), Some(2))), ["r1", "o3"]);
         assert_eq!(
@@ -7538,11 +7555,11 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(texts(all.last(lines.clone(), Some(99))).len(), 5);
-        let out = LogView::new("logsy", false, Some(LogStreamArg::Out));
+        let out = LogView::new("logsy", false, Some(LogStreamArg::Out), false);
         assert_eq!(texts(out.last(lines.clone(), Some(2))), ["o2", "o3"]);
-        let err = LogView::new("logsy", false, Some(LogStreamArg::Err));
+        let err = LogView::new("logsy", false, Some(LogStreamArg::Err), false);
         assert_eq!(texts(err.last(lines.clone(), None)), ["r1"]);
-        let engine = LogView::new("logsy", true, Some(LogStreamArg::Engine));
+        let engine = LogView::new("logsy", true, Some(LogStreamArg::Engine), false);
         assert_eq!(texts(engine.last(lines, None)), ["e1"]);
     }
 
@@ -7553,7 +7570,7 @@ mod tests {
         use hekma_engine::LogStream;
         let event = breach_event("2026-12-13T10:00:05Z");
         let text = event.engine_line_text();
-        let mut view = LogView::new("logsy", false, None);
+        let mut view = LogView::new("logsy", false, None, false);
         let reads = std::cell::Cell::new(0);
         let read = || {
             reads.set(reads.get() + 1);
@@ -7654,7 +7671,8 @@ mod tests {
                 follow: true,
                 json: false,
                 tail: None,
-                stream: None
+                stream: None,
+                raw: false,
             }
         );
     }

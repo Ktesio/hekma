@@ -146,12 +146,25 @@ pub struct Handshake {
 ///    in time) → `session/new` + a `resume_declined` naming the failure — a
 ///    load failure is NEVER fatal to the start (the fresh session still
 ///    supervises, spine AD-19).
+#[allow(dead_code)]
 pub fn handshake(
     conn: &AcpConnection,
     cwd: &Path,
     resume: Option<&str>,
 ) -> Result<Handshake, HandshakeError> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    handshake_with_timeout(conn, cwd, resume, HANDSHAKE_TIMEOUT)
+}
+
+/// Configurable-timeout handshake supporting optional ACP `authenticate`
+/// fallback when `initialize` advertises `authMethods` and `session/new`
+/// responds with an auth error.
+pub fn handshake_with_timeout(
+    conn: &AcpConnection,
+    cwd: &Path,
+    resume: Option<&str>,
+    timeout: Duration,
+) -> Result<Handshake, HandshakeError> {
+    let deadline = Instant::now() + timeout;
     let remaining = || deadline.saturating_duration_since(Instant::now());
 
     // (1) initialize. The waiter is registered BEFORE the write so a fast
@@ -190,12 +203,22 @@ pub fn handshake(
         });
     }
 
-    // (3) Record agentCapabilities.loadSession (tolerant: absent → false).
+    // (3) Record agentCapabilities.loadSession (tolerant: absent → false) and
+    // capture the first advertised auth method (if any) for optional
+    // `authenticate` fallback if `session/new` demands authentication.
     let load_session = result
         .get("agentCapabilities")
         .and_then(|caps| caps.get("loadSession"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let auth_method_id = result
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .and_then(|methods| methods.first())
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     conn.set_load_session(load_session);
 
     // (3b) The 14-2 RESUME DECISION (D4) — the order documented on this
@@ -253,23 +276,62 @@ pub fn handshake(
             .expect("resumed implies a persisted id was offered")
             .to_string()
     } else {
-        let new_id = conn.next_request_id();
-        let new_rx = conn.register_waiter(new_id);
-        let line = codec::encode_request(new_id, "session/new", codec::session_new_params(cwd));
-        conn.write_line(&line)
-            .map_err(|err| HandshakeError::WriteFailed {
-                method: "session/new",
-                detail: err.to_string(),
-            })?;
-        let result = conn
-            .await_response(new_rx, remaining())
-            .ok_or(HandshakeError::Timeout {
-                method: "session/new",
-            })?
-            .map_err(|message| HandshakeError::MalformedResponse {
-                method: "session/new",
-                detail: format!("the agent did not answer usably: {message}"),
-            })?;
+        let send_session_new = || -> Result<Result<Value, String>, HandshakeError> {
+            let new_id = conn.next_request_id();
+            let new_rx = conn.register_waiter(new_id);
+            let line = codec::encode_request(new_id, "session/new", codec::session_new_params(cwd));
+            conn.write_line(&line)
+                .map_err(|err| HandshakeError::WriteFailed {
+                    method: "session/new",
+                    detail: err.to_string(),
+                })?;
+            conn.await_response(new_rx, remaining())
+                .ok_or(HandshakeError::Timeout {
+                    method: "session/new",
+                })
+        };
+        let first_attempt = send_session_new()?;
+        let result = match first_attempt {
+            Ok(val) => val,
+            Err(first_err)
+                if auth_method_id.is_some()
+                    && (first_err.contains("-32000")
+                        || first_err.to_ascii_lowercase().contains("auth")) =>
+            {
+                let method_id = auth_method_id.as_deref().unwrap();
+                let auth_id = conn.next_request_id();
+                let auth_rx = conn.register_waiter(auth_id);
+                let auth_line = codec::encode_request(
+                    auth_id,
+                    "authenticate",
+                    codec::authenticate_params(method_id),
+                );
+                conn.write_line(&auth_line)
+                    .map_err(|err| HandshakeError::WriteFailed {
+                        method: "authenticate",
+                        detail: err.to_string(),
+                    })?;
+                let _ = conn
+                    .await_response(auth_rx, remaining())
+                    .ok_or(HandshakeError::Timeout {
+                        method: "authenticate",
+                    })?
+                    .map_err(|message| HandshakeError::MalformedResponse {
+                        method: "authenticate",
+                        detail: format!("the agent did not answer usably: {message}"),
+                    })?;
+                send_session_new()?.map_err(|message| HandshakeError::MalformedResponse {
+                    method: "session/new",
+                    detail: format!("the agent did not answer usably: {message}"),
+                })?
+            }
+            Err(message) => {
+                return Err(HandshakeError::MalformedResponse {
+                    method: "session/new",
+                    detail: format!("the agent did not answer usably: {message}"),
+                });
+            }
+        };
         let session_id = result
             .get("sessionId")
             .and_then(Value::as_str)

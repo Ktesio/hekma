@@ -1759,6 +1759,41 @@ enum AgentCommands {
         /// or the engine's lines about it (engine)
         #[arg(long, value_enum, value_name = "STREAM")]
         stream: Option<cli::agent::LogStreamArg>,
+        /// Print raw protocol lines verbatim without human-readable ACP/Claude decoding
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Interactive turn-by-turn chat REPL with a running agent
+    Chat {
+        /// Name of the running Agent Instance to chat with
+        name: String,
+    },
+    /// List pending interactive ACP tool-permission approvals
+    Approvals {
+        /// Filter approvals to one Agent Instance
+        #[arg(long)]
+        instance: Option<String>,
+        /// Emit approvals as a versioned JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Allow or deny a pending interactive ACP tool-permission approval
+    #[command(group = clap::ArgGroup::new("decision").args(["allow", "deny"]).required(true))]
+    Approve {
+        /// Pending approval ID (from `hekma agent approvals`)
+        id: String,
+        /// Allow the requested tool call
+        #[arg(long, conflicts_with = "deny")]
+        allow: bool,
+        /// Deny the requested tool call
+        #[arg(long, conflicts_with = "allow")]
+        deny: bool,
+        /// Prefer the agent's `allow_always` / `reject_always` option when offered
+        #[arg(long)]
+        always: bool,
+        /// Emit the decision as a versioned JSON document
+        #[arg(long)]
+        json: bool,
     },
     /// Report token totals and estimated cost, for one agent or the Fleet
     ///
@@ -2056,6 +2091,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 json,
                 tail,
                 stream,
+                raw,
             } => cli::agent::logs(
                 &name,
                 cli::agent::LogsArgs {
@@ -2063,8 +2099,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     json,
                     tail,
                     stream,
+                    raw,
                 },
             ),
+            AgentCommands::Chat { name } => cli::chat::chat(&name),
+            AgentCommands::Approvals { instance, json } => {
+                cli::chat::approvals(instance.as_deref(), json)
+            }
+            AgentCommands::Approve {
+                id,
+                allow,
+                deny: _,
+                always,
+                json,
+            } => cli::chat::approve(&id, allow, always, json),
             AgentCommands::Usage {
                 name,
                 since: Some(since),

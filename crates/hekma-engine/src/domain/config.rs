@@ -217,6 +217,132 @@ pub const PROVIDER_CUSTODY_KEY: &str = "provider.custody";
 /// Values: `"on"`, `"off"`.
 pub const PROVIDER_ISOLATE_HOME_KEY: &str = "provider.isolate_home";
 
+/// The provider wire format for built-in multi-provider adapters (`acp` etc.).
+/// Controls which `*_BASE_URL` and `*_API_KEY` environment variables are
+/// injected at start: `"openai"` (default: `OPENAI_BASE_URL` / `OPENAI_API_KEY`),
+/// `"anthropic"` (`ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY`), or `"gemini"`
+/// (`GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY`).
+pub const PROVIDER_FORMAT_KEY: &str = "provider.format";
+
+/// Optional executable override for the native `--kind claude` adapter
+/// (defaults to `"claude"` on `PATH`).
+pub const CLAUDE_COMMAND_KEY: &str = "claude.command";
+
+/// Maximum duration (in seconds, `1..=300`, default `15`) for the ACP
+/// `initialize` + `session/new` (and optional `session/load` / `authenticate`)
+/// startup handshake.
+pub const ACP_HANDSHAKE_TIMEOUT_SECS_KEY: &str = "acp.handshake_timeout_secs";
+
+/// How incoming ACP `session/request_permission` requests are handled:
+/// `"deny"` (default — headless-safe auto-denial) or `"ask"` (park for
+/// interactive operator approval via Control API / CLI / `chat` / `top`).
+pub const ACP_PERMISSION_MODE_KEY: &str = "acp.permission_mode";
+
+/// Maximum seconds (`5..=600`, default `120`) an interactive ACP permission
+/// request waits under `acp.permission_mode = "ask"` before falling back to
+/// denial.
+pub const ACP_PERMISSION_TIMEOUT_SECS_KEY: &str = "acp.permission_timeout_secs";
+
+/// Provider wire format for `*_BASE_URL` / `*_API_KEY` env injection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProviderFormat {
+    #[default]
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+impl ProviderFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" => Some(Self::OpenAi),
+            "anthropic" => Some(Self::Anthropic),
+            "gemini" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    pub fn base_url_env_var(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OPENAI_BASE_URL",
+            Self::Anthropic => "ANTHROPIC_BASE_URL",
+            Self::Gemini => "GOOGLE_GEMINI_BASE_URL",
+        }
+    }
+
+    pub fn api_key_env_var(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::Gemini => "GEMINI_API_KEY",
+        }
+    }
+}
+
+/// Resolve `provider.format` from an effective config (defaults to `OpenAi`).
+pub fn resolve_provider_format(effective: &EffectiveConfig) -> ProviderFormat {
+    effective
+        .value(PROVIDER_FORMAT_KEY)
+        .and_then(toml::Value::as_str)
+        .and_then(ProviderFormat::parse)
+        .unwrap_or_default()
+}
+
+/// Interactive vs headless ACP permission policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AcpPermissionMode {
+    #[default]
+    Deny,
+    Ask,
+}
+
+impl AcpPermissionMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "deny" => Some(Self::Deny),
+            "ask" => Some(Self::Ask),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve `acp.handshake_timeout_secs` (default 15s, clamped to `1..=300`).
+pub(crate) fn resolve_acp_handshake_timeout(effective: &EffectiveConfig) -> std::time::Duration {
+    let secs = effective
+        .value(ACP_HANDSHAKE_TIMEOUT_SECS_KEY)
+        .and_then(|v| match v {
+            toml::Value::Integer(n) if *n > 0 => Some(*n as u64),
+            toml::Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        })
+        .map(|s| s.clamp(1, 300))
+        .unwrap_or(15);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Resolve `acp.permission_mode` (default `Deny`).
+pub(crate) fn resolve_acp_permission_mode(effective: &EffectiveConfig) -> AcpPermissionMode {
+    effective
+        .value(ACP_PERMISSION_MODE_KEY)
+        .and_then(toml::Value::as_str)
+        .and_then(AcpPermissionMode::parse)
+        .unwrap_or_default()
+}
+
+/// Resolve `acp.permission_timeout_secs` (default 120s, clamped to `5..=600`).
+pub(crate) fn resolve_acp_permission_timeout(effective: &EffectiveConfig) -> std::time::Duration {
+    let secs = effective
+        .value(ACP_PERMISSION_TIMEOUT_SECS_KEY)
+        .and_then(|v| match v {
+            toml::Value::Integer(n) if *n > 0 => Some(*n as u64),
+            toml::Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        })
+        .map(|s| s.clamp(5, 600))
+        .unwrap_or(120);
+    std::time::Duration::from_secs(secs)
+}
+
 /// The provider credential variables, version 1 (a CLOSED, VERSIONED list
 /// — the version surface is the table in `docs/config-secrets-memory.md`).
 /// Under key custody a start is refused if any of these would be
@@ -751,14 +877,16 @@ const KNOWN_KEYS: &[&str] = &[
     PROVIDER_API_KEY_KEY,
     PROVIDER_CUSTODY_KEY,
     PROVIDER_ISOLATE_HOME_KEY,
+    PROVIDER_FORMAT_KEY,
+    CLAUDE_COMMAND_KEY,
     // Story 14-1 (spine AD-19, the builtin `acp` kind): the operator-set
     // ACP launch keys. `acp.command` (REQUIRED at start — the executable)
-    // and `acp.args` (optional). Engine-namespace keys (NOT `agent.*`
-    // pass-through); they do NOT touch the Adapter Contract surface (the
-    // builtin kind does not negotiate — epic-6 B3 precedent). The start
-    // refuses honestly naming both keys when `acp.command` is unset.
+    // and `acp.args` (optional), plus Phase 2B handshake/permission knobs.
     ACP_COMMAND_KEY,
     ACP_ARGS_KEY,
+    ACP_HANDSHAKE_TIMEOUT_SECS_KEY,
+    ACP_PERMISSION_MODE_KEY,
+    ACP_PERMISSION_TIMEOUT_SECS_KEY,
 ];
 
 /// Whether `key` is a recognized unified config key (an exact dotted-path match
@@ -942,6 +1070,53 @@ fn validate_provider_value(key: &str, value: &str) -> Result<(), ConfigError> {
             }
             Ok(())
         }
+        PROVIDER_FORMAT_KEY => {
+            if ProviderFormat::parse(value).is_none() {
+                return Err(ConfigError::InvalidValue {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    reason: "expected \"openai\", \"anthropic\", or \"gemini\"".to_string(),
+                });
+            }
+            Ok(())
+        }
+        CLAUDE_COMMAND_KEY => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || is_secret_ref(trimmed) {
+                return Err(ConfigError::InvalidValue {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    reason: "expected a non-empty executable name or path".to_string(),
+                });
+            }
+            Ok(())
+        }
+        ACP_HANDSHAKE_TIMEOUT_SECS_KEY => match value.trim().parse::<u64>() {
+            Ok(secs) if (1..=300).contains(&secs) => Ok(()),
+            _ => Err(ConfigError::InvalidValue {
+                key: key.to_string(),
+                value: value.to_string(),
+                reason: "expected an integer between 1 and 300 seconds".to_string(),
+            }),
+        },
+        ACP_PERMISSION_MODE_KEY => {
+            if AcpPermissionMode::parse(value).is_none() {
+                return Err(ConfigError::InvalidValue {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    reason: "expected \"deny\" or \"ask\"".to_string(),
+                });
+            }
+            Ok(())
+        }
+        ACP_PERMISSION_TIMEOUT_SECS_KEY => match value.trim().parse::<u64>() {
+            Ok(secs) if (5..=600).contains(&secs) => Ok(()),
+            _ => Err(ConfigError::InvalidValue {
+                key: key.to_string(),
+                value: value.to_string(),
+                reason: "expected an integer between 5 and 600 seconds".to_string(),
+            }),
+        },
         _ => Ok(()),
     }
 }
@@ -2106,8 +2281,13 @@ mod tests {
                 "provider.api_key",
                 "provider.custody",
                 "provider.isolate_home",
+                "provider.format",
+                "claude.command",
                 "acp.command",
                 "acp.args",
+                "acp.handshake_timeout_secs",
+                "acp.permission_mode",
+                "acp.permission_timeout_secs",
             ]
         );
         // Story 3-4: both metering keys are known (a mapping can target them) and

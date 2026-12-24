@@ -1821,7 +1821,11 @@ impl Supervisor {
                         .lookup(&name)
                         .map(|instance| crate::acp::is_acp_kind(&instance.kind))
                         .unwrap_or(false);
-                    let metering_source = if adopted_is_acp {
+                    let adopted_is_claude = registry
+                        .lookup(&name)
+                        .map(|instance| crate::adapter::claude::is_claude_kind(&instance.kind))
+                        .unwrap_or(false);
+                    let metering_source = if adopted_is_acp || adopted_is_claude {
                         registry
                             .effective_config(&name, ConfigLayer::empty())
                             .map(|effective| {
@@ -1977,6 +1981,9 @@ impl Supervisor {
                             sentinel_lines_seen: false,
                             // Story 14-3 (T2): gates the stderr sentinel drain.
                             is_acp: adopted_is_acp,
+                            is_claude: adopted_is_claude,
+                            claude_usage_seq: 0,
+                            claude_session_id: record.acp_session_id.clone(),
                             // Story 21-1: this attach's generation (not bumped
                             // since story 23-1); the latch is durable in state.db.
                             launch_generation,
