@@ -186,8 +186,8 @@ fn a_registration_that_is_refused_leaves_nothing() {
             2,
             "hekma agent register bad --command opencode --args acp",
         ),
-        (&["--kind", "claude"], 2, "third-party adapter"),
-        (&["--kind", "nope"], 2, "acp, hermes, mock"),
+        (&["--kind", "codex"], 2, "third-party adapter"),
+        (&["--kind", "nope"], 2, "acp, claude, hermes, mock"),
     ];
     for (flags, code, needle) in cases {
         let mut args = vec!["agent", "register", "bad"];

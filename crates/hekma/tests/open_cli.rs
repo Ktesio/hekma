@@ -51,8 +51,11 @@ fn open_flag_conflicts_and_preflight_refusals_start_nothing() {
         assert_eq!(run.code, Some(2), "{bad:?}: {}", both(&run));
     }
 
-    // Register unsupported agents (`mock` and a non-opencode `acp` agent).
+    // Register unsupported agents (`mock` and a custom unknown `acp` agent)
+    // plus supported profiles (`claude-agent-acp` and `opencode`).
     let run = hekma(&["agent", "register", "m1", "--kind", "mock"]);
+    assert_eq!(run.code, Some(0), "{}", both(&run));
+    let run = hekma(&["agent", "register", "custom", "--command", "my-custom-acp-bot"]);
     assert_eq!(run.code, Some(0), "{}", both(&run));
     let run = hekma(&["agent", "register", "cc", "--command", "claude-agent-acp"]);
     assert_eq!(run.code, Some(0), "{}", both(&run));
@@ -80,11 +83,29 @@ fn open_flag_conflicts_and_preflight_refusals_start_nothing() {
         "registered"
     );
 
-    // Non-opencode ACP agent -> exit 5 before starting.
-    let run = hekma(&["agent", "start", "cc", "--open"]);
+    // Unknown custom ACP agent -> exit 5 before starting.
+    let run = hekma(&["agent", "start", "custom", "--open"]);
     assert_eq!(run.code, Some(5), "{}", both(&run));
     assert!(
         run.stderr.contains("hekma::agent::open_unsupported"),
+        "{}",
+        both(&run)
+    );
+    assert_eq!(
+        json(&hekma(&["agent", "show", "custom", "--json"]))["instance"]["state"],
+        "registered"
+    );
+
+    // Supported `claude-agent-acp` profile passes profile check and hits terminal check (exit 2).
+    let run = run_hekma_agent_with_env(
+        &["agent", "start", "cc", "--open"],
+        &ctx.project_dir,
+        state_dir,
+        &[("CI", "")],
+    );
+    assert_eq!(run.code, Some(2), "{}", both(&run));
+    assert!(
+        run.stderr.contains("hekma::agent::open_needs_terminal"),
         "{}",
         both(&run)
     );
