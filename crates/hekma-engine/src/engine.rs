@@ -804,7 +804,18 @@ impl Engine {
         base: Option<PathBuf>,
         options: EngineOptions,
     ) -> Result<Self, RegistryError> {
-        Self::open_inner(base, options)
+        Self::open_inner_with_upstream_ca(base, options, None)
+    }
+
+    /// Additive open seam matching [`Engine::open_with_options`] while also
+    /// loading extra PEM CA certificates from `upstream_ca_file` into the
+    /// metering proxy's outbound TLS trust store (`--proxy-upstream-ca-file`).
+    pub fn open_with_options_and_upstream_ca(
+        base: Option<PathBuf>,
+        options: EngineOptions,
+        upstream_ca_file: Option<PathBuf>,
+    ) -> Result<Self, RegistryError> {
+        Self::open_inner_with_upstream_ca(base, options, upstream_ca_file)
     }
 
     /// The shared open path (story 10-2 + 17-2): `open` passes the default
@@ -813,6 +824,26 @@ impl Engine {
     /// installs the host's writer before any supervision work starts, and
     /// `open_with_options` threads the Host's serve options through.
     fn open_inner(base: Option<PathBuf>, options: EngineOptions) -> Result<Self, RegistryError> {
+        Self::open_inner_with_upstream_ca(base, options, None)
+    }
+
+    fn open_inner_with_upstream_ca(
+        base: Option<PathBuf>,
+        options: EngineOptions,
+        upstream_ca_file: Option<PathBuf>,
+    ) -> Result<Self, RegistryError> {
+        let upstream_tls = match upstream_ca_file.as_deref() {
+            Some(path) => Some(
+                crate::metering::relay::tls_config_with_ca_file(path).map_err(|detail| {
+                    RegistryError::Io {
+                        name: "<engine>".to_string(),
+                        path: path.display().to_string(),
+                        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, detail),
+                    }
+                })?,
+            ),
+            None => None,
+        };
         let EngineOptions {
             metering_proxy,
             child_env_allowlist,
@@ -887,6 +918,7 @@ impl Engine {
             &supervisor,
             &metering_proxy,
             &custody_cache,
+            upstream_tls,
         );
         // The retention pass belongs to the engine, not to the proxy: it runs
         // once now and then daily wherever this engine owns the writer, with
@@ -1159,6 +1191,7 @@ impl Engine {
         supervisor: &Supervisor,
         options: &crate::metering::proxy::MeteringProxyOptions,
         custody: &Arc<crate::domain::custody::CustodyCache>,
+        upstream_tls: Option<Arc<rustls::ClientConfig>>,
     ) -> (
         Option<crate::metering::proxy::MeteringProxy>,
         Option<String>,
@@ -1185,6 +1218,7 @@ impl Engine {
             inbox: supervisor.proxy_inbox(),
             diagnostics,
             custody: Arc::clone(custody),
+            upstream_tls,
         };
         match crate::metering::proxy::MeteringProxy::start(rt.handle(), &chosen, deps) {
             Ok(proxy) => {
@@ -1357,15 +1391,6 @@ impl Engine {
             field: "custodied_key".to_string(),
             reason,
         };
-        if crate::domain::custody::canonical_origin(upstream)
-            .is_none_or(|(scheme, _, _)| scheme != "https")
-        {
-            return Err(invalid(
-                "a custodied key is sent only over https: give the binding an https upstream, \
-                 or clear its custodied key"
-                    .to_string(),
-            ));
-        }
         let declared = inner
             .registry
             .critical()
@@ -3807,12 +3832,24 @@ impl Engine {
         actor: crate::domain::RunActor,
         request: ChildRunRequest,
     ) -> Result<crate::domain::OpenedRun, RunError> {
+        self.open_child_run_leased_as(actor, request, None).await
+    }
+
+    /// Additive twin of [`Engine::open_child_run_as`] that also sets a durable
+    /// Lease term (`lease_secs`, when `Some`) on the new child Run in the same
+    /// store-writer transaction.
+    pub async fn open_child_run_leased_as(
+        &self,
+        actor: crate::domain::RunActor,
+        request: ChildRunRequest,
+        lease_secs: Option<u64>,
+    ) -> Result<crate::domain::OpenedRun, RunError> {
         self.refuse_if_read_only().map_err(RunError::Store)?;
         let inner = Arc::clone(&self.inner);
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             let supervisor = inner.supervisor.after(&registry);
-            supervisor.open_child_run_as(&registry, actor, request)
+            supervisor.open_child_run_leased_as(&registry, actor, request, lease_secs)
         })
         .await
     }
@@ -5588,6 +5625,19 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.open_child_run_as(actor, request))
+    }
+
+    /// Blocking twin of [`Engine::open_child_run_leased_as`].
+    pub fn open_child_run_leased_as(
+        &self,
+        actor: crate::domain::RunActor,
+        request: ChildRunRequest,
+        lease_secs: Option<u64>,
+    ) -> Result<crate::domain::OpenedRun, RunError> {
+        self.engine.rt.block_on(
+            self.engine
+                .open_child_run_leased_as(actor, request, lease_secs),
+        )
     }
 
     /// Blocking twin of [`Engine::close_run_as`].
@@ -8248,5 +8298,44 @@ mod tests {
         assert!(text.contains("[hekma] "), "{text}");
         assert!(text.contains("End the host's process"), "{text}");
         drop(engine);
+    }
+
+    #[test]
+    fn open_with_options_and_upstream_ca_and_blocking_leased_child_run() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bad_ca = tmp.path().join("missing-ca.pem");
+        let err = Engine::open_with_options_and_upstream_ca(
+            Some(tmp.path().to_path_buf()),
+            EngineOptions::default(),
+            Some(bad_ca),
+        )
+        .err()
+        .expect("missing upstream CA file must fail");
+        assert!(matches!(err, RegistryError::Io { .. }), "{err:?}");
+
+        drop(Engine::open(Some(tmp.path().to_path_buf())).unwrap());
+        rusqlite::Connection::open(tmp.path().join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, \
+                 process_owner, created_at, updated_at) \
+                 VALUES ('run_LEASED_ROOT', 'announced', 0, 'active', '', 0, 't', 't');",
+            )
+            .unwrap();
+        let engine = Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let child = engine
+            .blocking()
+            .open_child_run_leased_as(
+                crate::domain::RunActor::Operator,
+                ChildRunRequest::under(crate::domain::RunParent::Run(
+                    crate::domain::RunId::from_wire("run_LEASED_ROOT"),
+                )),
+                Some(60),
+            )
+            .unwrap();
+        assert_eq!(
+            child.view.record.parent_run_id.as_ref().map(|r| r.as_str()),
+            Some("run_LEASED_ROOT")
+        );
     }
 }

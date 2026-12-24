@@ -4,6 +4,17 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — `--cwd`, `--proxy-upstream-ca-file`, private-network HTTP custody opt-in, leased `--open` child Runs, and log/WAL ceilings.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Added: `cwd` config key and `--cwd <DIR>` on `hekma agent register` and `hekma agent start`** so an agent launches in a chosen project directory instead of its Agent Home (forwarded to child `working_dir`, ACP `session/new` / `session/load`, and `hekma agent start --open`). Relative paths passed to `--cwd` resolve against the CLI's current directory; `config set cwd` requires an absolute path; missing or non-directory paths are refused cleanly before transitioning to `starting`.
+> - **Added: `--proxy-upstream-ca-file <PEM>` on `hekma serve` and `hekma-host`** trusts extra private/Tailscale CA roots alongside `webpki-roots` for outbound metering proxy HTTPS connections, validated up front (exit `2` on unreadable, empty, or corrupt certificates).
+> - **Changed: key custody validates origin schemes at start time** (refusing plain HTTP up front instead of `400 bad_target` at call time), with an explicit per-secret `[custody.NAME] allow_insecure_http = true` opt-in restricted strictly to loopback, RFC 1918 private IPs, Tailscale CGNAT (`100.64.0.0/10`), and IPv6 ULA/link-local addresses (public IPs and external domains are always refused over HTTP). Active private-HTTP custody is recorded as `insecure-http-custody` and surfaced on start.
+> - **Added: optional `lease_secs` (15–3600) on `POST /v0/runs` and heartbeat-renewed 60 s Leases on `--open` child Runs** (renewed every 20 s using the child Run's own Run Key under AD-20 and woken immediately on exit).
+> - **Added: disk and WAL ceilings** — 10 MiB × 3 rotation for `serve.log` and `breaches.log`, `PRAGMA journal_size_limit = 67108864` (64 MiB), and periodic `PRAGMA wal_checkpoint(PASSIVE)` during retention passes.
+> - **Engine surface:** additive (`Engine::open_with_options_and_upstream_ca`, `Engine::open_child_run_leased_as`, `Blocking::open_child_run_leased_as`). Existing `--json` documents and exit codes are unchanged.
+
 > **Unreleased — `hekma agent start <name> --open` opens the agent's own app (starting with opencode).**
 >
 > Announced ahead of the release that ships it:
