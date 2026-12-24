@@ -13056,3 +13056,24 @@ fn a_breach_on_a_run_this_engine_does_not_supervise_is_mirrored_and_named_once()
         "no lifecycle action may land for a foreign-supervised Run"
     );
 }
+
+#[test]
+fn adopt_orphans_reconciles_stuck_starting_without_spawn_record_to_failed() {
+    let (_state, _manifest, registry) = setup_fake("wedged", &["--linger-ms", "600000"]);
+    let name = InstanceName::new("wedged").unwrap();
+    // Simulate a host crash after transitioning the row to `starting` before
+    // any active spawn record was written.
+    registry.set_state(&name, LifecycleState::Starting).unwrap();
+    assert_eq!(state_of(&registry, "wedged"), LifecycleState::Starting);
+
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let buffer = install_capture_sink(&mut sup);
+    let adopted = sup.adopt_orphans(&registry);
+    assert_eq!(adopted, 0);
+    assert_eq!(state_of(&registry, "wedged"), LifecycleState::Failed);
+    let text = sink_text(&buffer);
+    assert!(
+        text.contains("reconciled to failed on restart"),
+        "expected reconciliation diagnostic, got: {text}"
+    );
+}

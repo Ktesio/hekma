@@ -1664,4 +1664,44 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
     }
+
+    #[test]
+    fn read_line_capped_handles_normal_oversize_eof_and_invalid_utf8() {
+        let mut out = String::new();
+        let mut cursor = std::io::Cursor::new(b"ok\n0123456789abcdef\ntail".as_slice());
+        assert!(matches!(
+            read_line_capped(&mut cursor, &mut out, 8).unwrap(),
+            CappedLine::Complete
+        ));
+        assert_eq!(out, "ok\n");
+        assert!(matches!(
+            read_line_capped(&mut cursor, &mut out, 8).unwrap(),
+            CappedLine::Oversize { discarded_bytes } if discarded_bytes == 17
+        ));
+        assert!(matches!(
+            read_line_capped(&mut cursor, &mut out, 8).unwrap(),
+            CappedLine::Complete
+        ));
+        assert_eq!(out, "tail");
+        assert!(matches!(
+            read_line_capped(&mut cursor, &mut out, 8).unwrap(),
+            CappedLine::Eof
+        ));
+
+        // Oversize spanning multiple reader refills (tiny BufReader capacity).
+        let mut big = vec![b'x'; 64];
+        big.push(b'\n');
+        let mut small_buf = std::io::BufReader::with_capacity(4, std::io::Cursor::new(big));
+        assert!(matches!(
+            read_line_capped(&mut small_buf, &mut out, 8).unwrap(),
+            CappedLine::Oversize { discarded_bytes } if discarded_bytes == 65
+        ));
+
+        // Invalid UTF-8 surfaces as InvalidData.
+        let mut bad = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
+        match read_line_capped(&mut bad, &mut out, 16) {
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidData),
+            Ok(_) => panic!("expected InvalidData for invalid UTF-8"),
+        }
+    }
 }
