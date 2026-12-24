@@ -36,9 +36,10 @@
 //! two processes serialize through SQLite (`BEGIN IMMEDIATE` plus the busy
 //! timeout), and guarded writes keep their guards inside the batch.
 
+use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -46,6 +47,11 @@ use std::time::{Duration, Instant};
 use super::sqlite::in_savepoint;
 use super::SqliteStore;
 use crate::ports::StoreError;
+
+/// Bounded queue capacity for the store writer (Phase 3B / PR 3.4): prevents
+/// unbounded memory growth under sustained overload while leaving headroom
+/// above the 4096-call proxy permit pool.
+pub(crate) const WRITER_QUEUE_CAP: usize = 8192;
 
 /// How long a caller waits for its job to be taken before the typed
 /// retryable [`StoreError::Busy`] (D2: "at most 1 s").
@@ -85,9 +91,22 @@ type Work = Box<dyn FnOnce(&mut WriterCtx<'_>) -> Result<(), StoreError> + Send>
 type Finish = Box<dyn FnOnce(Result<(), StoreError>) + Send>;
 type Hook = Box<dyn FnOnce() + Send>;
 
+/// Coalescing tag for per-call `open_calls` jobs (Phase 3B / PR 3.3): when a
+/// fast (<250 ms) proxied call's `Start` and `Close` arrive in the same writer
+/// batch (and no `MarkHeld` arrived for it), `commit_batch` skips the `Start`
+/// write to eliminate 50% of `open_calls` disk I/O while preserving full crash
+/// recovery for in-flight calls that span batches.
+#[derive(Clone, Debug)]
+pub(crate) enum CallCoalesce {
+    Start(String),
+    MarkHeld(String),
+    Close(String),
+}
+
 struct Job {
     acked: bool,
     weight: usize,
+    coalesce: Option<CallCoalesce>,
     state: Arc<AtomicU8>,
     work: Work,
     finish: Finish,
@@ -103,12 +122,13 @@ pub(crate) struct WriterStats {
     pub jobs: AtomicU64,
     pub unacked_failures: AtomicU64,
     pub max_unacked_flush_micros: AtomicU64,
+    pub coalesced_open_calls: AtomicU64,
 }
 
 /// The handle the Registry holds. Dropping it closes the channel; the writer
 /// finishes what is queued and exits, and the drop joins it.
 pub(crate) struct StoreWriter {
-    tx: Option<Sender<Job>>,
+    tx: Option<SyncSender<Job>>,
     thread: Option<JoinHandle<()>>,
     stats: Arc<WriterStats>,
     /// Where the calls store's notices go (see `set_diagnostics`).
@@ -122,7 +142,7 @@ impl StoreWriter {
     /// Start the writer thread over an already-opened, migrated store.
     pub(crate) fn spawn(store: SqliteStore) -> Result<Self, StoreError> {
         let diagnostics = store.calls_diagnostics_slot();
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::sync_channel::<Job>(WRITER_QUEUE_CAP);
         let stats = Arc::new(WriterStats::default());
         let thread_stats = Arc::clone(&stats);
         let thread = std::thread::Builder::new()
@@ -178,6 +198,7 @@ impl StoreWriter {
         let job = Job {
             acked: true,
             weight: weight.max(1),
+            coalesce: None,
             state: Arc::clone(&state),
             work: Box::new(move |ctx| {
                 let value = work(ctx)?;
@@ -229,6 +250,7 @@ impl StoreWriter {
         self.send(Job {
             acked: false,
             weight: 1,
+            coalesce: None,
             state: Arc::new(AtomicU8::new(PENDING)),
             work: Box::new(work),
             finish: Box::new(move |outcome| {
@@ -253,11 +275,14 @@ impl StoreWriter {
         if self.read_only {
             return Err(read_only_refusal());
         }
-        self.tx
-            .as_ref()
-            .ok_or_else(writer_gone)?
-            .send(job)
-            .map_err(|_| writer_gone())
+        let tx = self.tx.as_ref().ok_or_else(writer_gone)?;
+        match tx.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(StoreError::Busy {
+                waited_ms: ACK_BOUND.as_millis() as u64,
+            }),
+            Err(TrySendError::Disconnected(_)) => Err(writer_gone()),
+        }
     }
 }
 
@@ -277,7 +302,7 @@ impl StoreWriter {
 /// A cloneable send handle on the store writer (story 23-1).
 #[derive(Clone)]
 pub(crate) struct WriterHandle {
-    tx: Sender<Job>,
+    tx: SyncSender<Job>,
     stats: Arc<WriterStats>,
 }
 
@@ -296,26 +321,44 @@ impl WriterHandle {
         work: impl FnOnce(&mut WriterCtx<'_>) -> Result<(), StoreError> + Send + 'static,
         finish: impl FnOnce(Result<(), StoreError>) + Send + 'static,
     ) -> Result<(), StoreError> {
+        self.submit_coalesced(None, work, finish)
+    }
+
+    /// [`Self::submit_then`] carrying an optional [`CallCoalesce`] tag for
+    /// same-batch `open_calls` coalescing. Uses non-blocking `try_send` so a
+    /// saturated bounded queue returns retryable [`StoreError::Busy`] instead
+    /// of deadlocking the writer thread or stalling Tokio workers.
+    pub(crate) fn submit_coalesced(
+        &self,
+        coalesce: Option<CallCoalesce>,
+        work: impl FnOnce(&mut WriterCtx<'_>) -> Result<(), StoreError> + Send + 'static,
+        finish: impl FnOnce(Result<(), StoreError>) + Send + 'static,
+    ) -> Result<(), StoreError> {
         let stats = Arc::clone(&self.stats);
         let submitted = Instant::now();
-        self.tx
-            .send(Job {
-                acked: false,
-                weight: 1,
-                state: Arc::new(AtomicU8::new(PENDING)),
-                work: Box::new(work),
-                finish: Box::new(move |outcome| {
-                    if outcome.is_err() {
-                        stats.unacked_failures.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let waited = submitted.elapsed().as_micros() as u64;
-                    stats
-                        .max_unacked_flush_micros
-                        .fetch_max(waited, Ordering::Relaxed);
-                    finish(outcome);
-                }),
-            })
-            .map_err(|_| writer_gone())
+        match self.tx.try_send(Job {
+            acked: false,
+            weight: 1,
+            coalesce,
+            state: Arc::new(AtomicU8::new(PENDING)),
+            work: Box::new(work),
+            finish: Box::new(move |outcome| {
+                if outcome.is_err() {
+                    stats.unacked_failures.fetch_add(1, Ordering::Relaxed);
+                }
+                let waited = submitted.elapsed().as_micros() as u64;
+                stats
+                    .max_unacked_flush_micros
+                    .fetch_max(waited, Ordering::Relaxed);
+                finish(outcome);
+            }),
+        }) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(StoreError::Busy {
+                waited_ms: ACK_BOUND.as_millis() as u64,
+            }),
+            Err(TrySendError::Disconnected(_)) => Err(writer_gone()),
+        }
     }
 
     /// The acked write for an async caller: wait for the job's commit, at
@@ -341,6 +384,7 @@ impl WriterHandle {
         let job = Job {
             acked: true,
             weight: 1,
+            coalesce: None,
             state: Arc::clone(&state),
             work: Box::new(move |ctx| {
                 let value = work(ctx)?;
@@ -359,7 +403,15 @@ impl WriterHandle {
                 let _ = reply_tx.send(result);
             }),
         };
-        self.tx.send(job).map_err(|_| writer_gone())?;
+        match self.tx.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                return Err(StoreError::Busy {
+                    waited_ms: bound.as_millis() as u64,
+                });
+            }
+            Err(TrySendError::Disconnected(_)) => return Err(writer_gone()),
+        }
         match tokio::time::timeout(bound, &mut reply_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(writer_gone()),
@@ -455,6 +507,22 @@ fn next_batch(rx: &Receiver<Job>) -> Option<Vec<Job>> {
 
 /// Run one batch in one transaction and answer every job in it.
 fn commit_batch(store: &SqliteStore, batch: Vec<Job>, stats: &WriterStats) {
+    // Phase 3B (PR 3.3): coalesce `CallStart(id)` when the matching
+    // `CallClose(id)` landed in the SAME batch (and no `MarkHeld(id)` landed
+    // for it), skipping the redundant `open_calls` INSERT for sub-250ms calls.
+    let mut closed_ids: HashSet<String> = HashSet::new();
+    let mut held_ids: HashSet<String> = HashSet::new();
+    for job in &batch {
+        match &job.coalesce {
+            Some(CallCoalesce::Close(id)) => {
+                closed_ids.insert(id.clone());
+            }
+            Some(CallCoalesce::MarkHeld(id)) => {
+                held_ids.insert(id.clone());
+            }
+            _ => {}
+        }
+    }
     let conn = store.conn();
     if let Err(err) = conn.execute_batch("BEGIN IMMEDIATE") {
         let err = super::sqlite::backend(err);
@@ -471,6 +539,13 @@ fn commit_batch(store: &SqliteStore, batch: Vec<Job>, stats: &WriterStats) {
         if !take(&job) {
             // Abandoned: the caller already returned `Busy`; never apply it.
             continue;
+        }
+        if let Some(CallCoalesce::Start(ref call_id)) = job.coalesce {
+            if closed_ids.contains(call_id) && !held_ids.contains(call_id) {
+                stats.coalesced_open_calls.fetch_add(1, Ordering::Relaxed);
+                ran.push((job.finish, Ok(()), Vec::new()));
+                continue;
+            }
         }
         if let Some(reason) = &lost {
             // The batch transaction is gone (below): never run a job outside

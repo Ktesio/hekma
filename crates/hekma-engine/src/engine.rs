@@ -2213,6 +2213,34 @@ impl Engine {
             // records above. A failed batch (`None`) falls back to each
             // row's own read, so it degrades one row at a time.
             let resolution_facts = registry.fleet_resolution_facts();
+            // Phase 3B (PR 3.3): ONE bulk read of all cumulative instance
+            // rollups and ONE bulk read of all active current-Run rollups so
+            // `fleet()` does O(1) SQLite queries regardless of Fleet size.
+            let instance_rollups = registry.all_instance_rollups().ok().flatten();
+            let live_run_ids: Vec<RunId> = instances
+                .iter()
+                .filter_map(|inst| {
+                    supervisor.current_run_id(&inst.name).or_else(|| {
+                        if inner.read_only
+                            && matches!(
+                                inst.state,
+                                LifecycleState::Starting
+                                    | LifecycleState::Running
+                                    | LifecycleState::Paused
+                                    | LifecycleState::Stopping
+                            )
+                        {
+                            records
+                                .as_ref()
+                                .and_then(|map| map.get(&inst.name))
+                                .and_then(|r| r.run_id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+            let run_rollups = registry.run_rollups_batch(&live_run_ids).ok().flatten();
             let entries = instances
                 .into_iter()
                 .map(|instance| {
@@ -2221,6 +2249,8 @@ impl Engine {
                         &supervisor,
                         records.as_ref(),
                         resolution_facts.as_ref(),
+                        instance_rollups.as_ref(),
+                        run_rollups.as_ref(),
                         instance,
                         inner.read_only,
                     )
@@ -2265,6 +2295,8 @@ impl Engine {
                 &supervisor,
                 Some(&records),
                 None,
+                None,
+                None,
                 instance,
                 inner.read_only,
             ))
@@ -2278,11 +2310,14 @@ impl Engine {
     /// their defaults rather than failing the whole Fleet (the 1-6 `list`
     /// fallback). `budget` (story 3-2), `usage` + `metering_source` (story 3-1) are
     /// all real; `budget` is `None` only when no budget is configured.
+    #[allow(clippy::too_many_arguments)]
     fn fleet_entry_for(
         registry: &Registry,
         supervisor: &Supervisor,
         records: Option<&HashMap<InstanceName, SpawnRecord>>,
         resolution_facts: Option<&crate::domain::registry_policy::FleetResolutionFacts>,
+        instance_rollups: Option<&HashMap<InstanceName, crate::ports::Rollup>>,
+        run_rollups: Option<&HashMap<RunId, crate::ports::Rollup>>,
         instance: AgentInstance,
         read_only: bool,
     ) -> FleetEntry {
@@ -2382,15 +2417,35 @@ impl Engine {
         // (`None` — never a fabricated zero), while NO current Run at all is the
         // truthful `zero()` (known-zero cached — there is nothing to be unknown
         // about a Run that does not exist).
-        let cumulative = registry.usage_totals(&instance.name).unwrap_or_default();
+        let cumulative_rollup = match instance_rollups {
+            Some(map) => Some(
+                map.get(&instance.name)
+                    .copied()
+                    .unwrap_or_else(crate::ports::Rollup::zero),
+            ),
+            None => None,
+        };
+        let cumulative = match cumulative_rollup {
+            Some(r) => r.totals,
+            None => registry.usage_totals(&instance.name).unwrap_or_default(),
+        };
         let current_run_id = supervisor
             .current_run_id(&instance.name)
             .or(persisted_run_id);
-        let current_run = match current_run_id.as_ref() {
-            Some(run_id) => registry
+        let current_run_rollup = match (current_run_id.as_ref(), run_rollups) {
+            (Some(run_id), Some(map)) => Some(
+                map.get(run_id)
+                    .copied()
+                    .unwrap_or_else(crate::ports::Rollup::zero),
+            ),
+            _ => None,
+        };
+        let current_run = match (current_run_id.as_ref(), current_run_rollup) {
+            (Some(_), Some(r)) => r.totals,
+            (Some(run_id), None) => registry
                 .run_usage_totals(&instance.name, run_id)
                 .unwrap_or_default(),
-            None => crate::domain::UsageTotals::zero(),
+            (None, _) => crate::domain::UsageTotals::zero(),
         };
         // Story 3-3 dollar surface + story 21-3 (the resolved limits): the
         // CURRENT Rate/cap/action resolve ONCE through the ONE Policy
@@ -2405,7 +2460,11 @@ impl Engine {
         // what the start seam did — the snapshot alone would always read
         // self-reported for the acp builtin.
         let effective_opt = registry
-            .effective_config(&instance.name, crate::domain::ConfigLayer::empty())
+            .effective_config_with_kind(
+                &instance.name,
+                &instance.kind,
+                crate::domain::ConfigLayer::empty(),
+            )
             .ok();
         let (resolution, breach_default_upgraded) = registry.resolved_limits_from_batch(
             &instance.name,
@@ -2437,11 +2496,17 @@ impl Engine {
         // its own persisted Rate (no retro-repricing), so these equal the ledger
         // exactly (FR-22). v1 the estimate label is always `estimated`.
         let (cumulative_cost, current_run_cost) = if rate.is_some() {
-            let cum = registry.cost_totals(&instance.name).unwrap_or_default();
-            let run = current_run_id
-                .as_ref()
-                .and_then(|run_id| registry.run_cost_totals(&instance.name, run_id).ok())
-                .unwrap_or_default();
+            let cum = match cumulative_rollup {
+                Some(r) => r.cost,
+                None => registry.cost_totals(&instance.name).unwrap_or_default(),
+            };
+            let run = match (current_run_id.as_ref(), current_run_rollup) {
+                (Some(_), Some(r)) => r.cost,
+                (Some(run_id), None) => registry
+                    .run_cost_totals(&instance.name, run_id)
+                    .unwrap_or_default(),
+                (None, _) => crate::domain::Micros::ZERO,
+            };
             (cum, run)
         } else {
             (crate::domain::Micros::ZERO, crate::domain::Micros::ZERO)

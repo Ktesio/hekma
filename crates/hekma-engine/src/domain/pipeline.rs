@@ -19,6 +19,7 @@
 //! the committed events back in commit order and executes pause / stop through
 //! the normal lifecycle before releasing its locks.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::budget::{BreachAction, TokenBudget};
@@ -31,9 +32,20 @@ use super::outbox::OUTBOX_MAX_BYTES;
 use super::runs::RunLimits;
 use super::runs::{self, ops::CommittedRunEvent, ops::RunChanges, snapshot::SnapshotPublisher};
 use super::usage::{RecordOutcome, RunId, UsageEvent, UsageUpdateEvent};
-use crate::ports::{OutboxAppend, Rollup, RunRecords, RunStore, StoreError};
+use crate::ports::{FoldedRollups, OutboxAppend, Rollup, RunRecords, RunStore, StoreError};
 use crate::store::WriterCtx;
 use crate::time::now_rfc3339;
+
+/// Optional in-memory hints handed from usage fold into [`evaluate_with_hints`]
+/// (Phase 3B / PR 3.3) so the hot proxy/usage path reuses the already-loaded
+/// Run chain, already-loaded Policy resolutions, and freshly folded rollups
+/// without redundant SQLite round-trips.
+#[derive(Default)]
+struct EvalHints {
+    chain: Option<Vec<crate::domain::RunRecord>>,
+    rollups: Option<FoldedRollups>,
+    resolutions: HashMap<RunId, Option<crate::domain::runs::PolicyResolution>>,
+}
 
 /// Everything [`evaluate`] needs, resolved by the caller under its locks.
 #[derive(Clone, Debug)]
@@ -128,9 +140,9 @@ pub(crate) fn commit_usage(
     job: UsageJob,
 ) -> Result<UsageCommit, StoreError> {
     let row_rate = job.row_rate.or(job.eval.rate);
-    let outcome = ctx
-        .store()
-        .insert_usage(&job.event, row_rate, job.generation)?;
+    let (outcome, folded) =
+        ctx.store()
+            .insert_usage_with_rollups(&job.event, row_rate, job.generation)?;
     if outcome == RecordOutcome::DuplicateReplay {
         // Nothing new committed: no event, no evaluation (AC-A).
         return Ok(UsageCommit {
@@ -144,7 +156,12 @@ pub(crate) fn commit_usage(
     let append = ctx
         .store()
         .append_outbox(&EngineEvent::UsageUpdate(update.clone()), OUTBOX_MAX_BYTES)?;
-    let evaluation = evaluate(ctx, &job.eval)?;
+    let hints = EvalHints {
+        chain: None,
+        rollups: Some(folded),
+        resolutions: HashMap::new(),
+    };
+    let evaluation = evaluate_with_hints(ctx, &job.eval, &hints)?;
     Ok(UsageCommit {
         update: Some((update, append)),
         evaluation,
@@ -185,12 +202,20 @@ pub(crate) fn evaluate(
     ctx: &mut WriterCtx<'_>,
     input: &EvalInput,
 ) -> Result<Evaluation, StoreError> {
+    evaluate_with_hints(ctx, input, &EvalHints::default())
+}
+
+fn evaluate_with_hints(
+    ctx: &mut WriterCtx<'_>,
+    input: &EvalInput,
+    hints: &EvalHints,
+) -> Result<Evaluation, StoreError> {
     let mut evaluation = Evaluation::default();
     if !input.supervised {
         return Ok(evaluation);
     }
     let store = ctx.store();
-    let mut levels = levels_for(store, input)?;
+    let mut levels = levels_for(store, input, hints)?;
     levels.retain(Level::is_armed);
     if levels.is_empty() {
         return Ok(evaluation);
@@ -201,6 +226,7 @@ pub(crate) fn evaluate(
             store,
             input,
             level,
+            hints,
             &mut evaluation.degraded_reads,
         )?);
     }
@@ -298,8 +324,12 @@ impl Level {
 fn levels_for<S: RunRecords + ?Sized>(
     store: &S,
     input: &EvalInput,
+    hints: &EvalHints,
 ) -> Result<Vec<Level>, StoreError> {
-    let chain = store.run_chain(&input.run_id)?;
+    let chain = match &hints.chain {
+        Some(chain) => chain.clone(),
+        None => store.run_chain(&input.run_id)?,
+    };
     if chain.is_empty() {
         // A run id with no Run row: one process level, as before Runs; the
         // placeholder row gives its latches their reference. An instance-
@@ -350,26 +380,25 @@ fn levels_for<S: RunRecords + ?Sized>(
                     | crate::domain::runs::LimitSource::Caller
             )
         };
-        let resolution = store.run_policy(&record.run_id)?.map(|row| {
-            let token_per_run = policy_sourced(&row.resolution.sources.tokens_per_run)
-                .then_some(row.resolution.tokens.per_run)
+        let stored_resolution = match hints.resolutions.get(&record.run_id) {
+            Some(cached) => cached.clone(),
+            None => store.run_policy(&record.run_id)?.map(|row| row.resolution),
+        };
+        let resolution = stored_resolution.map(|resolution| {
+            let token_per_run = policy_sourced(&resolution.sources.tokens_per_run)
+                .then_some(resolution.tokens.per_run)
                 .flatten();
-            let dollar_per_run_micros = policy_sourced(&row.resolution.sources.dollars_per_run)
-                .then(|| {
-                    row.resolution
-                        .dollars
-                        .per_run
-                        .map(|micros| micros.get() as u64)
-                })
+            let dollar_per_run_micros = policy_sourced(&resolution.sources.dollars_per_run)
+                .then(|| resolution.dollars.per_run.map(|micros| micros.get() as u64))
                 .flatten();
-            let rate = policy_sourced(&row.resolution.sources.rate)
-                .then_some(row.resolution.rate)
+            let rate = policy_sourced(&resolution.sources.rate)
+                .then_some(resolution.rate)
                 .flatten();
-            let action_source = &row.resolution.sources.breach_action;
+            let action_source = &resolution.sources.breach_action;
             let caller_action = (*action_source == crate::domain::runs::LimitSource::Caller)
-                .then_some(row.resolution.action);
+                .then_some(resolution.action);
             let policy_action = (caller_action.is_none() && policy_sourced(action_source))
-                .then_some(row.resolution.effective_action);
+                .then_some(resolution.effective_action);
             ResolvedArms {
                 token_per_run,
                 dollar_per_run_micros,
@@ -414,6 +443,7 @@ fn level_input(
     store: &crate::store::SqliteStore,
     input: &EvalInput,
     level: &Level,
+    hints: &EvalHints,
     degraded: &mut Vec<String>,
 ) -> Result<governance::GovernanceInput, StoreError> {
     let (token_budget, token_action, cost_cap, cost_action) = if level.process {
@@ -467,8 +497,19 @@ fn level_input(
     // cumulative scope binds an Agent Instance, so an instance-less chain
     // reads none.
     let instance_read = || match &input.name {
-        Some(name) => store.instance_rollup(name),
+        Some(name) => match hints.rollups.as_ref().and_then(|f| f.instance_rollup) {
+            Some(rollup) => Ok(rollup),
+            None => store.instance_rollup(name),
+        },
         None => Ok(Rollup::zero()),
+    };
+    let run_rollup_read = || match hints
+        .rollups
+        .as_ref()
+        .and_then(|f| f.by_run.get(level.run_id.as_str()).copied())
+    {
+        Some(rollup) => Ok(rollup),
+        None => store.run_rollup_by_id(&level.run_id),
     };
     #[cfg(test)]
     let (run_read, cumulative_read) = if input.totals_fault {
@@ -479,10 +520,10 @@ fn level_input(
         };
         (fault(), fault())
     } else {
-        (store.run_rollup_by_id(&level.run_id), instance_read())
+        (run_rollup_read(), instance_read())
     };
     #[cfg(not(test))]
-    let (run_read, cumulative_read) = (store.run_rollup_by_id(&level.run_id), instance_read());
+    let (run_read, cumulative_read) = (run_rollup_read(), instance_read());
     let run = read("per-run", run_read);
     let cumulative = if level.process {
         read("cumulative", cumulative_read)
@@ -848,7 +889,11 @@ pub(crate) fn commit_run_usage(
         Some(owner) => store.run_policy(&owner.run_id)?.map(|row| row.resolution),
         None => None,
     };
-    let own_resolution = store.run_policy(&run_id)?.map(|row| row.resolution);
+    let own_resolution = if owner.is_some_and(|o| o.run_id == run_id) {
+        owner_resolution.clone()
+    } else {
+        store.run_policy(&run_id)?.map(|row| row.resolution)
+    };
     let rate = proxied_row_rate(
         store,
         own_resolution.as_ref(),
@@ -870,7 +915,8 @@ pub(crate) fn commit_run_usage(
         sequence: 0,
         occurred_at: row.occurred_at.clone(),
     };
-    if store.insert_usage(&event, rate, generation)? == RecordOutcome::DuplicateReplay {
+    let (outcome, folded) = store.insert_usage_with_rollups(&event, rate, generation)?;
+    if outcome == RecordOutcome::DuplicateReplay {
         return Ok(());
     }
     let context = runs::RunContext::read(store, &event.run_id)?;
@@ -902,7 +948,14 @@ pub(crate) fn commit_run_usage(
         #[cfg(test)]
         totals_fault: false,
     };
-    let evaluation = evaluate(ctx, &input)?;
+    let mut resolutions = HashMap::new();
+    resolutions.insert(run_id, own_resolution);
+    let hints = EvalHints {
+        chain: Some(chain),
+        rollups: Some(folded),
+        resolutions,
+    };
+    let evaluation = evaluate_with_hints(ctx, &input, &hints)?;
     let inbox = Arc::clone(inbox);
     let commit = ProxiedCommit {
         instance,

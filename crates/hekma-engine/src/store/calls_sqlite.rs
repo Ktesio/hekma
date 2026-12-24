@@ -190,8 +190,46 @@ impl super::SqliteStore {
         *head = CallsHead {
             path: segment.map(Path::to_path_buf),
             retry_at: None,
+            attached: true,
         };
         Ok(())
+    }
+
+    /// Auto-heal a detached calls store (e.g. after a failed midnight rollover
+    /// where re-attaching the old head also failed) before running a writer
+    /// batch (Phase 3B / PR 3.4).
+    pub(crate) fn ensure_calls_attached(&self) {
+        let mut head = self.calls_head.lock().unwrap_or_else(|p| p.into_inner());
+        if head.attached {
+            return;
+        }
+        let Some(path) = head.path.clone() else {
+            return;
+        };
+        if head
+            .retry_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            return;
+        }
+        match attach(self.conn(), Some(&path)) {
+            Ok(()) => {
+                head.attached = true;
+                head.retry_at = None;
+                self.calls_note(format!(
+                    "re-attached the per-call record file {} after a previous rollover failure",
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                head.retry_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                self.calls_note(format!(
+                    "the per-call record file {} is still detached ({err}); will retry in 60s",
+                    path.display()
+                ));
+            }
+        }
     }
 
     /// Roll the head segment when the UTC date has moved past its name
@@ -201,6 +239,7 @@ impl super::SqliteStore {
     /// owner's stay where its own close will find them. A failure keeps
     /// writing the old head and retries a minute later.
     pub(crate) fn rotate_calls_if_due(&self) {
+        self.ensure_calls_attached();
         let today = crate::time::now_rfc3339();
         let Some(today) = today.get(..10) else {
             return;
@@ -212,6 +251,9 @@ impl super::SqliteStore {
     pub(crate) fn rotate_calls_to(&self, today: &str) -> Option<PathBuf> {
         let mut head = self.calls_head.lock().unwrap_or_else(|p| p.into_inner());
         let current = head.path.clone()?;
+        if !head.attached {
+            return None;
+        }
         let date = crate::domain::runs::retention::segment_date(&current)?;
         if date.as_str() >= today {
             return None;
@@ -228,12 +270,25 @@ impl super::SqliteStore {
                 *head = CallsHead {
                     path: Some(next.clone()),
                     retry_at: None,
+                    attached: true,
                 };
                 Some(next)
             }
-            Err(_) => {
+            Err((err, still_attached)) => {
+                head.attached = still_attached;
                 head.retry_at =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                self.calls_note(format!(
+                    "could not roll the per-call record file from {} to {} ({err}); {} \
+                     (will retry in 60s)",
+                    current.display(),
+                    next.display(),
+                    if still_attached {
+                        "continuing on the previous file"
+                    } else {
+                        "the calls file is detached until re-attach succeeds"
+                    }
+                ));
                 None
             }
         }
@@ -256,16 +311,18 @@ impl super::SqliteStore {
         std::sync::Arc::clone(&self.calls_diagnostics)
     }
 
-    fn roll_head(&self, current: &Path, next: &Path) -> Result<(), StoreError> {
+    fn roll_head(&self, current: &Path, next: &Path) -> Result<(), (StoreError, bool)> {
         let mine = i64::from(std::process::id());
-        let carried = read_open_rows(self.conn(), "calls.open_calls", Some(mine))?;
+        let carried =
+            read_open_rows(self.conn(), "calls.open_calls", Some(mine)).map_err(|e| (e, true))?;
         self.conn()
             .execute("DETACH DATABASE calls", [])
-            .map_err(backend)?;
+            .map_err(|e| (backend(e), true))?;
         if let Err(err) = attach(self.conn(), Some(next)) {
-            // Keep writing the old head rather than none.
-            let _ = attach(self.conn(), Some(current));
-            return Err(err);
+            // Keep writing the old head rather than none; record honestly if
+            // re-attaching the old head also failed so the writer heals it.
+            let still_attached = attach(self.conn(), Some(current)).is_ok();
+            return Err((err, still_attached));
         }
         // The new head is attached now, so the roll has happened whatever
         // follows. A carry that fails leaves the rows in the old file, where
@@ -603,6 +660,7 @@ impl super::SqliteStore {
 pub(crate) struct CallsHead {
     pub(crate) path: Option<PathBuf>,
     pub(crate) retry_at: Option<std::time::Instant>,
+    pub(crate) attached: bool,
 }
 
 /// The slot holding the diagnostic sink the calls store reports to.

@@ -1862,8 +1862,13 @@ fn the_parked_runs_read_walks_small_tables_and_partial_indexes() {
         "{plan:?}"
     );
     assert!(
-        plan.iter().any(|line| line.contains("idx_runs_parent")),
+        plan.iter()
+            .any(|line| line.contains("idx_runs_open_parent") || line.contains("idx_runs_parent")),
         "{plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| line.contains("idx_runs_open_parent")),
+        "expected partial index idx_runs_open_parent in PARKED_RUNS_SQL: {plan:?}"
     );
     // Every scan is of a small table (`d`, `l`), a CTE, or the open-owner
     // index; the `runs` rows (`r`, `c`, `runs`) are only ever searched.

@@ -129,7 +129,10 @@ use crate::ports::{
 /// v32: `run_latches.pause_outcome`, what became of a `pause` latched on an
 /// agent's own Run (additive; every existing latch reads as pending) — see
 /// [`super::runs_sqlite`].
-pub(crate) const SCHEMA_VERSION: i64 = 32;
+/// v33 (Phase 3B): partial indexes `idx_runs_open_parent` (speeds up
+/// descendant walks without scanning ended history) and `idx_runs_open_silent`
+/// (O(1) candidate check in the Lease sweeper) — see [`super::runs_sqlite`].
+pub(crate) const SCHEMA_VERSION: i64 = 33;
 
 /// Schema v1 DDL: registry+lifecycle table and the append-only Usage Ledger.
 ///
@@ -893,6 +896,11 @@ fn migrate(
     // (additive; NULL until the pause fails or an Operator resumes).
     if version < 32 {
         super::runs_sqlite::migrate_runs_step(conn, 32, super::runs_sqlite::V32_DDL)?;
+    }
+    // v33 adds partial indexes on open parent chains and open silent non-owner
+    // Runs so the Lease sweeper and descendant walks avoid scanning ended history.
+    if version < 33 {
+        super::runs_sqlite::migrate_runs_step(conn, 33, super::runs_sqlite::V33_DDL)?;
     }
     Ok(notes)
 }
