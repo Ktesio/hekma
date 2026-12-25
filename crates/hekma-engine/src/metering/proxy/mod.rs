@@ -106,8 +106,15 @@ pub struct MeteringProxyOptions {
     pub(crate) test_root_der: Option<Vec<u8>>,
 }
 
-/// The upstream client's TLS config (the cfg(test) seam adds one root).
-fn tls_config(options: &MeteringProxyOptions) -> std::sync::Arc<rustls::ClientConfig> {
+/// The upstream client's TLS config (custom CA file when provided, else the
+/// cfg(test) root seam, else default webpki-roots).
+fn tls_config(
+    options: &MeteringProxyOptions,
+    upstream_tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+) -> std::sync::Arc<rustls::ClientConfig> {
+    if let Some(config) = upstream_tls {
+        return config;
+    }
     #[cfg(test)]
     if let Some(der) = &options.test_root_der {
         return crate::metering::relay::tls_config_with_root(der);
@@ -471,6 +478,9 @@ pub(crate) struct ProxyDeps {
     /// Story 22-2: the custody cache — the swap's value source (in-memory
     /// only, refreshed off the hot path).
     pub custody: Arc<crate::domain::custody::CustodyCache>,
+    /// Optional custom upstream TLS config (`--proxy-upstream-ca-file`,
+    /// trusting `webpki-roots` plus operator-provided CA certificates).
+    pub upstream_tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl MeteringProxy {
@@ -539,7 +549,7 @@ impl MeteringProxy {
         let shared = Arc::new(forward::ProxyShared {
             snapshot: deps.snapshot,
             pump,
-            client: crate::metering::relay::proxy_client(tls_config(options)),
+            client: crate::metering::relay::proxy_client(tls_config(options, deps.upstream_tls)),
             identity_headers_flag: options.identity_headers,
             inflight: Arc::new(Semaphore::new(options.max_concurrent_calls.max(1))),
             max_calls: options.max_concurrent_calls.max(1),

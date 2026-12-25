@@ -391,15 +391,47 @@ fn strings_at(document: Option<&Value>, key: &str) -> Vec<String> {
 /// stdout. `command`, `args` and `settings` are written as the instance's
 /// config in the same step. On an adapter/validation failure, nothing is
 /// registered and a miette diagnostic naming the problem goes to stderr.
+/// Resolve a user-given `--cwd` path against this command's current working
+/// directory (normalizing `.`/`..` when the path exists) so the Service Host
+/// receives an unambiguous absolute path.
+fn resolve_cli_cwd(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Box::new(crate::error::AgentRegisterInvalid {
+            message: "--cwd requires a non-empty directory path".to_string(),
+            ..Default::default()
+        }));
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let normalized = std::fs::canonicalize(&abs).unwrap_or(abs);
+    Ok(normalized.to_string_lossy().into_owned())
+}
+
 pub fn register(
     name: &str,
     adapter: &AdapterArg,
     command: Option<&str>,
     args: Option<&str>,
+    cwd: Option<&str>,
     settings: &[(String, String)],
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let entries = registration_config(adapter, command, args, settings)?;
+    let mut merged_settings = settings.to_vec();
+    if let Some(dir) = cwd {
+        if merged_settings.iter().any(|(k, _)| k == "cwd") {
+            return Err(Box::new(crate::error::AgentRegisterInvalid {
+                message: "Pass --cwd or --set cwd=..., not both.".to_string(),
+                ..Default::default()
+            }));
+        }
+        merged_settings.push(("cwd".to_string(), resolve_cli_cwd(dir)?));
+    }
+    let entries = registration_config(adapter, command, args, &merged_settings)?;
     // A relative `--manifest` resolves against THIS command's working
     // directory (the host's would be an invisible dependency): the CLI makes
     // it absolute first, and maps the absolute path back to the typed one in
@@ -1736,6 +1768,7 @@ pub fn start(
     detach: bool,
     follow: bool,
     open: bool,
+    cwd: Option<&str>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_instance_name(name)?;
@@ -1743,6 +1776,22 @@ pub fn start(
         super::open::preflight(name)?;
     }
     let prior = state_before(name);
+    if let Some(dir) = cwd {
+        // Avoid mutating persisted config when the instance is already active
+        // (let `/start` return its standard invalid-transition refusal).
+        if !matches!(
+            prior,
+            Some(LifecycleState::Running | LifecycleState::Paused | LifecycleState::Starting)
+        ) {
+            let resolved = resolve_cli_cwd(dir)?;
+            route(
+                "PUT",
+                &format!("/v0/instances/{}/config", segment(name)),
+                Some(json!({ "key": "cwd", "value": resolved })),
+            )
+            .map_err(RoutedError::into_diagnostic)?;
+        }
+    }
     let body = detach.then(|| json!({ "detach": true }));
     let waiting = waiting_line(json, format!("starting {name}"), None);
     let routed = route(
@@ -7199,18 +7248,18 @@ mod tests {
         })));
         let mock = AdapterArg::Kind("mock".to_string());
         // An empty 201: the row is read from the local state instead.
-        register("committed", &mock, None, None, &[], false)
+        register("committed", &mock, None, None, None, &[], false)
             .expect("the local row stands in for the read-back");
         // An empty 201 for a row the local state does not have: not found.
-        let err = register("vanished", &mock, None, None, &[], false).unwrap_err();
+        let err = register("vanished", &mock, None, None, None, &[], false).unwrap_err();
         assert_eq!(classify(err.as_ref()), ExitCode::NotFound, "{err}");
         assert!(err.to_string().contains("vanished"), "{err}");
         // A row whose capabilities cannot be read back here: still registered
         // (the read-back failure is a warning, never the command's failure).
-        register("elsewhere", &mock, None, None, &[], false)
+        register("elsewhere", &mock, None, None, None, &[], false)
             .expect("a capability read-back never fails a registration");
         // A refusal with no engine error: the host's own class, exit 1.
-        let err = register("broken", &mock, None, None, &[], false).unwrap_err();
+        let err = register("broken", &mock, None, None, None, &[], false).unwrap_err();
         assert!(
             err.downcast_ref::<crate::error::ServiceHostRefused>()
                 .is_some(),

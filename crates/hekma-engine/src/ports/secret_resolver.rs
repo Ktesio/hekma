@@ -249,13 +249,27 @@ impl SecretResolver for FileSecretResolver {
         };
         let origins = parse_list("origins")?;
         let paths = parse_list("paths")?;
+        let allow_insecure_http = match entry.get("allow_insecure_http") {
+            None => false,
+            Some(toml::Value::Boolean(flag)) => *flag,
+            Some(_) => {
+                return Err(SecretError::FileUnreadable {
+                    path: self.path.to_string_lossy().into_owned(),
+                    detail: format!("[custody.{name}].allow_insecure_http must be a boolean"),
+                });
+            }
+        };
         if origins.as_deref().is_some_and(<[String]>::is_empty) {
             return Err(SecretError::FileUnreadable {
                 path: self.path.to_string_lossy().into_owned(),
                 detail: format!("[custody.{name}].origins is empty; remove it or list at least one https origin"),
             });
         }
-        Ok(Some(CustodyPin { origins, paths }))
+        Ok(Some(CustodyPin {
+            origins,
+            paths,
+            allow_insecure_http,
+        }))
     }
 }
 
@@ -596,12 +610,13 @@ mod tests {
         // Origins alone is a valid pin (paths fall back to built-ins).
         std::fs::write(
             &path,
-            "PROVIDER = \"sentinel\"\n[custody.PROVIDER]\norigins = [\"https://api.example-vendor.com\"]\n",
+            "PROVIDER = \"sentinel\"\n[custody.PROVIDER]\norigins = [\"https://api.example-vendor.com\"]\nallow_insecure_http = true\n",
         )
         .unwrap();
         set_owner_only(&path);
         let pin = resolver.custody_pin("PROVIDER").unwrap().unwrap();
         assert_eq!(pin.paths, None);
+        assert!(pin.allow_insecure_http);
 
         // Malformed shapes are hard errors, never silent misses.
         for malformed in [
@@ -609,6 +624,7 @@ mod tests {
             "P = \"v\"\n[custody.P]\norigins = [1, 2]\n",
             "P = \"v\"\n[custody.P]\npaths = [\"/v1\"]\norigins = []\n",
             "P = \"v\"\n[custody.P]\norigins = \"https://x\"\n",
+            "P = \"v\"\n[custody.P]\nallow_insecure_http = \"yes\"\n",
         ] {
             std::fs::write(&path, malformed).unwrap();
             set_owner_only(&path);

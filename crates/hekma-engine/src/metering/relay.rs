@@ -73,6 +73,62 @@ pub(crate) fn default_tls_config() -> Arc<rustls::ClientConfig> {
     )
 }
 
+/// Load one or more extra PEM CA certificates from `path` for trusting private
+/// or Tailscale HTTPS upstream gateways alongside `webpki-roots`.
+pub(crate) fn load_ca_certs(
+    path: &std::path::Path,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    use rustls::pki_types::pem::PemObject;
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls::pki_types::CertificateDer::pem_file_iter(path)
+            .map_err(|err| {
+                format!(
+                    "--proxy-upstream-ca-file {} could not be read: {err}",
+                    path.display()
+                )
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(|err| {
+                format!(
+                    "--proxy-upstream-ca-file {} is not valid PEM: {err}",
+                    path.display()
+                )
+            })?;
+    if certs.is_empty() {
+        return Err(format!(
+            "--proxy-upstream-ca-file {} holds no PEM certificate",
+            path.display()
+        ));
+    }
+    Ok(certs)
+}
+
+/// Build an upstream TLS client config trusting the vendored `webpki-roots`
+/// PLUS every PEM certificate loaded from `path`.
+pub(crate) fn tls_config_with_ca_file(
+    path: &std::path::Path,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let extra = load_ca_certs(path)?;
+    let mut roots = default_root_store();
+    for cert in extra {
+        roots.add(cert).map_err(|err| {
+            format!(
+                "--proxy-upstream-ca-file {} contains an unusable certificate: {err}",
+                path.display()
+            )
+        })?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| format!("could not configure proxy upstream TLS: {err}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
 /// The MAXIMUM size (bytes) of a single request OR response body this transparent
 /// proxy will BUFFER before failing the relay cleanly (story 3-4 hardening).
 ///
@@ -385,5 +441,128 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn tls_config_with_ca_file_validates_missing_empty_and_valid_pem() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.pem");
+        assert!(tls_config_with_ca_file(&missing).is_err());
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        let err = tls_config_with_ca_file(&empty).unwrap_err();
+        assert!(err.contains("holds no PEM certificate"), "{err}");
+
+        let bad_der = dir.path().join("corrupt.pem");
+        std::fs::write(
+            &bad_der,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err = tls_config_with_ca_file(&bad_der).unwrap_err();
+        assert!(err.contains("unusable certificate"), "{err}");
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let pem_path = dir.path().join("ca.pem");
+        std::fs::write(&pem_path, cert.cert.pem()).unwrap();
+        assert!(tls_config_with_ca_file(&pem_path).is_ok());
+
+        let invalid_pem = dir.path().join("invalid.pem");
+        std::fs::write(
+            &invalid_pem,
+            "-----BEGIN CERTIFICATE-----\n@@@not-base64@@@\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(load_ca_certs(&invalid_pem).is_err());
+    }
+
+    #[test]
+    fn inject_include_usage_gates_method_path_content_type_and_json_shape() {
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/json"),
+        );
+        let original = Bytes::from_static(br#"{"model":"gpt-4o","stream":true}"#);
+
+        // Non-POST, wrong path, non-JSON content-type, invalid JSON, non-object,
+        // stream=false, and existing stream_options all leave the body untouched.
+        let mut b = original.clone();
+        inject_include_usage(
+            &hyper::Method::GET,
+            "/v1/chat/completions",
+            &json_headers,
+            &mut b,
+        );
+        assert_eq!(b, original);
+
+        let mut b = original.clone();
+        inject_include_usage(
+            &hyper::Method::POST,
+            "/v1/embeddings",
+            &json_headers,
+            &mut b,
+        );
+        assert_eq!(b, original);
+
+        let mut b = original.clone();
+        inject_include_usage(
+            &hyper::Method::POST,
+            "/v1/chat/completions",
+            &HeaderMap::new(),
+            &mut b,
+        );
+        assert_eq!(b, original);
+
+        let not_json = Bytes::from_static(b"not-json");
+        let mut b = not_json.clone();
+        inject_include_usage(
+            &hyper::Method::POST,
+            "/v1/chat/completions",
+            &json_headers,
+            &mut b,
+        );
+        assert_eq!(b, not_json);
+
+        let array_json = Bytes::from_static(b"[1,2,3]");
+        let mut b = array_json.clone();
+        inject_include_usage(
+            &hyper::Method::POST,
+            "/v1/chat/completions",
+            &json_headers,
+            &mut b,
+        );
+        assert_eq!(b, array_json);
+
+        let non_stream = Bytes::from_static(br#"{"model":"gpt-4o","stream":false}"#);
+        let mut b = non_stream.clone();
+        inject_include_usage(
+            &hyper::Method::POST,
+            "/v1/chat/completions",
+            &json_headers,
+            &mut b,
+        );
+        assert_eq!(b, non_stream);
+
+        let has_opts = Bytes::from_static(
+            br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false}}"#,
+        );
+        let mut b = has_opts.clone();
+        inject_include_usage(
+            &hyper::Method::POST,
+            "/v1/chat/completions",
+            &json_headers,
+            &mut b,
+        );
+        assert_eq!(b, has_opts);
+
+        assert!(!is_sse(&json_headers));
+        let mut sse_headers = HeaderMap::new();
+        sse_headers.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        assert!(is_sse(&sse_headers));
     }
 }

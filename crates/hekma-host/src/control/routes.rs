@@ -834,9 +834,16 @@ pub(crate) async fn run_open(
         .map(hekma_engine::parse_dollars_to_micros)
         .transpose()
         .map_err(|reason| ApiError::invalid_body(format!("dollar_cap: {reason}")))?;
+    if let Some(secs) = request.lease_secs {
+        if !(15..=3_600).contains(&secs) {
+            return Err(ApiError::invalid_body(format!(
+                "lease_secs must be between 15 and 3600 seconds (got {secs})"
+            )));
+        }
+    }
     let opened = state
         .engine
-        .open_child_run_as(
+        .open_child_run_leased_as(
             authority.actor()?,
             ChildRunRequest {
                 parent,
@@ -850,6 +857,7 @@ pub(crate) async fn run_open(
                 external_id: request.external_id,
                 issue_credentials: request.issue_credentials.unwrap_or(true),
             },
+            request.lease_secs,
         )
         .await
         .map_err(|err| ApiError::for_authority(&authority, err))?;
