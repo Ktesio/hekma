@@ -132,6 +132,9 @@ pub(crate) struct UsageCommit {
     /// The usage event and its outbox append, for a fresh row.
     pub update: Option<(UsageUpdateEvent, OutboxAppend)>,
     pub evaluation: Evaluation,
+    /// Rich telemetry metric observations (`UsageCost`, `WindowBreach`) for
+    /// OTLP export on the self-reported path (Phase 4A / AI-55 H2).
+    pub metrics: Vec<super::MetricObservation>,
 }
 
 /// Commit one usage event and evaluate the budgets on the new totals.
@@ -148,11 +151,12 @@ pub(crate) fn commit_usage(
         return Ok(UsageCommit {
             update: None,
             evaluation: Evaluation::default(),
+            metrics: Vec::new(),
         });
     }
     // Story 24-5: the Run's context rides the event (read in this job).
     let context = runs::RunContext::read(ctx.store(), &job.event.run_id)?;
-    let update = UsageUpdateEvent::new(job.event).with_context(&context);
+    let update = UsageUpdateEvent::new(job.event.clone()).with_context(&context);
     let append = ctx
         .store()
         .append_outbox(&EngineEvent::UsageUpdate(update.clone()), OUTBOX_MAX_BYTES)?;
@@ -161,10 +165,55 @@ pub(crate) fn commit_usage(
         rollups: Some(folded),
         resolutions: HashMap::new(),
     };
-    let evaluation = evaluate_with_hints(ctx, &job.eval, &hints)?;
+    let mut evaluation = evaluate_with_hints(ctx, &job.eval, &hints)?;
+
+    // Phase 4A (AI-55 C2 + C4 + H2): fold rolling UTC window & binding rollups,
+    // evaluate window/binding ceilings (enforcing Block/Pause/Stop + persisting
+    // BudgetBreachEvent), and emit ordinary-usage cost & window-breach metrics
+    // on the self-reported path as well as the proxied path.
+    let mut metrics = Vec::new();
+    let row_cost = row_rate.map(|r| {
+        super::cost_micros_with_cached(
+            job.event.input_tokens,
+            job.event.output_tokens,
+            job.event.cached_tokens,
+            &r,
+        )
+    });
+    if let Some(cost) = row_cost {
+        metrics.push(super::MetricObservation::UsageCost {
+            run_id: job.event.run_id.as_str().to_string(),
+            instance: job.event.instance.clone(),
+            control_depth: context.control_depth,
+            labels: context.labels.iter().cloned().collect(),
+            model: None,
+            cost_micros: cost,
+            provenance: super::PriceProvenance::Configured,
+        });
+    }
+    let window_obs = fold_and_evaluate_windows(
+        ctx,
+        &job.eval,
+        &job.event.run_id,
+        job.eval.name.as_ref(),
+        &context,
+        job.event.input_tokens,
+        job.event.output_tokens,
+        job.event.cached_tokens.unwrap_or(0),
+        row_cost,
+        &job.event.occurred_at,
+        job.eval.token_action,
+        job.eval.cost_action,
+        job.eval.supervised,
+        job.eval.runs.as_ref(),
+        &mut evaluation,
+    )?;
+    metrics.extend(window_obs);
+
     Ok(UsageCommit {
         update: Some((update, append)),
         evaluation,
+        metrics,
     })
 }
 
@@ -745,17 +794,31 @@ fn proxied_row_rate_tiers(
     store: &crate::store::SqliteStore,
     own: Option<&crate::domain::PolicyResolution>,
     owner: Option<&crate::domain::PolicyResolution>,
+    instance_tiers: (Option<u64>, Option<u64>),
     model: Option<&str>,
 ) -> Result<Option<super::RateTiers>, StoreError> {
     use crate::ports::PolicyRecords as _;
+    let apply_instance_tiers = |mut tiers: super::RateTiers| {
+        if let Some(cw) = instance_tiers.0 {
+            tiers = tiers.with_cache_write(cw);
+        }
+        if let Some(r) = instance_tiers.1 {
+            tiers = tiers.with_reasoning(r);
+        }
+        tiers
+    };
     if let Some(owner) = owner {
         if let Some(rate) = own.and_then(|own| own.rate).or(owner.rate) {
-            return Ok(Some(super::RateTiers::from_rate(rate)));
+            return Ok(Some(apply_instance_tiers(super::RateTiers::from_rate(
+                rate,
+            ))));
         }
         return Ok(None);
     }
     if let Some(rate) = own.and_then(|own| own.rate) {
-        return Ok(Some(super::RateTiers::from_rate(rate)));
+        return Ok(Some(apply_instance_tiers(super::RateTiers::from_rate(
+            rate,
+        ))));
     }
     let Some(model) = model else {
         return Ok(None);
@@ -767,9 +830,45 @@ fn proxied_row_rate_tiers(
     Ok(super::resolve_model_rate_tiers(&policy.rates, &tiers_map, model).map(|(_, tiers)| tiers))
 }
 
+/// Resolve one optional window ceiling across matching non-default policies
+/// using FR-60 per-field Selector dominance (a strict term-set superset wins
+/// over a less-specific selector even when granting a higher ceiling;
+/// incomparable maximal selectors tighten to their minimum — AI-55 H1).
+fn resolve_window_field_u64(
+    matched: &[(&crate::domain::Selector, &super::WindowBudget)],
+    extract: impl Fn(&super::WindowBudget) -> Option<u64>,
+) -> Option<u64> {
+    let candidates: Vec<(&crate::domain::Selector, u64)> = matched
+        .iter()
+        .filter_map(|(sel, wb)| extract(wb).map(|v| (*sel, v)))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .filter(|(sel, _)| {
+            !candidates
+                .iter()
+                .any(|(other, _)| runs::policy::dominates(other, sel))
+        })
+        .map(|(_, v)| *v)
+        .min()
+}
+
+fn resolve_window_field_micros(
+    matched: &[(&crate::domain::Selector, &super::WindowBudget)],
+    extract: impl Fn(&super::WindowBudget) -> Option<Micros>,
+) -> Option<Micros> {
+    resolve_window_field_u64(matched, |wb| {
+        extract(wb).and_then(|m| u64::try_from(m.get()).ok())
+    })
+    .map(|v| Micros(v.min(i64::MAX as u64) as i64))
+}
+
 /// Resolve the effective [`WindowBudget`] from all stored policy window limits
-/// matching `bound_labels` (most specific / tightest on ties, falling back to
-/// `default`).
+/// matching `bound_labels` (strictly `BoundOnly` labels per FR-60, per-field
+/// Selector dominance, falling back to `default` — AI-55 H1).
 fn resolve_policy_window_budget(
     store: &crate::store::SqliteStore,
     bound_labels: &[(String, String)],
@@ -780,7 +879,7 @@ fn resolve_policy_window_budget(
         return Ok(super::WindowBudget::none());
     }
     let policies = store.policies()?;
-    let mut matched = super::WindowBudget::none();
+    let mut matched: Vec<(&crate::domain::Selector, &super::WindowBudget)> = Vec::new();
     for policy in &policies {
         if policy.is_default() {
             continue;
@@ -791,18 +890,203 @@ fn resolve_policy_window_budget(
         if !wb.is_set() {
             continue;
         }
-        if policy
-            .selector
-            .as_ref()
-            .is_some_and(|sel| sel.matches_pairs(bound_labels))
-        {
-            matched = matched.tighten(wb);
+        if let Some(sel) = &policy.selector {
+            if sel.matches_pairs(bound_labels) {
+                matched.push((sel, wb));
+            }
         }
     }
-    if let Some(default_wb) = all_windows.get(super::runs::DEFAULT_POLICY_NAME) {
-        matched = matched.merge_fallback(default_wb);
+    let mut resolved = super::WindowBudget::none();
+    if !matched.is_empty() {
+        resolved.hourly_tokens = resolve_window_field_u64(&matched, |w| w.hourly_tokens);
+        resolved.daily_tokens = resolve_window_field_u64(&matched, |w| w.daily_tokens);
+        resolved.monthly_tokens = resolve_window_field_u64(&matched, |w| w.monthly_tokens);
+        resolved.hourly_dollars_micros =
+            resolve_window_field_micros(&matched, |w| w.hourly_dollars_micros);
+        resolved.daily_dollars_micros =
+            resolve_window_field_micros(&matched, |w| w.daily_dollars_micros);
+        resolved.monthly_dollars_micros =
+            resolve_window_field_micros(&matched, |w| w.monthly_dollars_micros);
+        resolved.binding_cumulative_tokens =
+            resolve_window_field_u64(&matched, |w| w.binding_cumulative_tokens);
+        resolved.binding_cumulative_dollars_micros =
+            resolve_window_field_micros(&matched, |w| w.binding_cumulative_dollars_micros);
     }
-    Ok(matched)
+    if let Some(default_wb) = all_windows.get(super::runs::DEFAULT_POLICY_NAME) {
+        resolved = resolved.merge_fallback(default_wb);
+    }
+    Ok(resolved)
+}
+
+/// Shared rolling UTC window & binding-cumulative fold + evaluation + full
+/// enforcement helper called by BOTH `commit_usage` and `commit_run_usage`
+/// (AI-55 C1 + C2 + C4 + H1 + H2).
+#[allow(clippy::too_many_arguments)]
+fn fold_and_evaluate_windows(
+    ctx: &mut WriterCtx<'_>,
+    eval_input: &EvalInput,
+    run_id: &RunId,
+    instance: Option<&InstanceName>,
+    context: &runs::RunContext,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    row_cost: Option<Micros>,
+    occurred_at: &str,
+    token_action: BreachAction,
+    cost_action: BreachAction,
+    process_level: bool,
+    runs_publisher: Option<&Arc<SnapshotPublisher>>,
+    evaluation: &mut Evaluation,
+) -> Result<Vec<super::MetricObservation>, StoreError> {
+    let mut metrics_obs = Vec::new();
+    let Some(buckets) = super::UtcBuckets::from_rfc3339(occurred_at) else {
+        return Ok(metrics_obs);
+    };
+    let store = ctx.store();
+    // Strictly BoundOnly labels for FR-60 Policy matching (AI-55 H1).
+    let bound_pairs: Vec<(String, String)> = store
+        .run_labels(run_id)?
+        .into_iter()
+        .filter(|l| l.is_bound())
+        .map(|l| (l.key, l.value))
+        .collect();
+    let policy_window = resolve_policy_window_budget(store, &bound_pairs)?;
+    let instance_window = match instance {
+        Some(inst) => store.get_instance_finops_config(inst.as_str())?.0,
+        None => super::WindowBudget::none(),
+    };
+    // Instance config overrides Policy per field, matching tokens/dollars precedence (AI-55 C4).
+    let effective_window = instance_window.merge_fallback(&policy_window);
+
+    let cost_delta = row_cost.unwrap_or(Micros::ZERO);
+    let mut scope_checks: Vec<(super::WindowScopeKind, String, super::WindowTotals)> = Vec::new();
+    if let Some(inst) = instance {
+        let inst_totals = store.fold_window_usage(
+            super::WindowScopeKind::Instance,
+            inst.as_str(),
+            &buckets,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            cost_delta,
+        )?;
+        scope_checks.push((
+            super::WindowScopeKind::Instance,
+            inst.as_str().to_string(),
+            inst_totals,
+        ));
+    }
+    let binding_name = store.run_binding_name(run_id)?;
+    if let Some(ref bname) = binding_name {
+        let bind_totals = store.fold_window_usage(
+            super::WindowScopeKind::Binding,
+            bname,
+            &buckets,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            cost_delta,
+        )?;
+        scope_checks.push((super::WindowScopeKind::Binding, bname.clone(), bind_totals));
+    }
+    if !effective_window.is_set() {
+        return Ok(metrics_obs);
+    }
+
+    let instance_name_str = instance.map(|i| i.as_str().to_string());
+    let labels_map: std::collections::BTreeMap<String, String> =
+        context.labels.iter().cloned().collect();
+    let now = now_rfc3339();
+    let mut run_changes = RunChanges::default();
+    let mut tripped_run = false;
+    let mut tripped_bindings: Vec<(String, BreachDimension, String, BreachAction)> = Vec::new();
+
+    for (scope_kind, scope_key, totals) in scope_checks {
+        let breaches = super::WindowBudgetEvaluator::evaluate(
+            scope_kind,
+            &scope_key,
+            &buckets,
+            &totals,
+            &effective_window,
+            token_action,
+            cost_action,
+            row_cost.is_some(),
+        );
+        for wb in breaches {
+            let latch_key = wb.latch_scope_key();
+            if store.has_window_latch(run_id, wb.dimension, &latch_key, wb.action)? {
+                continue;
+            }
+            store.insert_window_latch(run_id, wb.dimension, &latch_key, wb.action, occurred_at)?;
+            // Persist real BudgetBreachEvent (FR-21) + outbox + CommittedBreach
+            // so Warn/Block/Pause/Stop all record and enforce honestly (AI-55 C2).
+            let decision = GovernanceDecision {
+                dimension: wb.dimension,
+                scope: super::BreachScope::Cumulative,
+                action: wb.action,
+                limit: wb.limit,
+                observed: wb.observed,
+            };
+            let event = breach_event(eval_input, run_id, &decision).with_context(context);
+            store.append_breach(&event)?;
+            let outbox =
+                store.append_outbox(&EngineEvent::BudgetBreach(event.clone()), OUTBOX_MAX_BYTES)?;
+            evaluation.breaches.push(CommittedBreach {
+                event,
+                decision,
+                outbox,
+                process_level,
+            });
+            tripped_run = true;
+            if scope_kind == super::WindowScopeKind::Binding
+                && matches!(
+                    wb.action,
+                    BreachAction::Block | BreachAction::Pause | BreachAction::Stop
+                )
+            {
+                tripped_bindings.push((scope_key.clone(), wb.dimension, latch_key, wb.action));
+            }
+            metrics_obs.push(super::MetricObservation::WindowBreach {
+                run_id: run_id.as_str().to_string(),
+                instance: instance_name_str.clone(),
+                control_depth: context.control_depth,
+                labels: labels_map.clone(),
+                breach: wb,
+            });
+        }
+    }
+
+    if tripped_run {
+        let changes = runs::ops::mark_breach(store, run_id, &now)?;
+        run_changes.events.extend(changes.events);
+        run_changes.entries.extend(changes.entries);
+        if let Some(entry) = runs::ops::refreshed_entry(store, run_id)? {
+            run_changes.entries.push(entry);
+        }
+    }
+    // Fence sibling open Runs sharing a breached Binding (AI-55 C2).
+    for (bname, dim, latch_key, action) in tripped_bindings {
+        for sibling in store.open_runs_for_binding(&bname)? {
+            if sibling == *run_id {
+                continue;
+            }
+            store.insert_window_latch(&sibling, dim, &latch_key, action, occurred_at)?;
+            if let Some(entry) = runs::ops::refreshed_entry(store, &sibling)? {
+                run_changes.entries.push(entry);
+            }
+        }
+    }
+    if !run_changes.events.is_empty() || !run_changes.entries.is_empty() {
+        if let Some(publisher) = runs_publisher {
+            let committed = runs::ops::commit(ctx, publisher, run_changes)?;
+            evaluation.run_events.extend(committed);
+        } else {
+            evaluation.run_changes.events.extend(run_changes.events);
+            evaluation.run_changes.entries.extend(run_changes.entries);
+        }
+    }
+    Ok(metrics_obs)
 }
 
 /// The proxied close job (unacked): the calls-store record and the
@@ -824,6 +1108,7 @@ pub(crate) fn commit_proxied_call(
     runs: &Arc<SnapshotPublisher>,
     inbox: &Arc<EvaluationInbox>,
     leases: &runs::lease::LeaseOptions,
+    reservations: Option<&Arc<crate::metering::proxy::reservation::SpendReservations>>,
 ) -> Result<(), StoreError> {
     let store = ctx.store();
     store.insert_call_record(&close.record)?;
@@ -913,7 +1198,7 @@ pub(crate) fn commit_proxied_call(
     let Some(usage) = close.usage else {
         return Ok(());
     };
-    commit_run_usage(
+    commit_run_usage_inner(
         ctx,
         RunUsageRow {
             run_id: close.record.run_id.clone(),
@@ -925,6 +1210,7 @@ pub(crate) fn commit_proxied_call(
         },
         runs,
         inbox,
+        reservations,
     )
 }
 
@@ -956,6 +1242,16 @@ pub(crate) fn commit_run_usage(
     runs: &Arc<SnapshotPublisher>,
     inbox: &Arc<EvaluationInbox>,
 ) -> Result<(), StoreError> {
+    commit_run_usage_inner(ctx, row, runs, inbox, None)
+}
+
+fn commit_run_usage_inner(
+    ctx: &mut WriterCtx<'_>,
+    row: RunUsageRow,
+    runs: &Arc<SnapshotPublisher>,
+    inbox: &Arc<EvaluationInbox>,
+    reservations: Option<&Arc<crate::metering::proxy::reservation::SpendReservations>>,
+) -> Result<(), StoreError> {
     use crate::ports::PolicyRecords as _;
     let store = ctx.store();
     let usage = row.usage;
@@ -976,6 +1272,7 @@ pub(crate) fn commit_run_usage(
         .as_deref()
         .and_then(|name| InstanceName::new(name).ok());
     let owner = chain.iter().find(|run| run.process_owner);
+    let has_owner = owner.is_some();
     let owner_resolution = match owner {
         Some(owner) => store.run_policy(&owner.run_id)?.map(|row| row.resolution),
         None => None,
@@ -985,23 +1282,46 @@ pub(crate) fn commit_run_usage(
     } else {
         store.run_policy(&run_id)?.map(|row| row.resolution)
     };
+    let instance_tiers = match &instance {
+        Some(inst) => {
+            let (_, cw, reasoning, _) = store.get_instance_finops_config(inst.as_str())?;
+            (cw, reasoning)
+        }
+        None => (None, None),
+    };
     let rate_tiers = proxied_row_rate_tiers(
         store,
         own_resolution.as_ref(),
         owner_resolution.as_ref().filter(|_| owner.is_some()),
+        instance_tiers,
         row.model.as_deref(),
     )?;
     let rate = rate_tiers.map(|t| t.base);
+    let cached_clamped = usage.cached.min(usage.input);
     let row_cost = rate_tiers.map(|t| {
         super::cost_micros_tiered(
             usage.input,
             usage.output,
-            Some(usage.cached.min(usage.input)),
+            Some(cached_clamped),
             usage.cache_write,
             usage.reasoning,
             &t,
         )
     });
+    // Align usage_events / usage_rollup_run / usage_rollup_instance cost with
+    // tiered cost (cache_write + reasoning surcharges) — AI-55 H3.
+    let extra_cost = match (row_cost, rate) {
+        (Some(tiered), Some(base_rate)) => {
+            let base_cost = super::cost_micros_with_cached(
+                usage.input,
+                usage.output,
+                Some(cached_clamped),
+                &base_rate,
+            );
+            Micros(tiered.get().saturating_sub(base_cost.get()).max(0))
+        }
+        _ => Micros::ZERO,
+    };
     let generation = match &instance {
         Some(name) => store.launch_generation(name).unwrap_or(0),
         None => 0,
@@ -1012,12 +1332,13 @@ pub(crate) fn commit_run_usage(
         call_id: row.call_id.clone(),
         input_tokens: usage.input,
         output_tokens: usage.output,
-        cached_tokens: Some(usage.cached.min(usage.input)),
+        cached_tokens: Some(cached_clamped),
         metering_source: row.source.to_string(),
         sequence: 0,
         occurred_at: row.occurred_at.clone(),
     };
-    let (outcome, folded) = store.insert_usage_with_rollups(&event, rate, generation)?;
+    let (outcome, folded) =
+        store.insert_usage_with_rollups_and_extra_cost(&event, rate, extra_cost, generation)?;
     if outcome == RecordOutcome::DuplicateReplay {
         return Ok(());
     }
@@ -1026,9 +1347,21 @@ pub(crate) fn commit_run_usage(
     let append =
         store.append_outbox(&EngineEvent::UsageUpdate(update.clone()), OUTBOX_MAX_BYTES)?;
 
-    // Phase 4A (PR 4.1 + 4.3): fold rolling UTC window & binding-cumulative
-    // rollups, evaluate window/binding ceilings, and emit ordinary-usage cost
-    // observations for OTLP export.
+    // Update strict-reservation observed spend atomically in `after_commit`
+    // BEFORE the in-flight ReservationGuard drops (AI-55 C3).
+    if let (Some(res_tracker), Some(cost)) = (reservations, row_cost) {
+        let tracker = Arc::clone(res_tracker);
+        let chain_ids: Vec<String> = chain
+            .iter()
+            .map(|r| r.run_id.as_str().to_string())
+            .collect();
+        ctx.after_commit(move || {
+            for cid in chain_ids {
+                tracker.record_observed_cost(&cid, cost);
+            }
+        });
+    }
+
     let mut metrics_obs: Vec<super::MetricObservation> = Vec::new();
     let instance_name_str = instance.as_ref().map(|i| i.as_str().to_string());
     let labels_map: std::collections::BTreeMap<String, String> =
@@ -1044,88 +1377,6 @@ pub(crate) fn commit_run_usage(
             provenance: tiers.provenance,
         });
     }
-    if let Some(buckets) = super::UtcBuckets::from_rfc3339(&row.occurred_at) {
-        let bound_pairs: Vec<(String, String)> = context
-            .labels
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let policy_window = resolve_policy_window_budget(store, &bound_pairs)?;
-        let cost_delta = row_cost.unwrap_or(Micros::ZERO);
-        let action_for_window = owner_resolution
-            .as_ref()
-            .or(own_resolution.as_ref())
-            .map(|r| r.effective_action)
-            .unwrap_or(BreachAction::Warn);
-
-        let mut scope_checks: Vec<(super::WindowScopeKind, String, super::WindowTotals)> =
-            Vec::new();
-        if let Some(inst) = &instance {
-            let inst_totals = store.fold_window_usage(
-                super::WindowScopeKind::Instance,
-                inst.as_str(),
-                &buckets,
-                usage.input,
-                usage.output,
-                usage.cached.min(usage.input),
-                cost_delta,
-            )?;
-            scope_checks.push((
-                super::WindowScopeKind::Instance,
-                inst.as_str().to_string(),
-                inst_totals,
-            ));
-        }
-        if let Some(binding_name) = store.run_binding_name(&run_id)? {
-            let bind_totals = store.fold_window_usage(
-                super::WindowScopeKind::Binding,
-                &binding_name,
-                &buckets,
-                usage.input,
-                usage.output,
-                usage.cached.min(usage.input),
-                cost_delta,
-            )?;
-            scope_checks.push((super::WindowScopeKind::Binding, binding_name, bind_totals));
-        }
-        if policy_window.is_set() {
-            for (scope_kind, scope_key, totals) in scope_checks {
-                let breaches = super::WindowBudgetEvaluator::evaluate(
-                    scope_kind,
-                    &scope_key,
-                    &buckets,
-                    &totals,
-                    &policy_window,
-                    action_for_window,
-                    action_for_window,
-                    row_cost.is_some(),
-                );
-                for wb in breaches {
-                    let latch_key = wb.latch_scope_key();
-                    if !store.has_window_latch(&run_id, wb.dimension, &latch_key, wb.action)? {
-                        store.insert_window_latch(
-                            &run_id,
-                            wb.dimension,
-                            &latch_key,
-                            wb.action,
-                            &row.occurred_at,
-                        )?;
-                        metrics_obs.push(super::MetricObservation::WindowBreach {
-                            run_id: run_id.as_str().to_string(),
-                            instance: instance_name_str.clone(),
-                            control_depth: context.control_depth,
-                            labels: labels_map.clone(),
-                            breach: wb,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    if !metrics_obs.is_empty() {
-        let inbox_metrics = Arc::clone(inbox);
-        ctx.after_commit(move || inbox_metrics.push_metrics(metrics_obs));
-    }
     // The process level's arms: the process-owning ancestor's stored
     // resolution (none for an instance-less chain — its levels arm from
     // their own resolutions).
@@ -1137,6 +1388,11 @@ pub(crate) fn commit_run_usage(
             BreachAction::Warn,
         ),
     };
+    let window_action = owner_resolution
+        .as_ref()
+        .or(own_resolution.as_ref())
+        .map(|r| r.effective_action)
+        .unwrap_or(BreachAction::Warn);
     let input = EvalInput {
         name: owner.and(instance.clone()),
         run_id: run_id.clone(),
@@ -1152,13 +1408,35 @@ pub(crate) fn commit_run_usage(
         totals_fault: false,
     };
     let mut resolutions = HashMap::new();
-    resolutions.insert(run_id, own_resolution);
+    resolutions.insert(run_id.clone(), own_resolution);
     let hints = EvalHints {
         chain: Some(chain),
         rollups: Some(folded),
         resolutions,
     };
-    let evaluation = evaluate_with_hints(ctx, &input, &hints)?;
+    let mut evaluation = evaluate_with_hints(ctx, &input, &hints)?;
+    let window_obs = fold_and_evaluate_windows(
+        ctx,
+        &input,
+        &run_id,
+        instance.as_ref(),
+        &context,
+        usage.input,
+        usage.output,
+        cached_clamped,
+        row_cost,
+        &row.occurred_at,
+        window_action,
+        window_action,
+        has_owner,
+        Some(runs),
+        &mut evaluation,
+    )?;
+    metrics_obs.extend(window_obs);
+    if !metrics_obs.is_empty() {
+        let inbox_metrics = Arc::clone(inbox);
+        ctx.after_commit(move || inbox_metrics.push_metrics(metrics_obs));
+    }
     let inbox = Arc::clone(inbox);
     let commit = ProxiedCommit {
         instance,

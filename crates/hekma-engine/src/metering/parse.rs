@@ -371,6 +371,8 @@ pub(crate) struct SseUsageTap {
     event_overflow: bool,
     anthropic: Option<AnthropicStreamState>,
     usage: Option<(u64, u64, u64)>,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
     model: Option<String>,
 }
 
@@ -386,12 +388,18 @@ impl SseUsageTap {
             event_overflow: false,
             anthropic: None,
             usage: None,
+            cache_write: None,
+            reasoning: None,
             model: None,
         }
     }
 
     pub(crate) fn usage(&self) -> Option<(u64, u64, u64)> {
         self.usage
+    }
+
+    pub(crate) fn extended_tiers(&self) -> (Option<u64>, Option<u64>) {
+        (self.cache_write, self.reasoning)
     }
 
     pub(crate) fn model(&self) -> Option<&str> {
@@ -557,6 +565,15 @@ impl SseUsageTap {
 
         if !has_usage {
             return;
+        }
+        // Phase 4A (AI-55 H3): extract Anthropic cache_creation_input_tokens
+        // and OpenAI/Gemini reasoning/thoughts tokens on streaming SSE frames.
+        let (cw, reasoning) = parse_extended_usage_tiers(&payload);
+        if let Some(v) = cw {
+            self.cache_write = Some(self.cache_write.map_or(v, |prev| prev.max(v)));
+        }
+        if let Some(v) = reasoning {
+            self.reasoning = Some(self.reasoning.map_or(v, |prev| prev.max(v)));
         }
 
         let kind = env

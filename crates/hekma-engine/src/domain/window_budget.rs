@@ -51,36 +51,16 @@ impl TimeWindow {
 
     /// Derive the deterministic UTC bucket key from an RFC 3339 timestamp
     /// (e.g. `"2026-12-24T15:04:05Z"` → `"2026-12-24T15"`, `"2026-12-24"`,
-    /// `"2026-12"`). Returns `None` if `ts` is not a valid UTC/offset prefix
-    /// carrying at least `YYYY-MM-DDTHH`.
+    /// `"2026-12"`). Normalizes numeric offsets (e.g. `-02:00`, `+05:30`) to
+    /// UTC and validates calendar dates via [`crate::time::parse_rfc3339`]
+    /// (AI-55 M2).
     pub fn utc_bucket_key(&self, ts: &str) -> Option<String> {
-        // Normalize timestamps with explicit numeric offsets (e.g. +02:00) to UTC
-        // when possible; Hekma timestamps are always UTC `...Z`, so the fast path
-        // slices directly after validating ASCII structure.
-        let bytes = ts.as_bytes();
-        if bytes.len() < 13 {
-            return None;
-        }
-        // Basic YYYY-MM-DD[T| ]HH shape check.
-        let valid_digits = |idxs: &[usize]| idxs.iter().all(|&i| bytes[i].is_ascii_digit());
-        if !valid_digits(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12])
-            || bytes[4] != b'-'
-            || bytes[7] != b'-'
-            || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
-        {
-            return None;
-        }
-        // Validate calendar ranges defensively.
-        let month: u32 = ts[5..7].parse().ok()?;
-        let day: u32 = ts[8..10].parse().ok()?;
-        let hour: u32 = ts[11..13].parse().ok()?;
-        if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 {
-            return None;
-        }
+        let (secs, _micros) = crate::time::parse_rfc3339(ts)?;
+        let utc = crate::time::format_rfc3339(secs);
         match self {
-            TimeWindow::Hourly => Some(format!("{}T{}", &ts[0..10], &ts[11..13])),
-            TimeWindow::Daily => Some(ts[0..10].to_string()),
-            TimeWindow::Monthly => Some(ts[0..7].to_string()),
+            TimeWindow::Hourly => Some(utc[0..13].to_string()),
+            TimeWindow::Daily => Some(utc[0..10].to_string()),
+            TimeWindow::Monthly => Some(utc[0..7].to_string()),
         }
     }
 }
@@ -430,7 +410,6 @@ impl WindowBudgetEvaluator {
                         observed,
                         bucket_key: buckets.for_window(window).to_string(),
                     });
-                    break;
                 }
             }
         }
@@ -466,7 +445,6 @@ impl WindowBudgetEvaluator {
                             observed: u64::try_from(observed.get()).unwrap_or(0),
                             bucket_key: buckets.for_window(window).to_string(),
                         });
-                        break;
                     }
                 }
             }
@@ -537,7 +515,8 @@ mod tests {
             ..Default::default()
         };
 
-        // Priced: hourly token fires (beats daily token), daily dollar fires.
+        // Priced: hourly token, daily token, and daily dollar all fire without
+        // hourly shadowing daily (AI-55 M3).
         let fired = WindowBudgetEvaluator::evaluate(
             WindowScopeKind::Instance,
             "coder",
@@ -548,13 +527,15 @@ mod tests {
             BreachAction::Block,
             true,
         );
-        assert_eq!(fired.len(), 2);
+        assert_eq!(fired.len(), 3);
         assert_eq!(fired[0].dimension, BreachDimension::Tokens);
         assert_eq!(fired[0].window, Some(TimeWindow::Hourly));
         assert_eq!(fired[0].latch_scope_key(), "window:hourly:2026-12-24T10");
-        assert_eq!(fired[1].dimension, BreachDimension::Dollars);
+        assert_eq!(fired[1].dimension, BreachDimension::Tokens);
         assert_eq!(fired[1].window, Some(TimeWindow::Daily));
-        assert_eq!(fired[1].action, BreachAction::Block);
+        assert_eq!(fired[2].dimension, BreachDimension::Dollars);
+        assert_eq!(fired[2].window, Some(TimeWindow::Daily));
+        assert_eq!(fired[2].action, BreachAction::Block);
 
         // Next hour has a distinct latch scope key (automatic window re-arm).
         let fired_next = WindowBudgetEvaluator::evaluate(
@@ -567,7 +548,7 @@ mod tests {
             BreachAction::Block,
             false, // unpriced => dollar cap inert
         );
-        assert_eq!(fired_next.len(), 1);
+        assert_eq!(fired_next.len(), 2);
         assert_eq!(
             fired_next[0].latch_scope_key(),
             "window:hourly:2026-12-24T11"
@@ -633,5 +614,47 @@ mod tests {
         let tightened = high.tighten(&low);
         assert_eq!(tightened.hourly_tokens, Some(200));
         assert_eq!(tightened.daily_tokens, Some(1_000));
+    }
+
+    #[test]
+    fn utc_buckets_normalize_numeric_offsets_and_reject_invalid_dates() {
+        // 23:30-02:00 is 01:30Z on the NEXT UTC day! (AI-55 M2)
+        let shifted = UtcBuckets::from_rfc3339("2026-12-24T23:30:00-02:00").unwrap();
+        assert_eq!(shifted.hourly, "2026-12-25T01");
+        assert_eq!(shifted.daily, "2026-12-25");
+        assert_eq!(shifted.monthly, "2026-12");
+
+        // Invalid calendar dates and garbage strings are rejected.
+        assert!(UtcBuckets::from_rfc3339("2026-02-30T10:00:00Z").is_none());
+        assert!(UtcBuckets::from_rfc3339("2026-02-30T10garbage").is_none());
+    }
+
+    #[test]
+    fn evaluator_returns_both_hourly_and_daily_breaches_without_shadowing() {
+        // AI-55 M3: hourly breach must not suppress daily/monthly evaluation.
+        let b = UtcBuckets::from_rfc3339("2026-12-24T15:00:00Z").unwrap();
+        let mut budget = WindowBudget::none();
+        budget.hourly_tokens = Some(100);
+        budget.daily_tokens = Some(200);
+        budget.monthly_tokens = Some(500);
+        let totals = WindowTotals {
+            hourly_tokens: 250,
+            daily_tokens: 250,
+            monthly_tokens: 250,
+            ..WindowTotals::default()
+        };
+        let breaches = WindowBudgetEvaluator::evaluate(
+            WindowScopeKind::Instance,
+            "coder",
+            &b,
+            &totals,
+            &budget,
+            BreachAction::Block,
+            BreachAction::Block,
+            false,
+        );
+        assert_eq!(breaches.len(), 2);
+        assert_eq!(breaches[0].window, Some(TimeWindow::Hourly));
+        assert_eq!(breaches[1].window, Some(TimeWindow::Daily));
     }
 }

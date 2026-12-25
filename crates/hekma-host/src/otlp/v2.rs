@@ -135,8 +135,18 @@ pub struct MetricStateV2 {
     operation_duration: BTreeMap<Attrs, (DurationHistogramAccumulator, Reservoir)>,
     breaches: BTreeMap<Attrs, (u64, Reservoir)>,
     bypass: BTreeMap<Attrs, (u64, Reservoir)>,
-    /// `(cost, when the series began accumulating)`.
+    /// `(cost, when the series began accumulating)` from ordinary `UsageCost`
+    /// observations (strictly additive delta since `start_time_unix_nano`).
     cost: BTreeMap<Attrs, (f64, u64)>,
+    /// Legacy fallback cost seeded only by cumulative dollar `BudgetBreach`
+    /// events when no `UsageCost` series has reported for `attrs` (AI-55 H4:
+    /// isolated from `self.cost` so `BudgetBreach` lifetime totals never
+    /// double-count with `UsageCost` deltas or break OTLP cumulative resets).
+    breach_cost: BTreeMap<Attrs, (f64, u64)>,
+    /// Latest reconciled USD total per `(attrs, run_id)` so idempotent replays
+    /// and amendments replace the Run's prior reconciled figure rather than
+    /// double-counting (AI-55 H4).
+    reconciled_by_run: BTreeMap<(Attrs, String), (f64, u64)>,
     held_calls: BTreeMap<Attrs, u64>,
     call_dispositions: BTreeMap<Attrs, u64>,
     agent_state: BTreeMap<(String, String), i64>,
@@ -169,6 +179,8 @@ impl MetricStateV2 {
             breaches: BTreeMap::new(),
             bypass: BTreeMap::new(),
             cost: BTreeMap::new(),
+            breach_cost: BTreeMap::new(),
+            reconciled_by_run: BTreeMap::new(),
             held_calls: BTreeMap::new(),
             call_dispositions: BTreeMap::new(),
             agent_state: BTreeMap::new(),
@@ -193,6 +205,9 @@ impl MetricStateV2 {
             self.operation_duration.retain(|attrs, _| !carries(attrs));
             self.breaches.retain(|attrs, _| !carries(attrs));
             self.cost.retain(|attrs, _| !carries(attrs));
+            self.breach_cost.retain(|attrs, _| !carries(attrs));
+            self.reconciled_by_run
+                .retain(|(attrs, _), _| !carries(attrs));
             self.held_calls.retain(|attrs, _| !carries(attrs));
             self.call_dispositions.retain(|attrs, _| !carries(attrs));
             self.agent_state.retain(|(name, _), _| *name != gone);
@@ -288,7 +303,7 @@ impl MetricStateV2 {
                         attrs.push(("hekma.estimate_state".to_string(), label.to_string()));
                         attrs.extend(labels);
                         let usd = micros.get().max(0) as f64 / 1_000_000.0;
-                        let entry = self.cost.entry(attrs).or_insert((0.0, time));
+                        let entry = self.breach_cost.entry(attrs).or_insert((0.0, time));
                         entry.0 = entry.0.max(usd);
                     }
                 }
@@ -414,6 +429,7 @@ impl MetricStateV2 {
                 entry.0 += delta_usd;
             }
             MetricObservation::ReconciledCost {
+                run_id,
                 instance,
                 control_depth,
                 labels,
@@ -428,9 +444,11 @@ impl MetricStateV2 {
                 let pairs: Vec<(String, String)> =
                     labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 attrs.extend(self.labels.project(&pairs));
-                let delta_usd = cost_micros.get().max(0) as f64 / 1_000_000.0;
-                let entry = self.cost.entry(attrs).or_insert((0.0, time));
-                entry.0 += delta_usd;
+                let total_usd = cost_micros.get().max(0) as f64 / 1_000_000.0;
+                self.reconciled_by_run
+                    .entry((attrs, run_id.clone()))
+                    .and_modify(|(v, _)| *v = total_usd)
+                    .or_insert((total_usd, time));
             }
             MetricObservation::OperationDuration {
                 run_id,
@@ -636,9 +654,25 @@ impl MetricStateV2 {
                 points,
             ));
         }
-        if !self.cost.is_empty() {
-            let points = self
-                .cost
+        // Merge additive UsageCost, per-Run reconciled cost sums, and legacy
+        // BudgetBreach fallback (only for series without UsageCost — AI-55 H4).
+        let mut combined_cost: BTreeMap<Attrs, (f64, u64)> = self.cost.clone();
+        for ((attrs, _run_id), (usd, started)) in &self.reconciled_by_run {
+            combined_cost
+                .entry(attrs.clone())
+                .and_modify(|(sum, start)| {
+                    *sum += *usd;
+                    *start = (*start).min(*started);
+                })
+                .or_insert((*usd, *started));
+        }
+        for (attrs, (usd, started)) in &self.breach_cost {
+            combined_cost
+                .entry(attrs.clone())
+                .or_insert((*usd, *started));
+        }
+        if !combined_cost.is_empty() {
+            let points = combined_cost
                 .iter()
                 .map(|(attrs, (usd, started))| NumberDataPoint {
                     as_int: None,

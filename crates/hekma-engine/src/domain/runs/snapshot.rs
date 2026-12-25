@@ -279,6 +279,11 @@ pub(crate) struct EntryExtras {
     /// The Run's held-key custody (story 22-2): the reference and the
     /// frozen origin, when custody is on.
     pub custody: Option<crate::domain::custody::CustodyInfo>,
+    /// Phase 4A (`budget.strict_reservation`, AI-55 C3): whether pre-flight
+    /// spend reservation is armed on this Run's instance, and its committed
+    /// Run cost at publish time.
+    pub strict_reservation: bool,
+    pub strict_observed_cost: crate::domain::Micros,
 }
 
 /// One Operator endpoint binding as the data path sees it (story 23-1).
@@ -446,6 +451,9 @@ pub(crate) struct RunEntry {
     /// chain ([`RunSnapshot::custody_of`]) — a child of a custodied
     /// supervised Run keeps custody.
     pub custody: Option<crate::domain::custody::CustodyInfo>,
+    /// Phase 4A (`budget.strict_reservation`, AI-55 C3).
+    pub strict_reservation: bool,
+    pub strict_observed_cost: crate::domain::Micros,
 }
 
 /// Build one snapshot entry: the record, its labels and limits, its stored
@@ -466,6 +474,8 @@ pub(crate) fn entry_of(
         upstream: extras.upstream,
         identity: extras.identity,
         custody: extras.custody,
+        strict_reservation: extras.strict_reservation,
+        strict_observed_cost: extras.strict_observed_cost,
     }
 }
 
@@ -1150,6 +1160,8 @@ mod tests {
             upstream: None,
             identity: None,
             custody: None,
+            strict_reservation: false,
+            strict_observed_cost: crate::domain::Micros::ZERO,
         }
     }
 

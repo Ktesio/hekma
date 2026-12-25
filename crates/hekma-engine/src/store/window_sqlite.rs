@@ -45,6 +45,22 @@ CREATE TABLE IF NOT EXISTS policy_rate_tiers (
     provenance               TEXT NOT NULL CHECK (provenance IN ('configured', 'catalog', 'reconciled')),
     PRIMARY KEY (policy_name, model)
 );
+CREATE TABLE IF NOT EXISTS window_latches (
+    run_id     TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    dimension  TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    latched_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, dimension, scope, action)
+);
+CREATE TABLE IF NOT EXISTS instance_finops_config (
+    instance_name             TEXT PRIMARY KEY,
+    window_budget_json        TEXT,
+    cache_write_micros_per_1m INTEGER,
+    reasoning_micros_per_1m   INTEGER,
+    strict_reservation        INTEGER NOT NULL DEFAULT 0
+);
+ALTER TABLE usage_events ADD COLUMN extra_cost_micros INTEGER NOT NULL DEFAULT 0;
 ";
 
 /// Apply schema v34 atomically.
@@ -64,36 +80,56 @@ fn upsert_bucket(
     cached_tokens: u64,
     cost_micros: i64,
 ) -> Result<(u64, Micros), StoreError> {
-    let mut stmt = conn
+    // Read-modify-write with saturating Rust arithmetic so large sums never
+    // silently promote SQLite INTEGER columns to IEEE-754 REAL (AI-55 M1).
+    let existing: Option<(i64, i64, i64, i64)> = conn
         .prepare_cached(
-            "INSERT INTO usage_window_rollups
-                (scope_kind, scope_key, window_kind, bucket_key, input_tokens, output_tokens, cached_tokens, cost_micros)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(scope_kind, scope_key, window_kind, bucket_key) DO UPDATE SET
-                input_tokens  = input_tokens + excluded.input_tokens,
-                output_tokens = output_tokens + excluded.output_tokens,
-                cached_tokens = cached_tokens + excluded.cached_tokens,
-                cost_micros   = cost_micros + excluded.cost_micros
-             RETURNING input_tokens, output_tokens, cost_micros",
+            "SELECT input_tokens, output_tokens, cached_tokens, cost_micros
+             FROM usage_window_rollups
+             WHERE scope_kind = ?1 AND scope_key = ?2 AND window_kind = ?3 AND bucket_key = ?4",
         )
-        .map_err(backend)?;
-    let (inp, out, cost): (i64, i64, i64) = stmt
+        .map_err(backend)?
         .query_row(
-            params![
-                scope_kind,
-                scope_key,
-                window_kind,
-                bucket_key,
-                input_tokens.min(i64::MAX as u64) as i64,
-                output_tokens.min(i64::MAX as u64) as i64,
-                cached_tokens.min(i64::MAX as u64) as i64,
-                cost_micros,
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            params![scope_kind, scope_key, window_kind, bucket_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
+        .optional()
         .map_err(backend)?;
-    let total_tokens = (inp.max(0) as u64).saturating_add(out.max(0) as u64);
-    Ok((total_tokens, Micros(cost.max(0))))
+    let (cur_in, cur_out, cur_cached, cur_cost) = existing.unwrap_or((0, 0, 0, 0));
+    let new_in = (cur_in.max(0) as u64)
+        .saturating_add(input_tokens)
+        .min(i64::MAX as u64) as i64;
+    let new_out = (cur_out.max(0) as u64)
+        .saturating_add(output_tokens)
+        .min(i64::MAX as u64) as i64;
+    let new_cached = (cur_cached.max(0) as u64)
+        .saturating_add(cached_tokens)
+        .min(i64::MAX as u64) as i64;
+    let new_cost = cur_cost.max(0).saturating_add(cost_micros.max(0));
+    conn.prepare_cached(
+        "INSERT INTO usage_window_rollups
+            (scope_kind, scope_key, window_kind, bucket_key, input_tokens, output_tokens, cached_tokens, cost_micros)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(scope_kind, scope_key, window_kind, bucket_key) DO UPDATE SET
+            input_tokens  = excluded.input_tokens,
+            output_tokens = excluded.output_tokens,
+            cached_tokens = excluded.cached_tokens,
+            cost_micros   = excluded.cost_micros",
+    )
+    .map_err(backend)?
+    .execute(params![
+        scope_kind,
+        scope_key,
+        window_kind,
+        bucket_key,
+        new_in,
+        new_out,
+        new_cached,
+        new_cost,
+    ])
+    .map_err(backend)?;
+    let total_tokens = (new_in.max(0) as u64).saturating_add(new_out.max(0) as u64);
+    Ok((total_tokens, Micros(new_cost.max(0))))
 }
 
 fn read_bucket(
@@ -408,7 +444,9 @@ impl super::SqliteStore {
     }
 
     /// Check whether a window/binding breach latch key is already present for
-    /// `(run_id, dimension, latch_scope_key, action)` in `run_latches`.
+    /// `(run_id, dimension, latch_scope_key, action)` in `window_latches`
+    /// (isolated from `run_latches` so standard `per-run`/`cumulative` readers
+    /// never encounter window scope strings — AI-55 C1).
     pub(crate) fn has_window_latch(
         &self,
         run_id: &RunId,
@@ -419,7 +457,7 @@ impl super::SqliteStore {
         let found: Option<i64> = self
             .conn()
             .prepare_cached(
-                "SELECT 1 FROM run_latches
+                "SELECT 1 FROM window_latches
                  WHERE run_id = ?1 AND dimension = ?2 AND scope = ?3 AND action = ?4",
             )
             .map_err(backend)?
@@ -437,7 +475,7 @@ impl super::SqliteStore {
         Ok(found.is_some())
     }
 
-    /// Persist a window/binding breach latch into `run_latches`.
+    /// Persist a window/binding breach latch into `window_latches`.
     pub(crate) fn insert_window_latch(
         &self,
         run_id: &RunId,
@@ -448,7 +486,7 @@ impl super::SqliteStore {
     ) -> Result<(), StoreError> {
         self.conn()
             .prepare_cached(
-                "INSERT OR REPLACE INTO run_latches (run_id, dimension, scope, action, latched_at)
+                "INSERT OR REPLACE INTO window_latches (run_id, dimension, scope, action, latched_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .map_err(backend)?
@@ -463,22 +501,207 @@ impl super::SqliteStore {
         Ok(())
     }
 
-    /// Look up the bound `binding` label on `run_id` (if this Run belongs to a
-    /// wire/proxy Binding) so usage folds into the Binding's window &
-    /// cumulative rollups.
+    /// Read active window/binding latches for `run_id` matching the current
+    /// UTC buckets (or binding-cumulative) so `RunSnapshot` enforces active
+    /// window `block` / `pause` / `stop` fences and automatically releases
+    /// them once a UTC window rolls over.
+    pub(crate) fn active_window_latches(
+        &self,
+        run_id: &RunId,
+        buckets: &UtcBuckets,
+    ) -> Result<Vec<(BreachDimension, BreachAction)>, StoreError> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT dimension, scope, action FROM window_latches WHERE run_id = ?1")
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![run_id.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(backend)?;
+        let active_scopes = [
+            format!("window:hourly:{}", buckets.hourly),
+            format!("window:daily:{}", buckets.daily),
+            format!("window:monthly:{}", buckets.monthly),
+            format!("binding:hourly:{}", buckets.hourly),
+            format!("binding:daily:{}", buckets.daily),
+            format!("binding:monthly:{}", buckets.monthly),
+            "binding:cumulative".to_string(),
+            "instance:cumulative".to_string(),
+        ];
+        let mut out = Vec::new();
+        for row in rows {
+            let (dim_s, scope, act_s) = row.map_err(backend)?;
+            if !active_scopes.iter().any(|s| s == &scope) {
+                continue;
+            }
+            let dim = match dim_s.as_str() {
+                "tokens" => BreachDimension::Tokens,
+                "dollars" => BreachDimension::Dollars,
+                _ => continue,
+            };
+            let Ok(act) = act_s.parse::<BreachAction>() else {
+                continue;
+            };
+            out.push((dim, act));
+        }
+        Ok(out)
+    }
+
+    /// Persist instance-level FinOps configuration (rolling window ceilings,
+    /// `cache_write`/`reasoning` rate tiers, and `budget.strict_reservation`)
+    /// so proxied usage commits inside `StoreWriter` see instance config
+    /// without touching the filesystem (AI-55 C3 & C4).
+    pub(crate) fn set_instance_finops_config(
+        &self,
+        instance_name: &str,
+        window_budget: &WindowBudget,
+        cache_write_micros_per_1m: Option<u64>,
+        reasoning_micros_per_1m: Option<u64>,
+        strict_reservation: bool,
+    ) -> Result<(), StoreError> {
+        let wb_json = if window_budget.is_set() {
+            Some(serde_json::to_string(window_budget).map_err(|e| {
+                StoreError::Backend(format!("could not encode instance window budget: {e}"))
+            })?)
+        } else {
+            None
+        };
+        if wb_json.is_none()
+            && cache_write_micros_per_1m.is_none()
+            && reasoning_micros_per_1m.is_none()
+            && !strict_reservation
+        {
+            self.conn()
+                .execute(
+                    "DELETE FROM instance_finops_config WHERE instance_name = ?1",
+                    params![instance_name],
+                )
+                .map_err(backend)?;
+            return Ok(());
+        }
+        self.conn()
+            .execute(
+                "INSERT INTO instance_finops_config
+                    (instance_name, window_budget_json, cache_write_micros_per_1m, reasoning_micros_per_1m, strict_reservation)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(instance_name) DO UPDATE SET
+                    window_budget_json        = excluded.window_budget_json,
+                    cache_write_micros_per_1m = excluded.cache_write_micros_per_1m,
+                    reasoning_micros_per_1m   = excluded.reasoning_micros_per_1m,
+                    strict_reservation        = excluded.strict_reservation",
+                params![
+                    instance_name,
+                    wb_json,
+                    cache_write_micros_per_1m.map(|v| v.min(i64::MAX as u64) as i64),
+                    reasoning_micros_per_1m.map(|v| v.min(i64::MAX as u64) as i64),
+                    i64::from(strict_reservation),
+                ],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    /// Read stored instance-level FinOps configuration for `instance_name`.
+    pub(crate) fn get_instance_finops_config(
+        &self,
+        instance_name: &str,
+    ) -> Result<(WindowBudget, Option<u64>, Option<u64>, bool), StoreError> {
+        type FinopsConfigRow = (Option<String>, Option<i64>, Option<i64>, i64);
+        let row: Option<FinopsConfigRow> = self
+            .conn()
+            .prepare_cached(
+                "SELECT window_budget_json, cache_write_micros_per_1m, reasoning_micros_per_1m, strict_reservation
+                 FROM instance_finops_config WHERE instance_name = ?1",
+            )
+            .map_err(backend)?
+            .query_row(params![instance_name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()
+            .map_err(backend)?;
+        let Some((wb_json, cw, reasoning, strict)) = row else {
+            return Ok((WindowBudget::none(), None, None, false));
+        };
+        let wb = match wb_json {
+            Some(json) => serde_json::from_str(&json).map_err(|e| {
+                StoreError::Backend(format!(
+                    "corrupt instance_finops_config for '{instance_name}': {e}"
+                ))
+            })?,
+            None => WindowBudget::none(),
+        };
+        Ok((
+            wb,
+            cw.filter(|&v| v >= 0).map(|v| v as u64),
+            reasoning.filter(|&v| v >= 0).map(|v| v as u64),
+            strict != 0,
+        ))
+    }
+
+    /// Return all open Run IDs belonging to `binding_name` (via `run_identities`
+    /// where namespaces are stored as `binding:<name>`, or a bound `binding` label).
+    pub(crate) fn open_runs_for_binding(
+        &self,
+        binding_name: &str,
+    ) -> Result<Vec<RunId>, StoreError> {
+        let namespaced = format!("binding:{binding_name}");
+        let mut stmt = self
+            .conn()
+            .prepare_cached(
+                "SELECT DISTINCT r.run_id
+                 FROM runs r
+                 LEFT JOIN run_identities ri ON ri.run_id = r.run_id
+                 LEFT JOIN run_labels l ON l.run_id = r.run_id
+                   AND l.key = 'binding' AND l.source != 'caller'
+                 WHERE r.status != 'ended'
+                   AND (ri.binding = ?1 OR ri.binding = ?2 OR l.value = ?1)",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![binding_name, namespaced], |r| r.get::<_, String>(0))
+            .map_err(backend)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(RunId::from_wire(row.map_err(backend)?));
+        }
+        Ok(out)
+    }
+
+    /// Look up the Binding name for `run_id` (from `run_identities.binding`
+    /// stripping the `"binding:"` namespace prefix, falling back to a bound
+    /// `binding` label in `run_labels`) so usage folds into the Binding's
+    /// window & cumulative rollups.
     pub(crate) fn run_binding_name(&self, run_id: &RunId) -> Result<Option<String>, StoreError> {
-        let binding: Option<String> = self
+        let from_identity: Option<String> = self
+            .conn()
+            .prepare_cached("SELECT binding FROM run_identities WHERE run_id = ?1 LIMIT 1")
+            .map_err(backend)?
+            .query_row(params![run_id.as_str()], |r| r.get(0))
+            .optional()
+            .map_err(backend)?;
+        if let Some(ns) = from_identity {
+            if let Some(name) = ns.strip_prefix("binding:") {
+                return Ok(Some(name.to_string()));
+            }
+            return Ok(Some(ns));
+        }
+        let from_label: Option<String> = self
             .conn()
             .prepare_cached(
                 "SELECT value FROM run_labels
-                 WHERE run_id = ?1 AND key = 'binding' AND origin = 'bound'
+                 WHERE run_id = ?1 AND key = 'binding' AND source != 'caller'
                  LIMIT 1",
             )
             .map_err(backend)?
             .query_row(params![run_id.as_str()], |r| r.get(0))
             .optional()
             .map_err(backend)?;
-        Ok(binding)
+        Ok(from_label)
     }
 }
 

@@ -1784,6 +1784,28 @@ impl Registry {
         Ok(())
     }
 
+    /// Persist a batch of extended rate tiers + provenance atomically in ONE
+    /// store writer transaction (used by `load_pricing_catalog`, AI-55 H5).
+    pub(crate) fn set_policy_rate_tiers_batch(
+        &self,
+        policy_name: &str,
+        entries: Vec<(String, crate::domain::RateTiers)>,
+    ) -> Result<(), RunError> {
+        if self.policy(policy_name)?.is_none() {
+            return Err(RunError::PolicyNotFound {
+                name: policy_name.to_string(),
+            });
+        }
+        let p = policy_name.to_string();
+        self.writer.call(move |ctx| {
+            for (model, tiers) in &entries {
+                ctx.store().set_policy_rate_tier(&p, model, tiers)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Read extended rate tiers + provenance for `policy_name`.
     pub(crate) fn get_policy_rate_tiers(
         &self,

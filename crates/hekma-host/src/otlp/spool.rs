@@ -22,8 +22,21 @@ pub struct DiskSpool {
 
 impl DiskSpool {
     /// Open or create a ring-spool directory bounded to `max_bytes`.
+    /// Removes any orphaned `*.json.tmp` files left behind by a prior crash.
     pub fn open(dir: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".json.tmp"))
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
         let next_seq = list_entries(&dir)
             .iter()
             .filter_map(|p| parse_seq(p))
@@ -37,17 +50,29 @@ impl DiskSpool {
         })
     }
 
-    /// Persist one failed OTLP payload and evict oldest spooled files if total
-    /// size exceeds `max_bytes`.
+    /// Persist one failed OTLP payload durably (write + `sync_all` + atomic
+    /// rename) and evict oldest spooled files if total size exceeds `max_bytes`.
     pub fn push(&self, payload: &str) -> std::io::Result<()> {
+        use std::io::Write;
         let bytes = payload.as_bytes();
         if (bytes.len() as u64) > self.max_bytes {
-            return Ok(());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "OTLP batch ({} bytes) exceeds disk spool cap ({} bytes)",
+                    bytes.len(),
+                    self.max_bytes
+                ),
+            ));
         }
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self.dir.join(format!("{id:020}.json.tmp"));
         let dst = self.dir.join(format!("{id:020}.json"));
-        std::fs::write(&tmp, bytes)?;
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
         std::fs::rename(&tmp, &dst)?;
         self.enforce_cap();
         Ok(())
@@ -139,5 +164,14 @@ mod tests {
 
         reopened.ack(&pending[0].0);
         assert_eq!(reopened.peek(10).len(), 1);
+
+        // AI-55 M4: oversized payloads return an error rather than silently succeeding,
+        // and orphaned `.json.tmp` files are cleaned up on open().
+        let err = reopened.push(&"x".repeat(2048)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let orphan = dir.path().join("00000000000000009999.json.tmp");
+        std::fs::write(&orphan, "partial").unwrap();
+        let _cleaned = DiskSpool::open(dir.path().to_path_buf(), 1024).unwrap();
+        assert!(!orphan.exists());
     }
 }

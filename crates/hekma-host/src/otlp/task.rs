@@ -245,7 +245,13 @@ async fn run(
                 break;
             }
             event = rx.recv() => match event {
-                Ok(event) => push(&mut queue, event, &mut state, &notifier, &mut overflow_noted),
+                Ok(event) => {
+                    push(&mut queue, event, &mut state, &notifier, &mut overflow_noted);
+                    if let Some(slot) = &health {
+                        let mut h = slot.write().unwrap_or_else(|p| p.into_inner());
+                        h.queue_depth = queue.len();
+                    }
+                }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     // Surfaced drop count (AI-18): the note AND the
                     // self-metric; the receiver resyncs at the tail and the
@@ -449,21 +455,6 @@ async fn flush(
     health: Option<&SharedOtlpHealth>,
     exported_batches: &mut u64,
 ) {
-    // Replay up to 8 spooled batches before flushing the fresh snapshot.
-    if let Some(disk) = spool {
-        for (path, spooled_payload) in disk.peek(8) {
-            match client::deliver(client, spooled_payload).await {
-                PostOutcome::Delivered | PostOutcome::DeliveredWithRejections { .. } => {
-                    disk.ack(&path);
-                    *exported_batches = exported_batches.saturating_add(1);
-                }
-                PostOutcome::Retryable(_) | PostOutcome::Terminal(_) => {
-                    break;
-                }
-            }
-        }
-    }
-
     let queue_depth = queue.len();
     for event in queue.drain(..) {
         state.observe(&event);
@@ -483,6 +474,8 @@ async fn flush(
     }
     let mut last_err: Option<String> = None;
     let mut delivered_now = false;
+    // Deliver the fresh cumulative snapshot FIRST so out-of-order stale
+    // spooled snapshots never regress monotonic cumulative counters (AI-55 M4).
     match client::deliver(client, payload.clone()).await {
         PostOutcome::Delivered => {
             state.mark_delivered();
@@ -511,7 +504,12 @@ async fn flush(
             state.note_dropped_batch();
             last_err = Some(reason.clone());
             if let Some(disk) = spool {
-                let _ = disk.push(&payload);
+                if let Err(err) = disk.push(&payload) {
+                    notifier.note(&format!(
+                        "otlp export: could not spool failed batch to disk ({err}); \
+                         batch dropped from disk spool"
+                    ));
+                }
             }
             notifier.note(&format!(
                 "otlp export: the metrics batch was NOT delivered ({reason}) — the \
@@ -520,9 +518,36 @@ async fn flush(
             ));
         }
     }
+    // Replay up to 8 spooled batches once the collector is healthy again;
+    // evict poison-pill 4xx payloads (`Terminal`) loudly instead of wedging
+    // the spool forever (AI-55 M4).
+    if delivered_now {
+        if let Some(disk) = spool {
+            for (path, spooled_payload) in disk.peek(8) {
+                match client::deliver(client, spooled_payload).await {
+                    PostOutcome::Delivered | PostOutcome::DeliveredWithRejections { .. } => {
+                        disk.ack(&path);
+                        *exported_batches = exported_batches.saturating_add(1);
+                    }
+                    PostOutcome::Terminal(reason) => {
+                        disk.ack(&path);
+                        state.note_dropped_batch();
+                        notifier.note(&format!(
+                            "otlp export: evicted unrecoverable spooled batch ({reason}) \
+                             so spool replay can continue"
+                        ));
+                    }
+                    PostOutcome::Retryable(_) => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if let Some(slot) = health {
         let mut h = slot.write().unwrap_or_else(|p| p.into_inner());
-        h.queue_depth = queue_depth;
+        h.queue_depth = queue.len();
+        let _ = queue_depth;
         h.exported_batches = *exported_batches;
         h.dropped_events = state.dropped();
         h.spool_pending_bytes = spool.map_or(0, DiskSpool::pending_bytes);

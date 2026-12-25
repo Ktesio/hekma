@@ -349,13 +349,18 @@ fn fold_rows(conn: &Connection, ancestors: bool) -> Result<RawFolded, StoreError
     let mut by_run: HashMap<String, (Option<i64>, RollupRow)> = HashMap::new();
     let mut highest = watermark;
     {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, instance_id, run_id, input_tokens, output_tokens, \
-                 input_micros_per_1m, output_micros_per_1m, cached_tokens, cached_micros_per_1m \
-                 FROM usage_events WHERE id > ?1 ORDER BY id",
-            )
-            .map_err(backend)?;
+        let sql = if ancestors {
+            "SELECT id, instance_id, run_id, input_tokens, output_tokens, \
+             input_micros_per_1m, output_micros_per_1m, cached_tokens, cached_micros_per_1m, \
+             extra_cost_micros \
+             FROM usage_events WHERE id > ?1 ORDER BY id"
+        } else {
+            "SELECT id, instance_id, run_id, input_tokens, output_tokens, \
+             input_micros_per_1m, output_micros_per_1m, cached_tokens, cached_micros_per_1m, \
+             0 \
+             FROM usage_events WHERE id > ?1 ORDER BY id"
+        };
+        let mut stmt = conn.prepare(sql).map_err(backend)?;
         let mut rows = stmt.query([watermark]).map_err(backend)?;
         while let Some(row) = rows.next().map_err(backend)? {
             highest = highest.max(row.get::<_, i64>(0).map_err(backend)?);
@@ -374,6 +379,7 @@ fn fold_rows(conn: &Connection, ancestors: bool) -> Result<RawFolded, StoreError
                     .get::<_, Option<i64>>(8)
                     .map_err(backend)?
                     .map(|r| r.max(0) as u64),
+                extra_cost: Micros(row.get::<_, i64>(9).map_err(backend)?.max(0)),
             };
             if let Some(instance_id) = instance_id {
                 by_instance.entry(instance_id).or_default().add(&stored);
@@ -450,11 +456,12 @@ struct StoredUsage {
     rate_output: Option<i64>,
     cached: Option<u64>,
     rate_cached: Option<u64>,
+    extra_cost: Micros,
 }
 
 impl StoredUsage {
-    /// The row's cost at its own stored Rate (zero without both directions) —
-    /// the same derivation the old per-row cost scan used.
+    /// The row's cost at its own stored Rate (zero without both directions)
+    /// plus any extended-tier surcharge (`cache_write`, `reasoning` — AI-55 H3).
     fn cost(&self) -> Micros {
         match (self.rate_input, self.rate_output) {
             (Some(ri), Some(ro)) => {
@@ -463,6 +470,7 @@ impl StoredUsage {
                     rate = rate.with_cached(rc);
                 }
                 cost_micros_with_cached(self.input, self.output, self.cached, &rate)
+                    .saturating_add(self.extra_cost)
             }
             _ => Micros::ZERO,
         }
@@ -842,6 +850,18 @@ impl SqliteStore {
         rate: Option<Rate>,
         generation: u64,
     ) -> Result<(RecordOutcome, crate::ports::FoldedRollups), StoreError> {
+        self.insert_usage_with_rollups_and_extra_cost(event, rate, Micros::ZERO, generation)
+    }
+
+    /// Insert one usage row with an optional extended-tier surcharge
+    /// (`cache_write` / `reasoning` delta over base `Rate`, AI-55 H3).
+    pub(crate) fn insert_usage_with_rollups_and_extra_cost(
+        &self,
+        event: &UsageEvent,
+        rate: Option<Rate>,
+        extra_cost: Micros,
+        generation: u64,
+    ) -> Result<(RecordOutcome, crate::ports::FoldedRollups), StoreError> {
         let id = match &event.instance {
             Some(instance) => Some(self.require_instance_id(instance)?),
             None if event.call_id.is_none()
@@ -857,12 +877,13 @@ impl SqliteStore {
         let rate_output = rate.map(|r| clamp_tokens(r.output_micros_per_1m));
         let rate_cached = rate.and_then(|r| r.cached_micros_per_1m).map(clamp_tokens);
         let cached = event.cached_tokens.map(clamp_tokens);
+        let extra = extra_cost.get().max(0);
         let result = self.conn().execute(
             "INSERT INTO usage_events \
              (instance_id, run_id, input_tokens, output_tokens, metering_source, occurred_at, \
               sequence, input_micros_per_1m, output_micros_per_1m, cached_tokens, \
-              cached_micros_per_1m, launch_generation, call_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              cached_micros_per_1m, launch_generation, call_id, extra_cost_micros) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             rusqlite::params![
                 id,
                 event.run_id.as_str(),
@@ -877,6 +898,7 @@ impl SqliteStore {
                 rate_cached,
                 clamp_tokens(generation),
                 event.call_id,
+                extra,
             ],
         );
         match result {

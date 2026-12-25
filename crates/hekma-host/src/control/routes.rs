@@ -2125,15 +2125,20 @@ pub(crate) async fn window_usage_get(
 }
 
 /// `GET /v0/telemetry` — live OTLP exporter health snapshot (Phase 4A / PR 4.3).
-pub(crate) async fn telemetry_health(
-    State(state): State<ApiState>,
-) -> Json<crate::otlp::OtlpHealthSnapshot> {
+pub(crate) async fn telemetry_health(State(state): State<ApiState>) -> Json<serde_json::Value> {
     let snap = state
         .otlp_health
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    Json(snap)
+    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "schema_version".to_string(),
+            serde_json::json!(dto::CONTROL_API_SCHEMA_VERSION),
+        );
+    }
+    Json(val)
 }
 
 // ---------------------------------------------------------------------------

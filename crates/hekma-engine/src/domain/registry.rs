@@ -2594,7 +2594,54 @@ impl Registry {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(name);
+        // Phase 4A (AI-55 C3 & C4): mirror instance-level FinOps settings
+        // (`budget.*.hourly/daily/monthly`, `cost.rate.cache_write/reasoning`,
+        // `budget.strict_reservation`) into SQLite so proxied usage commits and
+        // live RunSnapshot entries observe them immediately.
+        self.sync_instance_finops(name);
         Ok(warnings)
+    }
+
+    /// Best-effort mirror of instance-level FinOps configuration into SQLite
+    /// and live `RunSnapshot` (so proxied calls & `budget.strict_reservation`
+    /// see config updates live — AI-55 C3 & C4).
+    pub(crate) fn sync_instance_finops(&self, name: &InstanceName) {
+        let Ok(effective) = self.effective_config(name, ConfigLayer::empty()) else {
+            return;
+        };
+        let window_budget = config::resolve_window_budget(&effective);
+        let rate_tiers = config::resolve_rate_tiers(&effective);
+        let strict = config::resolve_strict_reservation(&effective);
+        let cw = rate_tiers.and_then(|t| t.cache_write_micros_per_1m);
+        let reasoning = rate_tiers.and_then(|t| t.reasoning_micros_per_1m);
+        let inst_str = name.as_str().to_string();
+        let runs_pub = std::sync::Arc::clone(self.run_publisher());
+        let open_run_id = runs_pub
+            .current()
+            .owner_of(&inst_str)
+            .map(|e| e.record.run_id.clone());
+        let _ = self.writer.call(move |ctx| {
+            ctx.store().set_instance_finops_config(
+                &inst_str,
+                &window_budget,
+                cw,
+                reasoning,
+                strict,
+            )?;
+            // Refresh the instance's open process-owning Run entry in RunSnapshot
+            // so `strict_reservation` takes effect live without restart.
+            if let Some(run_id) = open_run_id {
+                if let Some(entry) =
+                    crate::domain::runs::ops::refreshed_entry(ctx.store(), &run_id)?
+                {
+                    let pub_clone = std::sync::Arc::clone(&runs_pub);
+                    ctx.after_commit(move || {
+                        pub_clone.publish_reload(vec![entry], Vec::new());
+                    });
+                }
+            }
+            Ok(())
+        });
     }
 
     /// The instance's RESOLVED Metering Source — the one its next start uses:

@@ -3793,22 +3793,24 @@ impl Engine {
             let supervisor = inner.supervisor.after(&registry);
             let (outcome, events) = registry.reconcile_run(&run_id, request, submitted_by)?;
             supervisor.publish_run_events(events);
-            // Phase 4A (PR 4.3): emit reconciled cost observation for OTLP
-            // (`estimate_state="reconciled"`).
-            if let Some(cost_micros) = outcome.reconciliation.figures.cost_micros {
-                let record = registry.run_record(&run_id).ok().flatten();
-                let labels = registry
-                    .run_view(&run_id)
-                    .ok()
-                    .map(|view| view.labels.into_iter().map(|l| (l.key, l.value)).collect())
-                    .unwrap_or_default();
-                supervisor.publish_metric(crate::domain::MetricObservation::ReconciledCost {
-                    run_id: run_id.as_str().to_string(),
-                    instance: record.as_ref().and_then(|r| r.instance.clone()),
-                    control_depth: record.as_ref().map(|r| r.control_depth),
-                    labels,
-                    cost_micros,
-                });
+            // Phase 4A (PR 4.3 / AI-55 H4): emit reconciled cost observation
+            // for OTLP (`estimate_state="reconciled"`), skipping idempotent replays.
+            if !outcome.replayed {
+                if let Some(cost_micros) = outcome.reconciliation.figures.cost_micros {
+                    let record = registry.run_record(&run_id).ok().flatten();
+                    let labels = registry
+                        .run_view(&run_id)
+                        .ok()
+                        .map(|view| view.labels.into_iter().map(|l| (l.key, l.value)).collect())
+                        .unwrap_or_default();
+                    supervisor.publish_metric(crate::domain::MetricObservation::ReconciledCost {
+                        run_id: run_id.as_str().to_string(),
+                        instance: record.as_ref().and_then(|r| r.instance.clone()),
+                        control_depth: record.as_ref().map(|r| r.control_depth),
+                        labels,
+                        cost_micros,
+                    });
+                }
             }
             Ok(outcome)
         })
@@ -5081,6 +5083,15 @@ impl Engine {
         overwrite: bool,
         dry_run: bool,
     ) -> Result<crate::domain::CatalogLoadOutcome, RunError> {
+        if policy_name != crate::domain::runs::DEFAULT_POLICY_NAME {
+            return Err(RunError::Invalid {
+                field: "policy".to_string(),
+                reason: format!(
+                    "model pricing catalogs can only be loaded into the `{}` Policy (got `{policy_name}`)",
+                    crate::domain::runs::DEFAULT_POLICY_NAME
+                ),
+            });
+        }
         if !dry_run {
             self.refuse_if_read_only().map_err(RunError::Store)?;
         }
@@ -5133,9 +5144,10 @@ impl Engine {
                 let mut supervisor = inner.supervisor.after(&registry);
                 supervisor.change_policy(&registry, change, false)?;
                 drop(supervisor);
-                for (model, tiers) in tiers_to_write {
-                    registry.set_policy_rate_tier(&policy_name, &model, tiers)?;
-                }
+                // Persist all catalog rate tiers atomically in one writer
+                // transaction so provenance never splits across partial writes
+                // (AI-55 H5).
+                registry.set_policy_rate_tiers_batch(&policy_name, tiers_to_write)?;
             }
             Ok(crate::domain::CatalogLoadOutcome {
                 policy: policy_name,

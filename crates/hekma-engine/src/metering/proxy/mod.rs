@@ -523,6 +523,7 @@ impl MeteringProxy {
             TcpListener::from_std(std_listener).map_err(bind_error)?
         };
         let local = local_addr(bind, addr.port());
+        let reservations = Arc::new(reservation::SpendReservations::new());
         let pump = Arc::new(records::RecordPump {
             permits: Arc::new(Semaphore::new(records::RECORD_PERMITS)),
             writer: std::sync::Mutex::new(Some(deps.writer.clone())),
@@ -532,6 +533,7 @@ impl MeteringProxy {
             diagnostics: Arc::clone(&deps.diagnostics),
             leases: options.leases,
             retry_rt: Some(handle.clone()),
+            reservations: Arc::clone(&reservations),
             #[cfg(test)]
             fail_closes: Arc::default(),
             #[cfg(test)]
@@ -557,7 +559,7 @@ impl MeteringProxy {
             allowed_hosts: options.allowed_hosts.clone().into(),
             allowed_origins: options.allowed_origins.clone().into(),
             holds: Arc::new(hold::HoldQueues::new(options.max_held_per_run)),
-            reservations: Arc::new(reservation::SpendReservations::new()),
+            reservations,
             beyond_loopback,
             #[cfg(test)]
             ensure_delay: std::sync::Mutex::new(None),
