@@ -34,14 +34,14 @@ pub fn run(
         })?
         .state_base()
         .to_path_buf();
-    let host = HostClient::connect(&root).map_err(|err| call_err(err))?;
+    let host = HostClient::connect(&root).map_err(call_err)?;
     let body = serde_json::json!({
         "toml": raw,
         "dry_run": dry_run,
     });
     let resp = host
-        .call("POST", "/v0/apply", Some(body))
-        .map_err(|err| call_err(err))?
+        .call("POST", "/v0/apply", Some(&body))
+        .map_err(call_err)?
         .unwrap_or_else(|| serde_json::json!({ "dry_run": dry_run, "actions": [] }));
 
     if json {

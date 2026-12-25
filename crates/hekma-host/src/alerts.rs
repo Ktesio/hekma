@@ -45,9 +45,10 @@ impl AlertSinkConfig {
             || lower.starts_with("http://localhost")
             || lower.starts_with("http://[::1]");
         if !lower.starts_with("https://") && !loopback_http {
-            return Err(format!(
+            return Err(
                 "alert webhook URL must use https:// (or loopback http:// for local testing)"
-            ));
+                    .to_string(),
+            );
         }
         for ev in &self.events {
             if !matches!(
@@ -134,7 +135,7 @@ pub fn classify_event(event: &EngineEvent) -> Option<AlertNotification> {
             ),
             instance: b.instance.clone(),
             run_id: Some(b.run_id.clone()),
-            timestamp: b.occurred_at.clone(),
+            timestamp: b.at.clone(),
         }),
         EngineEvent::Transition(t) if t.new_state.as_str() == "failed" => Some(AlertNotification {
             category: "crash_loop".to_string(),
@@ -146,7 +147,7 @@ pub fn classify_event(event: &EngineEvent) -> Option<AlertNotification> {
             ),
             instance: Some(t.instance.clone()),
             run_id: None,
-            timestamp: t.occurred_at.clone(),
+            timestamp: t.at.clone(),
         }),
         EngineEvent::Run(r) if r.change == RunEventKind::BypassDetected => {
             Some(AlertNotification {
@@ -159,7 +160,7 @@ pub fn classify_event(event: &EngineEvent) -> Option<AlertNotification> {
                 ),
                 instance: r.instance.clone(),
                 run_id: Some(r.run_id.as_str().to_string()),
-                timestamp: r.occurred_at.clone(),
+                timestamp: r.at.clone(),
             })
         }
         EngineEvent::Run(r)
@@ -172,7 +173,7 @@ pub fn classify_event(event: &EngineEvent) -> Option<AlertNotification> {
                 summary: format!("run {} entered held state", r.run_id.as_str()),
                 instance: r.instance.clone(),
                 run_id: Some(r.run_id.as_str().to_string()),
-                timestamp: r.occurred_at.clone(),
+                timestamp: r.at.clone(),
             })
         }
         _ => None,
@@ -258,13 +259,13 @@ pub async fn deliver_webhook(
 
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("TLS config error: {e}"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config error: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     let https = hyper_rustls::HttpsConnectorBuilder::new()
@@ -366,7 +367,10 @@ mod tests {
         assert!(slack["text"].as_str().unwrap().contains("Budget breach"));
         let discord: serde_json::Value =
             serde_json::from_str(&format_payload("discord", &alert)).unwrap();
-        assert!(discord["content"].as_str().unwrap().contains("Budget breach"));
+        assert!(discord["content"]
+            .as_str()
+            .unwrap()
+            .contains("Budget breach"));
         let raw: serde_json::Value =
             serde_json::from_str(&format_payload("webhook", &alert)).unwrap();
         assert_eq!(raw["category"], "breach");

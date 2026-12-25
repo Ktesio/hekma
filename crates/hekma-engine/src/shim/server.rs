@@ -135,9 +135,9 @@ impl Inner {
         }
     }
 
-    /// Subscribe the current controller to child stdout push frames and flush
+    /// Subscribe the current controller to child output push frames and flush
     /// any chunks buffered during disconnect/startup.
-    fn subscribe_stdout(&mut self, id: u64) {
+    fn subscribe_child_output(&mut self, id: u64) {
         self.stdout_subscribed = true;
         self.send(&ShimFrame::Reply {
             id,
@@ -265,7 +265,7 @@ impl Inner {
             }
             Op::Stop { graceful_ms } => {
                 let Some(handle) = self.handle.as_mut() else {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 };
                 match self
                     .backend
@@ -283,7 +283,7 @@ impl Inner {
             Op::Pause | Op::Resume => {
                 let pause = matches!(op, Op::Pause);
                 let Some(handle) = self.handle.as_mut() else {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 };
                 let done = if pause {
                     self.backend.pause(handle)
@@ -297,7 +297,7 @@ impl Inner {
             }
             Op::Poll => {
                 if !self.status.launched {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 }
                 self.poll_child();
                 Outcome::Polled {
@@ -306,13 +306,13 @@ impl Inner {
             }
             Op::WriteStdin { data } => {
                 let Some(bytes) = decode_bytes(&data) else {
-                    return Outcome::error(ErrorCode::BadFrame);
+                    return (Outcome::error(ErrorCode::BadFrame), None);
                 };
                 let Some(handle) = self.handle.as_mut() else {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 };
                 if self.status.exit.is_some() {
-                    return Outcome::error(ErrorCode::ChildGone);
+                    return (Outcome::error(ErrorCode::ChildGone), None);
                 }
                 match self.backend.write_stdin(handle, &bytes) {
                     Ok(()) => Outcome::Done,
@@ -324,7 +324,7 @@ impl Inner {
             },
             Op::AckExit => {
                 if self.status.exit.is_none() {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 }
                 self.acknowledged = true;
                 Outcome::Done
@@ -442,7 +442,7 @@ fn admit(
         while let Some(line) = read_line(&mut reader) {
             if let Some(req_id) = parse_subscribe_stdout_request(&line) {
                 let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
-                guard.subscribe_stdout(req_id);
+                guard.subscribe_child_output(req_id);
                 continue;
             }
             let (frame, stdout_pipe) = {

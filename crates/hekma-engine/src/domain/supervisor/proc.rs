@@ -66,7 +66,7 @@ pub(crate) enum ProcHandle {
 
 /// A connection to a child's Shim.
 pub(crate) struct ShimHandle {
-    client: ShimClient,
+    client: Box<ShimClient>,
     endpoint: ShimEndpoint,
     child: ProcessFingerprint,
     has_stdin: bool,
@@ -230,7 +230,7 @@ impl ProcBackend {
             detail: format!("the agent's Shim could not launch it: {err}"),
         })?;
         Ok(ShimHandle {
-            client,
+            client: Box::new(client),
             endpoint: ShimEndpoint {
                 socket,
                 launch_id: id,
@@ -268,7 +268,7 @@ impl ProcBackend {
         let mut client = client;
         client.hold_bypass(status.bypass);
         Ok(Some(ProcHandle::Shim(ShimHandle {
-            client,
+            client: Box::new(client),
             endpoint: endpoint.clone(),
             child: *child,
             has_stdin: status.has_stdin,

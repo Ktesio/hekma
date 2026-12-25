@@ -33,7 +33,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     ("Metering proxy", &["binding", "proxy", "calls"]),
     (
         "Host and this binary",
-        &["serve", "doctor", "self-update", "help"],
+        &["serve", "apply", "doctor", "self-update", "help"],
     ),
 ];
 

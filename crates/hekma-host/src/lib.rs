@@ -285,10 +285,7 @@ impl std::fmt::Debug for ServeOptions {
             .field("notify_desktop", &self.notify_desktop)
             .field("health_unauthenticated", &self.health_unauthenticated)
             .field("ro_bearer_secret", &self.ro_bearer_secret)
-            .field(
-                "scoped_bearer_secrets",
-                &self.scoped_bearer_secrets.len(),
-            )
+            .field("scoped_bearer_secrets", &self.scoped_bearer_secrets.len())
             .field("cors_origins", &self.cors_origins)
             .finish()
     }
@@ -737,12 +734,10 @@ where
             Err(message) => return Err(refuse(ServeError::InvalidOptions { message })),
         },
     };
-    if (ro_bearer_secret.is_some() || !scoped_bearer_secrets.is_empty())
-        && control_listen.is_none()
+    if (ro_bearer_secret.is_some() || !scoped_bearer_secrets.is_empty()) && control_listen.is_none()
     {
         return Err(refuse(ServeError::InvalidOptions {
-            message: "--ro-bearer-secret and --scoped-bearer-secret require --listen"
-                .to_string(),
+            message: "--ro-bearer-secret and --scoped-bearer-secret require --listen".to_string(),
         }));
     }
     let mut parsed_scoped_specs: Vec<(String, hekma_engine::Selector)> =
@@ -924,9 +919,7 @@ where
                 Ok(sec) if !sec.expose_secret().is_empty() => Some(sec),
                 Ok(_) => {
                     return Err(refuse(ServeError::Startup {
-                        message: format!(
-                            "--ro-bearer-secret {name:?} resolved to an empty value"
-                        ),
+                        message: format!("--ro-bearer-secret {name:?} resolved to an empty value"),
                     }));
                 }
                 Err(err) => {
@@ -967,12 +960,15 @@ where
         local::mint_token().map_err(|message| refuse(ServeError::Startup { message }))?;
     let local_token_for_reload = local_token.clone();
     let resolver = {
-        let mut credentials: Vec<(&str, control::CredentialClass, Option<hekma_engine::Selector>)> =
-            vec![(
-                local_token.as_str(),
-                control::CredentialClass::OperatorBearer,
-                None,
-            )];
+        let mut credentials: Vec<(
+            &str,
+            control::CredentialClass,
+            Option<hekma_engine::Selector>,
+        )> = vec![(
+            local_token.as_str(),
+            control::CredentialClass::OperatorBearer,
+            None,
+        )];
         if let Some(secret) = &bearer {
             credentials.push((
                 secret.expose_secret(),
@@ -1350,13 +1346,15 @@ where
                 continue;
             }
             if let Some(hook) = &spec.pre_start {
-                if let Err(err) = declarative::run_lifecycle_hook(
-                    name,
-                    "pre_start",
-                    hook,
-                    spec.cwd.as_deref().map(Path::new),
-                ) {
-                    notifier.note(&format!("agent `{name}` pre_start hook failed ({err}); skipping autostart"));
+                let cwd = spec
+                    .cwd
+                    .as_deref()
+                    .map(Path::new)
+                    .unwrap_or_else(|| Path::new("."));
+                if let Err(err) = declarative::run_lifecycle_hook("pre_start", hook, cwd) {
+                    notifier.note(&format!(
+                        "agent `{name}` pre_start hook failed ({err}); skipping autostart"
+                    ));
                     continue;
                 }
             }
@@ -1832,8 +1830,10 @@ where
         rt.block_on(dispatcher.shutdown(std::time::Duration::from_secs(2)));
     }
     for (agent_name, hook) in &pre_stop_hooks {
-        if let Err(err) = declarative::run_lifecycle_hook(agent_name, "pre_stop", hook, None) {
-            notifier.note(&format!("agent `{agent_name}` pre_stop hook failed ({err})"));
+        if let Err(err) = declarative::run_lifecycle_hook("pre_stop", hook, Path::new(".")) {
+            notifier.note(&format!(
+                "agent `{agent_name}` pre_stop hook failed ({err})"
+            ));
         }
     }
     if let Some(exporter) = exporter {

@@ -747,8 +747,7 @@ pub(crate) fn ensure_supervised<S: RunRecords + ?Sized>(
             // Issue #476: resolve Policies BEFORE recording `Created` so
             // `RunEvent.policies` is populated on the `created` event, while
             // still appending any `anomalies-changed` events after `Created`.
-            let policy_changes =
-                policy::resolve_run(store, &run.run_id, run.inputs.clone(), at)?;
+            let policy_changes = policy::resolve_run(store, &run.run_id, run.inputs.clone(), at)?;
             note(
                 store,
                 &mut changes,

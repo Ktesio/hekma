@@ -100,9 +100,9 @@ fn health_probes_rbac_cors_strict_query_body_limit_logs_and_apply_work_end_to_en
 
     // 2. CORS preflight (OPTIONS before auth) + allowed Origin header.
     let preflight = client
-        .request_builder("OPTIONS", format!("http://{addr}/v0/fleet"))
+        .options(format!("http://{addr}/v0/fleet"))
         .header("Origin", "https://console.example")
-        .send_empty()
+        .call()
         .unwrap();
     assert_eq!(preflight.status().as_u16(), 204);
     assert_eq!(

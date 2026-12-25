@@ -453,9 +453,9 @@ fn router(state: ApiState) -> Router {
         // (keeps its own explicit 4 MiB body cap in `metrics_intake`).
         .route(
             "/v1/metrics",
-            post(crate::otlp::intake::metrics_intake).layer(
-                axum::extract::DefaultBodyLimit::max(crate::otlp::intake::MAX_BODY_BYTES + 1),
-            ),
+            post(crate::otlp::intake::metrics_intake).layer(axum::extract::DefaultBodyLimit::max(
+                crate::otlp::intake::MAX_BODY_BYTES + 1,
+            )),
         )
         .route("/v0/runs/{id}/heartbeat", post(routes::run_heartbeat))
         // Story 19-5: a Run's confirmed usage (Operator bearer only).

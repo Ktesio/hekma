@@ -898,7 +898,11 @@ enum Commands {
         #[arg(long, value_name = "NAME", requires = "listen")]
         ro_bearer_secret: Option<String>,
         /// Label-scoped read-only Control API bearer secret (`NAME=key=value[,...]`, repeatable)
-        #[arg(long = "scoped-bearer-secret", value_name = "NAME=SELECTOR", requires = "listen")]
+        #[arg(
+            long = "scoped-bearer-secret",
+            value_name = "NAME=SELECTOR",
+            requires = "listen"
+        )]
         scoped_bearer_secrets: Vec<String>,
         /// Allowlisted browser Origin for Control API CORS headers (repeatable)
         #[arg(long = "cors-origin", value_name = "ORIGIN")]

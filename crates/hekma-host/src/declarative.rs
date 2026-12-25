@@ -178,8 +178,7 @@ impl DeclarativeConfig {
 }
 
 fn parse_dollars_u64(label: &str, raw: &str) -> Result<u64, String> {
-    let m = hekma_engine::parse_dollars_to_micros(raw)
-        .map_err(|e| format!("{label}: {e}"))?;
+    let m = hekma_engine::parse_dollars_to_micros(raw).map_err(|e| format!("{label}: {e}"))?;
     u64::try_from(m.get()).map_err(|_| format!("{label}: must be non-negative"))
 }
 
@@ -206,7 +205,10 @@ pub async fn apply_declarative(
         let breach_action = spec
             .breach_action
             .as_deref()
-            .map(|s| s.parse::<hekma_engine::BreachAction>().map_err(|e| e.to_string()))
+            .map(|s| {
+                s.parse::<hekma_engine::BreachAction>()
+                    .map_err(|e| e.to_string())
+            })
             .transpose()?;
         let scent_check = spec
             .scent_check
@@ -369,7 +371,7 @@ pub async fn apply_declarative(
 
     // 2. Bindings.
     let existing_bindings = engine
-        .list_bindings()
+        .bindings(None, 500)
         .await
         .map_err(|e| format!("could not list bindings: {e}"))?;
     for (name, spec) in &cfg.bindings {
@@ -449,15 +451,15 @@ pub async fn apply_declarative(
             .any(|a| a.name.as_str() == name.as_str());
         if !exists {
             let adapter = if let Some(kind) = &spec.kind {
-                hekma_engine::AdapterRef::Kind(kind.clone())
+                hekma_engine::AdapterRef::Native(kind.clone())
             } else if let Some(manifest) = &spec.manifest {
-                hekma_engine::AdapterRef::ManifestPath(Path::new(manifest).to_path_buf())
+                hekma_engine::AdapterRef::Manifest(Path::new(manifest).to_path_buf())
             } else {
                 return Err(format!("agent `{name}` missing `kind` or `manifest`"));
             };
             if !dry_run {
                 engine
-                    .register_with_adapter(name, adapter)
+                    .register_with_adapter(name, &adapter)
                     .await
                     .map_err(|e| format!("register agent `{name}`: {e}"))?;
             }
@@ -485,9 +487,11 @@ pub async fn apply_declarative(
                     .map_err(|e| format!("agent `{name}` cwd: {e}"))?;
             }
             if let Some(rp) = &spec.restart_policy {
-                let parsed: hekma_engine::RestartPolicy = rp
-                    .parse()
-                    .map_err(|e| format!("agent `{name}` restart_policy `{rp}`: {e}"))?;
+                let parsed = hekma_engine::RestartPolicy::from_wire(rp).ok_or_else(|| {
+                    format!(
+                        "agent `{name}` restart_policy `{rp}`: expected `never` or `on-failure`"
+                    )
+                })?;
                 engine
                     .set_restart_policy(name, parsed)
                     .await
@@ -566,8 +570,8 @@ pub fn run_lifecycle_hook(phase: &str, command: &str, cwd: &Path) -> Result<(), 
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn declarative_config_parses_dry_runs_and_applies_idempotently() {
+    #[test]
+    fn declarative_config_parses_dry_runs_and_applies_idempotently() {
         let raw = r#"
 [policies.default]
 breach_action = "warn"
@@ -592,31 +596,38 @@ events = ["breach", "crash_loop"]
         let cfg = DeclarativeConfig::parse_toml(raw).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let engine = hekma_engine::Engine::open(Some(dir.path().to_path_buf())).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
 
-        // Dry run writes nothing.
-        let plan = apply_declarative(&engine, &cfg, true).await.unwrap();
-        assert!(plan.dry_run);
-        assert!(plan.actions.iter().any(|a| a.name == "team_core" && a.action == "create"));
-        assert!(engine.policy("team_core").await.is_err());
+        rt.block_on(async {
+            // Dry run writes nothing.
+            let plan = apply_declarative(&engine, &cfg, true).await.unwrap();
+            assert!(plan.dry_run);
+            assert!(plan
+                .actions
+                .iter()
+                .any(|a| a.name == "team_core" && a.action == "create"));
+            assert!(engine.policy("team_core").await.is_err());
 
-        // Real apply creates policy, catalog, window limits, and binding.
-        let applied = apply_declarative(&engine, &cfg, false).await.unwrap();
-        assert!(!applied.dry_run);
-        assert!(engine.policy("team_core").await.is_ok());
-        assert!(!engine.policy("default").await.unwrap().rates.is_empty());
-        let wl = engine.get_policy_window_limits("default").await.unwrap();
-        assert_eq!(wl.daily_dollars_micros, Some(hekma_engine::Micros(25_000_000)));
-        assert_eq!(engine.list_bindings().await.unwrap().len(), 1);
+            // Real apply creates policy, catalog, window limits, and binding.
+            let applied = apply_declarative(&engine, &cfg, false).await.unwrap();
+            assert!(!applied.dry_run);
+            assert!(engine.policy("team_core").await.is_ok());
+            assert!(!engine.policy("default").await.unwrap().rates.is_empty());
+            let wl = engine.get_policy_window_limits("default").await.unwrap();
+            assert_eq!(
+                wl.daily_dollars_micros,
+                Some(hekma_engine::Micros(25_000_000))
+            );
+            assert_eq!(engine.bindings(None, 500).await.unwrap().len(), 1);
 
-        // Second apply is 100% idempotent (all unchanged).
-        let second = apply_declarative(&engine, &cfg, false).await.unwrap();
-        assert!(second
-            .actions
-            .iter()
-            .all(|a| a.action == "unchanged"),
-            "second apply should be unchanged, got: {:?}",
-            second.actions
-        );
+            // Second apply is 100% idempotent (all unchanged).
+            let second = apply_declarative(&engine, &cfg, false).await.unwrap();
+            assert!(
+                second.actions.iter().all(|a| a.action == "unchanged"),
+                "second apply should be unchanged, got: {:?}",
+                second.actions
+            );
+        });
     }
 
     #[test]

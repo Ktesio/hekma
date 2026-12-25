@@ -293,9 +293,7 @@ fn main() {
             "--ro-bearer-secret" => {
                 i += 1;
                 match args.get(i) {
-                    Some(name) if !name.starts_with('-') => {
-                        ro_bearer_secret = Some(name.clone())
-                    }
+                    Some(name) if !name.starts_with('-') => ro_bearer_secret = Some(name.clone()),
                     _ => usage_error("--ro-bearer-secret needs a secret NAME"),
                 }
             }
@@ -307,17 +305,13 @@ fn main() {
                     {
                         scoped_bearer_secrets.push((name.to_string(), sel.to_string()))
                     }
-                    _ => usage_error(
-                        "--scoped-bearer-secret needs NAME=key=value[,key=value...]",
-                    ),
+                    _ => usage_error("--scoped-bearer-secret needs NAME=key=value[,key=value...]"),
                 }
             }
             "--cors-origin" => {
                 i += 1;
                 match args.get(i) {
-                    Some(origin) if !origin.starts_with('-') => {
-                        cors_origins.push(origin.clone())
-                    }
+                    Some(origin) if !origin.starts_with('-') => cors_origins.push(origin.clone()),
                     _ => usage_error("--cors-origin needs an origin like https://console.example"),
                 }
             }

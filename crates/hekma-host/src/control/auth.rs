@@ -438,6 +438,7 @@ pub(crate) struct CredentialResolver {
 impl CredentialResolver {
     /// A resolver over `(credential, class)` pairs — each credential is
     /// hashed here and its value is never kept.
+    #[cfg(test)]
     pub(crate) fn new<'a>(
         credentials: impl IntoIterator<Item = (&'a str, CredentialClass)>,
     ) -> Self {
@@ -446,7 +447,9 @@ impl CredentialResolver {
 
     /// A resolver over `(credential, class, optional_selector)` triples.
     pub(crate) fn new_with_scopes<'a>(
-        credentials: impl IntoIterator<Item = (&'a str, CredentialClass, Option<hekma_engine::Selector>)>,
+        credentials: impl IntoIterator<
+            Item = (&'a str, CredentialClass, Option<hekma_engine::Selector>),
+        >,
     ) -> Self {
         let entries = credentials
             .into_iter()
@@ -463,7 +466,9 @@ impl CredentialResolver {
     /// actually changed.
     pub(crate) fn replace_with_scopes<'a>(
         &self,
-        credentials: impl IntoIterator<Item = (&'a str, CredentialClass, Option<hekma_engine::Selector>)>,
+        credentials: impl IntoIterator<
+            Item = (&'a str, CredentialClass, Option<hekma_engine::Selector>),
+        >,
     ) -> bool {
         let next: CredentialEntries = credentials
             .into_iter()
@@ -501,6 +506,14 @@ impl CredentialResolver {
     #[cfg(test)]
     pub(crate) fn resolve(&self, presented: Option<&str>) -> Option<CredentialClass> {
         self.resolve_with_scope(presented).map(|(c, _)| c)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace<'a>(
+        &self,
+        credentials: impl IntoIterator<Item = (&'a str, CredentialClass)>,
+    ) -> bool {
+        self.replace_with_scopes(credentials.into_iter().map(|(v, c)| (v, c, None)))
     }
 }
 

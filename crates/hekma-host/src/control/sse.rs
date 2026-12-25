@@ -250,7 +250,8 @@ pub(crate) async fn live_events(
             ApiError::invalid_query_param("invalid-selector", format!("selector: {err}"))
         })?),
     };
-    let selector = super::routes::enforce_scoped_selector(caller_selector, authority.label_scope())?;
+    let selector =
+        super::routes::enforce_scoped_selector(caller_selector, authority.label_scope())?;
     let kinds = query.kinds.as_deref().map(parse_kinds).transpose()?;
     let last_event_id = match headers
         .get("last-event-id")

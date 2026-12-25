@@ -39,6 +39,7 @@ pub struct ShimClient {
     pushed_bypass: Option<Box<super::proto::BypassReport>>,
     /// Phase 4B (PR 4.6): pushed child stdout chunks received between RPC replies.
     pushed_stdout: VecDeque<Vec<u8>>,
+    default_bound: Duration,
 }
 
 impl std::fmt::Debug for ShimClient {
@@ -67,6 +68,7 @@ impl ShimClient {
             pushed: None,
             pushed_bypass: None,
             pushed_stdout: VecDeque::new(),
+            default_bound: bound,
         };
         let outcome = client.call(Op::Hello {
             v: Version::CURRENT,
@@ -121,9 +123,9 @@ impl ShimClient {
         }
     }
 
-    /// Subscribe to child stdout push frames (ACP-in-Shim, Phase 4B / PR 4.6).
-    /// Any stdout chunks buffered before subscription are pushed immediately.
-    pub fn subscribe_stdout(&mut self) -> Result<(), ShimClientError> {
+    /// Subscribe to child output push frames (ACP-in-Shim, Phase 4B / PR 4.6).
+    /// Any child output chunks buffered before subscription are pushed immediately.
+    pub fn subscribe_child_output(&mut self) -> Result<(), ShimClientError> {
         let id = self.next_id;
         self.next_id += 1;
         let line = encode_subscribe_stdout_request(id);
@@ -133,8 +135,8 @@ impl ShimClient {
         }
     }
 
-    /// Drain all pushed child stdout chunks received so far.
-    pub fn drain_pushed_stdout(&mut self) -> Vec<Vec<u8>> {
+    /// Drain all pushed child output chunks received so far.
+    pub fn drain_pushed_output(&mut self) -> Vec<Vec<u8>> {
         self.pushed_stdout.drain(..).collect()
     }
 
@@ -149,7 +151,12 @@ impl ShimClient {
         }
         self.reader.get_ref().set_read_bound(Some(timeout))?;
         let mut text = String::new();
-        match self.reader.read_line(&mut text) {
+        let read_res = self.reader.read_line(&mut text);
+        let _ = self
+            .reader
+            .get_ref()
+            .set_read_bound(Some(self.default_bound));
+        match read_res {
             Ok(0) => Err(ShimClientError::Io(
                 std::io::ErrorKind::UnexpectedEof.into(),
             )),

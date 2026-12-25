@@ -355,7 +355,10 @@ pub fn parse_subscribe_stdout_request(line: &str) -> Option<u64> {
 
 /// Encode a Shim → engine pushed stdout chunk frame (`{"frame":"stdout","data":"<hex>"}\n`).
 pub fn encode_stdout_push_frame(bytes: &[u8]) -> String {
-    format!("{{\"frame\":\"stdout\",\"data\":\"{}\"}}\n", encode_bytes(bytes))
+    format!(
+        "{{\"frame\":\"stdout\",\"data\":\"{}\"}}\n",
+        encode_bytes(bytes)
+    )
 }
 
 /// Decode a pushed stdout chunk frame; returns `None` for any other frame.

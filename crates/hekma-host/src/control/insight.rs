@@ -128,8 +128,9 @@ pub(crate) async fn decorate(
             // Phase 4B (PR 4.5): enrich `?include=rate` with derived dollar
             // burn-rate (micro-dollars/min) and dollar-cap ETA when priced.
             if let Some(rate_obj) = rate_val.as_object_mut() {
-                if let Some(tok_per_sec_milli) =
-                    rate_obj.get("tokens_per_sec_milli").and_then(|v| v.as_u64())
+                if let Some(tok_per_sec_milli) = rate_obj
+                    .get("tokens_per_sec_milli")
+                    .and_then(|v| v.as_u64())
                 {
                     if let Some(usage) = object.get("usage") {
                         let total_tokens = usage
@@ -149,16 +150,18 @@ pub(crate) async fn decorate(
                             .max(0) as u128;
                         if total_tokens > 0 && cost_micros > 0 && tok_per_sec_milli > 0 {
                             let tok_per_min = (tok_per_sec_milli as u128 * 60) / 1000;
-                            let dollars_per_min_micros =
-                                ((tok_per_min.saturating_mul(cost_micros)) / (total_tokens as u128))
-                                    .min(u64::MAX as u128) as u64;
+                            let dollars_per_min_micros = ((tok_per_min.saturating_mul(cost_micros))
+                                / (total_tokens as u128))
+                                .min(u64::MAX as u128)
+                                as u64;
                             rate_obj.insert(
                                 "dollars_per_minute_micros".into(),
                                 serde_json::json!(dollars_per_min_micros),
                             );
                             if dollars_per_min_micros > 0 {
                                 if let Some(cap) = object
-                                    .pointer("/limits/dollars_per_run_micros")
+                                    .get("limits")
+                                    .and_then(|v| v.get("dollars_per_run_micros"))
                                     .and_then(|v| v.as_u64())
                                 {
                                     let remaining = (cap as u128).saturating_sub(cost_micros);
