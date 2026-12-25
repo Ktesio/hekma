@@ -4,6 +4,14 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — declarative GitOps fleet (`hekma.toml` / `hekma apply`), HMAC alerting sinks, Control API GA hardening (`/healthz`, `/readyz`, RBAC, CORS, logs), ACP-in-Shim stdout streaming, and GA graduation of Key Custody and Shim/Handoff.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Declarative Fleet & Alerting (`hekma.toml`):** `hekma serve --config hekma.toml` and `hekma apply -f hekma.toml [--dry-run] [--json]` (`POST /v0/apply`) idempotently reconcile Policies, Bindings, and Agent Instances with bounded `pre_start` / `pre_stop` hooks; async webhook, Slack, and Discord alerting sinks with `ring::hmac` HMAC-SHA256 signing (`X-Hekma-Signature-256`) and optional `--notify-desktop` OS alerts.
+> - **Control API GA Hardening & Remote Logs:** Unauthenticated `GET /healthz` and `GET /readyz` probes (default-on per Ruling A4; opt-out via `--no-health-unauthenticated`), read-only (`--ro-bearer-secret`) and label-scoped (`--scoped-bearer-secret`) bearer tokens, `--cors-origin` allowlist + `OPTIONS` preflight, strict `400 unknown-query-param` validation on `/v0/runs` and `/v0/events`, explicit 2 MiB body limit with JSON-enveloped `413 payload-too-large` (closes #462), `GET /v0/instances/{name}/logs` (wired into `hekma top --host`), and dollar burn-rate + ETA enrichment in `?include=rate`.
+> - **ACP-in-Shim & GA Graduation:** Additive `subscribe_stdout` push frames with 4 MiB reconnect ring buffer in the Unix Shim; Key Custody and Shim/Handoff graduated to GA default-on on Unix (`HEKMA_SHIM=0` / `--no-handoff` opt-out); fixed #476 (`created` RunEvent now carries resolved `policies`) and #490 (`ops::view` validates stored `instance` names and refuses corrupt rows with `StoreError::CorruptRow`).
+
 > **Unreleased — rolling time-window & binding caps (schema v34), opt-in pricing catalog, tiered rates, pre-flight spend reservation, and complete OTLP observability.**
 >
 > Announced ahead of the release that ships it:

@@ -885,6 +885,24 @@ enum Commands {
         /// --otlp-endpoint
         #[arg(long, value_name = "DIR", requires = "otlp_endpoint")]
         otlp_spool_dir: Option<String>,
+        /// Declarative `hekma.toml` fleet config reconciled idempotently at startup
+        #[arg(long, value_name = "FILE")]
+        config: Option<String>,
+        /// Emit local OS desktop notifications on budget breaches, holds, and crash loops
+        #[arg(long)]
+        notify_desktop: bool,
+        /// Require bearer authentication on `/healthz` and `/readyz` (default: unauthenticated)
+        #[arg(long)]
+        no_health_unauthenticated: bool,
+        /// Secret NAME for a read-only Control API bearer token (requires --listen)
+        #[arg(long, value_name = "NAME", requires = "listen")]
+        ro_bearer_secret: Option<String>,
+        /// Label-scoped read-only Control API bearer secret (`NAME=key=value[,...]`, repeatable)
+        #[arg(long = "scoped-bearer-secret", value_name = "NAME=SELECTOR", requires = "listen")]
+        scoped_bearer_secrets: Vec<String>,
+        /// Allowlisted browser Origin for Control API CORS headers (repeatable)
+        #[arg(long = "cors-origin", value_name = "ORIGIN")]
+        cors_origins: Vec<String>,
         /// Serve --listen over HTTPS with this PEM certificate chain (with
         /// --tls-key). Required for a non-loopback --listen.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "listen"])]
@@ -919,6 +937,21 @@ enum Commands {
             value_parser = clap::value_parser!(u64).range(1..=86_400)
         )]
         idle_window: Option<u64>,
+    },
+    /// Reconcile a declarative `hekma.toml` fleet configuration idempotently
+    Apply {
+        /// Path to the declarative `hekma.toml` file
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: std::path::PathBuf,
+        /// Plan changes without modifying state
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Override the state directory
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<String>,
     },
 }
 
@@ -2048,6 +2081,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             otlp_label_cardinality,
             otlp_ca_file,
             otlp_spool_dir,
+            config,
+            notify_desktop,
+            no_health_unauthenticated,
+            ro_bearer_secret,
+            scoped_bearer_secrets,
+            cors_origins,
             tls_cert,
             tls_key,
             autostart,
@@ -2088,7 +2127,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             tls_key,
             autostart,
             idle_window,
+            config,
+            notify_desktop,
+            no_health_unauthenticated,
+            ro_bearer_secret,
+            scoped_bearer_secrets,
+            cors_origins,
         }),
+        Some(Commands::Apply {
+            file,
+            dry_run,
+            json,
+            state_dir,
+        }) => cli::apply::run(file, dry_run, json, state_dir),
         Some(Commands::Agent { command }) => match command {
             AgentCommands::Register {
                 name,

@@ -239,6 +239,18 @@ impl ApiError {
         self
     }
 
+    /// Explicit 2 MiB body-limit refusal (`413 Payload Too Large`, Issue #462):
+    /// always returns the versioned JSON envelope, never a bare plain-text 413.
+    pub(crate) fn payload_too_large(max_bytes: usize) -> Self {
+        let mut error = Self::new(
+            ApiErrorKind::InvalidBody,
+            format!("request body exceeds the {max_bytes}-byte Control API limit"),
+        )
+        .with_status(StatusCode::PAYLOAD_TOO_LARGE);
+        error.code = Some("payload-too-large");
+        error
+    }
+
     /// The credential-class refusal (story 21-4, reserved — see
     /// [`ApiErrorKind::Forbidden`]). Static: it never echoes the credential.
     pub(crate) fn forbidden() -> Self {
@@ -768,16 +780,20 @@ where
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
         match axum::Json::<T>::from_request(req, state).await {
             Ok(axum::Json(value)) => Ok(ApiJson(value)),
-            Err(rejection) => Err(ApiError {
-                kind: ApiErrorKind::InvalidBody,
-                message: rejection.body_text(),
-                // The rejection's status IS the more precise class.
-                status_override: Some(rejection.status()),
-                code: None,
-                engine_error: None,
-                compacted_run: None,
-                still_parked: None,
-            }),
+            Err(rejection) => {
+                let status = rejection.status();
+                let code = (status == StatusCode::PAYLOAD_TOO_LARGE).then_some("payload-too-large");
+                Err(ApiError {
+                    kind: ApiErrorKind::InvalidBody,
+                    message: rejection.body_text(),
+                    // The rejection's status IS the more precise class.
+                    status_override: Some(status),
+                    code,
+                    engine_error: None,
+                    compacted_run: None,
+                    still_parked: None,
+                })
+            }
         }
     }
 }

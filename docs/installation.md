@@ -120,7 +120,7 @@ executing the binary it was started with; restart it to pick up the new version.
 The update does ask a running Service Host to move onto the new binary in place,
 and that stops every agent the host holds directly (all of them unless
 `HEKMA_SHIM=1` puts each in its own Shim); `--no-restart` leaves the host alone.
-See [In-place upgrades](hosting.md#agents-in-their-own-shim-a-preview).
+See [In-place upgrades](hosting.md#agents-in-their-own-shim).
 
 Set `KTESIO_NO_UPDATE_CHECK=1` to skip automatic update checks.
 

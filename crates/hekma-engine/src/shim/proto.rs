@@ -337,6 +337,39 @@ pub fn decode_bytes(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Phase 4B (PR 4.6): encode an additive `subscribe_stdout` request frame for
+/// ACP-in-Shim piped stdout streaming (semver-additive wire op).
+pub fn encode_subscribe_stdout_request(id: u64) -> String {
+    format!("{{\"id\":{id},\"op\":\"subscribe_stdout\"}}\n")
+}
+
+/// Parse an additive `subscribe_stdout` request line, returning its request `id`.
+pub fn parse_subscribe_stdout_request(line: &str) -> Option<u64> {
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if val.get("op").and_then(|v| v.as_str()) == Some("subscribe_stdout") {
+        val.get("id").and_then(|v| v.as_u64())
+    } else {
+        None
+    }
+}
+
+/// Encode a Shim → engine pushed stdout chunk frame (`{"frame":"stdout","data":"<hex>"}\n`).
+pub fn encode_stdout_push_frame(bytes: &[u8]) -> String {
+    format!("{{\"frame\":\"stdout\",\"data\":\"{}\"}}\n", encode_bytes(bytes))
+}
+
+/// Decode a pushed stdout chunk frame; returns `None` for any other frame.
+pub fn decode_stdout_push_frame(line: &str) -> Option<Vec<u8>> {
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if val.get("frame").and_then(|v| v.as_str()) == Some("stdout") {
+        val.get("data")
+            .and_then(|v| v.as_str())
+            .and_then(decode_bytes)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

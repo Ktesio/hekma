@@ -246,7 +246,7 @@ env = "MY_AGENT_HEKMA_REFRESH"
 
 #### The provider key
 
-`provider.api_key` is the key an adapter maps to the agent's API-key variable. The operator sets it to a `secret:NAME` reference. Under [key custody](run-keys.md#key-custody-preview--not-yet-supported) (a preview, on by default when it is set) the agent receives its launch's Run Key there, and the real key stays with Hekma; with `provider.custody = "off"` it receives the real key. Map it to an `env` target only: a `flag` or `file` target is refused at registration, because it would put the key on the command line or in the Agent Home.
+`provider.api_key` is the key an adapter maps to the agent's API-key variable. The operator sets it to a `secret:NAME` reference. Under [key custody](run-keys.md#key-custody) (a preview, on by default when it is set) the agent receives its launch's Run Key there, and the real key stays with Hekma; with `provider.custody = "off"` it receives the real key. Map it to an `env` target only: a `flag` or `file` target is refused at registration, because it would put the key on the command line or in the Agent Home.
 
 ```toml
 [config."provider.api_key"]

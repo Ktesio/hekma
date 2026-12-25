@@ -65,6 +65,12 @@ fn main() {
     let mut tls_key: Option<std::path::PathBuf> = None;
     let mut handoff_from: Option<std::path::PathBuf> = None;
     let mut handoff_flag: Option<bool> = None;
+    let mut config_file: Option<std::path::PathBuf> = None;
+    let mut notify_desktop = false;
+    let mut health_unauthenticated: Option<bool> = None;
+    let mut ro_bearer_secret: Option<String> = None;
+    let mut scoped_bearer_secrets: Vec<(String, String)> = Vec::new();
+    let mut cors_origins: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -269,6 +275,52 @@ fn main() {
                     _ => usage_error("--tls-key needs a PEM private key file path"),
                 }
             }
+            "--config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(path) if !path.starts_with('-') => {
+                        config_file = Some(std::path::PathBuf::from(path))
+                    }
+                    _ => usage_error("--config needs a hekma.toml file path"),
+                }
+            }
+            "--notify-desktop" => {
+                notify_desktop = true;
+            }
+            "--no-health-unauthenticated" => {
+                health_unauthenticated = Some(false);
+            }
+            "--ro-bearer-secret" => {
+                i += 1;
+                match args.get(i) {
+                    Some(name) if !name.starts_with('-') => {
+                        ro_bearer_secret = Some(name.clone())
+                    }
+                    _ => usage_error("--ro-bearer-secret needs a secret NAME"),
+                }
+            }
+            "--scoped-bearer-secret" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.split_once('=')) {
+                    Some((name, sel))
+                        if !name.is_empty() && !name.starts_with('-') && !sel.is_empty() =>
+                    {
+                        scoped_bearer_secrets.push((name.to_string(), sel.to_string()))
+                    }
+                    _ => usage_error(
+                        "--scoped-bearer-secret needs NAME=key=value[,key=value...]",
+                    ),
+                }
+            }
+            "--cors-origin" => {
+                i += 1;
+                match args.get(i) {
+                    Some(origin) if !origin.starts_with('-') => {
+                        cors_origins.push(origin.clone())
+                    }
+                    _ => usage_error("--cors-origin needs an origin like https://console.example"),
+                }
+            }
             other => usage_error(&format!("unknown argument {other:?}")),
         }
         i += 1;
@@ -302,6 +354,10 @@ fn main() {
         Ok(chosen) => chosen,
         Err(message) => usage_error(&message),
     };
+    let shim_exe = hekma_host::shim_exe_from_env();
+    // Phase 4B (Ruling A4): Shim & Handoff graduate to default-on on Unix
+    // when neither flag nor env overrides them.
+    let handoff = chosen_handoff.unwrap_or(shim_exe.is_some());
     let options = hekma_host::ServeOptions {
         state_base: state_dir,
         stop_window,
@@ -327,9 +383,15 @@ fn main() {
             token
         }),
         handoff_from,
-        shim_exe: hekma_host::shim_exe_from_env(),
-        handoff: chosen_handoff.unwrap_or(false),
+        shim_exe,
+        handoff,
         handoff_chosen: chosen_handoff.is_some(),
+        config_file,
+        notify_desktop,
+        health_unauthenticated,
+        ro_bearer_secret,
+        scoped_bearer_secrets,
+        cors_origins,
         ..hekma_host::ServeOptions::default()
     };
     match hekma_host::serve(options) {
@@ -423,11 +485,20 @@ fn usage_text() -> String {
                                   (default: 200)\n    \
          --otlp-ca-file <pem>     A root to trust for an https collector\n    \
          --otlp-spool-dir <dir>   Optional bounded disk ring-spool (16 MiB) for OTLP batches\n    \
+         --config <hekma.toml>    Declarative fleet config reconciled at startup\n    \
+         --notify-desktop         Emit local OS desktop alerts on breaches & holds\n    \
+         --no-health-unauthenticated\n    \
+                                  Require bearer auth on /healthz and /readyz\n    \
+         --ro-bearer-secret <name>\n    \
+                                  Read-only Control API bearer secret NAME\n    \
+         --scoped-bearer-secret <NAME=key=value,...>\n    \
+                                  Label-scoped read-only Control API bearer secret\n    \
+         --cors-origin <origin>   Allowlisted browser Origin for CORS (repeatable)\n    \
          -h, --help               Print this help\n    \
          -V, --version            Print the version\n\
      \n\
      ENVIRONMENT:\n    \
-         HEKMA_SHIM=1             Launch each agent in its own Shim (a preview; Unix)\n    \
+         HEKMA_SHIM=1|0           Launch each agent in its own Shim (default: on on Unix)\n    \
          HEKMA_HANDOFF=on|off     Handoff Mode, when no flag says\n\
      \n\
      The full operator surface is `hekma serve --help`."

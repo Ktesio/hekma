@@ -33,7 +33,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alerts;
 mod control;
+pub mod declarative;
 mod drain;
 mod local;
 mod lock;
@@ -200,6 +202,25 @@ pub struct ServeOptions {
     /// Story 24-2: the one-time token the previous host passed in
     /// `HEKMA_HANDOFF_TOKEN` (required with `handoff_from`).
     pub handoff_token: Option<String>,
+    /// Phase 4B (PR 4.4, `--config <hekma.toml>`): declarative fleet config
+    /// reconciled idempotently at host boot (policies, bindings, agents, alerts).
+    pub config_file: Option<PathBuf>,
+    /// Phase 4B (PR 4.4, `--notify-desktop`): emit local OS desktop notifications
+    /// on budget breaches, crash loops, and pending approvals.
+    pub notify_desktop: bool,
+    /// Phase 4B (PR 4.5, Ruling A4): whether `GET /healthz` and `GET /readyz`
+    /// answer without bearer auth. `None` defaults to `true`; `Some(false)` opts
+    /// out (`--no-health-unauthenticated`).
+    pub health_unauthenticated: Option<bool>,
+    /// Phase 4B (PR 4.5, `--ro-bearer-secret <NAME>`): secret NAME for a
+    /// read-only Control API bearer token (refuses all mutations with 403).
+    pub ro_bearer_secret: Option<String>,
+    /// Phase 4B (PR 4.5, `--scoped-bearer-secret <NAME=key=value,...>`):
+    /// `(secret_name, selector_expr)` pairs for label-scoped read-only bearers.
+    pub scoped_bearer_secrets: Vec<(String, String)>,
+    /// Phase 4B (PR 4.5, `--cors-origin <ORIGIN>`): allowlisted browser origins
+    /// for Control API CORS headers and `OPTIONS` preflight.
+    pub cors_origins: Vec<String>,
 }
 
 /// Story 21-4: how long an AUTO-STARTED host waits with no live agent and no
@@ -260,6 +281,15 @@ impl std::fmt::Debug for ServeOptions {
             .field("autostart", &self.autostart)
             .field("build_version", &self.build_version)
             .field("autostart_idle_override", &self.autostart_idle_override)
+            .field("config_file", &self.config_file)
+            .field("notify_desktop", &self.notify_desktop)
+            .field("health_unauthenticated", &self.health_unauthenticated)
+            .field("ro_bearer_secret", &self.ro_bearer_secret)
+            .field(
+                "scoped_bearer_secrets",
+                &self.scoped_bearer_secrets.len(),
+            )
+            .field("cors_origins", &self.cors_origins)
             .finish()
     }
 }
@@ -481,7 +511,14 @@ where
         handoff_chosen,
         handoff_from,
         handoff_token,
+        config_file,
+        notify_desktop,
+        health_unauthenticated,
+        ro_bearer_secret,
+        scoped_bearer_secrets,
+        cors_origins,
     } = options;
+    let health_unauth = health_unauthenticated.unwrap_or(true);
     let shim_launches = shim_exe.is_some();
     let has_caller_sink = diagnostics.is_some();
     let notifier = match diagnostics {
@@ -691,6 +728,57 @@ where
         return Err(refuse(ServeError::InvalidOptions { message }));
     }
 
+    // (0.6) Phase 4B (PR 4.4 + 4.5): validate declarative config, RBAC bearer
+    // options, and CORS allowlist BEFORE touching the lock or opening state.
+    let declarative_cfg = match &config_file {
+        None => None,
+        Some(path) => match declarative::DeclarativeConfig::load_file(path) {
+            Ok(cfg) => Some(cfg),
+            Err(message) => return Err(refuse(ServeError::InvalidOptions { message })),
+        },
+    };
+    if (ro_bearer_secret.is_some() || !scoped_bearer_secrets.is_empty())
+        && control_listen.is_none()
+    {
+        return Err(refuse(ServeError::InvalidOptions {
+            message: "--ro-bearer-secret and --scoped-bearer-secret require --listen"
+                .to_string(),
+        }));
+    }
+    let mut parsed_scoped_specs: Vec<(String, hekma_engine::Selector)> =
+        Vec::with_capacity(scoped_bearer_secrets.len());
+    for (secret_name, sel_raw) in &scoped_bearer_secrets {
+        let sel = hekma_engine::Selector::parse(sel_raw).map_err(|err| {
+            refuse(ServeError::InvalidOptions {
+                message: format!(
+                    "--scoped-bearer-secret {secret_name:?}: invalid selector {sel_raw:?} ({err})"
+                ),
+            })
+        })?;
+        parsed_scoped_specs.push((secret_name.clone(), sel));
+    }
+    let mut normalized_cors = Vec::with_capacity(cors_origins.len());
+    for origin in &cors_origins {
+        let trimmed = origin.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ok = trimmed.split_once("://").is_some_and(|(scheme, rest)| {
+            matches!(scheme, "http" | "https")
+                && !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+        });
+        if !ok {
+            return Err(refuse(ServeError::InvalidOptions {
+                message: format!(
+                    "--cors-origin expects an origin like https://console.example (got {origin:?})"
+                ),
+            }));
+        }
+        normalized_cors.push(trimmed.to_ascii_lowercase());
+    }
+
     // (1) The state root, via the engine's path authority (the host NEVER
     // joins path segments of the state layout itself — only the engine's own
     // HOST_LOCK_FILE const names the lock file).
@@ -825,24 +913,93 @@ where
     // (2.7) The local operator token (story 21-4): 256 bits from the OS
     // CSPRNG, minted per serve. Its plaintext lives only in `control.json`
     // and in the CLI's request; the resolver keeps its SHA-256.
+    // Phase 4B (PR 4.5): resolve optional read-only and label-scoped bearers
+    // through the same composite secret resolver (AD-10).
+    let ro_bearer = match &ro_bearer_secret {
+        None => None,
+        Some(name) => {
+            let secret_res =
+                hekma_engine::ports::CompositeSecretResolver::env_then_file(paths.secrets_file());
+            match secret_res.require(name) {
+                Ok(sec) if !sec.expose_secret().is_empty() => Some(sec),
+                Ok(_) => {
+                    return Err(refuse(ServeError::Startup {
+                        message: format!(
+                            "--ro-bearer-secret {name:?} resolved to an empty value"
+                        ),
+                    }));
+                }
+                Err(err) => {
+                    return Err(refuse(ServeError::Startup {
+                        message: format!("--ro-bearer-secret could not be resolved: {err}"),
+                    }));
+                }
+            }
+        }
+    };
+    let mut scoped_bearers: Vec<(hekma_engine::SecretString, hekma_engine::Selector)> = Vec::new();
+    if !parsed_scoped_specs.is_empty() {
+        let secret_res =
+            hekma_engine::ports::CompositeSecretResolver::env_then_file(paths.secrets_file());
+        for (name, sel) in &parsed_scoped_specs {
+            match secret_res.require(name) {
+                Ok(sec) if !sec.expose_secret().is_empty() => {
+                    scoped_bearers.push((sec, sel.clone()));
+                }
+                Ok(_) => {
+                    return Err(refuse(ServeError::Startup {
+                        message: format!(
+                            "--scoped-bearer-secret {name:?} resolved to an empty value"
+                        ),
+                    }));
+                }
+                Err(err) => {
+                    return Err(refuse(ServeError::Startup {
+                        message: format!(
+                            "--scoped-bearer-secret {name:?} could not be resolved: {err}"
+                        ),
+                    }));
+                }
+            }
+        }
+    }
     let local_token =
         local::mint_token().map_err(|message| refuse(ServeError::Startup { message }))?;
     let local_token_for_reload = local_token.clone();
     let resolver = {
-        let mut credentials = vec![(
-            local_token.as_str(),
-            control::CredentialClass::OperatorBearer,
-        )];
+        let mut credentials: Vec<(&str, control::CredentialClass, Option<hekma_engine::Selector>)> =
+            vec![(
+                local_token.as_str(),
+                control::CredentialClass::OperatorBearer,
+                None,
+            )];
         if let Some(secret) = &bearer {
             credentials.push((
                 secret.expose_secret(),
                 control::CredentialClass::OperatorBearer,
+                None,
             ));
         }
-        control::CredentialResolver::new(credentials)
+        if let Some(secret) = &ro_bearer {
+            credentials.push((
+                secret.expose_secret(),
+                control::CredentialClass::ReadOnlyBearer,
+                None,
+            ));
+        }
+        for (secret, sel) in &scoped_bearers {
+            credentials.push((
+                secret.expose_secret(),
+                control::CredentialClass::ScopedBearer,
+                Some(sel.clone()),
+            ));
+        }
+        control::CredentialResolver::new_with_scopes(credentials)
     };
     let resolver_for_reload = resolver.clone();
     drop(bearer);
+    drop(ro_bearer);
+    drop(scoped_bearers);
 
     // (3) The host runtime — built BEFORE the engine opens (review finding
     // 1): a runtime-build failure must not kill an engine that already
@@ -1158,6 +1315,102 @@ where
     drop(discovery);
     let otlp_health: otlp::SharedOtlpHealth =
         Arc::new(std::sync::RwLock::new(otlp::OtlpHealthSnapshot::default()));
+    // Phase 4B (PR 4.4): reconcile declarative `hekma.toml` at boot, start
+    // any `autostart = true` agents (running optional `pre_start` hooks), and
+    // launch the async alerting dispatcher if webhooks or `--notify-desktop`
+    // are configured.
+    let mut alert_dispatcher: Option<alerts::AlertDispatcher> = None;
+    let mut pre_stop_hooks: Vec<(String, String)> = Vec::new();
+    if let Some(cfg) = &declarative_cfg {
+        match rt.block_on(declarative::apply_declarative(&engine, cfg, false)) {
+            Ok(report) => {
+                let changed = report
+                    .actions
+                    .iter()
+                    .filter(|a| a.action != "unchanged")
+                    .count();
+                notifier.note(&format!(
+                    "applied declarative fleet config ({} action(s), {} changed)",
+                    report.actions.len(),
+                    changed
+                ));
+            }
+            Err(message) => {
+                let _outcomes = rt.block_on(drain::drain_and_stop(&engine, window, &notifier.sink));
+                return Err(refuse(ServeError::Startup {
+                    message: format!("declarative config apply failed: {message}"),
+                }));
+            }
+        }
+        for (name, spec) in &cfg.agents {
+            if let Some(hook) = &spec.pre_stop {
+                pre_stop_hooks.push((name.clone(), hook.clone()));
+            }
+            if !spec.autostart {
+                continue;
+            }
+            if let Some(hook) = &spec.pre_start {
+                if let Err(err) = declarative::run_lifecycle_hook(
+                    name,
+                    "pre_start",
+                    hook,
+                    spec.cwd.as_deref().map(Path::new),
+                ) {
+                    notifier.note(&format!("agent `{name}` pre_start hook failed ({err}); skipping autostart"));
+                    continue;
+                }
+            }
+            match rt.block_on(engine.start(name)) {
+                Ok(_) => notifier.note(&format!("autostarted declarative agent `{name}`")),
+                Err(err) => notifier.note(&format!(
+                    "could not autostart declarative agent `{name}`: {err}"
+                )),
+            }
+        }
+        let secret_res =
+            hekma_engine::ports::CompositeSecretResolver::env_then_file(paths.secrets_file());
+        let mut resolved_sinks = Vec::new();
+        for sink in &cfg.alerts {
+            let hmac_secret = match sink.secret.as_deref() {
+                None => None,
+                Some(raw) => match raw.strip_prefix("secret:") {
+                    Some(name) => match secret_res.require(name) {
+                        Ok(sec) => Some(sec.expose_secret().to_string()),
+                        Err(err) => {
+                            notifier.note(&format!(
+                                "alert sink `{}` secret {name:?} could not be resolved ({err}); \
+                                 skipping sink",
+                                sink.kind
+                            ));
+                            continue;
+                        }
+                    },
+                    None => Some(raw.to_string()),
+                },
+            };
+            resolved_sinks.push(alerts::ResolvedAlertSink {
+                config: sink.clone(),
+                hmac_secret,
+            });
+        }
+        if !resolved_sinks.is_empty() || notify_desktop {
+            let rx = engine.subscribe();
+            alert_dispatcher = Some(rt.block_on(async {
+                alerts::AlertDispatcher::start(
+                    rx,
+                    resolved_sinks,
+                    notify_desktop,
+                    notifier.sink.clone(),
+                )
+            }));
+        }
+    } else if notify_desktop {
+        let rx = engine.subscribe();
+        alert_dispatcher = Some(rt.block_on(async {
+            alerts::AlertDispatcher::start(rx, Vec::new(), true, notifier.sink.clone())
+        }));
+    }
+
     let api = match rt.block_on(bound.serve(
         Arc::clone(&engine),
         resolver,
@@ -1166,6 +1419,8 @@ where
         set_token_ttl_override,
         host_doc,
         Arc::clone(&otlp_health),
+        health_unauth,
+        normalized_cors,
     )) {
         Ok(api) => api,
         Err(message) => {
@@ -1249,12 +1504,16 @@ where
     // (30s interval + SIGHUP on explicit Unix hosts). Keeps the last good
     // credential/cert and logs a rate-limited diagnostic on bad reloads.
     let reload_task = if bearer_secret.is_some()
+        || ro_bearer_secret.is_some()
+        || !parsed_scoped_specs.is_empty()
         || control_cert_resolver.is_some()
         || proxy_cert_resolver.is_some()
         || shared_otlp_headers.is_some()
     {
         let secrets_file = paths.secrets_file();
         let bearer_name = bearer_secret.clone();
+        let ro_bearer_name = ro_bearer_secret.clone();
+        let scoped_specs_reload = parsed_scoped_specs.clone();
         let otlp_opts_reload = otlp_options.clone();
         let otlp_headers_slot = shared_otlp_headers.clone();
         let reload_notifier = Notifier::over(notifier.sink.clone());
@@ -1279,42 +1538,91 @@ where
                     } => {}
                 }
                 let mut errors: Vec<String> = Vec::new();
-                if let Some(name) = &bearer_name {
+                if bearer_name.is_some()
+                    || ro_bearer_name.is_some()
+                    || !scoped_specs_reload.is_empty()
+                {
                     let secret_res =
                         hekma_engine::ports::CompositeSecretResolver::env_then_file(
                             secrets_file.clone(),
                         );
-                    match secret_res.require(name) {
-                        Ok(sec) if !sec.expose_secret().is_empty() => {
-                            let changed = resolver_for_reload.replace([
-                                (
-                                    local_token_for_reload.as_str(),
-                                    control::CredentialClass::OperatorBearer,
-                                ),
-                                (
-                                    sec.expose_secret(),
-                                    control::CredentialClass::OperatorBearer,
-                                ),
-                            ]);
-                            if changed {
-                                reload_notifier.note(
-                                    "reloaded control API bearer secret live (new credential active)",
-                                );
+                    let mut all_ok = true;
+                    let mut owned_creds: Vec<(
+                        String,
+                        control::CredentialClass,
+                        Option<hekma_engine::Selector>,
+                    )> = vec![(
+                        local_token_for_reload.clone(),
+                        control::CredentialClass::OperatorBearer,
+                        None,
+                    )];
+                    if let Some(name) = &bearer_name {
+                        match secret_res.require(name) {
+                            Ok(sec) if !sec.expose_secret().is_empty() => owned_creds.push((
+                                sec.expose_secret().to_string(),
+                                control::CredentialClass::OperatorBearer,
+                                None,
+                            )),
+                            Ok(_) => {
+                                all_ok = false;
+                                errors.push(format!(
+                                    "bearer secret {name:?} resolved empty; keeping previous credentials"
+                                ));
+                            }
+                            Err(err) => {
+                                all_ok = false;
+                                let reason = match err {
+                                    hekma_engine::ports::SecretError::FileUnreadable { .. } => {
+                                        "secrets file could not be read or parsed".to_string()
+                                    }
+                                    other => other.to_string(),
+                                };
+                                errors.push(format!(
+                                    "could not reload bearer secret {name:?} ({reason}); keeping previous credentials"
+                                ));
                             }
                         }
-                        Ok(_) => errors.push(format!(
-                            "bearer secret {name:?} resolved empty; keeping previous credential"
-                        )),
-                        Err(err) => {
-                            let reason = match err {
-                                hekma_engine::ports::SecretError::FileUnreadable { .. } => {
-                                    "secrets file could not be read or parsed".to_string()
-                                }
-                                other => other.to_string(),
-                            };
-                            errors.push(format!(
-                                "could not reload bearer secret {name:?} ({reason}); keeping previous credential"
-                            ));
+                    }
+                    if let Some(name) = &ro_bearer_name {
+                        match secret_res.require(name) {
+                            Ok(sec) if !sec.expose_secret().is_empty() => owned_creds.push((
+                                sec.expose_secret().to_string(),
+                                control::CredentialClass::ReadOnlyBearer,
+                                None,
+                            )),
+                            _ => {
+                                all_ok = false;
+                                errors.push(format!(
+                                    "could not reload read-only bearer secret {name:?}; keeping previous credentials"
+                                ));
+                            }
+                        }
+                    }
+                    for (name, sel) in &scoped_specs_reload {
+                        match secret_res.require(name) {
+                            Ok(sec) if !sec.expose_secret().is_empty() => owned_creds.push((
+                                sec.expose_secret().to_string(),
+                                control::CredentialClass::ScopedBearer,
+                                Some(sel.clone()),
+                            )),
+                            _ => {
+                                all_ok = false;
+                                errors.push(format!(
+                                    "could not reload scoped bearer secret {name:?}; keeping previous credentials"
+                                ));
+                            }
+                        }
+                    }
+                    if all_ok {
+                        let changed = resolver_for_reload.replace_with_scopes(
+                            owned_creds
+                                .iter()
+                                .map(|(v, c, s)| (v.as_str(), *c, s.clone())),
+                        );
+                        if changed {
+                            reload_notifier.note(
+                                "reloaded control API bearer secrets live (new credentials active)",
+                            );
                         }
                     }
                 }
@@ -1520,6 +1828,14 @@ where
     // the constant, never a re-hardcoded magic number) — the host's exit is
     // never held past it. The task's own notes carry the honest in-flight
     // outcome (lost points named; cumulative sums reset at restart).
+    if let Some(dispatcher) = alert_dispatcher {
+        rt.block_on(dispatcher.shutdown(std::time::Duration::from_secs(2)));
+    }
+    for (agent_name, hook) in &pre_stop_hooks {
+        if let Err(err) = declarative::run_lifecycle_hook(agent_name, "pre_stop", hook, None) {
+            notifier.note(&format!("agent `{agent_name}` pre_stop hook failed ({err})"));
+        }
+    }
     if let Some(exporter) = exporter {
         let lost = rt.block_on(exporter.shutdown(otlp::task::FINAL_FLUSH_BOUND));
         notifier.note("otlp export stopped; telemetry export ends before the shutdown drain");
@@ -1967,18 +2283,29 @@ pub fn handoff_mode(flag: Option<bool>, env: Option<&str>) -> Result<Option<bool
     }
 }
 
-/// The Shim preview switch: exactly `HEKMA_SHIM=1` launches supervised agents
-/// through a Shim, and this executable is the Shim program (it must answer
-/// `shim --listen ...`: `hekma` and `hekma-host` both do). Anything else,
-/// including `true` or `on`, leaves the preview off. Shared by `hekma serve`
-/// and `hekma-host`.
+/// The Shim executable resolver (graduated to default-on on Unix in Phase 4B /
+/// Ruling A4): on Unix, supervised agents launch through a Shim by default
+/// unless `HEKMA_SHIM=0` or `HEKMA_SHIM=off` disables it; on Windows, Shim is
+/// off until native Windows Shim support ships. Shared by `hekma serve` and
+/// `hekma-host`.
 pub fn shim_exe_from_env() -> Option<PathBuf> {
     shim_exe_from(std::env::var("HEKMA_SHIM").ok().as_deref())
 }
 
 fn shim_exe_from(value: Option<&str>) -> Option<PathBuf> {
-    match value {
-        Some("1") => std::env::current_exe().ok(),
+    match value.map(str::trim) {
+        Some("1") | Some("on") | Some("true") => std::env::current_exe().ok(),
+        Some("0") | Some("off") | Some("false") => None,
+        None | Some("") => {
+            #[cfg(unix)]
+            {
+                std::env::current_exe().ok()
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -2256,16 +2583,19 @@ mod identity_headers_note_tests {
     }
 
     #[test]
-    fn the_shim_switch_is_exactly_one() {
+    fn the_shim_switch_defaults_on_on_unix_and_respects_opt_out() {
         assert!(super::shim_exe_from(Some("1")).is_some());
-        for off in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("true"),
-            Some("on"),
-            Some(" 1"),
-        ] {
+        assert!(super::shim_exe_from(Some("on")).is_some());
+        #[cfg(unix)]
+        {
+            assert!(super::shim_exe_from(None).is_some());
+            assert!(super::shim_exe_from(Some("")).is_some());
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(super::shim_exe_from(None).is_none());
+        }
+        for off in [Some("0"), Some("off"), Some("false"), Some("maybe")] {
             assert!(super::shim_exe_from(off).is_none(), "{off:?}");
         }
     }

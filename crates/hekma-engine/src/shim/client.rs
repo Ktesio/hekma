@@ -2,12 +2,13 @@
 //! then one request at a time; an `exit` pushed between replies is kept
 //! for [`ShimClient::take_pushed_exit`].
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 use super::proto::{
-    encode_bytes, ErrorCode, ExitRecord, Op, Outcome, Request, ShimFrame, ShimSpawn, ShimStatus,
-    Version,
+    decode_stdout_push_frame, encode_bytes, encode_subscribe_stdout_request, ErrorCode, ExitRecord,
+    Op, Outcome, Request, ShimFrame, ShimSpawn, ShimStatus, Version,
 };
 use super::server::ShimStream;
 
@@ -36,6 +37,8 @@ pub struct ShimClient {
     pushed: Option<ExitRecord>,
     /// Story 22-4: the newest bypass report the Shim pushed.
     pushed_bypass: Option<Box<super::proto::BypassReport>>,
+    /// Phase 4B (PR 4.6): pushed child stdout chunks received between RPC replies.
+    pushed_stdout: VecDeque<Vec<u8>>,
 }
 
 impl std::fmt::Debug for ShimClient {
@@ -63,6 +66,7 @@ impl ShimClient {
             next_id: 1,
             pushed: None,
             pushed_bypass: None,
+            pushed_stdout: VecDeque::new(),
         };
         let outcome = client.call(Op::Hello {
             v: Version::CURRENT,
@@ -85,6 +89,10 @@ impl ShimClient {
             ShimClientError::Io(std::io::Error::other("the request could not be encoded"))
         })?;
         line.push('\n');
+        self.send_raw_and_wait(id, &line)
+    }
+
+    fn send_raw_and_wait(&mut self, id: u64, line: &str) -> Result<Outcome, ShimClientError> {
         self.writer.write_all(line.as_bytes())?;
         self.writer.flush()?;
         loop {
@@ -94,7 +102,12 @@ impl ShimClient {
                     std::io::ErrorKind::UnexpectedEof.into(),
                 ));
             }
-            match serde_json::from_str::<ShimFrame>(text.trim()) {
+            let trimmed = text.trim();
+            if let Some(chunk) = decode_stdout_push_frame(trimmed) {
+                self.pushed_stdout.push_back(chunk);
+                continue;
+            }
+            match serde_json::from_str::<ShimFrame>(trimmed) {
                 Ok(ShimFrame::Exit { exit }) => self.pushed = Some(exit),
                 Ok(ShimFrame::Bypass { report }) => self.pushed_bypass = Some(Box::new(report)),
                 Ok(ShimFrame::Reply {
@@ -105,6 +118,64 @@ impl ShimClient {
                 Ok(ShimFrame::Reply { .. }) => {}
                 Err(_) => return Err(ShimClientError::Unexpected),
             }
+        }
+    }
+
+    /// Subscribe to child stdout push frames (ACP-in-Shim, Phase 4B / PR 4.6).
+    /// Any stdout chunks buffered before subscription are pushed immediately.
+    pub fn subscribe_stdout(&mut self) -> Result<(), ShimClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = encode_subscribe_stdout_request(id);
+        match self.send_raw_and_wait(id, &line)? {
+            Outcome::Done => Ok(()),
+            _ => Err(ShimClientError::Unexpected),
+        }
+    }
+
+    /// Drain all pushed child stdout chunks received so far.
+    pub fn drain_pushed_stdout(&mut self) -> Vec<Vec<u8>> {
+        self.pushed_stdout.drain(..).collect()
+    }
+
+    /// Read the next child stdout chunk (from the local buffer or blocking up to
+    /// `timeout` on the Shim stream). Returns `Ok(None)` on timeout.
+    pub fn read_stdout_chunk(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, ShimClientError> {
+        if let Some(chunk) = self.pushed_stdout.pop_front() {
+            return Ok(Some(chunk));
+        }
+        self.reader.get_ref().set_read_bound(Some(timeout))?;
+        let mut text = String::new();
+        match self.reader.read_line(&mut text) {
+            Ok(0) => Err(ShimClientError::Io(
+                std::io::ErrorKind::UnexpectedEof.into(),
+            )),
+            Ok(_) => {
+                let trimmed = text.trim();
+                if let Some(chunk) = decode_stdout_push_frame(trimmed) {
+                    return Ok(Some(chunk));
+                }
+                if let Ok(ShimFrame::Exit { exit }) = serde_json::from_str::<ShimFrame>(trimmed) {
+                    self.pushed = Some(exit);
+                } else if let Ok(ShimFrame::Bypass { report }) =
+                    serde_json::from_str::<ShimFrame>(trimmed)
+                {
+                    self.pushed_bypass = Some(Box::new(report));
+                }
+                Ok(None)
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(ShimClientError::Io(err)),
         }
     }
 

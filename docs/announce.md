@@ -36,7 +36,7 @@ The credentials are shown once, are not stored, and appear in no read route, eve
 
 ### Which key can carry custody
 
-A Run Key from the announce endpoint was issued against a credential, so it can draw on [key custody](run-keys.md#key-custody-preview--not-yet-supported) the way a supervised agent's key does. A Run Key from the announce header was issued to whoever sent the header, so it never draws custody: in `x-hekma-run-key` it names the Run and the call goes out with the client's own provider key, and in the API-key slot it is refused `400 hekma_custody_unavailable`.
+A Run Key from the announce endpoint was issued against a credential, so it can draw on [key custody](run-keys.md#key-custody) the way a supervised agent's key does. A Run Key from the announce header was issued to whoever sent the header, so it never draws custody: in `x-hekma-run-key` it names the Run and the call goes out with the client's own provider key, and in the API-key slot it is refused `400 hekma_custody_unavailable`.
 
 ### Scent-Check
 

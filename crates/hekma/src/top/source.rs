@@ -1043,8 +1043,32 @@ fn host_detail(
             match serde_json::from_value::<RunView>(document["run"].clone()) {
                 Ok(view) => {
                     let log = if host.is_remote() {
-                        (!read_only && view.record.process_owner)
-                            .then(|| LogPane::Unreadable(REMOTE_LOG.to_string()))
+                        if !read_only && view.record.process_owner {
+                            view.record.instance.as_deref().map(|inst| {
+                                match host.get_document(&format!(
+                                    "/v0/instances/{}/logs?tail={LOG_LINES}",
+                                    segment(inst)
+                                )) {
+                                    Ok((200, Some(doc))) => {
+                                        match serde_json::from_value::<Vec<hekma_engine::LogLine>>(
+                                            doc["lines"].clone(),
+                                        ) {
+                                            Ok(lines) => LogPane::Lines(lines),
+                                            Err(_) => LogPane::Unreadable(REMOTE_LOG.to_string()),
+                                        }
+                                    }
+                                    Ok((409, Some(doc))) => LogPane::Unreadable(
+                                        doc["error"]["message"]
+                                            .as_str()
+                                            .unwrap_or(REMOTE_LOG)
+                                            .to_string(),
+                                    ),
+                                    _ => LogPane::Unreadable(REMOTE_LOG.to_string()),
+                                }
+                            })
+                        } else {
+                            None
+                        }
                     } else {
                         log_for(&view, read_only, || {
                             if log_engine.is_none() {

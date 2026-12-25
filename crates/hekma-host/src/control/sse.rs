@@ -42,7 +42,7 @@
 
 use std::convert::Infallible;
 
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::stream::Stream;
@@ -238,15 +238,19 @@ where
 /// idle stream visible to intermediaries.
 pub(crate) async fn live_events(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
+    RawQuery(raw_query): RawQuery,
     Query(query): Query<EventsStreamQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let selector = match &query.selector {
+    super::routes::reject_unknown_query_params(raw_query.as_deref(), &["selector", "kinds"])?;
+    let caller_selector = match &query.selector {
         None => None,
         Some(raw) => Some(raw.parse::<hekma_engine::Selector>().map_err(|err| {
             ApiError::invalid_query_param("invalid-selector", format!("selector: {err}"))
         })?),
     };
+    let selector = super::routes::enforce_scoped_selector(caller_selector, authority.label_scope())?;
     let kinds = query.kinds.as_deref().map(parse_kinds).transpose()?;
     let last_event_id = match headers
         .get("last-event-id")

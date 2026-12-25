@@ -744,6 +744,11 @@ pub(crate) fn ensure_supervised<S: RunRecords + ?Sized>(
                 limits: Default::default(),
                 identity: None,
             })?;
+            // Issue #476: resolve Policies BEFORE recording `Created` so
+            // `RunEvent.policies` is populated on the `created` event, while
+            // still appending any `anomalies-changed` events after `Created`.
+            let policy_changes =
+                policy::resolve_run(store, &run.run_id, run.inputs.clone(), at)?;
             note(
                 store,
                 &mut changes,
@@ -752,16 +757,7 @@ pub(crate) fn ensure_supervised<S: RunRecords + ?Sized>(
                 Prior::default(),
                 None,
             )?;
-            // Story 21-3: the Run resolves at creation — the 21-9 deferral
-            // (a Policy created while this engine was off, a hand-edited
-            // config) cannot leave a fresh Run unpriced/unresolved until
-            // its first label change.
-            changes.extend(policy::resolve_run(
-                store,
-                &run.run_id,
-                run.inputs.clone(),
-                at,
-            )?);
+            changes.extend(policy_changes);
         }
     }
     // Story 23-1: the instance's upstream rides the Run (the shared proxy's
@@ -1155,6 +1151,15 @@ pub(crate) fn label<S: RunRecords + ?Sized>(
         .ok_or_else(|| RunError::NotFound {
             run_id: run_id.as_str().to_string(),
         })?;
+    // Issue #490: validate a stored instance name on `run show` / `GET /v0/runs/{id}`
+    // so corrupt rows fail loudly with `CorruptRow` (matching `listing.rs`) while
+    // instance-less wire Runs (`None`) continue reading rollups by run id.
+    if let Some(instance) = record.instance.as_deref() {
+        InstanceName::new(instance).map_err(|err| StoreError::CorruptRow {
+            name: instance.to_string(),
+            detail: format!("invalid instance name on a Run: {err}"),
+        })?;
+    }
     if record.is_ended() {
         return Err(RunError::RunEnded {
             run_id: run_id.as_str().to_string(),
@@ -1430,6 +1435,10 @@ pub(crate) fn open_child_bound<S: RunRecords + RunStore + ?Sized>(
             .clone()
             .map(|external| (binding.to_string(), external)),
     })?;
+    // Issue #476: resolve child Policies BEFORE recording `Created` so
+    // `RunEvent.policies` is populated on the `created` event, then append any
+    // policy-derived follow-up events after `Created`.
+    let policy_changes = policy::resolve_run(store, &run_id, inputs, at)?;
     note(
         store,
         &mut changes,
@@ -1438,9 +1447,7 @@ pub(crate) fn open_child_bound<S: RunRecords + RunStore + ?Sized>(
         Prior::default(),
         held.then(|| "parent-paused".to_string()),
     )?;
-    // Story 21-3: the child resolves at creation (a bound label it carries
-    // can select a Policy whose ceilings arm its own level from the start).
-    changes.extend(policy::resolve_run(store, &run_id, inputs, at)?);
+    changes.extend(policy_changes);
     Ok((run_id, changes))
 }
 
@@ -1470,6 +1477,15 @@ pub(crate) fn end<S: RunRecords + ?Sized>(
         .ok_or_else(|| RunError::NotFound {
             run_id: run_id.as_str().to_string(),
         })?;
+    // Issue #490: validate a stored instance name on `run show` / `GET /v0/runs/{id}`
+    // so corrupt rows fail loudly with `CorruptRow` (matching `listing.rs`) while
+    // instance-less wire Runs (`None`) continue reading rollups by run id.
+    if let Some(instance) = record.instance.as_deref() {
+        InstanceName::new(instance).map_err(|err| StoreError::CorruptRow {
+            name: instance.to_string(),
+            detail: format!("invalid instance name on a Run: {err}"),
+        })?;
+    }
     if record.process_owner && !record.is_ended() {
         return Err(RunError::OwnsProcess {
             run_id: run_id.as_str().to_string(),
@@ -1504,6 +1520,15 @@ pub(crate) fn view<S: RunRecords + RunStore + ?Sized>(
         .ok_or_else(|| RunError::NotFound {
             run_id: run_id.as_str().to_string(),
         })?;
+    // Issue #490: validate a stored instance name on `run show` / `GET /v0/runs/{id}`
+    // so corrupt rows fail loudly with `CorruptRow` (matching `listing.rs`) while
+    // instance-less wire Runs (`None`) continue reading rollups by run id.
+    if let Some(instance) = record.instance.as_deref() {
+        InstanceName::new(instance).map_err(|err| StoreError::CorruptRow {
+            name: instance.to_string(),
+            detail: format!("invalid instance name on a Run: {err}"),
+        })?;
+    }
     // Story 23-1 (v18): the Run rollup is keyed by the run id alone, so a
     // Run without an Agent Instance (a wire Run of the shared proxy) shows
     // its usage too — it used to read as zero.

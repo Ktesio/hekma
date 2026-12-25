@@ -97,6 +97,13 @@ pub(crate) struct ApiState {
     pub(crate) host: Arc<serde_json::Value>,
     /// Phase 4A (PR 4.3): live OTLP exporter health snapshot for `GET /v0/telemetry`.
     pub(crate) otlp_health: crate::otlp::SharedOtlpHealth,
+    /// Phase 4B (PR 4.5, Ruling A4): whether `GET /healthz` and `GET /readyz`
+    /// are served without authentication (default `true`; opt-out via
+    /// `--no-health-unauthenticated`).
+    pub(crate) health_unauthenticated: bool,
+    /// Phase 4B (PR 4.5, `--cors-origin`): exact allowlisted browser origins
+    /// permitted for CORS requests and `OPTIONS` preflight.
+    pub(crate) cors_origins: Arc<Vec<String>>,
 }
 
 /// The API's request activity (story 21-4): how many authenticated requests
@@ -290,16 +297,97 @@ async fn method_not_allowed(method: axum::http::Method, uri: axum::http::Uri) ->
     )
 }
 
-/// The v0 route table — every route behind the ONE auth layer (there are
-/// no anonymous routes, `/v0/version` included: the acceptance criteria's
-/// "every route answers 401 without a bearer" is structural, not per-handler
-/// discipline).
+/// Explicit Control API body limit (2 MiB, Issue #462). `/v1/metrics` sets its
+/// own 4 MiB handler limit.
+pub(crate) const CONTROL_API_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Envelope any bare `413 Payload Too Large` response emitted by Axum's
+/// `DefaultBodyLimit` into a versioned JSON [`ApiError`] body (Issue #462).
+async fn envelope_payload_too_large(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let resp = next.run(request).await;
+    if resp.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        let is_json = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json"));
+        if !is_json {
+            return ApiError::payload_too_large(CONTROL_API_MAX_BODY_BYTES).into_response();
+        }
+    }
+    resp
+}
+
+/// Optional CORS allowlist middleware (`--cors-origin`, Phase 4B / PR 4.5).
+/// Inert when `state.cors_origins` is empty. Handles `OPTIONS` preflight
+/// before authentication when the `Origin` matches an allowlisted origin.
+async fn cors_layer(
+    axum::extract::State(state): axum::extract::State<ApiState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{header, HeaderValue, Method, StatusCode};
+    use axum::response::IntoResponse;
+    if state.cors_origins.is_empty() {
+        return next.run(request).await;
+    }
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_end_matches('/').to_ascii_lowercase());
+    let allowed_origin = origin
+        .as_deref()
+        .filter(|o| state.cors_origins.iter().any(|allow| allow == o))
+        .and_then(|o| HeaderValue::from_str(o).ok());
+
+    if request.method() == Method::OPTIONS {
+        if let Some(val) = allowed_origin {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            let h = resp.headers_mut();
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static(
+                    "Authorization, Content-Type, Last-Event-ID, X-Hekma-Passive",
+                ),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("600"),
+            );
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            return resp;
+        }
+    }
+    let mut resp = next.run(request).await;
+    if let Some(val) = allowed_origin {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    resp
+}
+
+/// The v0 route table — every v0 route behind the ONE auth layer (with
+/// optional unauthenticated `/healthz` and `/readyz` probes mounted outside
+/// auth by default per Ruling A4, opt-out via `--no-health-unauthenticated`).
 fn router(state: ApiState) -> Router {
-    Router::new()
+    let mut authenticated = Router::new()
         // Self-description.
         .route("/v0/version", get(routes::version))
         // Fleet reads.
         .route("/v0/fleet", get(routes::fleet))
+        // Declarative fleet apply (`hekma apply -f hekma.toml`, Phase 4B / PR 4.4).
+        .route("/v0/apply", post(routes::apply_declarative_route))
         // Registration + per-instance surface.
         .route("/v0/instances", post(routes::register))
         .route(
@@ -307,6 +395,7 @@ fn router(state: ApiState) -> Router {
             get(routes::show).delete(routes::remove),
         )
         .route("/v0/instances/{name}/status", get(routes::status))
+        .route("/v0/instances/{name}/logs", get(routes::instance_logs))
         .route(
             "/v0/instances/{name}/capabilities",
             get(routes::capabilities),
@@ -360,8 +449,14 @@ fn router(state: ApiState) -> Router {
         // a Run's key metadata.
         .route("/v0/runs/refresh", post(routes::run_refresh))
         .route("/v0/runs/announce", post(routes::run_announce))
-        // Story 23-3: inbound OTLP/HTTP+JSON under an announce credential.
-        .route("/v1/metrics", post(crate::otlp::intake::metrics_intake))
+        // Story 23-3: inbound OTLP/HTTP+JSON under an announce credential
+        // (keeps its own explicit 4 MiB body cap in `metrics_intake`).
+        .route(
+            "/v1/metrics",
+            post(crate::otlp::intake::metrics_intake).layer(
+                axum::extract::DefaultBodyLimit::max(crate::otlp::intake::MAX_BODY_BYTES + 1),
+            ),
+        )
         .route("/v0/runs/{id}/heartbeat", post(routes::run_heartbeat))
         // Story 19-5: a Run's confirmed usage (Operator bearer only).
         .route(
@@ -496,7 +591,15 @@ fn router(state: ApiState) -> Router {
         // (declared before `.layer`), so unauthenticated probes still get
         // the 401, not a route-map oracle.
         .fallback(fallback_not_found)
-        .method_not_allowed_fallback(method_not_allowed)
+        .method_not_allowed_fallback(method_not_allowed);
+
+    if !state.health_unauthenticated {
+        authenticated = authenticated
+            .route("/healthz", get(routes::healthz))
+            .route("/readyz", get(routes::readyz));
+    }
+
+    let authenticated = authenticated
         // Story 21-4: a write request's engine notes ride back in a header
         // (inside the auth layer: an unauthenticated request captures none).
         .layer(middleware::from_fn_with_state(
@@ -512,8 +615,23 @@ fn router(state: ApiState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::refuse_credential_in_url,
-        ))
-        .with_state(state)
+        ));
+
+    let app = if state.health_unauthenticated {
+        Router::new()
+            .route("/healthz", get(routes::healthz))
+            .route("/readyz", get(routes::readyz))
+            .merge(authenticated)
+    } else {
+        authenticated
+    };
+
+    app.layer(axum::extract::DefaultBodyLimit::max(
+        CONTROL_API_MAX_BODY_BYTES,
+    ))
+    .layer(middleware::from_fn(envelope_payload_too_large))
+    .layer(middleware::from_fn_with_state(state.clone(), cors_layer))
+    .with_state(state)
 }
 
 /// How long the graceful shutdown lets in-flight requests settle before the
@@ -562,6 +680,8 @@ pub(crate) mod test_support {
                 otlp_health: Arc::new(std::sync::RwLock::new(
                     crate::otlp::OtlpHealthSnapshot::default(),
                 )),
+                health_unauthenticated: true,
+                cors_origins: Arc::new(Vec::new()),
             };
             // Leak the engine (never dropped) and the temp root.
             std::mem::forget(engine);
@@ -606,6 +726,8 @@ pub(crate) mod test_support {
                 otlp_health: Arc::new(std::sync::RwLock::new(
                     crate::otlp::OtlpHealthSnapshot::default(),
                 )),
+                health_unauthenticated: true,
+                cors_origins: Arc::new(Vec::new()),
             };
             std::mem::forget(engine);
             let _ = tx.send((state, shutdown_tx));
@@ -695,6 +817,8 @@ impl BoundListeners {
         set_token_ttl: Option<Duration>,
         host: serde_json::Value,
         otlp_health: crate::otlp::SharedOtlpHealth,
+        health_unauthenticated: bool,
+        cors_origins: Vec<String>,
     ) -> Result<ControlApi, String> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = Activity::new();
@@ -716,6 +840,8 @@ impl BoundListeners {
             upgrade: Arc::new(tokio::sync::Notify::new()),
             host: Arc::new(host),
             otlp_health,
+            health_unauthenticated,
+            cors_origins: Arc::new(cors_origins),
         };
         let upgrade = Arc::clone(&state.upgrade);
         let (fatal_tx, _fatal_rx) = watch::channel(None);

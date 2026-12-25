@@ -44,6 +44,14 @@ pub(crate) enum CredentialClass {
     /// `--bearer-secret` value. Never accepted by the Metering Proxy and
     /// never handed to an agent.
     OperatorBearer,
+    /// Phase 4B (PR 4.5, `--ro-bearer-secret`): read-only operator bearer.
+    /// Permitted on safe `GET`/`HEAD` Operator reads; refused `403` on every
+    /// mutation (`POST`/`PUT`/`PATCH`/`DELETE`).
+    ReadOnlyBearer,
+    /// Phase 4B (PR 4.5, `--scoped-bearer-secret`): label-scoped read-only
+    /// operator bearer. Permitted on safe `GET`/`HEAD` reads and constrained
+    /// by its bound [`hekma_engine::Selector`].
+    ScopedBearer,
     /// A Run's own credential (`hk_run_`): a Caller on its Run's subtree.
     RunKey,
     /// A single-use refresh credential (`hk_ref_`).
@@ -59,8 +67,10 @@ pub(crate) enum CredentialClass {
 impl CredentialClass {
     /// Every class (the matrix's rows).
     #[cfg(test)]
-    pub(crate) const ALL: [CredentialClass; 5] = [
+    pub(crate) const ALL: [CredentialClass; 7] = [
         CredentialClass::OperatorBearer,
+        CredentialClass::ReadOnlyBearer,
+        CredentialClass::ScopedBearer,
         CredentialClass::RunKey,
         CredentialClass::Refresh,
         CredentialClass::Announce,
@@ -151,6 +161,11 @@ impl CredentialClass {
                 C::OperatorBearer,
                 F::RunRefresh | F::Proxy | F::Heartbeat | F::OtlpIntake | F::Announce,
             ) => false,
+            // Phase 4B (PR 4.5): read-only & label-scoped bearers may only reach
+            // the Operator family (and require_bearer additionally restricts
+            // them to safe GET/HEAD methods).
+            (C::ReadOnlyBearer | C::ScopedBearer, F::Operator) => true,
+            (C::ReadOnlyBearer | C::ScopedBearer, _) => false,
             // Story 23-2: a Run Key heartbeats its own subtree (the job
             // checks the subtree).
             (C::RunKey, F::RunOpen | F::RunClose | F::RunLimits | F::Proxy | F::Heartbeat) => true,
@@ -170,8 +185,12 @@ impl CredentialClass {
 /// it lets through).
 #[derive(Clone, Debug)]
 pub(crate) enum Authority {
-    /// The operator/Host bearer.
+    /// The operator/Host bearer (full read/write).
     Operator,
+    /// A read-only operator bearer (`--ro-bearer-secret`, PR 4.5).
+    ReadOnlyOperator,
+    /// A label-scoped read-only operator bearer (`--scoped-bearer-secret`, PR 4.5).
+    ScopedOperator(hekma_engine::Selector),
     /// A Run Key: its Run's Caller.
     Caller(CredentialMatch),
     /// A refresh credential, passed to the refresh job (which reads the
@@ -183,15 +202,25 @@ pub(crate) enum Authority {
 }
 
 impl Authority {
+    /// Optional label scope enforced on Run/Event reads for scoped bearers.
+    pub(crate) fn label_scope(&self) -> Option<&hekma_engine::Selector> {
+        match self {
+            Authority::ScopedOperator(sel) => Some(sel),
+            _ => None,
+        }
+    }
+
     /// The engine actor this authority acts as: the Operator, or a Run
-    /// Key's Caller. A refresh credential acts as no one — it only trades
-    /// itself on the refresh route — so it has no actor, and a handler that
-    /// needs one refuses it (`403 forbidden`).
+    /// Key's Caller. A refresh credential, announcer, or read-only/scoped
+    /// bearer acts as no mutating actor — refuse with `403 forbidden`.
     pub(crate) fn actor(&self) -> Result<hekma_engine::RunActor, ApiError> {
         match self {
             Authority::Operator => Ok(hekma_engine::RunActor::Operator),
             Authority::Caller(matched) => Ok(matched.actor()),
-            Authority::Refresh(_) | Authority::Announcer(_) => Err(ApiError::forbidden()),
+            Authority::ReadOnlyOperator
+            | Authority::ScopedOperator(_)
+            | Authority::Refresh(_)
+            | Authority::Announcer(_) => Err(ApiError::forbidden()),
         }
     }
 
@@ -395,9 +424,9 @@ impl AuthDiagnostics {
     }
 }
 
-type CredentialEntries = Vec<([u8; 32], CredentialClass)>;
+type CredentialEntries = Vec<([u8; 32], CredentialClass, Option<hekma_engine::Selector>)>;
 
-/// The host's credential resolver: `(sha256(credential), class)` entries,
+/// The host's credential resolver: `(sha256(credential), class, optional scope)` entries,
 /// shared by every listener (the local endpoint and `--listen`). Wrapped in an
 /// `RwLock` so `--bearer-secret` rotations take effect live (30s poll / SIGHUP)
 /// without restarting the host (Phase 3B / PR 3.5).
@@ -412,9 +441,16 @@ impl CredentialResolver {
     pub(crate) fn new<'a>(
         credentials: impl IntoIterator<Item = (&'a str, CredentialClass)>,
     ) -> Self {
+        Self::new_with_scopes(credentials.into_iter().map(|(v, c)| (v, c, None)))
+    }
+
+    /// A resolver over `(credential, class, optional_selector)` triples.
+    pub(crate) fn new_with_scopes<'a>(
+        credentials: impl IntoIterator<Item = (&'a str, CredentialClass, Option<hekma_engine::Selector>)>,
+    ) -> Self {
         let entries = credentials
             .into_iter()
-            .map(|(value, class)| (sha256(value.as_bytes()), class))
+            .map(|(value, class, scope)| (sha256(value.as_bytes()), class, scope))
             .collect();
         CredentialResolver {
             entries: std::sync::Arc::new(std::sync::RwLock::new(entries)),
@@ -423,14 +459,15 @@ impl CredentialResolver {
 
     /// Atomically replace the resolver's static credential hashes (used by
     /// live `--bearer-secret` hot-reload while preserving the local operator
-    /// token). Returns `true` if the set actually changed.
-    pub(crate) fn replace<'a>(
+    /// token, read-only bearer, and scoped bearers). Returns `true` if the set
+    /// actually changed.
+    pub(crate) fn replace_with_scopes<'a>(
         &self,
-        credentials: impl IntoIterator<Item = (&'a str, CredentialClass)>,
+        credentials: impl IntoIterator<Item = (&'a str, CredentialClass, Option<hekma_engine::Selector>)>,
     ) -> bool {
-        let next: Vec<([u8; 32], CredentialClass)> = credentials
+        let next: CredentialEntries = credentials
             .into_iter()
-            .map(|(value, class)| (sha256(value.as_bytes()), class))
+            .map(|(value, class, scope)| (sha256(value.as_bytes()), class, scope))
             .collect();
         let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
         if *guard == next {
@@ -440,21 +477,30 @@ impl CredentialResolver {
         true
     }
 
-    /// Resolve a presented credential to its class. `None` (nothing
-    /// presented) never resolves. The presented value is hashed once and
-    /// compared in constant time against EVERY entry — the loop never exits
+    /// Resolve a presented credential to its `(class, optional_scope)`. `None`
+    /// (nothing presented) never resolves. The presented value is hashed once
+    /// and compared in constant time against EVERY entry — the loop never exits
     /// early on a match.
-    pub(crate) fn resolve(&self, presented: Option<&str>) -> Option<CredentialClass> {
+    pub(crate) fn resolve_with_scope(
+        &self,
+        presented: Option<&str>,
+    ) -> Option<(CredentialClass, Option<hekma_engine::Selector>)> {
         let presented = presented?;
         let digest = sha256(presented.as_bytes());
         let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let mut found = None;
-        for (hash, class) in guard.iter() {
+        let mut found: Option<(CredentialClass, Option<hekma_engine::Selector>)> = None;
+        for (hash, class, scope) in guard.iter() {
             if constant_time_eq(&digest, hash) && found.is_none() {
-                found = Some(*class);
+                found = Some((*class, scope.clone()));
             }
         }
         found
+    }
+
+    /// Resolve a presented credential to its class.
+    #[cfg(test)]
+    pub(crate) fn resolve(&self, presented: Option<&str>) -> Option<CredentialClass> {
+        self.resolve_with_scope(presented).map(|(c, _)| c)
     }
 }
 
@@ -538,9 +584,10 @@ pub(crate) async fn require_bearer(
     if let Some(value) = request.headers_mut().get_mut(AUTHORIZATION) {
         value.set_sensitive(true);
     }
-    let family = RouteFamily::of(request.method(), request.uri().path());
+    let method = request.method().clone();
+    let family = RouteFamily::of(&method, request.uri().path());
     let presented = presented_bearer(request.headers()).map(str::to_string);
-    let authority = match authorize(&state, presented.as_deref(), family).await {
+    let authority = match authorize(&state, &method, presented.as_deref(), family).await {
         Ok(authority) => authority,
         Err(refusal) => return refusal.into_response(),
     };
@@ -562,16 +609,48 @@ fn counts_as_activity(method: &Method, headers: &axum::http::HeaderMap) -> bool 
     !(method == Method::GET && headers.contains_key(crate::PASSIVE_READ_HEADER))
 }
 
+fn static_authority(
+    class: CredentialClass,
+    scope: Option<hekma_engine::Selector>,
+    method: &Method,
+    family: RouteFamily,
+) -> Result<Authority, ApiError> {
+    if !class.allows(family) {
+        return Err(ApiError::forbidden());
+    }
+    match class {
+        CredentialClass::OperatorBearer => Ok(Authority::Operator),
+        CredentialClass::ReadOnlyBearer => {
+            if matches!(*method, Method::GET | Method::HEAD) {
+                Ok(Authority::ReadOnlyOperator)
+            } else {
+                Err(ApiError::forbidden())
+            }
+        }
+        CredentialClass::ScopedBearer => {
+            if matches!(*method, Method::GET | Method::HEAD) {
+                match scope {
+                    Some(sel) => Ok(Authority::ScopedOperator(sel)),
+                    None => Err(ApiError::forbidden()),
+                }
+            } else {
+                Err(ApiError::forbidden())
+            }
+        }
+        _ => Err(ApiError::forbidden()),
+    }
+}
+
 /// Resolve and authorize one presentation for `family`.
 async fn authorize(
     state: &ApiState,
+    method: &Method,
     presented: Option<&str>,
     family: RouteFamily,
 ) -> Result<Authority, ApiError> {
     let Some((class, secret)) = presented.and_then(hekma_engine::parse_presented) else {
-        return match state.resolver.resolve(presented) {
-            Some(class) if class.allows(family) => Ok(Authority::Operator),
-            Some(_) => Err(ApiError::forbidden()),
+        return match state.resolver.resolve_with_scope(presented) {
+            Some((class, scope)) => static_authority(class, scope, method, family),
             None => {
                 state.auth_diagnostics.unresolved(presented);
                 Err(ApiError::unauthorized())
@@ -580,7 +659,7 @@ async fn authorize(
     };
     let presented = presented.unwrap_or_default();
     if class == TokenClass::Announce {
-        return authorize_announcer(state, presented, family).await;
+        return authorize_announcer(state, method, presented, family).await;
     }
     // Resolve before anything is locked or written: the lock-free snapshot,
     // then one read on the engine's credential reader. Only a credential
@@ -599,13 +678,9 @@ async fn authorize(
         }
         Ok(PresentedState::Unknown) => {
             // An operator secret that happens to have a token's shape still
-            // resolves as the operator bearer.
-            if let Some(class) = state.resolver.resolve(Some(presented)) {
-                return if class.allows(family) {
-                    Ok(Authority::Operator)
-                } else {
-                    Err(ApiError::forbidden())
-                };
+            // resolves as the static bearer.
+            if let Some((class, scope)) = state.resolver.resolve_with_scope(Some(presented)) {
+                return static_authority(class, scope, method, family);
             }
             state.auth_diagnostics.unresolved(Some(presented));
             return Err(ApiError::unauthorized());
@@ -636,6 +711,7 @@ async fn authorize(
 /// the engine's credential reader — never a lock or a writer job.
 async fn authorize_announcer(
     state: &ApiState,
+    method: &Method,
     presented: &str,
     family: RouteFamily,
 ) -> Result<Authority, ApiError> {
@@ -649,12 +725,8 @@ async fn authorize_announcer(
         }
         Ok(AnnounceCredentialState::Revoked) => Err(ApiError::credential_revoked()),
         Ok(AnnounceCredentialState::Unknown) => {
-            if let Some(class) = state.resolver.resolve(Some(presented)) {
-                return if class.allows(family) {
-                    Ok(Authority::Operator)
-                } else {
-                    Err(ApiError::forbidden())
-                };
+            if let Some((class, scope)) = state.resolver.resolve_with_scope(Some(presented)) {
+                return static_authority(class, scope, method, family);
             }
             state.auth_diagnostics.unresolved(Some(presented));
             Err(ApiError::unauthorized())
@@ -778,6 +850,24 @@ mod tests {
             (C::OperatorBearer, F::Heartbeat, false),
             (C::OperatorBearer, F::OtlpIntake, false),
             (C::OperatorBearer, F::Announce, false),
+            (C::ReadOnlyBearer, F::Operator, true),
+            (C::ReadOnlyBearer, F::RunOpen, false),
+            (C::ReadOnlyBearer, F::RunClose, false),
+            (C::ReadOnlyBearer, F::RunLimits, false),
+            (C::ReadOnlyBearer, F::RunRefresh, false),
+            (C::ReadOnlyBearer, F::Proxy, false),
+            (C::ReadOnlyBearer, F::Heartbeat, false),
+            (C::ReadOnlyBearer, F::OtlpIntake, false),
+            (C::ReadOnlyBearer, F::Announce, false),
+            (C::ScopedBearer, F::Operator, true),
+            (C::ScopedBearer, F::RunOpen, false),
+            (C::ScopedBearer, F::RunClose, false),
+            (C::ScopedBearer, F::RunLimits, false),
+            (C::ScopedBearer, F::RunRefresh, false),
+            (C::ScopedBearer, F::Proxy, false),
+            (C::ScopedBearer, F::Heartbeat, false),
+            (C::ScopedBearer, F::OtlpIntake, false),
+            (C::ScopedBearer, F::Announce, false),
             (C::RunKey, F::Operator, false),
             (C::RunKey, F::RunOpen, true),
             (C::RunKey, F::RunClose, true),

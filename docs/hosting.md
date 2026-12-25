@@ -169,7 +169,7 @@ metering it announces.
 
 ## Provider keys in the host's memory
 
-Under [key custody](run-keys.md#key-custody-preview--not-yet-supported) (a preview), `hekma serve` holds your provider keys in its own memory, never in the agents' environments. At start the host hardens that memory where the OS allows:
+Under [key custody](run-keys.md#key-custody) (a preview), `hekma serve` holds your provider keys in its own memory, never in the agents' environments. At start the host hardens that memory where the OS allows:
 
 | OS | What the host does | What you should do |
 |---|---|---|
@@ -195,34 +195,26 @@ The Service Host that owns the metering proxy also runs its **sweeper**: every 5
 
 **Settings.** The idle window (900 seconds), the silent window (3,600 seconds) and the scope (`wire`, or `wire-and-children`) are Operator settings, stored in the state directory: read them with `hekma run sweep` (it starts nothing) and change them with `hekma run sweep --idle-secs N --silent-secs N --scope S` or `PATCH /v0/sweep`. The running sweeper reads the stored settings at every tick, so a change applies within 5 seconds, with no restart, and survives one. A window must be between the sweep interval and 30 days. A Host embedding the engine sets the starting values in `MeteringProxyOptions.leases` (`LeaseOptions { lease_secs, wire_inactivity_secs, silent_window_secs, sweep_interval_secs }`, defaults 60, 900, 3600 and 5); a stored setting wins over them, and the Lease length and the sweep interval are never stored. A read-only open (`hekma ps`, `hekma run show`) has no engine options, so it reports a `silent` Run's end time with the default windows until an Operator stores the setting: an embedder's non-default windows are shown by read-only engines only once they are stored. They are host settings, not Policy limits.
 
-## Agents in their own Shim (a preview)
+## Agents in their own Shim
 
-Set `HEKMA_SHIM=1` in the environment of `hekma serve` (or of the `hekma`
-command that starts the host, or of `hekma-host`) and the host launches each
-agent through its own small supervisor, a Shim, which the same binary runs as
-the hidden internal command `shim` (`hekma shim`, `hekma-host shim`). The
-Shim owns the agent's process, so a host that **crashes or is killed** (`kill
--9`, out of memory, a power cut) leaves the agent running, and the next host
-reconnects to it. A host that **stops normally** (a SIGTERM or SIGINT drain, or
-an auto-started host's idle exit) stops the agent, Shim-held or not, unless
-Handoff Mode is on (below); if a stop fails, the host says `NOT stopped` for
-that agent and still exits `0`. The switch is exactly `1`: `true`, `on` or `0`
-leave it off, and nothing says so. Unix only, and ACP agents stay held
-directly. It is off by default: without the variable, nothing changes.
+On Unix, `hekma serve` and `hekma-host` launch each supervised agent through its
+own small supervisor, a Shim, by default (set `HEKMA_SHIM=0` to opt out). The
+same binary runs the Shim as the hidden internal command `shim` (`hekma shim`,
+`hekma-host shim`). The Shim owns the agent's process, so a host that
+**crashes or is killed** (`kill -9`, out of memory, a power cut) leaves the
+agent running, and the next host reconnects to it. ACP agents also support
+stdout streaming through the Shim (`subscribe_stdout` with a 4 MiB reconnect
+ring buffer).
 
-**Handoff Mode (a preview).** By default a stopping host stops every agent,
-Shim-held or not. Start the host with `--handoff` (or `HEKMA_HANDOFF=on`) and
-a stopping host — on SIGTERM, SIGINT or an auto-started host's idle exit —
-instead releases each agent held through a Shim: it closes the connection
-without sending a stop, so the agent keeps running in its Shim, and notes
-`<name> released to its Shim`. The next host, started by you or by the next
-`hekma` write, reconnects to each one. Agents held directly (ACP agents, or
-any agent while `HEKMA_SHIM` is off) are still stopped, and the started
-notice says so when Handoff Mode is on without Shims. `hekma-host` takes the
-same `--handoff` / `--no-handoff` flags and `HEKMA_HANDOFF` variable as
-`hekma serve` (`--upgrade` is a `hekma serve` command; `hekma-host` has none). After a plain stop,
-nothing serves the metering proxy or the Control API until the next host
-starts, and calls in that window are refused.
+**Handoff Mode.** On Unix with Shims active, Handoff Mode defaults to on (opt
+out with `--no-handoff` or `HEKMA_HANDOFF=off`). A stopping host — on SIGTERM,
+SIGINT or an auto-started host's idle exit — releases each agent held through a
+Shim without stopping it (`<name> released to its Shim`), and the next host
+reconnects to each one. `hekma-host` takes the same `--handoff` / `--no-handoff`
+flags and `HEKMA_HANDOFF` variable as `hekma serve` (`--upgrade` is a
+`hekma serve` command; `hekma-host` has none). After a plain stop, nothing
+serves the metering proxy or the Control API until the next host starts, and
+calls in that window are refused.
 
 **Your service manager must leave the Shims alone.** Handoff Mode and
 in-place upgrades keep agents running only if whatever stops the host stops
@@ -325,13 +317,12 @@ declares a readiness probe, the probe's answer died with the host, so the
 transition says so (cause `adopted-unconfirmed`, naming the probe) instead
 of passing as an ordinary start.
 
-**In-place upgrades (a preview, Unix).** Only Shim-held agents (`HEKMA_SHIM=1`)
-survive an upgrade. The old host stops every agent it holds directly, which is
-every agent when `HEKMA_SHIM` is off, through the stop window, as any shutdown
-does; `hekma self-update` runs this upgrade for you, so it stops them too. After installing a new `hekma`, run
-`hekma serve --upgrade` (or `POST /v0/host/upgrade`) to move the running host
-onto it without refusing a connection, and without stopping the agents held in
-their own Shim:
+**In-place upgrades (Unix).** Shim-held agents survive an upgrade. The old host
+stops any agent it holds directly (for example when `HEKMA_SHIM=0`), through
+the stop window, as any shutdown does; `hekma self-update` runs this upgrade
+for you. After installing a new `hekma`, run `hekma serve --upgrade` (or
+`POST /v0/host/upgrade`) to move the running host onto it without refusing a
+connection, and without stopping the agents held in their own Shim:
 
 1. The host launches the new binary with its own arguments, and the two
    connect over a socket only your user can open, inside the state
