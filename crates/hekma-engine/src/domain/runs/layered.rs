@@ -174,15 +174,37 @@ impl<K: Eq + Hash + Clone, V: Clone> Layered<K, V> {
         self.len() == 0
     }
 
-    /// Share this copy's pending layer, folding every layer into a new base
-    /// when the deltas outgrow [`rebase_bound`] or [`MAX_LAYERS`].
+    /// Share this copy's pending layer, compacting only the delta layers when
+    /// too many small layers stack up and folding into a new base only when
+    /// the delta entries actually outgrow [`rebase_bound`].
     pub(crate) fn seal(&mut self) {
         if !self.pending.is_empty() {
             let layer = std::mem::take(&mut self.pending);
             self.delta_entries += layer.len();
             self.deltas.push(Arc::new(layer));
         }
-        if self.delta_entries > rebase_bound(self.base.len()) || self.deltas.len() > MAX_LAYERS {
+        if self.delta_entries > rebase_bound(self.base.len()) {
+            self.fold();
+        } else if self.deltas.len() > MAX_LAYERS {
+            self.compact_deltas();
+        }
+    }
+
+    /// Merge all stacked delta layers into a single delta layer (`O(delta_entries)`)
+    /// without cloning `base` (`O(base.len())`). Keeps read depth at 1 delta
+    /// layer while avoiding full base copies for streams of single-entry writes.
+    fn compact_deltas(&mut self) {
+        let mut merged: HashMap<K, Option<V>> = HashMap::with_capacity(self.delta_entries);
+        for layer in self.deltas.drain(..) {
+            for (k, v) in layer.iter() {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        self.delta_entries = merged.len();
+        if !merged.is_empty() {
+            self.deltas.push(Arc::new(merged));
+        }
+        if self.delta_entries > rebase_bound(self.base.len()) {
             self.fold();
         }
     }
@@ -295,15 +317,29 @@ mod tests {
         assert_eq!(next.layers(), 1);
         assert_eq!(current.get(&0), Some(&0), "the old view is immutable");
         assert_eq!(next.get(&0), Some(&1));
-        // The layer cap folds: the 33rd sealed layer triggers it.
+        // Small seals past MAX_LAYERS trigger 2-tier delta compaction instead
+        // of cloning the full 100k-entry base: layer depth drops back to 1
+        // while `base` remains shared.
         let mut map = next.clone();
+        map.remove(&50);
         for round in 0..MAX_LAYERS as u32 {
-            map.insert(round, round);
+            map.insert(round, round + 100);
             map.seal();
         }
-        assert_eq!(map.layers(), 0, "past {MAX_LAYERS} layers the deltas fold");
-        assert!(!map.shares_base_with(&current));
-        // The entry bound folds: max(4096, base / 32) entries.
+        assert_eq!(
+            map.layers(),
+            1,
+            "past {MAX_LAYERS} small layers the deltas compact into one delta layer"
+        );
+        assert!(
+            map.shares_base_with(&current),
+            "2-tier compaction avoids cloning the large base"
+        );
+        assert_eq!(map.get(&0), Some(&100));
+        assert_eq!(map.get(&31), Some(&131));
+        assert_eq!(map.get(&50), None, "tombstones survive delta compaction");
+        assert_eq!(map.get(&99_999), Some(&99_999));
+        // The entry bound folds into a new base: max(4096, base / 32) entries.
         assert_eq!(rebase_bound(100_000), 4096);
         assert_eq!(rebase_bound(1_000_000), 31_250);
         let mut big = seeded(100_000);
@@ -312,6 +348,7 @@ mod tests {
         }
         big.seal();
         assert_eq!(big.layers(), 0);
+        assert!(!big.shares_base_with(&current));
         assert_eq!(big.len(), 100_000);
     }
 }

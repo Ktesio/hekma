@@ -25,7 +25,8 @@
 //! lines the in-process engine used to print.
 //!
 //! Synchronous by design (the CLI carries no async tokens): `ureq` over plain
-//! HTTP to 127.0.0.1, no proxy, no connection pooling.
+//! HTTP to 127.0.0.1 (or HTTPS to a remote `--host`), no proxy, with a small
+//! idle keep-alive connection pool.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -277,19 +278,22 @@ fn remote_trusts(spec: &RemoteHost) -> Vec<ureq::tls::TlsConfig> {
 }
 
 /// The `ureq` agent every call uses: status codes are answers (never
-/// transport errors), no proxy (the host is loopback), no pooled
-/// connections, a bounded connect, and no overall timeout — a `stop` with a
-/// long window legitimately holds its request for the whole ladder.
+/// transport errors), no proxy (the host is loopback), a small keep-alive
+/// connection pool, a bounded connect, and no overall timeout — a `stop` with
+/// a long window legitimately holds its request for the whole ladder.
 fn agent(global: Option<Duration>) -> ureq::Agent {
     agent_with(global, None)
 }
 
-/// [`agent`] under a TLS trust (a remote host).
+/// [`agent`] under a TLS trust (a remote host). Pools a small number of idle
+/// keep-alive connections so `discover()` + `call()` and `hekma top` ticks
+/// reuse TCP/TLS sessions instead of paying a fresh handshake on every request.
 fn agent_with(global: Option<Duration>, tls: Option<&ureq::tls::TlsConfig>) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .proxy(None)
-        .max_idle_connections(0)
+        .max_idle_connections(8)
+        .max_idle_connections_per_host(4)
         .timeout_connect(Some(if tls.is_some() {
             REMOTE_CONNECT_BOUND
         } else {
@@ -1438,5 +1442,73 @@ mod tests {
         assert!(client.describe().starts_with("the Service Host at http://"));
         // The token never shows in a debug print.
         assert!(!format!("{:?}", spec(host)).contains("\"t\""));
+
+        // Exercise with_bearer, planning, bounded, non-JSON error handling,
+        // and transport_error timeout messaging on both planning and live calls.
+        let planned = client
+            .with_bearer("alt-token".to_string())
+            .planning(Duration::from_secs(3));
+        let plan_err = planned.transport_error(ureq::Error::Timeout(ureq::Timeout::Global));
+        match plan_err {
+            CallError::Unavailable(msg) => {
+                assert!(msg.contains("nothing was changed"), "{msg}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        let live_client = HostClient::remote(&spec(host))
+            .unwrap()
+            .bounded(Duration::from_secs(2));
+        let live_err = live_client.transport_error(ureq::Error::Timeout(ureq::Timeout::Global));
+        match live_err {
+            CallError::Unavailable(msg) => {
+                assert!(msg.contains("hekma ps --all"), "{msg}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        let reset_err = live_client.transport_error(ureq::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert!(matches!(reset_err, CallError::Unavailable(_)));
+        let refused_err = live_client.transport_error(ureq::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )));
+        assert!(matches!(refused_err, CallError::NotSent(_)));
+
+        // Non-JSON body produces Unavailable naming the host.
+        let bad_json_host = fake_host(|_, path| match path {
+            "/v0/version" => Some((200, r#"{"api":"hekma-control-api","host_version":"0.1.0"}"#)),
+            "/v0/host" => Some((200, r#"{"hekma_version":"0.13.0"}"#)),
+            _ => Some((200, "not-json-body")),
+        });
+        let bad_client = HostClient::remote(&spec(bad_json_host)).unwrap();
+        let err = bad_client.call("GET", "/v0/fleet", None).unwrap_err();
+        assert!(
+            matches!(err, CallError::Unavailable(ref m) if m.contains("not JSON")),
+            "{err:?}"
+        );
+        // Empty 204 body returns Ok(None).
+        let empty_host = fake_host(|_, path| match path {
+            "/v0/version" => Some((200, r#"{"api":"hekma-control-api","host_version":"0.1.0"}"#)),
+            "/v0/host" => Some((200, r#"{"hekma_version":"0.13.0"}"#)),
+            _ => Some((204, "")),
+        });
+        let empty_client = HostClient::remote(&spec(empty_host)).unwrap();
+        assert_eq!(empty_client.call("PUT", "/v0/noop", None).unwrap(), None);
+
+        // Unreachable remote host returns Unavailable.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        assert!(matches!(
+            HostClient::remote(&spec(dead_addr)),
+            Err(CallError::Unavailable(_))
+        ));
+
+        // connect_quiet returns Unavailable under cfg(test) when no host serves dir.
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            HostClient::connect_quiet(empty_dir.path()),
+            Err(CallError::Unavailable(_))
+        ));
     }
 }

@@ -839,10 +839,10 @@ fn rows_of(document: &Value) -> Result<Vec<RunRow>, Pull> {
         .collect()
 }
 
-/// Add `rows` to `into`, skipping Runs already there.
-fn merge(into: &mut Vec<RunRow>, rows: Vec<RunRow>) {
+/// Add `rows` to `into`, skipping Runs already there (`O(N)` via `HashSet`).
+fn merge(into: &mut Vec<RunRow>, seen: &mut std::collections::HashSet<String>, rows: Vec<RunRow>) {
     for row in rows {
-        if !into.iter().any(|kept| kept.run_id() == row.run_id()) {
+        if seen.insert(row.run_id().to_string()) {
             into.push(row);
         }
     }
@@ -863,6 +863,7 @@ fn host_snapshot(
         query.push_str("&include=rate");
     }
     let mut runs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut cursor: Option<String> = None;
     let mut need_you = 0;
     for _ in 0..EXCEPTION_PAGES {
@@ -875,7 +876,7 @@ fn host_snapshot(
             &format!("/v0/runs?view=exceptions&limit={EXCEPTIONS_PAGE}{query}{after}"),
         )?;
         need_you = page["counts"]["listed"].as_u64().unwrap_or(0);
-        merge(&mut runs, rows_of(&page)?);
+        merge(&mut runs, &mut seen, rows_of(&page)?);
         cursor = page["next_cursor"].as_str().map(str::to_string);
         if cursor.is_none() {
             break;
@@ -892,13 +893,28 @@ fn host_snapshot(
             host,
             &format!("/v0/runs?view=all&limit={limit}{query}{after}"),
         )?;
-        // Checked as the engine's document, so a host from another build
-        // that answers a different shape is said, not half-drawn.
-        let _: RunListingDocument = decode(page.clone(), "Run listing")?;
-        listed = page["counts"]["listed"].as_u64().unwrap_or(0);
-        healthy_open = page["counts"]["healthy_open"].as_u64().unwrap_or(0);
-        merge(&mut runs, rows_of(&page)?);
-        cursor = page["next_cursor"].as_str().map(str::to_string);
+        // Validate top-level document structure without cloning/re-parsing
+        // every item twice.
+        let rates: Vec<Option<RunRate>> = page["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| serde_json::from_value::<RunRate>(item["rate"].clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let doc: RunListingDocument = decode(page, "Run listing")?;
+        listed = doc.counts.listed;
+        healthy_open = doc.counts.healthy_open;
+        let rows: Vec<RunRow> = doc
+            .items
+            .into_iter()
+            .zip(rates.into_iter().chain(std::iter::repeat(None)))
+            .map(|(summary, rate)| RunRow { summary, rate })
+            .collect();
+        merge(&mut runs, &mut seen, rows);
+        cursor = doc.next_cursor;
         more = cursor.is_some();
         if !more {
             break;
@@ -1145,8 +1161,10 @@ pub(crate) fn state_snapshot(
     // `—`, never a made-up figure.
     let rates = facade.run_rates(&ids).unwrap_or_default();
     let mut runs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     merge(
         &mut runs,
+        &mut seen,
         items
             .into_iter()
             .map(|summary| RunRow {

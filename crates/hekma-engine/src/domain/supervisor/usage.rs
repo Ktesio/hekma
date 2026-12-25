@@ -172,6 +172,16 @@ impl Supervisor {
         name: &InstanceName,
         mode: DrainMode,
     ) {
+        // Engine-observed instances report usage through the metering proxy,
+        // not stdout/stderr sentinels — skip unnecessary per-tick log opens.
+        if self
+            .instances
+            .running
+            .get(name)
+            .is_some_and(|s| s.metering_source == "engine-observed")
+        {
+            return;
+        }
         self.drain_usage_for(registry, name, mode);
         if self.instances.running.get(name).is_some_and(|s| s.is_acp) {
             self.drain_stderr_usage_for(registry, name, mode);

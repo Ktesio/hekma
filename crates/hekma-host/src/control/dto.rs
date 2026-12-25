@@ -343,187 +343,6 @@ pub(crate) struct ExportAckDocument {
     pub seq: u64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The mirror pin: the CLI's `config get --json` family is version 1.
-    /// If the CLI's constant ever moves, this pin goes red in the SAME
-    /// review that moves it (the Control API serves the SAME shape — the
-    /// versions must move together, never silently).
-    #[test]
-    fn the_config_document_mirrors_the_cli_config_get_family_version() {
-        assert_eq!(CONFIG_GET_SCHEMA_VERSION, 1);
-    }
-
-    #[test]
-    fn the_version_document_self_describes_the_unstable_v0_surface() {
-        let document = VersionDocument {
-            api: API_ID,
-            version: API_VERSION,
-            stability: STABILITY,
-            schema_version: CONTROL_API_SCHEMA_VERSION,
-            host_version: env!("CARGO_PKG_VERSION"),
-            engine: EngineVersions {
-                event: hekma_engine::EVENT_SCHEMA_VERSION,
-                fleet: hekma_engine::FLEET_SCHEMA_VERSION,
-                usage: hekma_engine::USAGE_SCHEMA_VERSION,
-                budget: hekma_engine::BUDGET_SCHEMA_VERSION,
-                log: hekma_engine::LOG_SCHEMA_VERSION,
-                run: hekma_engine::RUN_EVENT_SCHEMA_VERSION,
-            },
-            log_capture: hekma_engine::LogCaptureMode::Full.as_str(),
-            features: &["calls-summary"],
-        };
-        let json = serde_json::to_value(&document).unwrap();
-        assert_eq!(json["features"], serde_json::json!(["calls-summary"]));
-        assert_eq!(json["api"], "hekma-control-api");
-        assert_eq!(json["version"], "v0");
-        assert_eq!(json["stability"], "unstable");
-        assert_eq!(json["schema_version"], 1);
-        // The HOST version is a TOP-LEVEL field — it describes this surface's
-        // build, not an engine payload family (review item 12).
-        assert_eq!(json["host_version"], env!("CARGO_PKG_VERSION"));
-        assert!(json["engine"].get("host_version").is_none());
-        // The engine family versions ride through the engine's OWN constants
-        // (spot-pinned: the Fleet family is 2 — `FLEET_SCHEMA_VERSION`).
-        assert_eq!(json["engine"]["fleet"], hekma_engine::FLEET_SCHEMA_VERSION);
-        assert_eq!(json["engine"]["fleet"], 2);
-    }
-
-    #[test]
-    fn the_status_document_carries_the_instance_status_fields_one_for_one() {
-        let json = serde_json::to_value(&StatusDetail {
-            instance: sample_instance(),
-            restart_policy: RestartPolicy::OnFailure,
-            restart_count: 2,
-            failed_cause: Some("crashed: exit 1".into()),
-        })
-        .unwrap();
-        assert_eq!(json["instance"]["name"], "probe");
-        assert_eq!(json["restart_policy"], "on-failure");
-        assert_eq!(json["restart_count"], 2);
-        assert_eq!(json["failed_cause"], "crashed: exit 1");
-        let document = StatusDocument {
-            schema_version: CONTROL_API_SCHEMA_VERSION,
-            status: StatusDetail {
-                instance: sample_instance(),
-                restart_policy: RestartPolicy::Never,
-                restart_count: 0,
-                failed_cause: None,
-            },
-            live_capture: None,
-        };
-        let json = serde_json::to_value(&document).unwrap();
-        assert_eq!(json["schema_version"], CONTROL_API_SCHEMA_VERSION);
-        assert_eq!(json["status"]["failed_cause"], serde_json::Value::Null);
-        // The additive live-capture fact is omitted when not read.
-        assert!(json.get("live_capture").is_none());
-    }
-
-    #[test]
-    fn the_status_wire_mirrors_every_instance_status_field_exhaustively() {
-        // The wire-mirror pin (review item 28): `StatusDetail` must render
-        // EVERY field of `hekma_engine::InstanceStatus` — a field the engine
-        // ADDS must never silently drop from the wire. The pin is the
-        // exhaustive destructuring below: with NO `..` rest pattern, a new
-        // engine field breaks THIS test's compile in the same review that
-        // adds it, forcing the wire projection to be revisited before it can
-        // ship. Each destructured field is then asserted to land in the
-        // serialized document, so a DROPPED projection arm fails at runtime
-        // too.
-        let status = hekma_engine::InstanceStatus {
-            instance: sample_instance(),
-            restart_policy: RestartPolicy::OnFailure,
-            restart_count: 3,
-            failed_cause: Some("crashed: exit 1".into()),
-        };
-        // Exhaustive destructuring: compile-time exhaustiveness IS the pin.
-        let hekma_engine::InstanceStatus {
-            instance,
-            restart_policy,
-            restart_count,
-            failed_cause,
-        } = &status;
-        let document = StatusDetail {
-            instance: instance.clone(),
-            restart_policy: *restart_policy,
-            restart_count: *restart_count,
-            failed_cause: failed_cause.clone(),
-        };
-        assert_eq!(document.instance.name, instance.name);
-        assert_eq!(document.restart_policy, *restart_policy);
-        assert_eq!(document.restart_count, *restart_count);
-        assert_eq!(document.failed_cause, *failed_cause);
-        let json = serde_json::to_value(&document).unwrap();
-        // And every one of them is present on the wire.
-        assert!(json.get("instance").is_some());
-        assert!(json.get("restart_policy").is_some());
-        assert!(json.get("restart_count").is_some());
-        assert!(json.get("failed_cause").is_some());
-    }
-
-    #[test]
-    fn the_register_body_round_trips_and_the_exactly_one_of_rule_is_enforceable() {
-        let kind_only: RegisterRequest =
-            serde_json::from_str(r#"{"name": "probe", "kind": "mock"}"#).unwrap();
-        assert_eq!(kind_only.kind.as_deref(), Some("mock"));
-        assert_eq!(kind_only.manifest, None);
-
-        let manifest_only: RegisterRequest = serde_json::from_str(
-            r#"{"name": "probe", "manifest": "/adapters/echo", "future": true}"#,
-        )
-        .unwrap();
-        // The additive posture: an unknown field does not reject the body.
-        assert!(manifest_only.kind.is_none());
-        assert_eq!(manifest_only.manifest.as_deref(), Some("/adapters/echo"));
-
-        let neither: RegisterRequest = serde_json::from_str(r#"{"name": "probe"}"#).unwrap();
-        assert!(neither.kind.is_none() && neither.manifest.is_none());
-        let both: RegisterRequest =
-            serde_json::from_str(r#"{"name": "probe", "kind": "mock", "manifest": "/x"}"#).unwrap();
-        assert!(both.kind.is_some() && both.manifest.is_some());
-    }
-
-    #[test]
-    fn the_stop_body_defaults_to_the_engine_window_when_absent() {
-        let empty: StopRequest = serde_json::from_str("{}").unwrap();
-        assert_eq!(empty.window_secs, None);
-        let explicit: StopRequest = serde_json::from_str(r#"{"window_secs": 5}"#).unwrap();
-        assert_eq!(explicit.window_secs, Some(5));
-    }
-
-    #[test]
-    fn a_stop_body_that_is_not_an_object_is_rejected() {
-        assert!(serde_json::from_str::<StopRequest>(r#"{"window_secs": "soon"}"#).is_err());
-        assert!(serde_json::from_str::<StopRequest>(r#"{"window_secs": -1}"#).is_err());
-    }
-
-    #[test]
-    fn the_drain_body_defaults_to_the_lower_tier_when_absent() {
-        // Story 18-4: `{}` / no body / `{"timeout_ms":null}` all select the
-        // manifest tier (then the engine default); an explicit value rides
-        // as the override.
-        let empty: DrainRequest = serde_json::from_str("{}").unwrap();
-        assert_eq!(empty.timeout_ms, None);
-        let explicit: DrainRequest = serde_json::from_str(r#"{"timeout_ms": 1500}"#).unwrap();
-        assert_eq!(explicit.timeout_ms, Some(1500));
-        assert!(serde_json::from_str::<DrainRequest>(r#"{"timeout_ms": "soon"}"#).is_err());
-        assert!(serde_json::from_str::<DrainRequest>(r#"{"timeout_ms": -1}"#).is_err());
-    }
-
-    /// A minimal registry row for the serialization pins (the wire shape is
-    /// the engine's; only the wrapper's stamp is minted here).
-    fn sample_instance() -> AgentInstance {
-        let json = serde_json::json!({
-            "name": "probe", "kind": "mock", "state": "registered",
-            "agent_home": "/state/agents/probe",
-            "created_at": "2026-10-19T00:00:00Z", "updated_at": "2026-10-19T00:00:00Z"
-        });
-        serde_json::from_value(json).expect("sample instance")
-    }
-}
-
 /// `POST /v0/runs` — open a child Run (FR-43, FR-49). EXACTLY ONE parent:
 /// `parent_run_id` (any non-ended Run) or `parent_instance` (that instance's
 /// open supervised Run); both or neither is a 400. `labels` are caller
@@ -1524,4 +1343,185 @@ pub(crate) struct SweepRequest {
 pub(crate) struct BindingCredentialRequest {
     /// The credential class as its wire string.
     pub class: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mirror pin: the CLI's `config get --json` family is version 1.
+    /// If the CLI's constant ever moves, this pin goes red in the SAME
+    /// review that moves it (the Control API serves the SAME shape — the
+    /// versions must move together, never silently).
+    #[test]
+    fn the_config_document_mirrors_the_cli_config_get_family_version() {
+        assert_eq!(CONFIG_GET_SCHEMA_VERSION, 1);
+    }
+
+    #[test]
+    fn the_version_document_self_describes_the_unstable_v0_surface() {
+        let document = VersionDocument {
+            api: API_ID,
+            version: API_VERSION,
+            stability: STABILITY,
+            schema_version: CONTROL_API_SCHEMA_VERSION,
+            host_version: env!("CARGO_PKG_VERSION"),
+            engine: EngineVersions {
+                event: hekma_engine::EVENT_SCHEMA_VERSION,
+                fleet: hekma_engine::FLEET_SCHEMA_VERSION,
+                usage: hekma_engine::USAGE_SCHEMA_VERSION,
+                budget: hekma_engine::BUDGET_SCHEMA_VERSION,
+                log: hekma_engine::LOG_SCHEMA_VERSION,
+                run: hekma_engine::RUN_EVENT_SCHEMA_VERSION,
+            },
+            log_capture: hekma_engine::LogCaptureMode::Full.as_str(),
+            features: &["calls-summary"],
+        };
+        let json = serde_json::to_value(&document).unwrap();
+        assert_eq!(json["features"], serde_json::json!(["calls-summary"]));
+        assert_eq!(json["api"], "hekma-control-api");
+        assert_eq!(json["version"], "v0");
+        assert_eq!(json["stability"], "unstable");
+        assert_eq!(json["schema_version"], 1);
+        // The HOST version is a TOP-LEVEL field — it describes this surface's
+        // build, not an engine payload family (review item 12).
+        assert_eq!(json["host_version"], env!("CARGO_PKG_VERSION"));
+        assert!(json["engine"].get("host_version").is_none());
+        // The engine family versions ride through the engine's OWN constants
+        // (spot-pinned: the Fleet family is 2 — `FLEET_SCHEMA_VERSION`).
+        assert_eq!(json["engine"]["fleet"], hekma_engine::FLEET_SCHEMA_VERSION);
+        assert_eq!(json["engine"]["fleet"], 2);
+    }
+
+    #[test]
+    fn the_status_document_carries_the_instance_status_fields_one_for_one() {
+        let json = serde_json::to_value(&StatusDetail {
+            instance: sample_instance(),
+            restart_policy: RestartPolicy::OnFailure,
+            restart_count: 2,
+            failed_cause: Some("crashed: exit 1".into()),
+        })
+        .unwrap();
+        assert_eq!(json["instance"]["name"], "probe");
+        assert_eq!(json["restart_policy"], "on-failure");
+        assert_eq!(json["restart_count"], 2);
+        assert_eq!(json["failed_cause"], "crashed: exit 1");
+        let document = StatusDocument {
+            schema_version: CONTROL_API_SCHEMA_VERSION,
+            status: StatusDetail {
+                instance: sample_instance(),
+                restart_policy: RestartPolicy::Never,
+                restart_count: 0,
+                failed_cause: None,
+            },
+            live_capture: None,
+        };
+        let json = serde_json::to_value(&document).unwrap();
+        assert_eq!(json["schema_version"], CONTROL_API_SCHEMA_VERSION);
+        assert_eq!(json["status"]["failed_cause"], serde_json::Value::Null);
+        // The additive live-capture fact is omitted when not read.
+        assert!(json.get("live_capture").is_none());
+    }
+
+    #[test]
+    fn the_status_wire_mirrors_every_instance_status_field_exhaustively() {
+        // The wire-mirror pin (review item 28): `StatusDetail` must render
+        // EVERY field of `hekma_engine::InstanceStatus` — a field the engine
+        // ADDS must never silently drop from the wire. The pin is the
+        // exhaustive destructuring below: with NO `..` rest pattern, a new
+        // engine field breaks THIS test's compile in the same review that
+        // adds it, forcing the wire projection to be revisited before it can
+        // ship. Each destructured field is then asserted to land in the
+        // serialized document, so a DROPPED projection arm fails at runtime
+        // too.
+        let status = hekma_engine::InstanceStatus {
+            instance: sample_instance(),
+            restart_policy: RestartPolicy::OnFailure,
+            restart_count: 3,
+            failed_cause: Some("crashed: exit 1".into()),
+        };
+        // Exhaustive destructuring: compile-time exhaustiveness IS the pin.
+        let hekma_engine::InstanceStatus {
+            instance,
+            restart_policy,
+            restart_count,
+            failed_cause,
+        } = &status;
+        let document = StatusDetail {
+            instance: instance.clone(),
+            restart_policy: *restart_policy,
+            restart_count: *restart_count,
+            failed_cause: failed_cause.clone(),
+        };
+        assert_eq!(document.instance.name, instance.name);
+        assert_eq!(document.restart_policy, *restart_policy);
+        assert_eq!(document.restart_count, *restart_count);
+        assert_eq!(document.failed_cause, *failed_cause);
+        let json = serde_json::to_value(&document).unwrap();
+        // And every one of them is present on the wire.
+        assert!(json.get("instance").is_some());
+        assert!(json.get("restart_policy").is_some());
+        assert!(json.get("restart_count").is_some());
+        assert!(json.get("failed_cause").is_some());
+    }
+
+    #[test]
+    fn the_register_body_round_trips_and_the_exactly_one_of_rule_is_enforceable() {
+        let kind_only: RegisterRequest =
+            serde_json::from_str(r#"{"name": "probe", "kind": "mock"}"#).unwrap();
+        assert_eq!(kind_only.kind.as_deref(), Some("mock"));
+        assert_eq!(kind_only.manifest, None);
+
+        let manifest_only: RegisterRequest = serde_json::from_str(
+            r#"{"name": "probe", "manifest": "/adapters/echo", "future": true}"#,
+        )
+        .unwrap();
+        // The additive posture: an unknown field does not reject the body.
+        assert!(manifest_only.kind.is_none());
+        assert_eq!(manifest_only.manifest.as_deref(), Some("/adapters/echo"));
+
+        let neither: RegisterRequest = serde_json::from_str(r#"{"name": "probe"}"#).unwrap();
+        assert!(neither.kind.is_none() && neither.manifest.is_none());
+        let both: RegisterRequest =
+            serde_json::from_str(r#"{"name": "probe", "kind": "mock", "manifest": "/x"}"#).unwrap();
+        assert!(both.kind.is_some() && both.manifest.is_some());
+    }
+
+    #[test]
+    fn the_stop_body_defaults_to_the_engine_window_when_absent() {
+        let empty: StopRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.window_secs, None);
+        let explicit: StopRequest = serde_json::from_str(r#"{"window_secs": 5}"#).unwrap();
+        assert_eq!(explicit.window_secs, Some(5));
+    }
+
+    #[test]
+    fn a_stop_body_that_is_not_an_object_is_rejected() {
+        assert!(serde_json::from_str::<StopRequest>(r#"{"window_secs": "soon"}"#).is_err());
+        assert!(serde_json::from_str::<StopRequest>(r#"{"window_secs": -1}"#).is_err());
+    }
+
+    #[test]
+    fn the_drain_body_defaults_to_the_lower_tier_when_absent() {
+        // Story 18-4: `{}` / no body / `{"timeout_ms":null}` all select the
+        // manifest tier (then the engine default); an explicit value rides
+        // as the override.
+        let empty: DrainRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.timeout_ms, None);
+        let explicit: DrainRequest = serde_json::from_str(r#"{"timeout_ms": 1500}"#).unwrap();
+        assert_eq!(explicit.timeout_ms, Some(1500));
+        assert!(serde_json::from_str::<DrainRequest>(r#"{"timeout_ms": "soon"}"#).is_err());
+        assert!(serde_json::from_str::<DrainRequest>(r#"{"timeout_ms": -1}"#).is_err());
+    }
+
+    /// A minimal registry row for the serialization pins (the wire shape is
+    /// the engine's; only the wrapper's stamp is minted here).
+    fn sample_instance() -> AgentInstance {
+        let json = serde_json::json!({
+            "name": "probe", "kind": "mock", "state": "registered",
+            "agent_home": "/state/agents/probe",
+            "created_at": "2026-10-19T00:00:00Z", "updated_at": "2026-10-19T00:00:00Z"
+        });
+        serde_json::from_value(json).expect("sample instance")
+    }
 }

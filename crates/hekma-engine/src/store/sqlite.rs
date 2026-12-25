@@ -599,6 +599,9 @@ impl SqliteStore {
             .map_err(backend)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(backend)?;
+        // Keep temporary B-trees (sorting/GROUP BY) in memory instead of
+        // spilling temp files to disk.
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
         // Cap WAL file growth at 64 MiB after checkpoints so long-lived hosts
         // never grow state.db-wal unboundedly on disk.
         conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024i64)

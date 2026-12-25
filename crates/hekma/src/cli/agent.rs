@@ -872,7 +872,8 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
         // missing name surfaces the engine's own `RegistryError::NotFound` —
         // the SAME uniform not-found diagnostic (to stderr) the old path
         // synthesized.
-        let entry = facade.fleet_entry(name).map_err(map_error)?;
+        let mut entry = facade.fleet_entry(name).map_err(map_error)?;
+        overlay_live_acp_context_usage(&mut entry);
         let gone_note = recorded_state_note(&entry);
         let upgraded_note = breach_default_note(&entry);
         let json = show_json(entry)?;
@@ -899,10 +900,13 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let look = ui::Look::stdout();
     match facade.instance_status(name) {
         Ok(status) => {
-            let entry = facade
+            let mut entry = facade
                 .fleet()
                 .ok()
                 .and_then(|f| f.into_iter().find(|e| e.name.as_str() == name));
+            if let Some(ref mut e) = entry {
+                overlay_live_acp_context_usage(e);
+            }
             show_card(look, name, &caps, Some(&status), entry.as_ref()).print();
             if let Some(note) = entry.as_ref().and_then(breach_default_note) {
                 ui::note(note);
@@ -1393,7 +1397,8 @@ fn fleet_total_footer(totals: &FleetTotals) -> String {
 pub fn list(json: bool, wide: bool) -> Result<(), Box<dyn std::error::Error>> {
     let engine = open_read_only_engine()?;
     let facade = engine.blocking();
-    let entries = facade.fleet().map_err(map_error)?;
+    let mut entries = facade.fleet().map_err(map_error)?;
+    overlay_live_fleet_acp_context_usage(&mut entries);
     // Compose the versioned document ONCE (story 1-7 + 3-5): it carries the rows AND
     // the Fleet-WIDE `totals`, computed PURELY from those rows by the engine `domain`
     // (`FleetListing::new` → `FleetTotals::from_entries`). Both the `--json` document
@@ -3791,6 +3796,82 @@ pub(crate) fn nearest_registered(wanted: &str) -> Option<String> {
     let engine = Engine::open_read_only(None).ok()?;
     let fleet = engine.blocking().fleet().ok()?;
     ui::diag::nearest(wanted, fleet.iter().map(|entry| entry.name.as_str()))
+}
+
+/// Enrich a read-only `FleetEntry` with live `acp_context_usage` (and its
+/// updated `usage_gap`) from a running local Service Host when the instance is
+/// an active `acp` agent. Never auto-starts a host and fails silently if no
+/// host is running.
+fn overlay_live_acp_context_usage(entry: &mut FleetEntry) {
+    if entry.acp_context_usage.is_some()
+        || !matches!(
+            entry.state,
+            LifecycleState::Running | LifecycleState::Paused
+        )
+        || entry.kind != "acp"
+    {
+        return;
+    }
+    let Ok(root) = state_root() else {
+        return;
+    };
+    let Some(host) = HostClient::find(&root) else {
+        return;
+    };
+    let host = host.bounded(std::time::Duration::from_secs(2)).passive();
+    let path = format!("/v0/instances/{}", entry.name.as_str());
+    let mut notes = Vec::new();
+    let Ok(Some(body)) = host.call_collecting("GET", &path, None, &mut notes) else {
+        return;
+    };
+    if let Ok(live) = serde_json::from_value::<FleetEntry>(body["instance"].clone()) {
+        if live.acp_context_usage.is_some() {
+            entry.acp_context_usage = live.acp_context_usage;
+            entry.usage_gap = live.usage_gap;
+        }
+    }
+}
+
+/// Enrich a Fleet listing with live `acp_context_usage` (and updated
+/// `usage_gap`) from a running local Service Host (if any active `acp`
+/// instance is missing it).
+fn overlay_live_fleet_acp_context_usage(entries: &mut [FleetEntry]) {
+    let needs_live = entries.iter().any(|e| {
+        e.acp_context_usage.is_none()
+            && matches!(e.state, LifecycleState::Running | LifecycleState::Paused)
+            && e.kind == "acp"
+    });
+    if !needs_live {
+        return;
+    }
+    let Ok(root) = state_root() else {
+        return;
+    };
+    let Some(host) = HostClient::find(&root) else {
+        return;
+    };
+    let host = host.bounded(std::time::Duration::from_secs(2)).passive();
+    let mut notes = Vec::new();
+    let Ok(Some(body)) = host.call_collecting("GET", "/v0/fleet", None, &mut notes) else {
+        return;
+    };
+    let Ok(live_entries) = serde_json::from_value::<Vec<FleetEntry>>(body["instances"].clone())
+    else {
+        return;
+    };
+    let mut live_map: std::collections::HashMap<String, FleetEntry> = live_entries
+        .into_iter()
+        .filter(|e| e.acp_context_usage.is_some())
+        .map(|e| (e.name.as_str().to_string(), e))
+        .collect();
+    for entry in entries {
+        if entry.acp_context_usage.is_none() {
+            if let Some(live) = live_map.remove(entry.name.as_str()) {
+                entry.acp_context_usage = live.acp_context_usage;
+                entry.usage_gap = live.usage_gap;
+            }
+        }
+    }
 }
 
 /// Open the engine READ-ONLY using the default (or env-overridden) state dir

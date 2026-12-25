@@ -127,9 +127,10 @@ pub(crate) fn attach(conn: &Connection, segment: Option<&Path>) -> Result<(), St
     conn.execute("ATTACH DATABASE ?1 AS calls", [target])
         .map_err(backend)?;
     if segment.is_some() {
-        // WAL like state.db; a failure (an exotic filesystem) keeps the
-        // default journal, which is still correct.
+        // WAL + synchronous=NORMAL like state.db (attached databases default to
+        // synchronous=FULL unless explicitly set, adding an extra fsync per batch).
         let _ = conn.query_row("PRAGMA calls.journal_mode = WAL", [], |_| Ok(()));
+        let _ = conn.execute_batch("PRAGMA calls.synchronous = NORMAL");
     }
     let version: i64 = conn
         .query_row("PRAGMA calls.user_version", [], |row| row.get(0))
@@ -357,49 +358,51 @@ impl super::SqliteStore {
     /// Story 24-3: mark an open call as parked at a hold (`at`), so a crash
     /// closes it as a held call.
     pub(crate) fn mark_open_call_held(&self, call_id: &str, at: &str) -> Result<(), StoreError> {
-        self.conn()
-            .execute(
+        let mut stmt = self
+            .conn()
+            .prepare_cached(
                 "UPDATE calls.open_calls SET held_at = ?2 WHERE call_id = ?1 AND held_at IS NULL",
-                [call_id, at],
             )
             .map_err(backend)?;
+        stmt.execute([call_id, at]).map_err(backend)?;
         Ok(())
     }
 
     /// The call was released from its hold: it is no longer parked, so a
     /// crash now closes it as the in-flight call it is, not as a held one.
     pub(crate) fn clear_open_call_held(&self, call_id: &str) -> Result<(), StoreError> {
-        self.conn()
-            .execute(
-                "UPDATE calls.open_calls SET held_at = NULL WHERE call_id = ?1",
-                [call_id],
-            )
+        let mut stmt = self
+            .conn()
+            .prepare_cached("UPDATE calls.open_calls SET held_at = NULL WHERE call_id = ?1")
             .map_err(backend)?;
+        stmt.execute([call_id]).map_err(backend)?;
         Ok(())
     }
 
     /// Insert a call-start record (`open_calls`). A replay (same call id)
     /// is a no-op.
     pub(crate) fn insert_open_call(&self, start: &CallStart) -> Result<(), StoreError> {
-        self.conn()
-            .execute(
+        let mut stmt = self
+            .conn()
+            .prepare_cached(
                 "INSERT OR IGNORE INTO calls.open_calls (call_id, run_id, token_id, \
                  control_depth, binding, started_at, owner_pid, owner_start_time) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                rusqlite::params![
-                    start.call_id,
-                    start.run_id.as_str(),
-                    start.token_id,
-                    start.control_depth,
-                    start.binding,
-                    start.started_at,
-                    start.owner.map(|f| i64::from(f.pid)),
-                    start
-                        .owner
-                        .map(|f| f.start_time.min(i64::MAX as u64) as i64),
-                ],
             )
             .map_err(backend)?;
+        stmt.execute(rusqlite::params![
+            start.call_id,
+            start.run_id.as_str(),
+            start.token_id,
+            start.control_depth,
+            start.binding,
+            start.started_at,
+            start.owner.map(|f| i64::from(f.pid)),
+            start
+                .owner
+                .map(|f| f.start_time.min(i64::MAX as u64) as i64),
+        ])
+        .map_err(backend)?;
         Ok(())
     }
 
@@ -407,43 +410,44 @@ impl super::SqliteStore {
     /// Returns `false` when the record already exists (a replayed close —
     /// idempotent, nothing changes).
     pub(crate) fn insert_call_record(&self, record: &CallRecord) -> Result<bool, StoreError> {
-        let inserted = self
+        let mut insert_stmt = self
             .conn()
-            .execute(
+            .prepare_cached(
                 "INSERT OR IGNORE INTO calls.calls (call_id, run_id, token_id, control_depth, \
                  binding, disposition, outcome, status, status_class, model, input_tokens, \
                  output_tokens, cached_tokens, started_at, ended_at, latency_us, upstream_us, \
                  hold_end) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
                  ?16, ?17, ?18)",
-                rusqlite::params![
-                    record.call_id,
-                    record.run_id.as_str(),
-                    record.token_id,
-                    record.control_depth,
-                    record.binding,
-                    record.disposition.as_str(),
-                    record.outcome.as_str(),
-                    record.status.map(i64::from),
-                    record.status_class.as_str(),
-                    record.model,
-                    opt_i64(record.input_tokens),
-                    opt_i64(record.output_tokens),
-                    opt_i64(record.cached_tokens),
-                    record.started_at,
-                    record.ended_at,
-                    record.latency_us.min(i64::MAX as u64) as i64,
-                    opt_i64(record.upstream_us),
-                    record.hold_end,
-                ],
             )
             .map_err(backend)?;
-        self.conn()
-            .execute(
-                "DELETE FROM calls.open_calls WHERE call_id = ?1",
-                [&record.call_id],
-            )
+        let inserted = insert_stmt
+            .execute(rusqlite::params![
+                record.call_id,
+                record.run_id.as_str(),
+                record.token_id,
+                record.control_depth,
+                record.binding,
+                record.disposition.as_str(),
+                record.outcome.as_str(),
+                record.status.map(i64::from),
+                record.status_class.as_str(),
+                record.model,
+                opt_i64(record.input_tokens),
+                opt_i64(record.output_tokens),
+                opt_i64(record.cached_tokens),
+                record.started_at,
+                record.ended_at,
+                record.latency_us.min(i64::MAX as u64) as i64,
+                opt_i64(record.upstream_us),
+                record.hold_end,
+            ])
             .map_err(backend)?;
+        let mut delete_stmt = self
+            .conn()
+            .prepare_cached("DELETE FROM calls.open_calls WHERE call_id = ?1")
+            .map_err(backend)?;
+        delete_stmt.execute([&record.call_id]).map_err(backend)?;
         Ok(inserted == 1)
     }
 

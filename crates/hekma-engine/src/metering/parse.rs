@@ -113,12 +113,105 @@
 /// `choices`, `model`, `id`, and often `usage` sub-fields like
 /// `total_tokens` we ignore): only the three counts are read, so a provider
 /// adding fields never breaks the parse.
+/// Fast byte-slice substring check used to skip full JSON parsing on SSE
+/// chunks that carry neither `"usage"` nor `"model"`.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Lightweight typed envelope for single-pass extraction of `model` and `usage`
+/// without allocating a full `serde_json::Value` DOM for large completion
+/// payloads (`choices`, tool-call arguments, etc. are skipped in-place).
+#[derive(serde::Deserialize)]
+struct ResponseEnvelope {
+    #[serde(default)]
+    model: Option<serde_json::Value>,
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
+}
+
+/// Extract BOTH `(usage, model)` from a completion response (SSE or JSON) in a
+/// single pass without allocating a full `serde_json::Value` DOM for the body.
+pub(crate) fn parse_response_usage_and_model(
+    body: &[u8],
+    is_sse: bool,
+) -> (Option<(u64, u64, u64)>, Option<String>) {
+    if is_sse {
+        let mut last_usage: Option<(u64, u64, u64)> = None;
+        let mut model: Option<String> = None;
+        for raw_line in body.split(|b| *b == b'\n') {
+            let line = strip_cr(raw_line);
+            let Some(rest) = line.strip_prefix(b"data:".as_slice()) else {
+                continue;
+            };
+            let payload = rest.strip_prefix(b" ".as_slice()).unwrap_or(rest);
+            let has_usage = contains_bytes(payload, b"\"usage\"");
+            let want_model = model.is_none() && contains_bytes(payload, b"\"model\"");
+            if !has_usage && !want_model {
+                continue;
+            }
+            let Ok(env) = serde_json::from_slice::<ResponseEnvelope>(payload) else {
+                continue;
+            };
+            if want_model {
+                if let Some(m) = env.model.as_ref().and_then(serde_json::Value::as_str) {
+                    model = Some(m.to_string());
+                }
+            }
+            if has_usage {
+                if let Some(usage) = env.usage.as_ref() {
+                    if let Some(parsed) = read_openai_shape(usage) {
+                        last_usage = Some(parsed);
+                    }
+                }
+            }
+        }
+        return (last_usage, model);
+    }
+
+    if !contains_bytes(body, b"\"usage\"") && !contains_bytes(body, b"\"model\"") {
+        return (None, None);
+    }
+    let Ok(env) = serde_json::from_slice::<ResponseEnvelope>(body) else {
+        return (None, None);
+    };
+    let model = env
+        .model
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let usage = env.usage.as_ref().and_then(|usage| {
+        if usage.get("prompt_tokens").is_some() {
+            read_openai_shape(usage)
+        } else {
+            read_anthropic_shape(usage)
+        }
+    });
+    (usage, model)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_openai_usage(body: &[u8]) -> Option<(u64, u64, u64)> {
-    // Parse leniently into a serde_json::Value: the real response is a large object
-    // with many fields we do not model, so a typed struct with deny_unknown_fields
-    // would reject legitimate responses. We read exactly the three counts we need.
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let usage = value.get("usage")?;
+    if !contains_bytes(body, b"\"usage\"") {
+        return None;
+    }
+    let env: ResponseEnvelope = serde_json::from_slice(body).ok()?;
+    let usage = env.usage.as_ref()?;
     // The 12-2 named seam dispatches on the usage object's SHAPE (14-6): the
     // OpenAI shape (a `prompt_tokens` field) is primary; the Anthropic shape
     // (`input_tokens` + the cache counters) is the documented second shape. A
@@ -247,6 +340,7 @@ fn optional_usage_field(usage: &serde_json::Value, key: &str) -> Option<u64> {
 /// lower-bound-honest miss, never a wrong count — not a relay failure. If a
 /// provider ever does, the seam is here: join consecutive `data:` lines
 /// before parsing, per the SSE aggregation rule.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_openai_sse_usage(body: &[u8]) -> Option<(u64, u64, u64)> {
     // The LAST usable `data:` frame wins (later frames supersede earlier ones).
     let mut last: Option<(u64, u64, u64)> = None;
@@ -282,14 +376,17 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 /// the OpenAI shape (`prompt_tokens_details.cached_tokens`, absent →
 /// known-zero; a cached count above the prompt total discards the frame — the
 /// INPUT-INCLUSIVE invariant, 14-6).
+#[cfg_attr(not(test), allow(dead_code))]
 fn ingest_data_payload(payload: &[u8], last: &mut Option<(u64, u64, u64)>) {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+    if !contains_bytes(payload, b"\"usage\"") {
+        return;
+    }
+    let Ok(env) = serde_json::from_slice::<ResponseEnvelope>(payload) else {
         return;
     };
     // `usage: null` is the documented NORMAL for every non-terminal frame —
-    // `get` returns Some(Value::Null), `usage_field` then rejects it (as_u64 on
-    // null is None), and the frame contributes nothing.
-    let Some(usage) = value.get("usage") else {
+    // `usage_field` rejects non-objects, and the frame contributes nothing.
+    let Some(usage) = env.usage.as_ref() else {
         return;
     };
     let Some((input, output, cached)) = read_openai_shape(usage) else {
@@ -682,5 +779,40 @@ mod tests {
             r#"{"usage":{"input_tokens":10,"output_tokens":8,"cache_read_input_tokens":6}}"#,
         );
         assert_eq!(parse_openai_sse_usage(frame.as_bytes()), None);
+    }
+
+    #[test]
+    fn single_pass_response_parser_reads_usage_and_model_for_json_and_sse() {
+        let json = br#"{"id":"cmpl_1","model":"gpt-4o-mini","usage":{"prompt_tokens":42,"completion_tokens":11,"prompt_tokens_details":{"cached_tokens":10}}}"#;
+        let (usage, model) = parse_response_usage_and_model(json, false);
+        assert_eq!(usage, Some((42, 11, 10)));
+        assert_eq!(model.as_deref(), Some("gpt-4o-mini"));
+
+        let json_model_only = br#"{"id":"cmpl_2","model":"claude-sonnet-4"}"#;
+        let (usage, model) = parse_response_usage_and_model(json_model_only, false);
+        assert_eq!(usage, None);
+        assert_eq!(model.as_deref(), Some("claude-sonnet-4"));
+
+        let sse = format!(
+            "{}{}{}",
+            sse_frame(r#"{"model":"gpt-4o","choices":[{"delta":{"content":"hi"}}]}"#),
+            sse_frame(
+                r#"{"model":"gpt-4o","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}"#
+            ),
+            "data: [DONE]\n\n"
+        );
+        let (usage, model) = parse_response_usage_and_model(sse.as_bytes(), true);
+        assert_eq!(usage, Some((9, 4, 0)));
+        assert_eq!(model.as_deref(), Some("gpt-4o"));
+
+        let sse_no_usage = sse_frame(r#"{"choices":[{"delta":{"content":"hello"}}]}"#);
+        let (usage, model) = parse_response_usage_and_model(sse_no_usage.as_bytes(), true);
+        assert_eq!(usage, None);
+        assert_eq!(model, None);
+
+        assert_eq!(
+            parse_response_usage_and_model(b"not json", false),
+            (None, None)
+        );
     }
 }

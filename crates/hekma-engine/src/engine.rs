@@ -1109,7 +1109,7 @@ impl Engine {
     /// `config get`); every CLI write goes to the Service Host instead.
     pub fn open_read_only(base: Option<PathBuf>) -> Result<Self, RegistryError> {
         let registry = Registry::open_read_only(base)?;
-        let rt = Self::build_runtime()?;
+        let rt = Self::build_read_only_runtime()?;
         let supervisor = Supervisor::with_runtime(rt.handle().clone());
         let events = supervisor.event_bus();
         let run_snapshot = Arc::clone(registry.run_publisher());
@@ -1170,15 +1170,27 @@ impl Engine {
         }
     }
 
-    /// The ONE runtime construction site (the embed-clean audit pins it):
-    /// every engine — writing or read-only — owns its own multi-thread
-    /// runtime, built here and dropped with the engine.
+    /// Runtime construction sites (the embed-clean audit pins them to
+    /// `engine.rs` only): writable engines own a multi-thread runtime for
+    /// supervision/proxy/reaper tasks, while read-only CLI engines own a
+    /// lightweight current-thread runtime without worker threads.
     fn build_runtime() -> Result<Runtime, RegistryError> {
         Runtime::new().map_err(|e| RegistryError::Io {
             name: "<engine-runtime>".to_string(),
             path: "<tokio-runtime>".to_string(),
             source: e,
         })
+    }
+
+    fn build_read_only_runtime() -> Result<Runtime, RegistryError> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| RegistryError::Io {
+                name: "<engine-runtime>".to_string(),
+                path: "<tokio-runtime>".to_string(),
+                source: e,
+            })
     }
 
     /// Start the shared Metering Proxy (story 23-1) when enabled: the port

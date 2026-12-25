@@ -157,6 +157,19 @@ impl Registry {
     /// supervisor emits it ONCE per continuous degraded state, re-armed
     /// on recovery).
     pub(crate) fn refresh_policy_cache(&self) -> PolicyRefresh {
+        // Fast path: when the cache is healthy and SQLite's `data_version` has
+        // not moved since the last check, no Policy or Rate row could have
+        // changed — skip the two `group_concat` table scans completely.
+        let current_dv = self.store.data_version().ok();
+        if let Some(dv) = current_dv {
+            let seen = *self
+                .policy_data_version
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if seen == Some(dv) && self.policies.current().is_ok() {
+                return PolicyRefresh::default();
+            }
+        }
         let fingerprint = match self.store.policies_fingerprint() {
             Ok(fingerprint) => fingerprint,
             Err(err) => {
@@ -182,10 +195,22 @@ impl Registry {
         // load must never hold the fleet at forced `pause` (the 21-3
         // review round 3 finding M2).
         if !self.policies.stale_at(&fingerprint) && self.policies.current().is_ok() {
+            if let Some(dv) = current_dv {
+                *self
+                    .policy_data_version
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dv);
+            }
             return PolicyRefresh::default();
         }
         match self.load_policy_cache() {
             None => {
+                if let Some(dv) = current_dv {
+                    *self
+                        .policy_data_version
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dv);
+                }
                 // A successful load: stamp the baseline so an unchanged
                 // table costs nothing, and tell the caller the set moved
                 // (its latched breaches and fences need a re-check).

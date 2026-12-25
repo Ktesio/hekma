@@ -306,7 +306,8 @@ fn the_human_list_and_show_render_the_table_and_its_rates() {
         run.stdout
             .lines()
             .any(|line| line.starts_with("RATE gpt-demo")
-                && line.ends_with("  $2.00 in / $8.00 out per 1M tokens (estimated)")),
+                && line
+                    .ends_with("  $2.00 in / $8.00 out / $1.00 cached per 1M tokens (estimated)")),
         "{}",
         run.stdout
     );

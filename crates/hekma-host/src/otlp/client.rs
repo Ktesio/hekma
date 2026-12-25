@@ -5,12 +5,13 @@
 //! zero new packages in `cargo tree -p hekma-host -e normal`).
 //!
 //! Wire rules: `POST <endpoint>/v1/metrics`, `Content-Type: application/json`;
-//! `200` = delivered; `429`/`503`/`504` and a bounded-timeout are RETRYABLE;
-//! everything else (connection refused, any other status, a malformed
-//! response) is TERMINAL for the batch — the task layer decides retries, this
-//! layer classifies ONE attempt. Every attempt is bounded by an explicit
-//! timeout: the export path can never hang supervision (the AD-21 liveness
-//! rule).
+//! `200` = delivered; `429`/`502`/`503`/`504`, bounded timeouts, and transient
+//! transport errors (connect/reset/broken pipe/EOF/refused, excluding TLS
+//! certificate/handshake misconfigurations) are RETRYABLE within the bounded
+//! attempt budget; everything else is TERMINAL for the batch — the task layer
+//! decides retries, this layer classifies ONE attempt. Every attempt is
+//! bounded by an explicit timeout: the export path can never hang supervision
+//! (the AD-21 liveness rule).
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -74,6 +75,79 @@ pub const RETRY_ATTEMPTS: u32 = 3;
 /// with the next cumulative snapshot anyway).
 pub const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Maximum backoff cap when honoring a collector's `Retry-After` header.
+const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether an accumulated lowercase error chain looks transient (connect
+/// failure, reset, premature EOF, timeout) rather than a permanent TLS
+/// certificate/handshake misconfiguration.
+fn is_transient_error_text(is_connect: bool, full_lower_msg: &str) -> bool {
+    if full_lower_msg.contains("certificate")
+        || full_lower_msg.contains("tls")
+        || full_lower_msg.contains("handshake")
+        || full_lower_msg.contains("unknownissuer")
+        || full_lower_msg.contains("invalidcertificate")
+    {
+        return false;
+    }
+    is_connect
+        || full_lower_msg.contains("connection reset")
+        || full_lower_msg.contains("broken pipe")
+        || full_lower_msg.contains("timed out")
+        || full_lower_msg.contains("closed before message completed")
+        || full_lower_msg.contains("unexpected eof")
+        || full_lower_msg.contains("connection refused")
+}
+
+/// Whether a hyper client error looks transient (connection reset, connect
+/// failure during collector rolling restart, incomplete message, or timeout)
+/// and worth retrying within the bounded attempt budget. Walks the full
+/// `std::error::Error::source()` chain because `hyper_util`'s outer `Display`
+/// omits the underlying TLS/IO cause.
+fn is_transient_transport_error(err: &hyper_util::client::legacy::Error) -> bool {
+    let mut chain = err.to_string();
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(s) = source {
+        chain.push_str(": ");
+        chain.push_str(&s.to_string());
+        source = s.source();
+    }
+    is_transient_error_text(err.is_connect(), &chain.to_ascii_lowercase())
+}
+
+/// Parse an integer-seconds `Retry-After` header capped at [`MAX_RETRY_AFTER`].
+fn parse_retry_after(headers: &http::HeaderMap) -> Option<std::time::Duration> {
+    let raw = headers
+        .get(http::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(std::time::Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+/// Compute exponential backoff with light deterministic-jitter spread for retry
+/// `attempt` (1-indexed: attempt 1 -> ~200ms, attempt 2 -> ~400ms), never
+/// exceeding [`MAX_RETRY_AFTER`].
+fn retry_delay(attempt: u32, hint: Option<std::time::Duration>) -> std::time::Duration {
+    if let Some(d) = hint {
+        return d.min(MAX_RETRY_AFTER);
+    }
+    let shift = attempt.saturating_sub(1).min(4);
+    let base_ms = (RETRY_BACKOFF.as_millis() as u64).saturating_mul(1u64 << shift);
+    // Cheap +0..25% additive jitter from sub-second nanos (no extra RNG dep),
+    // keeping attempt 1 in [200ms, 250ms] and attempt 2 in [400ms, 500ms] so
+    // backoff stays strictly monotonic and never drops below RETRY_BACKOFF.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let spread = (base_ms / 4).max(1);
+    let jitter = nanos % (spread + 1);
+    let ms = base_ms.saturating_add(jitter);
+    std::time::Duration::from_millis(ms).min(MAX_RETRY_AFTER)
+}
+
 /// The outcome of ONE POST attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostOutcome {
@@ -92,10 +166,10 @@ pub enum PostOutcome {
         error_message: String,
     },
     /// A transient failure worth retrying within the bounded budget
-    /// (429 / 503 / 504, or the attempt timed out).
+    /// (429 / 502 / 503 / 504, transient transport error, or attempt timed out).
     Retryable(String),
-    /// A failure that will not change on retry (connection refused, any
-    /// other status, a malformed response) — terminal for the batch.
+    /// A failure that will not change on retry (client 4xx, invalid request,
+    /// TLS config mismatch) — terminal for the batch.
     Terminal(String),
 }
 
@@ -148,7 +222,18 @@ impl OtlpClient {
     /// ONE bounded POST attempt of a rendered JSON body. Never panics, never
     /// blocks past [`POST_TIMEOUT`] (the body drain carries its own bound of
     /// the same shape).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn post_once(&self, body: String) -> PostOutcome {
+        let (outcome, _) = self.post_once_with_hint(body).await;
+        outcome
+    }
+
+    /// Internal single POST attempt returning an optional `Retry-After` delay
+    /// alongside the classified [`PostOutcome`].
+    async fn post_once_with_hint(
+        &self,
+        body: String,
+    ) -> (PostOutcome, Option<std::time::Duration>) {
         let mut builder = http::Request::builder()
             .method(http::Method::POST)
             .uri(&self.post_url)
@@ -162,19 +247,39 @@ impl OtlpClient {
         }
         let request = match builder.body(Full::new(Bytes::from(body))) {
             Ok(request) => request,
-            Err(err) => return PostOutcome::Terminal(format!("could not build the POST: {err}")),
+            Err(err) => {
+                return (
+                    PostOutcome::Terminal(format!("could not build the POST: {err}")),
+                    None,
+                )
+            }
         };
         let attempt = self.client.request(request);
         let response = match tokio::time::timeout(POST_TIMEOUT, attempt).await {
             Ok(Ok(response)) => response,
-            Ok(Err(err)) => return PostOutcome::Terminal(format!("the POST failed: {err}")),
+            Ok(Err(err)) => {
+                if is_transient_transport_error(&err) {
+                    return (
+                        PostOutcome::Retryable(format!("the POST failed transiently: {err}")),
+                        None,
+                    );
+                }
+                return (
+                    PostOutcome::Terminal(format!("the POST failed: {err}")),
+                    None,
+                );
+            }
             Err(_elapsed) => {
-                return PostOutcome::Retryable(
-                    "the POST timed out (retryable within the bounded budget)".to_string(),
+                return (
+                    PostOutcome::Retryable(
+                        "the POST timed out (retryable within the bounded budget)".to_string(),
+                    ),
+                    None,
                 )
             }
         };
         let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
         // Drain the response body to completion, BOUNDED (P3a): an
         // undrained body pins its pooled connection until idle eviction —
         // the "connection pooling on the host runtime" claim above is only
@@ -190,7 +295,7 @@ impl OtlpClient {
             Ok(Ok(collected)) => collected.to_bytes(),
             _ => Bytes::new(),
         };
-        match status.as_u16() {
+        let outcome = match status.as_u16() {
             200 => match parse_partial_success(&body_bytes) {
                 // A non-empty partialSuccess is a PARTIAL loss (P3b):
                 // delivered, but the rejected points are named and counted
@@ -201,13 +306,14 @@ impl OtlpClient {
                 },
                 None => PostOutcome::Delivered,
             },
-            429 | 503 | 504 => {
+            429 | 502 | 503 | 504 => {
                 PostOutcome::Retryable(format!("the collector answered {status} (retryable)"))
             }
             other => PostOutcome::Terminal(format!(
                 "the collector answered {other} (terminal for this batch)"
             )),
-        }
+        };
+        (outcome, retry_after)
     }
 }
 
@@ -241,15 +347,17 @@ fn parse_partial_success(body: &[u8]) -> Option<(u64, String)> {
 /// A `200` — clean or with rejections — and a terminal failure both return
 /// immediately: only the RETRYABLE class consumes budget.
 pub async fn deliver(client: &OtlpClient, body: String) -> PostOutcome {
-    let mut outcome = client.post_once(body.clone()).await;
-    for _ in 1..RETRY_ATTEMPTS {
+    let (mut outcome, mut hint) = client.post_once_with_hint(body.clone()).await;
+    for attempt in 1..RETRY_ATTEMPTS {
         match outcome {
             PostOutcome::Delivered
             | PostOutcome::DeliveredWithRejections { .. }
             | PostOutcome::Terminal(_) => return outcome,
             PostOutcome::Retryable(_) => {
-                tokio::time::sleep(RETRY_BACKOFF).await;
-                outcome = client.post_once(body.clone()).await;
+                tokio::time::sleep(retry_delay(attempt, hint)).await;
+                let next = client.post_once_with_hint(body.clone()).await;
+                outcome = next.0;
+                hint = next.1;
             }
         }
     }
@@ -683,5 +791,99 @@ mod tests {
             RETRY_ATTEMPTS as usize,
             "every attempt in the budget reached the collector, and no more"
         );
+    }
+
+    #[tokio::test]
+    async fn a_502_bad_gateway_recovers_on_retry_and_honors_retry_after() {
+        let bad_gateway = "HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\n\
+                           Connection: close\r\n\r\n";
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let (endpoint, collector) = scripted_collector(vec![bad_gateway, ok]).await;
+        let client = OtlpClient::with_ca(&endpoint, Vec::new(), None).unwrap();
+        assert_eq!(
+            deliver(&client, "{}".to_string()).await,
+            PostOutcome::Delivered
+        );
+        assert_eq!(collector.await.unwrap(), 2);
+    }
+
+    #[test]
+    fn tls_cert_errors_stay_terminal_while_resets_are_retryable_and_backoff_scales() {
+        assert!(!is_transient_error_text(
+            true,
+            "client error (connect): invalid peer certificate: unknownissuer"
+        ));
+        assert!(!is_transient_error_text(
+            true,
+            "client error (connect): tls handshake eof"
+        ));
+        assert!(is_transient_error_text(
+            false,
+            "client error (sendrequest): connection reset by peer"
+        ));
+        assert!(is_transient_error_text(
+            true,
+            "client error (connect): tcp connect error: connection refused"
+        ));
+        let d1 = retry_delay(1, None);
+        let d2 = retry_delay(2, None);
+        assert!(d1 >= RETRY_BACKOFF && d1 <= MAX_RETRY_AFTER, "{d1:?}");
+        assert!(d2 > d1 && d2 <= MAX_RETRY_AFTER, "{d1:?} vs {d2:?}");
+        assert_eq!(
+            retry_delay(1, Some(std::time::Duration::from_secs(1))),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_refused_is_classified_retryable() {
+        // Bind and immediately drop so the port refuses connections.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = OtlpClient::with_ca(&format!("http://{addr}"), Vec::new(), None).unwrap();
+        match client.post_once("{}".to_string()).await {
+            PostOutcome::Retryable(msg) => {
+                assert!(msg.contains("transiently"), "{msg}");
+            }
+            other => panic!("expected retryable connect error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_ca_file_and_retry_after_validate_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.pem");
+        assert!(load_ca_file(&missing).is_err());
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        assert!(load_ca_file(&empty).unwrap_err().contains("holds no PEM"));
+
+        let malformed = dir.path().join("bad.pem");
+        std::fs::write(
+            &malformed,
+            "-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(load_ca_file(&malformed)
+            .unwrap_err()
+            .contains("not valid PEM"));
+
+        let unusable = vec![CertificateDer::from(vec![0u8, 1, 2, 3])];
+        assert!(tls_config(unusable).unwrap_err().contains("not usable"));
+
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("99"),
+        );
+        assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER));
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("not-a-number"),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
     }
 }

@@ -248,11 +248,20 @@ pub(crate) fn limits_summary(limits: &PolicyLimits) -> String {
         parts.push(format!("scent-check {}", mode.as_str()));
     }
     if let Some(rate) = limits.rate {
-        parts.push(format!(
-            "rate {}/{} per 1M in/out",
-            render_micros(rate.input_micros_per_1m),
-            render_micros(rate.output_micros_per_1m)
-        ));
+        if let Some(cached) = rate.cached_micros_per_1m {
+            parts.push(format!(
+                "rate {}/{}/{} per 1M in/out/cached",
+                render_micros(rate.input_micros_per_1m),
+                render_micros(rate.output_micros_per_1m),
+                render_micros(cached),
+            ));
+        } else {
+            parts.push(format!(
+                "rate {}/{} per 1M in/out",
+                render_micros(rate.input_micros_per_1m),
+                render_micros(rate.output_micros_per_1m)
+            ));
+        }
     }
     if parts.is_empty() {
         "no limits".to_string()
@@ -320,13 +329,26 @@ pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A Rate as `$2.00 in / $8.00 out per 1M tokens (estimated)`.
-fn rate_text(input_micros_per_1m: u64, output_micros_per_1m: u64) -> String {
-    format!(
-        "{} in / {} out per 1M tokens (estimated)",
-        render_micros(input_micros_per_1m),
-        render_micros(output_micros_per_1m)
-    )
+/// A Rate as `$2.00 in / $8.00 out per 1M tokens (estimated)`, including the
+/// cached-input rate when configured.
+fn rate_text(
+    input_micros_per_1m: u64,
+    output_micros_per_1m: u64,
+    cached_micros_per_1m: Option<u64>,
+) -> String {
+    match cached_micros_per_1m {
+        Some(cached) => format!(
+            "{} in / {} out / {} cached per 1M tokens (estimated)",
+            render_micros(input_micros_per_1m),
+            render_micros(output_micros_per_1m),
+            render_micros(cached),
+        ),
+        None => format!(
+            "{} in / {} out per 1M tokens (estimated)",
+            render_micros(input_micros_per_1m),
+            render_micros(output_micros_per_1m)
+        ),
+    }
 }
 
 /// `hekma policy show` (plan PR 2.5b): one card, a line per set limit.
@@ -368,14 +390,22 @@ fn policy_card(look: ui::Look, policy: &PolicyRecord) -> ui::card::Card {
     );
     field(
         "RATE",
-        limits
-            .rate
-            .map(|rate| rate_text(rate.input_micros_per_1m, rate.output_micros_per_1m)),
+        limits.rate.map(|rate| {
+            rate_text(
+                rate.input_micros_per_1m,
+                rate.output_micros_per_1m,
+                rate.cached_micros_per_1m,
+            )
+        }),
     );
     for (model, rate) in &policy.rates {
         fields.push((
             format!("RATE {model}"),
-            rate_text(rate.input_micros_per_1m, rate.output_micros_per_1m),
+            rate_text(
+                rate.input_micros_per_1m,
+                rate.output_micros_per_1m,
+                rate.cached_micros_per_1m,
+            ),
         ));
     }
     if fields.len() == 1 {
@@ -1096,5 +1126,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(change.set.dollars_cumulative_micros, Some(40_000_000));
+    }
+
+    #[test]
+    fn rate_text_renders_cached_leg_when_configured() {
+        let without = rate_text(2_000_000, 8_000_000, None);
+        assert!(without.contains("in /") && without.contains("out per 1M tokens"));
+        assert!(!without.contains("cached"));
+
+        let with = rate_text(2_000_000, 8_000_000, Some(250_000));
+        assert!(
+            with.contains("in /")
+                && with.contains("out /")
+                && with.contains("cached per 1M tokens"),
+            "{with}"
+        );
+
+        let limits = hekma_engine::PolicyLimits {
+            rate: Some(Rate {
+                input_micros_per_1m: 2_000_000,
+                output_micros_per_1m: 8_000_000,
+                cached_micros_per_1m: Some(250_000),
+            }),
+            ..hekma_engine::PolicyLimits::default()
+        };
+        let summary = limits_summary(&limits);
+        assert!(
+            summary.contains("in/out/cached"),
+            "limits_summary must render cached rate: {summary}"
+        );
+
+        let mut rates = std::collections::BTreeMap::new();
+        rates.insert(
+            "gpt-4o".to_string(),
+            Rate {
+                input_micros_per_1m: 2_500_000,
+                output_micros_per_1m: 10_000_000,
+                cached_micros_per_1m: Some(1_250_000),
+            },
+        );
+        let record = PolicyRecord {
+            name: "default".to_string(),
+            selector: None,
+            limits,
+            rates,
+        };
+        let look = ui::Look::stdout();
+        let card = policy_card(look, &record);
+        let rendered = card.render(look, 120).join("\n");
+        assert!(
+            rendered.contains("RATE gpt-4o") && rendered.contains("cached per 1M tokens"),
+            "{rendered}"
+        );
     }
 }

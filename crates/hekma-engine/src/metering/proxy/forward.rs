@@ -15,7 +15,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -36,10 +36,8 @@ use crate::domain::runs::announce::{AnnounceClaim, Claimed};
 use crate::domain::runs::snapshot::{Disposition, Effective, SnapshotPublisher};
 use crate::domain::runs::wire::{ensure_wire_run, Ensured, WireIdentity};
 use crate::domain::RunId;
-use crate::metering::parse::{parse_openai_sse_usage, parse_openai_usage};
 use crate::metering::relay::{
-    drain_request_body, inject_include_usage, is_sse, strip_hop_by_hop, ForwardClient,
-    MAX_RELAY_BODY_BYTES,
+    drain_request_body, is_sse, strip_hop_by_hop, ForwardClient, MAX_RELAY_BODY_BYTES,
 };
 use crate::ports::ProcessFingerprint;
 
@@ -82,6 +80,8 @@ pub(crate) struct RefusalCounters {
     pub hint_note_minute: AtomicU64,
     /// The minute of the last over-budget relay note.
     pub overshoot_note_minute: AtomicU64,
+    /// The minute of the last accept-error note.
+    pub accept_note_minute: AtomicU64,
 }
 
 /// True at most once a minute per `last` (a rate limit for notes that
@@ -142,9 +142,77 @@ pub(crate) struct ProxyShared {
     /// creation queued behind it is not taken within the ack bound.
     #[cfg(test)]
     pub ensure_delay: std::sync::Mutex<Option<std::time::Duration>>,
+    /// cfg(test) seam: override request/upstream/response body timeouts in ms.
+    #[cfg(test)]
+    pub timeout_override: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
+/// Default request-body idle timeout (slow-loris protection).
+const REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default total request-body collection timeout.
+const REQUEST_BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default upstream response-header (TTFB) timeout (generous for reasoning
+/// models and long prompt evaluations while still bounding hung sockets).
+const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default upstream response-body frame idle timeout.
+const RESPONSE_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
 impl ProxyShared {
+    pub(crate) fn note_accept_error(&self, err: &std::io::Error) {
+        if once_a_minute(&self.counters.accept_note_minute) {
+            (self.diagnostics)(format!(
+                "metering proxy accept error ({err}); backing off 50ms"
+            ));
+        }
+    }
+
+    fn request_body_idle_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self
+            .timeout_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return d;
+        }
+        REQUEST_BODY_IDLE_TIMEOUT
+    }
+
+    fn request_body_total_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self
+            .timeout_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return d.saturating_mul(2);
+        }
+        REQUEST_BODY_TOTAL_TIMEOUT
+    }
+
+    fn upstream_header_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self
+            .timeout_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return d;
+        }
+        UPSTREAM_HEADER_TIMEOUT
+    }
+
+    fn response_body_idle_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self
+            .timeout_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return d;
+        }
+        RESPONSE_BODY_IDLE_TIMEOUT
+    }
     fn count(&self, refusal: Refusal) {
         let counter = match refusal {
             Refusal::CredentialInUrl => &self.counters.credential_in_url,
@@ -347,24 +415,42 @@ fn host_origin_ok(
 
 /// Replace every exact occurrence of `needle` in `haystack`, or `None`
 /// when there is none (byte-wise: a body need not be UTF-8).
-fn replace_bytes(haystack: &[u8], needle: &[u8], mask: &[u8]) -> Option<Vec<u8>> {
+/// Find the first index of `needle` inside `haystack` without allocating.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
+    let first = needle[0];
+    let last = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn replace_bytes(haystack: &[u8], needle: &[u8], mask: &[u8]) -> Option<Vec<u8>> {
+    // Fast path: 99.99% of custodied responses do not echo the key — zero
+    // allocation and zero copy when `needle` is absent.
+    let first_match = find_bytes(haystack, needle)?;
     let mut out = Vec::with_capacity(haystack.len());
-    let mut index = 0;
-    let mut found = false;
+    out.extend_from_slice(&haystack[..first_match]);
+    out.extend_from_slice(mask);
+    let mut index = first_match + needle.len();
     while index < haystack.len() {
-        if haystack[index..].starts_with(needle) {
+        if let Some(rel) = find_bytes(&haystack[index..], needle) {
+            out.extend_from_slice(&haystack[index..index + rel]);
             out.extend_from_slice(mask);
-            index += needle.len();
-            found = true;
+            index += rel + needle.len();
         } else {
-            out.push(haystack[index]);
-            index += 1;
+            out.extend_from_slice(&haystack[index..]);
+            break;
         }
     }
-    found.then_some(out)
+    Some(out)
 }
 
 /// Response redaction (story 22-2): every exact occurrence of the custodied
@@ -954,16 +1040,6 @@ async fn serve_resolved(
         .as_ref()
         .map(|entry| entry.record.control_depth.as_str())
         .unwrap_or("supervised");
-    let labels: Vec<(String, String)> = entry
-        .as_ref()
-        .map(|entry| {
-            entry
-                .labels
-                .iter()
-                .map(|label| (label.key.clone(), label.value.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
 
     // The permit: none within 1 s → refused before any dial.
     let Some(permit) = shared.pump.permit().await else {
@@ -1117,6 +1193,15 @@ async fn serve_resolved(
         // Story 24-3: durable, so a crash closes it as a held call.
         shared.pump.mark_held(guard.get().call_id.clone());
         loop {
+            // Register BOTH snapshot and queue-handoff notifications BEFORE
+            // checking current state so no publish or front-ticket handoff
+            // between check and await can be missed.
+            let snap_notified = shared.snapshot.notified();
+            let hold_notified = shared.holds.changed_notified();
+            tokio::pin!(snap_notified);
+            tokio::pin!(hold_notified);
+            snap_notified.as_mut().enable();
+            hold_notified.as_mut().enable();
             if shared.stopping.load(Ordering::Acquire) {
                 drop(ticket);
                 guard.get().hold_end = Some("shutdown");
@@ -1135,7 +1220,11 @@ async fn serve_resolved(
             if !matches!(now.effective(), Effective::Hold) && ticket.is_front() {
                 break;
             }
-            shared.holds.wait().await;
+            super::hold::HoldQueues::wait_with_snapshot(
+                hold_notified.as_mut(),
+                snap_notified.as_mut(),
+            )
+            .await;
         }
         drop(ticket);
         let snap = shared.snapshot.current();
@@ -1337,6 +1426,29 @@ async fn serve_resolved(
             );
             return WireError::BodyTooLarge.response();
         }
+        Err(CollectError::Timeout) => {
+            guard.close(
+                disposition_now.clone(),
+                CallOutcome::ClientDisconnect,
+                Some(408),
+                StatusClass::TransportError,
+                None,
+                None,
+            );
+            let mut response = Response::new(Full::new(Bytes::from_static(
+                br#"{"type":"error","error":{"type":"hekma_request_timeout","code":"request_timeout","message":"Request body timed out before completing.","param":null,"proxy_wire":"v1"}}"#,
+            )));
+            *response.status_mut() = hyper::StatusCode::REQUEST_TIMEOUT;
+            response.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            response.headers_mut().insert(
+                HeaderName::from_static("x-should-retry"),
+                HeaderValue::from_static("true"),
+            );
+            return response;
+        }
         Err(CollectError::Body) => {
             guard.close(
                 disposition_now.clone(),
@@ -1349,11 +1461,8 @@ async fn serve_resolved(
             return WireError::UpstreamError.response();
         }
     };
-    let request_model = serde_json::from_slice::<serde_json::Value>(&collected)
-        .ok()
-        .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
     let mut req_bytes = collected;
-    inject_include_usage(
+    let request_model = crate::metering::relay::inspect_and_prepare_request(
         &parts.method,
         &target.rest_or_path(path),
         &parts.headers,
@@ -1432,12 +1541,11 @@ async fn serve_resolved(
         }
     }
     // Story 21-8: the switch resolves per call from the snapshot current
-    // at the forward (a released or rerouted call reads the setting of its
-    // forward): the binding's override, else this run's flag, else the
-    // stored root.
-    if shared
-        .snapshot
-        .current()
+    // at the forward (a released or rerouted call reads the setting and
+    // labels of its forward): zero allocation when identity headers are off,
+    // and always consistent after holds or label edits.
+    let forward_snap = shared.snapshot.current();
+    if forward_snap
         .bindings
         .identity_headers_for(shared.identity_headers_flag, binding.as_deref())
     {
@@ -1446,6 +1554,16 @@ async fn serve_resolved(
                 .headers
                 .insert(HeaderName::from_static(wire::RUN_ID_HEADER), value);
         }
+        let labels: Vec<(String, String)> = forward_snap
+            .run(&run_id)
+            .map(|entry| {
+                entry
+                    .labels
+                    .iter()
+                    .map(|label| (label.key.clone(), label.value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(value) = wire::labels_header_value(&labels) {
             parts
                 .headers
@@ -1469,9 +1587,14 @@ async fn serve_resolved(
     };
 
     guard.get().upstream_started = Some(Instant::now());
-    let upstream = match shared.client.request(outbound).await {
-        Ok(response) => response,
-        Err(_) => {
+    let upstream = match tokio::time::timeout(
+        shared.upstream_header_timeout(),
+        shared.client.request(outbound),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) | Err(_) => {
             guard.close(
                 disposition_now.clone(),
                 CallOutcome::UpstreamError,
@@ -1512,19 +1635,15 @@ async fn serve_resolved(
             return WireError::UpstreamError.response();
         }
     };
-    let usage = if is_sse(&res_parts.headers) {
-        parse_openai_sse_usage(&res_bytes)
-    } else {
-        parse_openai_usage(&res_bytes)
-    }
-    .map(|(input, output, cached)| ProxiedUsage {
+    let (parsed_usage, response_model) = crate::metering::parse::parse_response_usage_and_model(
+        &res_bytes,
+        is_sse(&res_parts.headers),
+    );
+    let usage = parsed_usage.map(|(input, output, cached)| ProxiedUsage {
         input,
         output,
         cached,
     });
-    let response_model = serde_json::from_slice::<serde_json::Value>(&res_bytes)
-        .ok()
-        .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
     let model = response_model
         .or(request_model)
         .as_deref()
@@ -1582,6 +1701,8 @@ enum CollectError {
     Busy,
     /// Over the relay body cap.
     TooLarge,
+    /// The body read exceeded its idle or total deadline.
+    Timeout,
     /// The body failed (the peer went away or broke the framing).
     Body,
 }
@@ -1604,7 +1725,33 @@ where
     let mut permit: Option<OwnedSemaphorePermit> = None;
     let mut held_kib: usize = 0;
     let mut overshot = false;
-    while let Some(frame) = body.frame().await {
+    let idle_timeout = if overshoot {
+        shared.response_body_idle_timeout()
+    } else {
+        shared.request_body_idle_timeout()
+    };
+    let total_deadline = if overshoot {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + shared.request_body_total_timeout())
+    };
+    loop {
+        let next_frame = match total_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(CollectError::Timeout);
+                }
+                tokio::time::timeout(idle_timeout.min(remaining), body.frame()).await
+            }
+            None => tokio::time::timeout(idle_timeout, body.frame()).await,
+        };
+        let Some(frame) = (match next_frame {
+            Ok(opt) => opt,
+            Err(_) => return Err(CollectError::Timeout),
+        }) else {
+            break;
+        };
         let frame = frame.map_err(|_| CollectError::Body)?;
         let Ok(data) = frame.into_data() else {
             continue;
@@ -1886,5 +2033,19 @@ mod custody_tests {
             &[],
             &["https://app.example"]
         ));
+    }
+
+    #[test]
+    fn replace_bytes_zero_allocs_on_miss_and_replaces_all_occurrences() {
+        assert_eq!(
+            replace_bytes(b"hello world", b"secret", b"[REDACTED]"),
+            None
+        );
+        assert_eq!(replace_bytes(b"short", b"longer-needle", b"x"), None);
+        assert_eq!(replace_bytes(b"abc", b"", b"x"), None);
+        assert_eq!(
+            replace_bytes(b"key=sk-1 and key=sk-1!", b"sk-1", b"[REDACTED]").as_deref(),
+            Some(&b"key=[REDACTED] and key=[REDACTED]!"[..])
+        );
     }
 }
