@@ -1442,5 +1442,73 @@ mod tests {
         assert!(client.describe().starts_with("the Service Host at http://"));
         // The token never shows in a debug print.
         assert!(!format!("{:?}", spec(host)).contains("\"t\""));
+
+        // Exercise with_bearer, planning, bounded, non-JSON error handling,
+        // and transport_error timeout messaging on both planning and live calls.
+        let planned = client
+            .with_bearer("alt-token".to_string())
+            .planning(Duration::from_secs(3));
+        let plan_err = planned.transport_error(ureq::Error::Timeout(ureq::Timeout::Global));
+        match plan_err {
+            CallError::Unavailable(msg) => {
+                assert!(msg.contains("nothing was changed"), "{msg}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        let live_client = HostClient::remote(&spec(host))
+            .unwrap()
+            .bounded(Duration::from_secs(2));
+        let live_err = live_client.transport_error(ureq::Error::Timeout(ureq::Timeout::Global));
+        match live_err {
+            CallError::Unavailable(msg) => {
+                assert!(msg.contains("hekma ps --all"), "{msg}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        let reset_err = live_client.transport_error(ureq::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert!(matches!(reset_err, CallError::Unavailable(_)));
+        let refused_err = live_client.transport_error(ureq::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )));
+        assert!(matches!(refused_err, CallError::NotSent(_)));
+
+        // Non-JSON body produces Unavailable naming the host.
+        let bad_json_host = fake_host(|_, path| match path {
+            "/v0/version" => Some((200, r#"{"api":"hekma-control-api","host_version":"0.1.0"}"#)),
+            "/v0/host" => Some((200, r#"{"hekma_version":"0.13.0"}"#)),
+            _ => Some((200, "not-json-body")),
+        });
+        let bad_client = HostClient::remote(&spec(bad_json_host)).unwrap();
+        let err = bad_client.call("GET", "/v0/fleet", None).unwrap_err();
+        assert!(
+            matches!(err, CallError::Unavailable(ref m) if m.contains("not JSON")),
+            "{err:?}"
+        );
+        // Empty 204 body returns Ok(None).
+        let empty_host = fake_host(|_, path| match path {
+            "/v0/version" => Some((200, r#"{"api":"hekma-control-api","host_version":"0.1.0"}"#)),
+            "/v0/host" => Some((200, r#"{"hekma_version":"0.13.0"}"#)),
+            _ => Some((204, "")),
+        });
+        let empty_client = HostClient::remote(&spec(empty_host)).unwrap();
+        assert_eq!(empty_client.call("PUT", "/v0/noop", None).unwrap(), None);
+
+        // Unreachable remote host returns Unavailable.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        assert!(matches!(
+            HostClient::remote(&spec(dead_addr)),
+            Err(CallError::Unavailable(_))
+        ));
+
+        // connect_quiet returns Unavailable under cfg(test) when no host serves dir.
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            HostClient::connect_quiet(empty_dir.path()),
+            Err(CallError::Unavailable(_))
+        ));
     }
 }
