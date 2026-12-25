@@ -296,6 +296,10 @@ pub(crate) struct StreamOutcome {
     /// Usage observed before stream termination (present even on late client
     /// disconnects once the terminal usage frame arrived).
     pub usage: Option<(u64, u64, u64)>,
+    /// Extended pricing tiers observed in SSE frames (Anthropic cache write,
+    /// OpenAI/Gemini reasoning tokens — AI-55 H3).
+    pub cache_write: Option<u64>,
+    pub reasoning: Option<u64>,
     /// Model name observed in the response stream, if any.
     pub model: Option<String>,
 }
@@ -344,10 +348,13 @@ impl StreamingRelayBody {
     fn finalize(&mut self, completed: bool, upstream_error: bool) {
         if let Some(cb) = self.on_finish.take() {
             self.tap.finish();
+            let (cache_write, reasoning) = self.tap.extended_tiers();
             cb(StreamOutcome {
                 completed,
                 upstream_error,
                 usage: self.tap.usage(),
+                cache_write,
+                reasoning,
                 model: self.tap.model().map(str::to_string),
             });
         }

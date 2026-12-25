@@ -315,6 +315,7 @@ impl OtlpOptions {
                 (!self.label_keys.is_empty(), "--otlp-label-keys"),
                 (self.label_cardinality.is_some(), "--otlp-label-cardinality"),
                 (self.ca_file.is_some(), "--otlp-ca-file"),
+                (self.spool_dir.is_some(), "--otlp-spool-dir"),
             ] {
                 if set {
                     return Err(format!(
@@ -409,6 +410,7 @@ impl fmt::Debug for OtlpOptions {
             .field("label_keys", &self.label_keys)
             .field("label_cardinality", &self.label_cardinality)
             .field("ca_file", &self.ca_file)
+            .field("spool_dir", &self.spool_dir)
             .finish()
     }
 }

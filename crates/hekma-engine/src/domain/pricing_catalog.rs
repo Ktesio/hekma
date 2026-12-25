@@ -395,9 +395,12 @@ pub fn builtin_catalog() -> &'static [CatalogEntry] {
 /// Look up `model` in a policy's rate table:
 /// 1. Exact match wins first.
 /// 2. Otherwise, the longest prefix key `k` where `model` starts with `k`
-///    immediately followed by a version/variant delimiter (`-`, `:`, `@`, `.`)
-///    wins — so `claude-sonnet-4-5-20260901` resolves cleanly to
-///    `claude-sonnet-4` without ever letting `gpt-4` match `gpt-4o`.
+///    followed by a provider tag (`:` / `@`) or a version/date suffix
+///    (`-YYYY-MM-DD`, `-YYYYMMDD`, `-latest`, `-preview`, `-vN`, or numeric
+///    snapshot segments) wins — so `claude-sonnet-4-5-20260901` resolves to
+///    `claude-sonnet-4-5`/`claude-sonnet-4` and `gpt-4.1-2025-04-14` resolves
+///    to `gpt-4.1`, while distinct pricing tiers like `o3-pro` or `gpt-4o-mini`
+///    NEVER silently fall back to cheaper base models (AD-8 / AI-55 M5).
 pub fn resolve_model_rate<'a>(
     rates: &'a BTreeMap<String, Rate>,
     model: &str,
@@ -408,15 +411,46 @@ pub fn resolve_model_rate<'a>(
     let mut best: Option<(&'a str, Rate)> = None;
     for (key, rate) in rates {
         if let Some(rest) = model.strip_prefix(key.as_str()) {
-            let next = rest.as_bytes().first().copied();
-            if matches!(next, Some(b'-' | b':' | b'@' | b'.'))
-                && best.is_none_or(|(prev, _)| key.len() > prev.len())
-            {
+            if is_safe_version_suffix(rest) && best.is_none_or(|(prev, _)| key.len() > prev.len()) {
                 best = Some((key.as_str(), *rate));
             }
         }
     }
     best
+}
+
+fn is_safe_version_suffix(rest: &str) -> bool {
+    let Some(first) = rest.as_bytes().first().copied() else {
+        return false;
+    };
+    if matches!(first, b':' | b'@') {
+        return rest.len() > 1;
+    }
+    if first != b'-' {
+        return false;
+    }
+    let tail = &rest[1..];
+    if tail.is_empty() {
+        return false;
+    }
+    tail.split('-').all(|seg| {
+        if seg.is_empty() {
+            return false;
+        }
+        if seg.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if seg.eq_ignore_ascii_case("latest")
+            || seg.eq_ignore_ascii_case("preview")
+            || seg.eq_ignore_ascii_case("exp")
+        {
+            return true;
+        }
+        if let Some(v) = seg.strip_prefix('v').or_else(|| seg.strip_prefix('V')) {
+            return !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        }
+        false
+    })
 }
 
 /// Look up `model` in combined base + extended tier tables using the same
@@ -471,9 +505,24 @@ mod tests {
         // No false substring match (`gpt-4` must NOT match `gpt-4turbo`).
         assert!(resolve_model_rate(&rates, "gpt-4turbo").is_none());
 
-        // Delimiter variants (`:`, `@`, `.`) also resolve.
+        // Delimiter variants (`:`, `@`) resolve version/tag specifiers.
         let (k, _) = resolve_model_rate(&rates, "gpt-4o:2024-11-20").unwrap();
         assert_eq!(k, "gpt-4o");
+
+        // AI-55 M5 / AD-8: cheaper base models must NEVER match distinct variant tiers.
+        rates.insert("o3".to_string(), Rate::new(2_000_000, 8_000_000));
+        assert!(
+            resolve_model_rate(&rates, "o3-pro").is_none(),
+            "o3 must never silently under-bill o3-pro"
+        );
+        assert!(
+            resolve_model_rate(&rates, "gpt-4o-mini").is_none(),
+            "gpt-4o must never match distinct tier gpt-4o-mini"
+        );
+        assert_eq!(
+            resolve_model_rate(&rates, "o3-2025-04-16").map(|(k, _)| k),
+            Some("o3")
+        );
     }
 
     #[test]

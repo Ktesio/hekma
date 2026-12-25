@@ -66,70 +66,50 @@ impl SpendReservations {
         Self::default()
     }
 
-    /// Arm or update `budget.strict_reservation` for `run_id`.
-    #[allow(dead_code)]
-    pub(crate) fn set_strict_cap(
-        &self,
-        run_id: &str,
-        cap_micros: Micros,
-        rate: Rate,
-        observed_micros: Micros,
-    ) {
-        self.strict_runs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                run_id.to_string(),
-                StrictRunBudget {
-                    cap_micros,
-                    rate,
-                    observed_micros,
-                },
-            );
-    }
-
-    /// Remove strict-reservation state when a Run ends.
-    #[allow(dead_code)]
-    pub(crate) fn clear_run(&self, run_id: &str) {
-        self.strict_runs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(run_id);
-    }
-
-    /// Record committed cost against an armed strict-reservation Run.
-    #[allow(dead_code)]
+    /// Record committed cost against a Run so subsequent pre-flight checks
+    /// immediately observe the committed spend before the in-flight
+    /// [`ReservationGuard`] drops (eliminating TOCTOU bursts — AI-55 C3).
     pub(crate) fn record_observed_cost(&self, run_id: &str, delta_micros: Micros) {
-        if let Some(entry) = self
-            .strict_runs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(run_id)
-        {
+        if delta_micros.get() <= 0 {
+            return;
+        }
+        let mut guard = self.strict_runs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.get_mut(run_id) {
             entry.observed_micros = entry.observed_micros.saturating_add(delta_micros);
         }
     }
 
-    /// Check and atomically reserve upper-bound spend for `run_id` if
-    /// `budget.strict_reservation` is armed on it; returns `Ok(None)` when
-    /// strict reservation is not armed on this Run.
-    pub(crate) fn try_reserve_for_run(
+    /// Check and atomically reserve upper-bound spend for `run_id` using the
+    /// live `RunSnapshot` cap, rate, and committed baseline cost (AI-55 C3).
+    pub(crate) fn try_reserve_with_budget(
         self: &Arc<Self>,
         run_id: &str,
+        cap_micros: Micros,
+        rate: Rate,
+        snapshot_observed_micros: Micros,
         request_body: &[u8],
-    ) -> Result<Option<ReservationGuard>, (i64, i64)> {
-        let armed = self
-            .strict_runs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(run_id)
-            .copied();
-        let Some(cfg) = armed else {
-            return Ok(None);
+    ) -> Result<ReservationGuard, (i64, i64)> {
+        let observed = {
+            let mut map = self.strict_runs.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = map
+                .entry(run_id.to_string())
+                .and_modify(|e| {
+                    e.cap_micros = cap_micros;
+                    e.rate = rate;
+                    if snapshot_observed_micros.get() > e.observed_micros.get() {
+                        e.observed_micros = snapshot_observed_micros;
+                    }
+                })
+                .or_insert(StrictRunBudget {
+                    cap_micros,
+                    rate,
+                    observed_micros: snapshot_observed_micros,
+                });
+            entry.observed_micros
         };
-        let est = Self::estimate_upper_bound(request_body, &cfg.rate);
-        match self.try_reserve(run_id, cfg.observed_micros, cfg.cap_micros, est) {
-            ReserveOutcome::Reserved(guard) => Ok(Some(guard)),
+        let est = Self::estimate_upper_bound(request_body, &rate);
+        match self.try_reserve(run_id, observed, cap_micros, est) {
+            ReserveOutcome::Reserved(guard) => Ok(guard),
             ReserveOutcome::Exhausted {
                 cap_micros,
                 projected_micros,

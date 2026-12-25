@@ -40,6 +40,8 @@ fn run_entry(id: &str, parent: Option<&str>, upstream: Option<&str>) -> RunEntry
         upstream: upstream.map(Arc::from),
         custody: None,
         identity: None,
+        strict_reservation: false,
+        strict_observed_cost: crate::domain::Micros::ZERO,
     }
 }
 

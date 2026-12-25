@@ -881,6 +881,9 @@ impl Supervisor {
                 };
                 self.note_outbox_append(&append);
                 self.publish(append.seq, EngineEvent::UsageUpdate(update.clone()));
+                for obs in commit.metrics {
+                    self.publish_metric(obs);
+                }
                 self.apply_evaluation(registry, name, commit.evaluation);
                 Ok(Some(update))
             }

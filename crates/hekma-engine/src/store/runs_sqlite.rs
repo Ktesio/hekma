@@ -2833,7 +2833,20 @@ impl RunRecords for SqliteStore {
         run_id: &RunId,
     ) -> Result<crate::domain::runs::snapshot::EntryExtras, StoreError> {
         use crate::ports::RunStore;
-        let latches = self.latches(run_id)?;
+        let mut latches = self.latches(run_id)?;
+        // Fold active UTC window & binding-cumulative latches into the live
+        // RunSnapshot disposition so `block`/`pause`/`stop` window breaches
+        // actively fence proxy calls and automatically release on UTC rollover
+        // without touching `run_latches` (AI-55 C1 + C2).
+        if let Some(buckets) = crate::domain::UtcBuckets::from_rfc3339(&crate::time::now_rfc3339())
+        {
+            for (dim, act) in self.active_window_latches(run_id, &buckets)? {
+                latches.push((
+                    crate::domain::LatchKey::new(dim, crate::domain::BreachScope::Cumulative),
+                    act,
+                ));
+            }
+        }
         let upstream = self.run_upstream(run_id)?;
         let identity = self.run_identity(run_id)?;
         // Story 22-2: a Run whose custody is ON carries its held-key
@@ -2870,11 +2883,28 @@ impl RunRecords for SqliteStore {
                 _ => {}
             }
         }
+        let (strict_reservation, strict_observed_cost) = match self.run_record(run_id)? {
+            Some(rec) => match rec.instance.as_deref() {
+                Some(inst) => {
+                    let (_, _, _, strict) = self.get_instance_finops_config(inst)?;
+                    if strict {
+                        let cost = self.run_rollup_by_id(run_id)?.cost;
+                        (true, cost)
+                    } else {
+                        (false, crate::domain::Micros::ZERO)
+                    }
+                }
+                None => (false, crate::domain::Micros::ZERO),
+            },
+            None => (false, crate::domain::Micros::ZERO),
+        };
         Ok(crate::domain::runs::snapshot::EntryExtras {
             disposition,
             upstream: upstream.map(std::sync::Arc::from),
             identity,
             custody,
+            strict_reservation,
+            strict_observed_cost,
         })
     }
 }

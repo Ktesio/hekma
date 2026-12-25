@@ -591,6 +591,10 @@ struct Pending {
     /// Story 23-4: how the call's hold ended, once it was parked (a
     /// dropped connection while parked records `disconnect`).
     hold_end: Option<&'static str>,
+    /// Phase 4A (`budget.strict_reservation`, AI-55 C3): held through upstream
+    /// streaming AND store-writer commit so `record_observed_cost` runs before
+    /// the in-flight reservation drops.
+    reservation: Option<super::reservation::ReservationGuard>,
 }
 
 impl Pending {
@@ -649,9 +653,10 @@ impl CloseGuard {
         if let Some(mut pending) = self.0.take() {
             let record = pending.record(disposition, outcome, status, status_class, model, usage);
             let permit = pending.permit.take();
+            let reservation = pending.reservation.take();
             pending
                 .pump
-                .close_call(record, usage, pending.unscented, permit);
+                .close_call(record, usage, pending.unscented, permit, reservation);
         }
     }
 }
@@ -1113,6 +1118,7 @@ async fn serve_resolved(
         stopping: Arc::clone(&shared.stopping),
         unscented: false,
         hold_end: None,
+        reservation: None,
     }));
 
     // The disposition over the whole ancestor chain (story 23-4: AD-25's
@@ -1609,32 +1615,61 @@ async fn serve_resolved(
                 .insert(HeaderName::from_static(wire::LABELS_HEADER), value);
         }
     }
-    // Phase 4A (PR 4.2): opt-in pre-flight spend reservation (`budget.strict_reservation`)
-    // prevents parallel bursts on the same Run from collectively overshooting a
-    // hard dollar Cost Cap before upstream responses return.
-    let _reservation_guard = match shared
-        .reservations
-        .try_reserve_for_run(run_id.as_str(), &req_bytes)
+    // Phase 4A (PR 4.2 / AI-55 C3): opt-in pre-flight spend reservation
+    // (`budget.strict_reservation`) reads the live RunSnapshot cap, rate, and
+    // committed cost baseline, atomically reserves upper-bound spend, and
+    // attaches the guard to `Pending` so it stays held across streaming AND
+    // store-writer commit until `record_observed_cost` runs in `after_commit`.
     {
-        Ok(guard) => guard,
-        Err((_cap_micros, _projected_micros)) => {
-            guard.close(
-                disposition_now.clone(),
-                CallOutcome::Refused,
-                Some(crate::domain::FENCE_REFUSAL_STATUS),
-                StatusClass::Refused,
-                None,
-                None,
-            );
-            let reasons = [crate::domain::LatchKey::new(
-                crate::domain::BreachDimension::Dollars,
-                crate::domain::BreachScope::PerRun,
-            )];
-            let refusal = crate::domain::fence_refusal(&reasons)
-                .expect("non-empty reasons always produce a FenceRefusal");
-            return full_response(wire::block_response(&refusal));
+        let snap_now = shared.snapshot.current();
+        let strict_target = snap_now.chain(&run_id).into_iter().find_map(|entry| {
+            if !entry.strict_reservation {
+                return None;
+            }
+            let cap = entry
+                .policy
+                .as_ref()
+                .and_then(|p| p.dollars.per_run.or(p.dollars.cumulative))
+                .or(entry.limits.dollar_per_run_micros)?;
+            let rate = entry.policy.as_ref().and_then(|p| p.rate)?;
+            Some((
+                entry.record.run_id.as_str().to_string(),
+                cap,
+                rate,
+                entry.strict_observed_cost,
+            ))
+        });
+        if let Some((strict_run_id, cap, rate, observed_baseline)) = strict_target {
+            match shared.reservations.try_reserve_with_budget(
+                &strict_run_id,
+                cap,
+                rate,
+                observed_baseline,
+                &req_bytes,
+            ) {
+                Ok(res_guard) => {
+                    guard.get().reservation = Some(res_guard);
+                }
+                Err((_cap_micros, _projected_micros)) => {
+                    guard.close(
+                        disposition_now.clone(),
+                        CallOutcome::Refused,
+                        Some(crate::domain::FENCE_REFUSAL_STATUS),
+                        StatusClass::Refused,
+                        None,
+                        None,
+                    );
+                    let reasons = [crate::domain::LatchKey::new(
+                        crate::domain::BreachDimension::Dollars,
+                        crate::domain::BreachScope::PerRun,
+                    )];
+                    let refusal = crate::domain::fence_refusal(&reasons)
+                        .expect("non-empty reasons always produce a FenceRefusal");
+                    return full_response(wire::block_response(&refusal));
+                }
+            }
         }
-    };
+    }
     let mut builder = Request::builder().method(parts.method.clone()).uri(uri);
     if let Some(headers) = builder.headers_mut() {
         *headers = parts.headers;
@@ -1730,15 +1765,15 @@ async fn serve_resolved(
             idle_timeout,
             slot,
             Box::new(move |outcome| {
-                // Keep any pre-flight spend reservation alive until the
-                // streaming response completes or disconnects.
-                let _hold_reservation = _reservation_guard;
+                // `guard` owns any pre-flight spend reservation and forwards it
+                // into `RecordPump::close_call` so it releases only after
+                // `commit_proxied_call` updates observed spend (AI-55 C3).
                 let usage = outcome.usage.map(|(input, output, cached)| ProxiedUsage {
                     input,
                     output,
                     cached,
-                    cache_write: None,
-                    reasoning: None,
+                    cache_write: outcome.cache_write,
+                    reasoning: outcome.reasoning,
                 });
                 let model = outcome
                     .model
