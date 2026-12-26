@@ -60,12 +60,52 @@ CREATE TABLE IF NOT EXISTS instance_finops_config (
     reasoning_micros_per_1m   INTEGER,
     strict_reservation        INTEGER NOT NULL DEFAULT 0
 );
-ALTER TABLE usage_events ADD COLUMN extra_cost_micros INTEGER NOT NULL DEFAULT 0;
 ";
 
-/// Apply schema v34 atomically.
+/// Apply schema v34 atomically (idempotent against re-runs on older user_version
+/// fixtures that already contain the `extra_cost_micros` column).
 pub(super) fn migrate_v34(conn: &Connection) -> Result<(), StoreError> {
-    super::runs_sqlite::migrate_runs_step(conn, 34, SCHEMA_V34)
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(backend)?;
+    let body = || -> Result<bool, StoreError> {
+        let current: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(backend)?;
+        if current >= 34 {
+            return Ok(false);
+        }
+        conn.execute_batch(SCHEMA_V34).map_err(backend)?;
+        let has_col: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('usage_events') WHERE name = 'extra_cost_micros'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(backend)?;
+        if has_col.is_none() {
+            conn.execute_batch(
+                "ALTER TABLE usage_events ADD COLUMN extra_cost_micros INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(backend)?;
+        }
+        conn.execute_batch("PRAGMA user_version = 34")
+            .map_err(backend)?;
+        Ok(true)
+    };
+    match body() {
+        Ok(true) => conn.execute_batch("COMMIT").map_err(|err| {
+            let _ = conn.execute_batch("ROLLBACK");
+            backend(err)
+        }),
+        Ok(false) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
