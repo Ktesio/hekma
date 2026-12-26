@@ -70,8 +70,13 @@ fn an_engine_with_no_proxy_still_compacts_and_deletes_at_start() {
             .unwrap()
             .is_some()
     });
-    wait_for("the old calls file is deleted", || {
+    wait_for("the old calls file is deleted and recorded", || {
         !calls.join("2020-01-01.db").exists()
+            && engine
+                .blocking()
+                .retention()
+                .map(|v| v.compaction.segments_dropped >= 1)
+                .unwrap_or(false)
     });
     let view = engine.blocking().retention().unwrap();
     assert!(view.compaction.runs_compacted >= 1, "{view:?}");

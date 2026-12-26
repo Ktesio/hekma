@@ -726,6 +726,11 @@ impl Supervisor {
         for item in self.shared.inbox.drain() {
             match item {
                 pipeline::InboxItem::RunEvents(events) => self.publish_run_events(events),
+                pipeline::InboxItem::Metrics(observations) => {
+                    for obs in observations {
+                        self.publish_metric(obs);
+                    }
+                }
                 pipeline::InboxItem::Proxied(commit) => {
                     let commit = *commit;
                     let (update, append) = commit.update;
@@ -876,6 +881,9 @@ impl Supervisor {
                 };
                 self.note_outbox_append(&append);
                 self.publish(append.seq, EngineEvent::UsageUpdate(update.clone()));
+                for obs in commit.metrics {
+                    self.publish_metric(obs);
+                }
                 self.apply_evaluation(registry, name, commit.evaluation);
                 Ok(Some(update))
             }

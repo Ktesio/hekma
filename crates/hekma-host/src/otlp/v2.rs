@@ -22,7 +22,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use hekma_engine::{BreachDimension, BreachScope, EngineEvent, EstimateLabel, ExportCounters};
+use hekma_engine::{
+    BreachDimension, BreachScope, EngineEvent, EstimateLabel, ExportCounters, MetricObservation,
+};
 
 use super::attributes::{depth_str, InstanceWindow, LabelProjection, INSTANCE_WINDOW};
 use super::payload::{
@@ -35,6 +37,50 @@ use super::Exposition;
 
 /// The exposition version this module emits.
 pub const EXPOSITION_VERSION_V2: &str = "v2";
+
+/// Standard OTel GenAI operation duration histogram bounds (seconds).
+pub const DURATION_HISTOGRAM_BOUNDS: [f64; 14] = [
+    0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
+];
+
+/// Cumulative histogram accumulator for `gen_ai.client.operation_duration`.
+#[derive(Clone, Debug, Default)]
+struct DurationHistogramAccumulator {
+    started: u64,
+    count: u64,
+    sum: f64,
+    min: f64,
+    max: f64,
+    buckets: [u64; DURATION_HISTOGRAM_BOUNDS.len() + 1],
+}
+
+impl DurationHistogramAccumulator {
+    fn observe(&mut self, seconds: f64, time: u64) {
+        let val = if seconds.is_finite() && seconds >= 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+        if self.count == 0 {
+            self.started = time;
+            self.min = val;
+            self.max = val;
+        } else {
+            self.min = self.min.min(val);
+            self.max = self.max.max(val);
+        }
+        self.count = self.count.saturating_add(1);
+        self.sum += val;
+        let mut bucket = self.buckets.len() - 1;
+        for (i, bound) in DURATION_HISTOGRAM_BOUNDS.iter().enumerate() {
+            if val <= *bound {
+                bucket = i;
+                break;
+            }
+        }
+        self.buckets[bucket] = self.buckets[bucket].saturating_add(1);
+    }
+}
 
 /// The most exemplars one data point carries (the most recent distinct
 /// Runs).
@@ -86,10 +132,23 @@ pub struct MetricStateV2 {
     labels: LabelProjection,
     window: InstanceWindow,
     token_usage: BTreeMap<Attrs, (HistogramAccumulator, Reservoir)>,
+    operation_duration: BTreeMap<Attrs, (DurationHistogramAccumulator, Reservoir)>,
     breaches: BTreeMap<Attrs, (u64, Reservoir)>,
     bypass: BTreeMap<Attrs, (u64, Reservoir)>,
-    /// `(cost, when the series began accumulating)`.
+    /// `(cost, when the series began accumulating)` from ordinary `UsageCost`
+    /// observations (strictly additive delta since `start_time_unix_nano`).
     cost: BTreeMap<Attrs, (f64, u64)>,
+    /// Legacy fallback cost seeded only by cumulative dollar `BudgetBreach`
+    /// events when no `UsageCost` series has reported for `attrs` (AI-55 H4:
+    /// isolated from `self.cost` so `BudgetBreach` lifetime totals never
+    /// double-count with `UsageCost` deltas or break OTLP cumulative resets).
+    breach_cost: BTreeMap<Attrs, (f64, u64)>,
+    /// Latest reconciled USD total per `(attrs, run_id)` so idempotent replays
+    /// and amendments replace the Run's prior reconciled figure rather than
+    /// double-counting (AI-55 H4).
+    reconciled_by_run: BTreeMap<(Attrs, String), (f64, u64)>,
+    held_calls: BTreeMap<Attrs, u64>,
+    call_dispositions: BTreeMap<Attrs, u64>,
     agent_state: BTreeMap<(String, String), i64>,
     anomalies: BTreeMap<Attrs, u64>,
     /// Each open Run's Anomaly flags as the exporter last saw them (empty
@@ -116,9 +175,14 @@ impl MetricStateV2 {
             labels: LabelProjection::new(label_keys, label_cardinality),
             window: InstanceWindow::default(),
             token_usage: BTreeMap::new(),
+            operation_duration: BTreeMap::new(),
             breaches: BTreeMap::new(),
             bypass: BTreeMap::new(),
             cost: BTreeMap::new(),
+            breach_cost: BTreeMap::new(),
+            reconciled_by_run: BTreeMap::new(),
+            held_calls: BTreeMap::new(),
+            call_dispositions: BTreeMap::new(),
             agent_state: BTreeMap::new(),
             anomalies: BTreeMap::new(),
             run_anomalies: HashMap::new(),
@@ -138,8 +202,14 @@ impl MetricStateV2 {
                     .any(|(key, value)| key == "hekma.instance" && *value == gone)
             };
             self.token_usage.retain(|attrs, _| !carries(attrs));
+            self.operation_duration.retain(|attrs, _| !carries(attrs));
             self.breaches.retain(|attrs, _| !carries(attrs));
             self.cost.retain(|attrs, _| !carries(attrs));
+            self.breach_cost.retain(|attrs, _| !carries(attrs));
+            self.reconciled_by_run
+                .retain(|(attrs, _), _| !carries(attrs));
+            self.held_calls.retain(|attrs, _| !carries(attrs));
+            self.call_dispositions.retain(|attrs, _| !carries(attrs));
             self.agent_state.retain(|(name, _), _| *name != gone);
         }
     }
@@ -233,7 +303,7 @@ impl MetricStateV2 {
                         attrs.push(("hekma.estimate_state".to_string(), label.to_string()));
                         attrs.extend(labels);
                         let usd = micros.get().max(0) as f64 / 1_000_000.0;
-                        let entry = self.cost.entry(attrs).or_insert((0.0, time));
+                        let entry = self.breach_cost.entry(attrs).or_insert((0.0, time));
                         entry.0 = entry.0.max(usd);
                     }
                 }
@@ -328,6 +398,128 @@ impl MetricStateV2 {
             | EngineEvent::SecretRevealed(_)
             | EngineEvent::ProxySetting(_)
             | EngineEvent::Recovery(_) => {}
+        }
+    }
+
+    /// Fold one rich engine [`MetricObservation`] (Phase 4A / PR 4.3):
+    /// ordinary-usage `hekma.usage.cost`, `gen_ai.client.operation_duration`,
+    /// reconciled cost (`estimate_state="reconciled"`), held/disposition call
+    /// counters, and rolling window breaches.
+    pub fn observe_metric_at(&mut self, obs: &MetricObservation, time: u64) {
+        self.in_flight = self.in_flight.saturating_add(1);
+        match obs {
+            MetricObservation::UsageCost {
+                instance,
+                control_depth,
+                labels,
+                cost_micros,
+                provenance,
+                ..
+            } => {
+                let mut attrs = self.base(instance.as_deref(), *control_depth);
+                attrs.push((
+                    "hekma.estimate_state".to_string(),
+                    provenance.as_str().to_string(),
+                ));
+                let pairs: Vec<(String, String)> =
+                    labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                attrs.extend(self.labels.project(&pairs));
+                let delta_usd = cost_micros.get().max(0) as f64 / 1_000_000.0;
+                let entry = self.cost.entry(attrs).or_insert((0.0, time));
+                entry.0 += delta_usd;
+            }
+            MetricObservation::ReconciledCost {
+                run_id,
+                instance,
+                control_depth,
+                labels,
+                cost_micros,
+                ..
+            } => {
+                let mut attrs = self.base(instance.as_deref(), *control_depth);
+                attrs.push((
+                    "hekma.estimate_state".to_string(),
+                    EstimateLabel::Reconciled.as_str().to_string(),
+                ));
+                let pairs: Vec<(String, String)> =
+                    labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                attrs.extend(self.labels.project(&pairs));
+                let total_usd = cost_micros.get().max(0) as f64 / 1_000_000.0;
+                self.reconciled_by_run
+                    .entry((attrs, run_id.clone()))
+                    .and_modify(|(v, _)| *v = total_usd)
+                    .or_insert((total_usd, time));
+            }
+            MetricObservation::OperationDuration {
+                run_id,
+                instance,
+                control_depth,
+                labels,
+                duration_secs,
+                ..
+            } => {
+                let mut attrs = self.base(instance.as_deref(), *control_depth);
+                let pairs: Vec<(String, String)> =
+                    labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                attrs.extend(self.labels.project(&pairs));
+                let (hist, reservoir) = self.operation_duration.entry(attrs).or_default();
+                hist.observe(*duration_secs, time);
+                reservoir.observe(run_id, time, (*duration_secs * 1000.0) as u64);
+            }
+            MetricObservation::CallDisposition {
+                instance,
+                control_depth,
+                labels,
+                disposition,
+                held,
+                ..
+            } => {
+                let base = self.base(instance.as_deref(), *control_depth);
+                let pairs: Vec<(String, String)> =
+                    labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let projected = self.labels.project(&pairs);
+                let mut disp_attrs = base.clone();
+                disp_attrs.push(("hekma.disposition".to_string(), disposition.clone()));
+                disp_attrs.extend(projected.iter().cloned());
+                let count = self.call_dispositions.entry(disp_attrs).or_insert(0);
+                *count = count.saturating_add(1);
+                if *held {
+                    let mut held_attrs = base;
+                    held_attrs.extend(projected);
+                    let h = self.held_calls.entry(held_attrs).or_insert(0);
+                    *h = h.saturating_add(1);
+                }
+            }
+            MetricObservation::WindowBreach {
+                run_id,
+                instance,
+                control_depth,
+                labels,
+                breach,
+                ..
+            } => {
+                let mut attrs = self.base(instance.as_deref(), *control_depth);
+                attrs.push(("hekma.policy".to_string(), "window".to_string()));
+                attrs.push((
+                    "hekma.budget.dimension".to_string(),
+                    breach.dimension.as_str().to_string(),
+                ));
+                attrs.push((
+                    "hekma.budget.scope".to_string(),
+                    breach.scope_label().to_string(),
+                ));
+                attrs.push((
+                    "hekma.budget.action".to_string(),
+                    breach.action.as_str().to_string(),
+                ));
+                let pairs: Vec<(String, String)> =
+                    labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                attrs.extend(self.labels.project(&pairs));
+                let (count, reservoir) = self.breaches.entry(attrs).or_default();
+                *count = count.saturating_add(1);
+                reservoir.observe(run_id, time, 1);
+            }
+            _ => {}
         }
     }
 
@@ -462,9 +654,25 @@ impl MetricStateV2 {
                 points,
             ));
         }
-        if !self.cost.is_empty() {
-            let points = self
-                .cost
+        // Merge additive UsageCost, per-Run reconciled cost sums, and legacy
+        // BudgetBreach fallback (only for series without UsageCost — AI-55 H4).
+        let mut combined_cost: BTreeMap<Attrs, (f64, u64)> = self.cost.clone();
+        for ((attrs, _run_id), (usd, started)) in &self.reconciled_by_run {
+            combined_cost
+                .entry(attrs.clone())
+                .and_modify(|(sum, start)| {
+                    *sum += *usd;
+                    *start = (*start).min(*started);
+                })
+                .or_insert((*usd, *started));
+        }
+        for (attrs, (usd, started)) in &self.breach_cost {
+            combined_cost
+                .entry(attrs.clone())
+                .or_insert((*usd, *started));
+        }
+        if !combined_cost.is_empty() {
+            let points = combined_cost
                 .iter()
                 .map(|(attrs, (usd, started))| NumberDataPoint {
                     as_int: None,
@@ -515,6 +723,63 @@ impl MetricStateV2 {
                 "hekma.run.anomalies",
                 "Anomaly flags gained by Runs, by kind and Control Depth",
                 "{anomaly}",
+                points,
+            ));
+        }
+        if !self.operation_duration.is_empty() {
+            let data_points = self
+                .operation_duration
+                .iter()
+                .map(|(attrs, (accum, reservoir))| HistogramDataPoint {
+                    attributes: kv(attrs),
+                    start_time_unix_nano: span(accum.started).0,
+                    time_unix_nano: span(accum.started).1,
+                    count: accum.count.to_string(),
+                    sum: accum.sum,
+                    bucket_counts: accum.buckets.iter().map(|c| c.to_string()).collect(),
+                    explicit_bounds: DURATION_HISTOGRAM_BOUNDS.to_vec(),
+                    min: Some(accum.min),
+                    max: Some(accum.max),
+                    exemplars: reservoir.exemplars(),
+                })
+                .collect();
+            metrics.push(Metric {
+                name: "gen_ai.client.operation_duration".to_string(),
+                description: Some(
+                    "Observed end-to-end duration of proxied model calls, in seconds".to_string(),
+                ),
+                unit: Some("s".to_string()),
+                sum: None,
+                gauge: None,
+                histogram: Some(Histogram {
+                    data_points,
+                    aggregation_temporality: Some(AGGREGATION_TEMPORALITY_CUMULATIVE),
+                }),
+            });
+        }
+        if !self.held_calls.is_empty() {
+            let points = self
+                .held_calls
+                .iter()
+                .map(|(attrs, count)| point(kv(attrs), *count))
+                .collect();
+            metrics.push(counter(
+                "hekma.calls.held",
+                "Proxied model calls parked in a hold queue",
+                "{call}",
+                points,
+            ));
+        }
+        if !self.call_dispositions.is_empty() {
+            let points = self
+                .call_dispositions
+                .iter()
+                .map(|(attrs, count)| point(kv(attrs), *count))
+                .collect();
+            metrics.push(counter(
+                "hekma.calls.disposition",
+                "Proxied model calls by wire disposition",
+                "{call}",
                 points,
             ));
         }
@@ -615,6 +880,12 @@ impl ExporterState {
         match self {
             ExporterState::V1(state) => state.observe(event),
             ExporterState::V2(state) => state.observe_at(event, unix_nanos_now()),
+        }
+    }
+
+    pub fn observe_metric(&mut self, obs: &MetricObservation) {
+        if let ExporterState::V2(state) = self {
+            state.observe_metric_at(obs, unix_nanos_now());
         }
     }
 

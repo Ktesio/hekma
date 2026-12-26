@@ -1858,6 +1858,113 @@ pub(crate) async fn policy_delete(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct LoadCatalogBody {
+    pub catalog: String,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// `POST /v0/policies/{name}/load-catalog` — opt-in load of the versioned
+/// built-in pricing catalog (Phase 4A / PR 4.2, Ruling A3).
+pub(crate) async fn policy_load_catalog(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+    ApiJson(body): ApiJson<LoadCatalogBody>,
+) -> ApiResult<Json<hekma_engine::CatalogLoadOutcome>> {
+    let outcome = state
+        .engine
+        .load_pricing_catalog(&name, &body.catalog, body.overwrite, body.dry_run)
+        .await?;
+    Ok(Json(outcome))
+}
+
+/// `GET /v0/policies/{name}/window-limits` — read rolling UTC window and
+/// binding-cumulative ceilings on a Policy (Phase 4A / PR 4.1).
+pub(crate) async fn policy_window_limits_get(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<hekma_engine::WindowBudget>> {
+    let limits = state.engine.get_policy_window_limits(&name).await?;
+    Ok(Json(limits))
+}
+
+/// `PUT /v0/policies/{name}/window-limits` — set rolling UTC window and
+/// binding-cumulative ceilings on a Policy (Phase 4A / PR 4.1).
+pub(crate) async fn policy_window_limits_put(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+    ApiJson(budget): ApiJson<hekma_engine::WindowBudget>,
+) -> ApiResult<Json<hekma_engine::WindowBudget>> {
+    state.engine.set_policy_window_limits(&name, budget).await?;
+    Ok(Json(budget))
+}
+
+/// `PUT /v0/policies/{name}/rate-tiers/{model}` — set extended rate tiers
+/// (`cache_write`, `reasoning`) and provenance for a model (Phase 4A / PR 4.2).
+pub(crate) async fn policy_rate_tier_put(
+    State(state): State<ApiState>,
+    Path((name, model)): Path<(String, String)>,
+    ApiJson(tiers): ApiJson<hekma_engine::RateTiers>,
+) -> ApiResult<Json<hekma_engine::RateTiers>> {
+    state
+        .engine
+        .set_policy_rate_tier(&name, &model, tiers)
+        .await?;
+    Ok(Json(tiers))
+}
+
+/// `GET /v0/policies/{name}/rate-tiers` — list extended rate tiers & provenance
+/// stored on a Policy (Phase 4A / PR 4.2).
+pub(crate) async fn policy_rate_tiers_get(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<std::collections::BTreeMap<String, hekma_engine::RateTiers>>> {
+    let tiers = state.engine.get_policy_rate_tiers(&name).await?;
+    Ok(Json(tiers))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WindowUsageQuery {
+    pub scope: String,
+    pub key: String,
+}
+
+/// `GET /v0/window-usage?scope=instance|binding&key=...` — current UTC window
+/// and cumulative totals (Phase 4A / PR 4.1).
+pub(crate) async fn window_usage_get(
+    State(state): State<ApiState>,
+    Query(query): Query<WindowUsageQuery>,
+) -> ApiResult<Json<hekma_engine::WindowTotals>> {
+    let kind = hekma_engine::WindowScopeKind::from_wire(&query.scope).ok_or_else(|| {
+        ApiError::invalid_body(format!(
+            "scope must be `instance` or `binding` (got `{}`)",
+            query.scope
+        ))
+    })?;
+    let totals = state.engine.window_usage(kind, &query.key).await?;
+    Ok(Json(totals))
+}
+
+/// `GET /v0/telemetry` — live OTLP exporter health snapshot (Phase 4A / PR 4.3).
+pub(crate) async fn telemetry_health(State(state): State<ApiState>) -> Json<serde_json::Value> {
+    let snap = state
+        .otlp_health
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "schema_version".to_string(),
+            serde_json::json!(dto::CONTROL_API_SCHEMA_VERSION),
+        );
+    }
+    Json(val)
+}
+
 // ---------------------------------------------------------------------------
 // Story 21-6: Selector sets, the Run-grain verbs and Run-level limits.
 // ---------------------------------------------------------------------------

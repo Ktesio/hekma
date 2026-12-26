@@ -62,6 +62,10 @@ pub(crate) struct RecordPump {
     /// Engine-owned runtime handle for off-writer exponential-backoff close
     /// retries (Phase 3B / PR 3.4 — explicit handle, zero ambient runtime).
     pub retry_rt: Option<tokio::runtime::Handle>,
+    /// Engine-owned pre-flight spend reservations shared with `ProxyShared`
+    /// so `after_commit` updates observed spend BEFORE releasing the
+    /// reservation guard (AI-55 C3).
+    pub reservations: Arc<super::reservation::SpendReservations>,
     /// cfg(test) seam: fail the next N close jobs before they write.
     #[cfg(test)]
     pub fail_closes: Arc<AtomicU64>,
@@ -132,14 +136,15 @@ impl RecordPump {
         }
     }
 
-    /// Submit the close record with its usage; `permit` is released once
-    /// it commits or is skipped.
+    /// Submit the close record with its usage; `permit` and any pre-flight
+    /// spend `reservation` are released only after the close commits or is skipped.
     pub(crate) fn close_call(
         self: &Arc<Self>,
         record: CallRecord,
         usage: Option<ProxiedUsage>,
         unscented: bool,
         permit: Option<OwnedSemaphorePermit>,
+        reservation: Option<super::reservation::ReservationGuard>,
     ) {
         let rt = self.retry_rt.clone();
         submit_close(
@@ -150,6 +155,7 @@ impl RecordPump {
                 unscented,
             },
             permit,
+            reservation,
             0,
             rt,
         );
@@ -168,6 +174,7 @@ fn schedule_close_retry(
     pump: Arc<RecordPump>,
     close: ProxiedClose,
     permit: Option<OwnedSemaphorePermit>,
+    reservation: Option<super::reservation::ReservationGuard>,
     attempts: u32,
     busy: bool,
     rt: Option<tokio::runtime::Handle>,
@@ -177,11 +184,11 @@ fn schedule_close_retry(
         let rt_next = handle.clone();
         handle.spawn(async move {
             tokio::time::sleep(delay).await;
-            submit_close(pump, close, permit, attempts, Some(rt_next));
+            submit_close(pump, close, permit, reservation, attempts, Some(rt_next));
         });
     } else {
         // Non-async test context without a Tokio runtime: retry immediately.
-        submit_close(pump, close, permit, attempts, None);
+        submit_close(pump, close, permit, reservation, attempts, None);
     }
 }
 
@@ -189,6 +196,7 @@ fn submit_close(
     pump: Arc<RecordPump>,
     close: ProxiedClose,
     permit: Option<OwnedSemaphorePermit>,
+    reservation: Option<super::reservation::ReservationGuard>,
     attempts: u32,
     rt: Option<tokio::runtime::Handle>,
 ) {
@@ -203,12 +211,14 @@ fn submit_close(
         ));
         pump.stats.skipped.fetch_add(1, Ordering::Relaxed);
         drop(permit);
+        drop(reservation);
         return;
     };
     let job_close = close.clone();
     let runs = Arc::clone(&pump.runs);
     let inbox = Arc::clone(&pump.inbox);
     let leases = pump.leases;
+    let reservations = Arc::clone(&pump.reservations);
     #[cfg(test)]
     let fail = Arc::clone(&pump.fail_closes);
     #[cfg(test)]
@@ -217,12 +227,15 @@ fn submit_close(
     let retry_rt = rt.clone();
     let (call_id, run_id) = (close.record.call_id.clone(), close.record.run_id.clone());
     let tag = call_id.clone();
-    // Move `permit` into an Option shared with the `try_send` Busy arm so a
-    // full bounded queue retries with backoff off the writer thread instead of
-    // dropping the record.
+    // Move `permit` and `reservation` into shared slots so a full bounded
+    // queue retries with backoff off the writer thread and the reservation
+    // releases ONLY AFTER `commit_proxied_call`'s `after_commit` records
+    // observed spend (AI-55 C3).
     let close_for_busy = close.clone();
     let permit_slot = Arc::new(std::sync::Mutex::new(permit));
     let finish_permit = Arc::clone(&permit_slot);
+    let res_slot = Arc::new(std::sync::Mutex::new(reservation));
+    let finish_res = Arc::clone(&res_slot);
     let sent = handle.submit_coalesced(
         Some(CallCoalesce::Close(tag)),
         move |ctx| {
@@ -236,15 +249,26 @@ fn submit_close(
             if take_one(&prerecord) {
                 ctx.store().insert_call_record(&job_close.record)?;
             }
-            pipeline::commit_proxied_call(ctx, job_close, &runs, &inbox, &leases)
+            pipeline::commit_proxied_call(
+                ctx,
+                job_close,
+                &runs,
+                &inbox,
+                &leases,
+                Some(&reservations),
+            )
         },
         move |outcome| {
             let permit = finish_permit
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
+            let reservation = finish_res.lock().unwrap_or_else(|p| p.into_inner()).take();
             match outcome {
-                Ok(()) => drop(permit),
+                Ok(()) => {
+                    drop(reservation);
+                    drop(permit);
+                }
                 Err(err) => {
                     let is_busy = matches!(err, StoreError::Busy { .. });
                     let next_attempts = if is_busy { attempts } else { attempts + 1 };
@@ -256,6 +280,7 @@ fn submit_close(
                             close.record.run_id.as_str()
                         ));
                         retry_pump.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                        drop(reservation);
                         drop(permit);
                     } else {
                         retry_pump.stats.retried.fetch_add(1, Ordering::Relaxed);
@@ -263,6 +288,7 @@ fn submit_close(
                             Arc::clone(&retry_pump),
                             close,
                             permit,
+                            reservation,
                             next_attempts,
                             is_busy,
                             retry_rt,
@@ -276,11 +302,13 @@ fn submit_close(
         Ok(()) => {}
         Err(StoreError::Busy { .. }) => {
             let permit = permit_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let reservation = res_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
             pump.stats.retried.fetch_add(1, Ordering::Relaxed);
             schedule_close_retry(
                 Arc::clone(&pump),
                 close_for_busy,
                 permit,
+                reservation,
                 attempts,
                 true,
                 rt,

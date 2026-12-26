@@ -673,11 +673,10 @@ pub fn resolve(input: &ResolutionInput) -> PolicyResolution {
         sources.rate = LimitSource::Policy(policy.name.clone());
         policy.limits.rate
     } else {
-        let entry = input
-            .inputs
-            .model
-            .as_deref()
-            .and_then(|model| default_policy.rates.get(model).copied());
+        let entry = input.inputs.model.as_deref().and_then(|model| {
+            crate::domain::pricing_catalog::resolve_model_rate(&default_policy.rates, model)
+                .map(|(_, rate)| rate)
+        });
         if entry.is_some() {
             sources.rate = LimitSource::Default;
         }

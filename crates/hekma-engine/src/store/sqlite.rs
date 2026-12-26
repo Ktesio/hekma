@@ -132,7 +132,7 @@ use crate::ports::{
 /// v33 (Phase 3B): partial indexes `idx_runs_open_parent` (speeds up
 /// descendant walks without scanning ended history) and `idx_runs_open_silent`
 /// (O(1) candidate check in the Lease sweeper) — see [`super::runs_sqlite`].
-pub(crate) const SCHEMA_VERSION: i64 = 33;
+pub(crate) const SCHEMA_VERSION: i64 = 34;
 
 /// Schema v1 DDL: registry+lifecycle table and the append-only Usage Ledger.
 ///
@@ -913,6 +913,11 @@ fn migrate(
     // Runs so the Lease sweeper and descendant walks avoid scanning ended history.
     if version < 33 {
         super::runs_sqlite::migrate_runs_step(conn, 33, super::runs_sqlite::V33_DDL)?;
+    }
+    // v34 adds rolling UTC time-window / binding rollups, per-Policy window
+    // limits, and per-model rate tiers / pricing catalog provenance.
+    if version < 34 {
+        super::window_sqlite::migrate_v34(conn)?;
     }
     Ok(notes)
 }

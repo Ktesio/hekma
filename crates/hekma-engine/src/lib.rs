@@ -327,3 +327,13 @@ pub use ports::{GuaranteeLevel, MemoryBackingKind, MemoryBackingStatus};
 pub use hekma_adapter_api::{
     Capability, CapabilityDeclaration, EffectiveCapabilities, MeteringSource, OsId, SupportLevel,
 };
+
+// Phase 4A: rolling time-window budgets, binding-level caps, opt-in versioned
+// pricing catalog, richer rate tiers, and rich telemetry metric observations.
+pub use domain::{
+    builtin_catalog, cost_micros_tiered, resolve_model_rate, resolve_model_rate_tiers,
+    resolve_rate_tiers, resolve_strict_reservation, resolve_window_budget, CatalogEntry,
+    CatalogLoadOutcome, MetricObservation, PriceProvenance, RateTiers, TimeWindow, UtcBuckets,
+    WindowBreach, WindowBudget, WindowBudgetEvaluator, WindowScopeKind, WindowTotals,
+    BUILTIN_CATALOG_NAME, BUILTIN_CATALOG_VERSION,
+};

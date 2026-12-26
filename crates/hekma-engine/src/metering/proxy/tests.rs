@@ -40,6 +40,8 @@ fn run_entry(id: &str, parent: Option<&str>, upstream: Option<&str>) -> RunEntry
         upstream: upstream.map(Arc::from),
         custody: None,
         identity: None,
+        strict_reservation: false,
+        strict_observed_cost: crate::domain::Micros::ZERO,
     }
 }
 
@@ -1878,6 +1880,7 @@ fn streaming_sse_edge_cases_cover_bodyless_413_idle_timeout_disconnect_and_gzip_
         },
         None,
         false,
+        None,
         None,
     );
     assert_eq!(

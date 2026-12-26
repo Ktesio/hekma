@@ -276,6 +276,8 @@ pub(crate) fn ingest(
                 input: deltas[0],
                 output: deltas[1],
                 cached: deltas[2],
+                cache_write: None,
+                reasoning: None,
             },
             source: TELEMETRY_SOURCE,
             call_id: None,

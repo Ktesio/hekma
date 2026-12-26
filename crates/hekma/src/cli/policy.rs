@@ -48,6 +48,16 @@ pub struct LimitFlags {
     pub rate_input: Option<String>,
     pub rate_output: Option<String>,
     pub rate_cached: Option<String>,
+    pub rate_cache_write: Option<String>,
+    pub rate_reasoning: Option<String>,
+    pub tokens_hourly: Option<u64>,
+    pub tokens_daily: Option<u64>,
+    pub tokens_monthly: Option<u64>,
+    pub dollars_hourly: Option<String>,
+    pub dollars_daily: Option<String>,
+    pub dollars_monthly: Option<String>,
+    pub binding_tokens_cumulative: Option<u64>,
+    pub binding_dollars_cumulative: Option<String>,
 }
 
 /// `hekma policy create|change` arguments.
@@ -315,17 +325,29 @@ pub fn list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
 pub fn show(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let engine = open_read_only_engine()?;
     let policy = engine.blocking().policy(name).map_err(engine_error)?;
+    let window_limits = engine
+        .blocking()
+        .get_policy_window_limits(name)
+        .unwrap_or_else(|_| hekma_engine::WindowBudget::none());
+    let rate_tiers = engine
+        .blocking()
+        .get_policy_rate_tiers(name)
+        .unwrap_or_default();
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "schema_version": POLICY_DOCUMENT_SCHEMA_VERSION,
-                "policy": policy,
-            }))?
-        );
+        let mut doc = json!({
+            "schema_version": POLICY_DOCUMENT_SCHEMA_VERSION,
+            "policy": policy,
+        });
+        if window_limits.is_set() {
+            doc["window_limits"] = serde_json::to_value(window_limits)?;
+        }
+        if !rate_tiers.is_empty() {
+            doc["rate_tiers"] = serde_json::to_value(rate_tiers)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
-    policy_card(ui::Look::stdout(), &policy).print();
+    policy_card_with_finops(ui::Look::stdout(), &policy, &window_limits, &rate_tiers).print();
     Ok(())
 }
 
@@ -352,7 +374,22 @@ fn rate_text(
 }
 
 /// `hekma policy show` (plan PR 2.5b): one card, a line per set limit.
+#[cfg(test)]
 fn policy_card(look: ui::Look, policy: &PolicyRecord) -> ui::card::Card {
+    policy_card_with_finops(
+        look,
+        policy,
+        &hekma_engine::WindowBudget::none(),
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+fn policy_card_with_finops(
+    look: ui::Look,
+    policy: &PolicyRecord,
+    window_limits: &hekma_engine::WindowBudget,
+    rate_tiers: &std::collections::BTreeMap<String, hekma_engine::RateTiers>,
+) -> ui::card::Card {
     let limits = &policy.limits;
     let mut fields = vec![(
         "SELECTOR".to_string(),
@@ -383,6 +420,53 @@ fn policy_card(look: ui::Look, policy: &PolicyRecord) -> ui::card::Card {
         "DOLLARS CUMULATIVE (est.)",
         limits.dollars_cumulative_micros.map(render_micros),
     );
+    field(
+        "TOKENS HOURLY",
+        window_limits.hourly_tokens.map(|t| t.to_string()),
+    );
+    field(
+        "TOKENS DAILY",
+        window_limits.daily_tokens.map(|t| t.to_string()),
+    );
+    field(
+        "TOKENS MONTHLY",
+        window_limits.monthly_tokens.map(|t| t.to_string()),
+    );
+    field(
+        "DOLLARS HOURLY (est.)",
+        window_limits
+            .hourly_dollars_micros
+            .and_then(|m| u64::try_from(m.get()).ok())
+            .map(render_micros),
+    );
+    field(
+        "DOLLARS DAILY (est.)",
+        window_limits
+            .daily_dollars_micros
+            .and_then(|m| u64::try_from(m.get()).ok())
+            .map(render_micros),
+    );
+    field(
+        "DOLLARS MONTHLY (est.)",
+        window_limits
+            .monthly_dollars_micros
+            .and_then(|m| u64::try_from(m.get()).ok())
+            .map(render_micros),
+    );
+    field(
+        "BINDING TOKENS CUMULATIVE",
+        window_limits
+            .binding_cumulative_tokens
+            .map(|t| t.to_string()),
+    );
+    field(
+        "BINDING DOLLARS CUMULATIVE (est.)",
+        window_limits
+            .binding_cumulative_dollars_micros
+            .and_then(|m| u64::try_from(m.get()).ok())
+            .map(render_micros),
+    );
+    let _ = rate_tiers;
     field("ON BREACH", limits.breach_action.map(action_str));
     field(
         "SCENT-CHECK",
@@ -599,6 +683,7 @@ pub fn create(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     let change = change_from(&args, true)?;
+    let finops_patch = parse_window_and_tier_flags(args.rate_for.as_deref(), &args.limits)?;
     if !args.dry_run
         && !confirm_write(
             Write::Create(&change),
@@ -635,6 +720,7 @@ pub fn create(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(routed_error)?
                 .value,
         );
+        apply_parsed_window_and_tier_flags(&args.name, &finops_patch, false)?;
         (outcome, Vec::new())
     };
     print_outcome(
@@ -650,6 +736,7 @@ pub fn create(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
 /// `hekma policy change <name> ...`.
 pub fn change(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
     let change = change_from(&args, false)?;
+    let finops_patch = parse_window_and_tier_flags(args.rate_for.as_deref(), &args.limits)?;
     if !args.dry_run
         && !confirm_write(
             Write::Change(&change),
@@ -707,6 +794,7 @@ pub fn change(args: WriteArgs) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(routed_error)?
             .value,
         );
+        apply_parsed_window_and_tier_flags(&args.name, &finops_patch, true)?;
         (outcome, Vec::new())
     };
     print_outcome(
@@ -750,6 +838,215 @@ pub fn delete(
         return Ok(());
     }
     print_outcome("delete", name, &outcome, &breaches, dry_run, json)
+}
+
+struct ParsedRateTier {
+    model: String,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
+    base: Option<hekma_engine::Rate>,
+}
+
+/// Validated window-budget & extended-rate-tier patch parsed BEFORE any
+/// Policy mutation or `--dry-run` (AI-55 H5).
+struct ParsedFinopsFlags {
+    window: hekma_engine::WindowBudget,
+    rate_tier: Option<ParsedRateTier>,
+}
+
+fn parse_window_and_tier_flags(
+    rate_for: Option<&str>,
+    flags: &LimitFlags,
+) -> Result<ParsedFinopsFlags, Box<dyn std::error::Error>> {
+    let mut window = hekma_engine::WindowBudget::none();
+    window.hourly_tokens = flags.tokens_hourly;
+    window.daily_tokens = flags.tokens_daily;
+    window.monthly_tokens = flags.tokens_monthly;
+    window.hourly_dollars_micros = flags
+        .dollars_hourly
+        .as_deref()
+        .map(|v| dollars("dollars-hourly", v).map(|m| Micros(m as i64)))
+        .transpose()?;
+    window.daily_dollars_micros = flags
+        .dollars_daily
+        .as_deref()
+        .map(|v| dollars("dollars-daily", v).map(|m| Micros(m as i64)))
+        .transpose()?;
+    window.monthly_dollars_micros = flags
+        .dollars_monthly
+        .as_deref()
+        .map(|v| dollars("dollars-monthly", v).map(|m| Micros(m as i64)))
+        .transpose()?;
+    window.binding_cumulative_tokens = flags.binding_tokens_cumulative;
+    window.binding_cumulative_dollars_micros = flags
+        .binding_dollars_cumulative
+        .as_deref()
+        .map(|v| dollars("binding-dollars-cumulative", v).map(|m| Micros(m as i64)))
+        .transpose()?;
+    let rate_tier = if flags.rate_cache_write.is_some() || flags.rate_reasoning.is_some() {
+        let Some(model) = rate_for else {
+            return Err(invalid(
+                "--rate-cache-write and --rate-reasoning require --rate-for <MODEL>",
+            ));
+        };
+        let cw = flags
+            .rate_cache_write
+            .as_deref()
+            .map(|v| dollars("rate-cache-write", v))
+            .transpose()?;
+        let reasoning = flags
+            .rate_reasoning
+            .as_deref()
+            .map(|v| dollars("rate-reasoning", v))
+            .transpose()?;
+        let base = rate_from(flags)?;
+        Some(ParsedRateTier {
+            model: model.to_string(),
+            cache_write: cw,
+            reasoning,
+            base,
+        })
+    } else {
+        None
+    };
+    Ok(ParsedFinopsFlags { window, rate_tier })
+}
+
+/// Persist validated rolling UTC window / binding-cumulative ceilings and
+/// extended rate tiers onto `name`, merging with existing values on `change`
+/// so omitted sibling fields are never wiped (AI-55 H5).
+fn apply_parsed_window_and_tier_flags(
+    name: &str,
+    parsed: &ParsedFinopsFlags,
+    merge_existing: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if parsed.window.is_set() {
+        let effective = if merge_existing {
+            let existing = route(
+                "GET",
+                &format!("/v0/policies/{}/window-limits", segment(name)),
+                None,
+            )
+            .ok()
+            .and_then(|r| r.value)
+            .and_then(|v| serde_json::from_value::<hekma_engine::WindowBudget>(v).ok())
+            .unwrap_or_else(hekma_engine::WindowBudget::none);
+            parsed.window.merge_fallback(&existing)
+        } else {
+            parsed.window
+        };
+        route(
+            "PUT",
+            &format!("/v0/policies/{}/window-limits", segment(name)),
+            Some(serde_json::to_value(effective)?),
+        )
+        .map_err(routed_error)?;
+    }
+    if let Some(ParsedRateTier {
+        model,
+        cache_write: cw,
+        reasoning,
+        base,
+    }) = &parsed.rate_tier
+    {
+        let existing_tier = if merge_existing {
+            route(
+                "GET",
+                &format!("/v0/policies/{}/rate-tiers", segment(name)),
+                None,
+            )
+            .ok()
+            .and_then(|r| r.value)
+            .and_then(|v| {
+                serde_json::from_value::<std::collections::BTreeMap<String, hekma_engine::RateTiers>>(
+                    v,
+                )
+                .ok()
+            })
+            .and_then(|map| map.get(model).copied())
+        } else {
+            None
+        };
+        let mut tiers = existing_tier
+            .unwrap_or_else(|| hekma_engine::RateTiers::from_rate(base.unwrap_or_default()));
+        if let Some(b) = base {
+            tiers.base = *b;
+        }
+        if let Some(v) = cw {
+            tiers = tiers.with_cache_write(*v);
+        }
+        if let Some(v) = reasoning {
+            tiers = tiers.with_reasoning(*v);
+        }
+        route(
+            "PUT",
+            &format!(
+                "/v0/policies/{}/rate-tiers/{}",
+                segment(name),
+                segment(model)
+            ),
+            Some(serde_json::to_value(tiers)?),
+        )
+        .map_err(routed_error)?;
+    }
+    Ok(())
+}
+
+/// `hekma policy load-catalog <name> <catalog> [--overwrite] [--dry-run] [--json]`
+/// (Phase 4A / PR 4.2, Ruling A3).
+pub fn load_catalog(
+    name: &str,
+    catalog: &str,
+    overwrite: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let outcome: hekma_engine::CatalogLoadOutcome = if dry_run {
+        let engine = open_read_only_engine()?;
+        engine
+            .blocking()
+            .load_pricing_catalog(name, catalog, overwrite, true)
+            .map_err(engine_error)?
+    } else {
+        let val = route(
+            "POST",
+            &format!("/v0/policies/{}/load-catalog", segment(name)),
+            Some(json!({
+                "catalog": catalog,
+                "overwrite": overwrite,
+                "dry_run": false,
+            })),
+        )
+        .map_err(routed_error)?
+        .value
+        .ok_or_else(|| invalid("empty response from Service Host"))?;
+        serde_json::from_value(val)?
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema_version": POLICY_DOCUMENT_SCHEMA_VERSION,
+                "outcome": outcome,
+            }))?
+        );
+        return Ok(());
+    }
+    let verb = if outcome.dry_run {
+        "would load"
+    } else {
+        "loaded"
+    };
+    println!(
+        "{verb} pricing catalog `{}` ({}) into Policy `{}`: {} added, {} updated, {} skipped",
+        outcome.catalog,
+        outcome.catalog_version,
+        outcome.policy,
+        outcome.added,
+        outcome.updated,
+        outcome.skipped,
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1178,5 +1475,60 @@ mod tests {
             rendered.contains("RATE gpt-4o") && rendered.contains("cached per 1M tokens"),
             "{rendered}"
         );
+
+        // Exercise parse_window_and_tier_flags across all 8 window fields & extended rate tiers.
+        let full_flags = LimitFlags {
+            tokens_hourly: Some(1_000),
+            tokens_daily: Some(10_000),
+            tokens_monthly: Some(100_000),
+            dollars_hourly: Some("1.50".to_string()),
+            dollars_daily: Some("15".to_string()),
+            dollars_monthly: Some("150.25".to_string()),
+            binding_tokens_cumulative: Some(500_000),
+            binding_dollars_cumulative: Some("250".to_string()),
+            rate_input: Some("3.00".to_string()),
+            rate_output: Some("15.00".to_string()),
+            rate_cached: Some("0.30".to_string()),
+            rate_cache_write: Some("3.75".to_string()),
+            rate_reasoning: Some("30.00".to_string()),
+            ..LimitFlags::default()
+        };
+        let parsed = parse_window_and_tier_flags(Some("claude-sonnet-4"), &full_flags).unwrap();
+        assert_eq!(parsed.window.hourly_tokens, Some(1_000));
+        assert_eq!(parsed.window.daily_tokens, Some(10_000));
+        assert_eq!(parsed.window.monthly_tokens, Some(100_000));
+        assert_eq!(parsed.window.hourly_dollars_micros, Some(Micros(1_500_000)));
+        assert_eq!(parsed.window.daily_dollars_micros, Some(Micros(15_000_000)));
+        assert_eq!(
+            parsed.window.monthly_dollars_micros,
+            Some(Micros(150_250_000))
+        );
+        assert_eq!(parsed.window.binding_cumulative_tokens, Some(500_000));
+        assert_eq!(
+            parsed.window.binding_cumulative_dollars_micros,
+            Some(Micros(250_000_000))
+        );
+        let tier = parsed.rate_tier.expect("rate tier parsed");
+        assert_eq!(tier.model, "claude-sonnet-4");
+        assert_eq!(tier.cache_write, Some(3_750_000));
+        assert_eq!(tier.reasoning, Some(30_000_000));
+
+        // Omitting --rate-for when --rate-cache-write or --rate-reasoning is set fails clearly.
+        let err = parse_window_and_tier_flags(None, &full_flags)
+            .err()
+            .expect("must fail without --rate-for");
+        assert!(err.to_string().contains("--rate-for"), "{err}");
+
+        // Invalid dollar string in window flags fails validation.
+        let bad_flags = LimitFlags {
+            dollars_hourly: Some("not-a-number".to_string()),
+            ..LimitFlags::default()
+        };
+        assert!(parse_window_and_tier_flags(None, &bad_flags).is_err());
+
+        // Empty flags yield an unset WindowBudget and no rate_tier.
+        let empty_parsed = parse_window_and_tier_flags(None, &LimitFlags::default()).unwrap();
+        assert!(!empty_parsed.window.is_set());
+        assert!(empty_parsed.rate_tier.is_none());
     }
 }

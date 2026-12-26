@@ -1732,3 +1732,107 @@ pub(crate) fn policy_matched_runs(
     }
     Ok(matched)
 }
+
+impl Registry {
+    /// Persist rolling UTC window and binding-cumulative ceilings for `policy_name`
+    /// (Phase 4A / PR 4.1).
+    pub(crate) fn set_policy_window_limits(
+        &self,
+        policy_name: &str,
+        budget: crate::domain::WindowBudget,
+    ) -> Result<(), RunError> {
+        if self.policy(policy_name)?.is_none() {
+            return Err(RunError::PolicyNotFound {
+                name: policy_name.to_string(),
+            });
+        }
+        let name = policy_name.to_string();
+        self.writer
+            .call(move |ctx| ctx.store().set_policy_window_limits(&name, &budget))?;
+        Ok(())
+    }
+
+    /// Read rolling UTC window and binding-cumulative ceilings for `policy_name`.
+    pub(crate) fn get_policy_window_limits(
+        &self,
+        policy_name: &str,
+    ) -> Result<crate::domain::WindowBudget, RunError> {
+        if self.policy(policy_name)?.is_none() {
+            return Err(RunError::PolicyNotFound {
+                name: policy_name.to_string(),
+            });
+        }
+        Ok(self.store.get_policy_window_limits(policy_name)?)
+    }
+
+    /// Persist extended rate tiers + provenance for `(policy_name, model)`.
+    pub(crate) fn set_policy_rate_tier(
+        &self,
+        policy_name: &str,
+        model: &str,
+        tiers: crate::domain::RateTiers,
+    ) -> Result<(), RunError> {
+        if self.policy(policy_name)?.is_none() {
+            return Err(RunError::PolicyNotFound {
+                name: policy_name.to_string(),
+            });
+        }
+        let p = policy_name.to_string();
+        let m = model.to_string();
+        self.writer
+            .call(move |ctx| ctx.store().set_policy_rate_tier(&p, &m, &tiers))?;
+        Ok(())
+    }
+
+    /// Persist a batch of extended rate tiers + provenance atomically in ONE
+    /// store writer transaction (used by `load_pricing_catalog`, AI-55 H5).
+    pub(crate) fn set_policy_rate_tiers_batch(
+        &self,
+        policy_name: &str,
+        entries: Vec<(String, crate::domain::RateTiers)>,
+    ) -> Result<(), RunError> {
+        if self.policy(policy_name)?.is_none() {
+            return Err(RunError::PolicyNotFound {
+                name: policy_name.to_string(),
+            });
+        }
+        let p = policy_name.to_string();
+        self.writer.call(move |ctx| {
+            for (model, tiers) in &entries {
+                ctx.store().set_policy_rate_tier(&p, model, tiers)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Read extended rate tiers + provenance for `policy_name`.
+    pub(crate) fn get_policy_rate_tiers(
+        &self,
+        policy_name: &str,
+    ) -> Result<BTreeMap<String, crate::domain::RateTiers>, RunError> {
+        let Some(policy) = self.policy(policy_name)? else {
+            return Err(RunError::PolicyNotFound {
+                name: policy_name.to_string(),
+            });
+        };
+        Ok(self
+            .store
+            .get_policy_rate_tiers(policy_name, &policy.rates)?)
+    }
+
+    /// Read current UTC rolling window + cumulative totals for `(scope_kind, scope_key)`.
+    pub(crate) fn window_usage(
+        &self,
+        scope_kind: crate::domain::WindowScopeKind,
+        scope_key: &str,
+    ) -> Result<crate::domain::WindowTotals, RunError> {
+        let now = now_rfc3339();
+        let Some(buckets) = crate::domain::UtcBuckets::from_rfc3339(&now) else {
+            return Ok(crate::domain::WindowTotals::default());
+        };
+        Ok(self
+            .store
+            .read_window_totals(scope_kind, scope_key, &buckets)?)
+    }
+}

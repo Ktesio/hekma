@@ -23,6 +23,7 @@ pub mod attributes;
 pub mod client;
 pub(crate) mod intake;
 pub mod payload;
+pub mod spool;
 pub mod task;
 pub mod v2;
 
@@ -30,7 +31,7 @@ pub mod v2;
 // carries OtlpOptions; the serve path builds the exporter handle).
 #[allow(unused_imports)]
 pub(crate) use task::ExporterConfig;
-pub use task::OtlpExporter;
+pub use task::{OtlpExporter, OtlpHealthSnapshot, SharedOtlpHealth};
 
 use std::fmt;
 
@@ -141,6 +142,10 @@ pub struct OtlpOptions {
     /// Story 24-5 (`--otlp-ca-file`): a PEM root to trust for an
     /// `https://` collector, beside the vendored public roots.
     pub ca_file: Option<std::path::PathBuf>,
+    /// Phase 4A (PR 4.3, `--otlp-spool-dir`): optional bounded on-disk
+    /// ring-spool directory (16 MiB cap) so failed OTLP batches survive
+    /// collector outages and host restarts.
+    pub spool_dir: Option<std::path::PathBuf>,
 }
 
 impl OtlpOptions {
@@ -310,6 +315,7 @@ impl OtlpOptions {
                 (!self.label_keys.is_empty(), "--otlp-label-keys"),
                 (self.label_cardinality.is_some(), "--otlp-label-cardinality"),
                 (self.ca_file.is_some(), "--otlp-ca-file"),
+                (self.spool_dir.is_some(), "--otlp-spool-dir"),
             ] {
                 if set {
                     return Err(format!(
@@ -404,6 +410,7 @@ impl fmt::Debug for OtlpOptions {
             .field("label_keys", &self.label_keys)
             .field("label_cardinality", &self.label_cardinality)
             .field("ca_file", &self.ca_file)
+            .field("spool_dir", &self.spool_dir)
             .finish()
     }
 }

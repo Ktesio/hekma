@@ -194,6 +194,39 @@ pub(crate) fn parse_response_usage_and_model(
     (usage, model)
 }
 
+/// Extract optional extended billing tiers `(cache_write_tokens, reasoning_tokens)`
+/// from a non-streaming JSON provider response (Phase 4A / PR 4.2):
+/// - Anthropic: `usage.cache_creation_input_tokens`
+/// - OpenAI Chat: `usage.completion_tokens_details.reasoning_tokens`
+/// - OpenAI Responses: `usage.output_tokens_details.reasoning_tokens`
+/// - Gemini: `usageMetadata.thoughtsTokenCount`
+pub(crate) fn parse_extended_usage_tiers(body: &[u8]) -> (Option<u64>, Option<u64>) {
+    if !contains_bytes(body, b"cache_creation_input_tokens")
+        && !contains_bytes(body, b"reasoning_tokens")
+        && !contains_bytes(body, b"thoughtsTokenCount")
+    {
+        return (None, None);
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    let cache_write = val
+        .pointer("/usage/cache_creation_input_tokens")
+        .and_then(|v| v.as_u64());
+    let reasoning = val
+        .pointer("/usage/completion_tokens_details/reasoning_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            val.pointer("/usage/output_tokens_details/reasoning_tokens")
+                .and_then(|v| v.as_u64())
+        })
+        .or_else(|| {
+            val.pointer("/usageMetadata/thoughtsTokenCount")
+                .and_then(|v| v.as_u64())
+        });
+    (cache_write, reasoning)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_openai_usage(body: &[u8]) -> Option<(u64, u64, u64)> {
     if !contains_bytes(body, b"\"usage\"") && !contains_bytes(body, b"\"usageMetadata\"") {
@@ -338,6 +371,8 @@ pub(crate) struct SseUsageTap {
     event_overflow: bool,
     anthropic: Option<AnthropicStreamState>,
     usage: Option<(u64, u64, u64)>,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
     model: Option<String>,
 }
 
@@ -353,12 +388,18 @@ impl SseUsageTap {
             event_overflow: false,
             anthropic: None,
             usage: None,
+            cache_write: None,
+            reasoning: None,
             model: None,
         }
     }
 
     pub(crate) fn usage(&self) -> Option<(u64, u64, u64)> {
         self.usage
+    }
+
+    pub(crate) fn extended_tiers(&self) -> (Option<u64>, Option<u64>) {
+        (self.cache_write, self.reasoning)
     }
 
     pub(crate) fn model(&self) -> Option<&str> {
@@ -524,6 +565,15 @@ impl SseUsageTap {
 
         if !has_usage {
             return;
+        }
+        // Phase 4A (AI-55 H3): extract Anthropic cache_creation_input_tokens
+        // and OpenAI/Gemini reasoning/thoughts tokens on streaming SSE frames.
+        let (cw, reasoning) = parse_extended_usage_tiers(&payload);
+        if let Some(v) = cw {
+            self.cache_write = Some(self.cache_write.map_or(v, |prev| prev.max(v)));
+        }
+        if let Some(v) = reasoning {
+            self.reasoning = Some(self.reasoning.map_or(v, |prev| prev.max(v)));
         }
 
         let kind = env

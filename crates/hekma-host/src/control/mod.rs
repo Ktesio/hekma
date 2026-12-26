@@ -95,6 +95,8 @@ pub(crate) struct ApiState {
     /// Story 24-2: what `GET /v0/host` answers (this host's mode and the
     /// service-manager check, settled at start).
     pub(crate) host: Arc<serde_json::Value>,
+    /// Phase 4A (PR 4.3): live OTLP exporter health snapshot for `GET /v0/telemetry`.
+    pub(crate) otlp_health: crate::otlp::SharedOtlpHealth,
 }
 
 /// The API's request activity (story 21-4): how many authenticated requests
@@ -415,6 +417,27 @@ fn router(state: ApiState) -> Router {
                 .patch(routes::policy_change)
                 .delete(routes::policy_delete),
         )
+        // Phase 4A (PR 4.1 + 4.2 + 4.3): opt-in pricing catalog load, rolling
+        // UTC window / binding caps, window usage readback, and OTLP exporter
+        // health.
+        .route(
+            "/v0/policies/{name}/load-catalog",
+            post(routes::policy_load_catalog),
+        )
+        .route(
+            "/v0/policies/{name}/window-limits",
+            get(routes::policy_window_limits_get).put(routes::policy_window_limits_put),
+        )
+        .route(
+            "/v0/policies/{name}/rate-tiers/{model}",
+            put(routes::policy_rate_tier_put),
+        )
+        .route(
+            "/v0/policies/{name}/rate-tiers",
+            get(routes::policy_rate_tiers_get),
+        )
+        .route("/v0/window-usage", get(routes::window_usage_get))
+        .route("/v0/telemetry", get(routes::telemetry_health))
         // Endpoint bindings (story 23-1, Operator bearer only — the other
         // credential classes are refused on this family): the Operator
         // surface the shared Metering Proxy routes on, with per-binding
@@ -536,6 +559,9 @@ pub(crate) mod test_support {
                 auth_diagnostics: auth::AuthDiagnostics::new(None, auth::AuthDiagnostics::INTERVAL),
                 upgrade: Arc::new(tokio::sync::Notify::new()),
                 host: Arc::new(serde_json::json!({ "handoff": false })),
+                otlp_health: Arc::new(std::sync::RwLock::new(
+                    crate::otlp::OtlpHealthSnapshot::default(),
+                )),
             };
             // Leak the engine (never dropped) and the temp root.
             std::mem::forget(engine);
@@ -577,6 +603,9 @@ pub(crate) mod test_support {
                 auth_diagnostics: auth::AuthDiagnostics::new(None, auth::AuthDiagnostics::INTERVAL),
                 upgrade: Arc::new(tokio::sync::Notify::new()),
                 host: Arc::new(serde_json::json!({ "handoff": false })),
+                otlp_health: Arc::new(std::sync::RwLock::new(
+                    crate::otlp::OtlpHealthSnapshot::default(),
+                )),
             };
             std::mem::forget(engine);
             let _ = tx.send((state, shutdown_tx));
@@ -656,6 +685,7 @@ impl BoundListeners {
     /// task writes through it if it ends BEFORE the shutdown signal — the
     /// API is down for the rest of the host's life and that must be
     /// VISIBLE, not silent (AI-18).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn serve(
         self,
         engine: Arc<hekma_engine::Engine>,
@@ -664,6 +694,7 @@ impl BoundListeners {
         sink: DiagnosticSink,
         set_token_ttl: Option<Duration>,
         host: serde_json::Value,
+        otlp_health: crate::otlp::SharedOtlpHealth,
     ) -> Result<ControlApi, String> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = Activity::new();
@@ -684,6 +715,7 @@ impl BoundListeners {
             ),
             upgrade: Arc::new(tokio::sync::Notify::new()),
             host: Arc::new(host),
+            otlp_health,
         };
         let upgrade = Arc::clone(&state.upgrade);
         let (fatal_tx, _fatal_rx) = watch::channel(None);

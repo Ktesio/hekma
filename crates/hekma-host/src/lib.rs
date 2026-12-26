@@ -1184,6 +1184,8 @@ where
         }));
     }
     drop(discovery);
+    let otlp_health: otlp::SharedOtlpHealth =
+        Arc::new(std::sync::RwLock::new(otlp::OtlpHealthSnapshot::default()));
     let api = match rt.block_on(bound.serve(
         Arc::clone(&engine),
         resolver,
@@ -1191,6 +1193,7 @@ where
         notifier.sink.clone(),
         set_token_ttl_override,
         host_doc,
+        Arc::clone(&otlp_health),
     )) {
         Ok(api) => api,
         Err(message) => {
@@ -1253,10 +1256,19 @@ where
                     std::sync::Arc::new(move || engine.export_counters())
                 }),
                 shared_headers: shared_otlp_headers.clone(),
+                spool_dir: otlp_options.spool_dir.clone(),
+                health: Some(Arc::clone(&otlp_health)),
             };
             let rx = engine.subscribe();
-            let exporter =
-                rt.block_on(async { otlp::OtlpExporter::start(rx, config, notifier.sink.clone()) });
+            let metrics_rx = engine.subscribe_metrics();
+            let exporter = rt.block_on(async {
+                otlp::OtlpExporter::start_with_metrics(
+                    rx,
+                    Some(metrics_rx),
+                    config,
+                    notifier.sink.clone(),
+                )
+            });
             Some(exporter)
         }
     };
