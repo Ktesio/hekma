@@ -2325,12 +2325,9 @@ fn shim_exe_from(value: Option<&str>) -> Option<PathBuf> {
         Some("1") | Some("on") | Some("true") => std::env::current_exe().ok(),
         Some("0") | Some("off") | Some("false") => None,
         None | Some("") => {
-            #[cfg(unix)]
-            {
+            if !matches!(hekma_engine::OsId::current(), hekma_engine::OsId::Windows) {
                 std::env::current_exe().ok()
-            }
-            #[cfg(not(unix))]
-            {
+            } else {
                 None
             }
         }
@@ -2614,13 +2611,10 @@ mod identity_headers_note_tests {
     fn the_shim_switch_defaults_on_on_unix_and_respects_opt_out() {
         assert!(super::shim_exe_from(Some("1")).is_some());
         assert!(super::shim_exe_from(Some("on")).is_some());
-        #[cfg(unix)]
-        {
+        if !matches!(hekma_engine::OsId::current(), hekma_engine::OsId::Windows) {
             assert!(super::shim_exe_from(None).is_some());
             assert!(super::shim_exe_from(Some("")).is_some());
-        }
-        #[cfg(not(unix))]
-        {
+        } else {
             assert!(super::shim_exe_from(None).is_none());
         }
         for off in [Some("0"), Some("off"), Some("false"), Some("maybe")] {

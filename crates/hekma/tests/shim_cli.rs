@@ -347,7 +347,15 @@ fn crash_with(mode: Option<&str>) -> (i64, Option<String>, bool, String) {
     let (posture, kept, cleaned) = match mode {
         Some("off") => ("off", 0, 1),
         Some("on") => ("on", 1, 0),
-        _ => (if cfg!(unix) { "on" } else { "unknown" }, 1, 0),
+        _ => (
+            if std::env::consts::FAMILY == "unix" {
+                "on"
+            } else {
+                "unknown"
+            },
+            1,
+            0,
+        ),
     };
     assert_eq!(recovery["change"], "recovered", "{recovery}");
     assert_eq!(recovery["posture"], posture, "{recovery}");
@@ -393,7 +401,7 @@ fn after_a_crash_with_handoff_on_or_unchosen_the_next_host_keeps_its_agents() {
     assert!(log.contains("reconnected to its 1 agent(s): svc"), "{log}");
     let (_pid, cause, alive_after, log) = crash_with(None);
     assert!(alive_after && cause.is_none(), "kept: {cause:?}");
-    if cfg!(unix) {
+    if std::env::consts::FAMILY == "unix" {
         assert!(log.contains("reconnected to its 1 agent(s): svc"), "{log}");
     } else {
         assert!(log.contains("adopted, not stopped: svc"), "{log}");

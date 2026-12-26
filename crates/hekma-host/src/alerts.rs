@@ -340,37 +340,34 @@ async fn deliver_webhook_with_client(
 }
 
 fn send_desktop_notification(alert: &AlertNotification) {
-    #[cfg(target_os = "macos")]
-    {
-        // Pass title & summary strictly via AppleScript argv so untrusted text
-        // can never break out of string literals or inject AppleScript.
-        let _ = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 1 of argv) with title (item 2 of argv)",
-                "-e",
-                "end run",
-                "--",
-                &alert.summary,
-                &alert.title,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("notify-send")
-            .args(["--", &alert.title, &alert.summary])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = alert;
+    match hekma_engine::OsId::current() {
+        hekma_engine::OsId::Macos => {
+            // Pass title & summary strictly via AppleScript argv so untrusted text
+            // can never break out of string literals or inject AppleScript.
+            let _ = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 1 of argv) with title (item 2 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    &alert.summary,
+                    &alert.title,
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        hekma_engine::OsId::Linux => {
+            let _ = std::process::Command::new("notify-send")
+                .args(["--", &alert.title, &alert.summary])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        _ => {}
     }
 }
 

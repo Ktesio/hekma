@@ -545,7 +545,7 @@ pub async fn apply_declarative(
 
 /// Run a bounded (30s) `pre_start` or `pre_stop` shell hook cleanly.
 pub fn run_lifecycle_hook(phase: &str, command: &str, cwd: &Path) -> Result<(), String> {
-    let mut cmd = if cfg!(windows) {
+    let mut cmd = if matches!(hekma_engine::OsId::current(), hekma_engine::OsId::Windows) {
         let mut c = std::process::Command::new("cmd");
         c.args(["/C", command]);
         c
