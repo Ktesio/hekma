@@ -1294,86 +1294,18 @@ where
                         }
                     } => {}
                 }
-                let mut errors: Vec<String> = Vec::new();
-                if let Some(name) = &bearer_name {
-                    let secret_res =
-                        hekma_engine::ports::CompositeSecretResolver::env_then_file(
-                            secrets_file.clone(),
-                        );
-                    match secret_res.require(name) {
-                        Ok(sec) if !sec.expose_secret().is_empty() => {
-                            let changed = resolver_for_reload.replace([
-                                (
-                                    local_token_for_reload.as_str(),
-                                    control::CredentialClass::OperatorBearer,
-                                ),
-                                (
-                                    sec.expose_secret(),
-                                    control::CredentialClass::OperatorBearer,
-                                ),
-                            ]);
-                            if changed {
-                                reload_notifier.note(
-                                    "reloaded control API bearer secret live (new credential active)",
-                                );
-                            }
-                        }
-                        Ok(_) => errors.push(format!(
-                            "bearer secret {name:?} resolved empty; keeping previous credential"
-                        )),
-                        Err(err) => {
-                            let reason = match err {
-                                hekma_engine::ports::SecretError::FileUnreadable { .. } => {
-                                    "secrets file could not be read or parsed".to_string()
-                                }
-                                other => other.to_string(),
-                            };
-                            errors.push(format!(
-                                "could not reload bearer secret {name:?} ({reason}); keeping previous credential"
-                            ));
-                        }
-                    }
-                }
-                if let Some(cert_res) = &control_cert_resolver {
-                    if let Err(err) = cert_res.reload() {
-                        errors.push(format!(
-                            "could not reload control API TLS cert ({err}); keeping previous cert"
-                        ));
-                    }
-                }
-                if let Some(cert_res) = &proxy_cert_resolver {
-                    if let Err(err) = cert_res.reload() {
-                        errors.push(format!(
-                            "could not reload metering proxy TLS cert ({err}); keeping previous cert"
-                        ));
-                    }
-                }
-                if let Some(slot) = &otlp_headers_slot {
-                    let secret_res =
-                        hekma_engine::ports::CompositeSecretResolver::env_then_file(
-                            secrets_file.clone(),
-                        );
-                    match otlp_opts_reload.resolve_headers(&secret_res) {
-                        Ok(next) => {
-                            let mut guard = slot.write().unwrap_or_else(|p| p.into_inner());
-                            *guard = next;
-                        }
-                        Err(_) => {
-                            errors.push(
-                                "could not reload OTLP secret headers (secrets file or referenced \
-                                 header secret could not be resolved); keeping previous headers"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-                if !errors.is_empty()
-                    && last_err_note
-                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60))
-                {
-                    last_err_note = Some(std::time::Instant::now());
-                    reload_notifier.note(&format!("live reload degraded: {}", errors.join("; ")));
-                }
+                run_live_reload_pass(
+                    &secrets_file,
+                    bearer_name.as_deref(),
+                    &local_token_for_reload,
+                    &resolver_for_reload,
+                    control_cert_resolver.as_deref(),
+                    proxy_cert_resolver.as_deref(),
+                    otlp_headers_slot.as_ref(),
+                    &otlp_opts_reload,
+                    &reload_notifier,
+                    &mut last_err_note,
+                );
             }
         }))
     } else {
@@ -2475,5 +2407,187 @@ mod proxy_public_host_tests {
             matches!(&err, super::ServeError::InvalidOptions { message } if message.contains("--proxy-upstream-ca-file")),
             "expected unusable cert InvalidOptions, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn live_reload_pass_rotates_bearer_and_otlp_headers_and_notes_degraded_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets.toml");
+        std::fs::write(&secrets, "api_bearer = \"new-tok\"\notlp_key = \"val-1\"\n").unwrap();
+        let _ = hekma_engine::restrict_to_owner(&secrets);
+
+        let resolver = super::control::CredentialResolver::new([(
+            "local-tok",
+            super::control::CredentialClass::OperatorBearer,
+        )]);
+        let otlp_slot = std::sync::Arc::new(std::sync::RwLock::new(Vec::<(String, String)>::new()));
+        let otlp_opts = super::OtlpOptions {
+            headers: vec![(
+                "Authorization".to_string(),
+                super::OtlpHeaderValue::new("secret:otlp_key"),
+            )],
+            ..Default::default()
+        };
+
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct BufSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufSink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink: hekma_engine::DiagnosticSink = std::sync::Arc::new(std::sync::Mutex::new(
+            Box::new(BufSink(std::sync::Arc::clone(&notes))),
+        ));
+        let notifier = super::Notifier::over(sink);
+        let mut last_err = None;
+
+        // 1. Happy path: bearer rotates & OTLP headers resolve.
+        super::run_live_reload_pass(
+            &secrets,
+            Some("api_bearer"),
+            "local-tok",
+            &resolver,
+            None,
+            None,
+            Some(&otlp_slot),
+            &otlp_opts,
+            &notifier,
+            &mut last_err,
+        );
+        assert_eq!(otlp_slot.read().unwrap().len(), 1);
+        assert!(String::from_utf8_lossy(&notes.lock().unwrap()).contains("reloaded control API"));
+        assert!(last_err.is_none());
+
+        // 2. Empty bearer + broken OTLP secret -> degraded note recorded & rate-limited.
+        std::fs::write(&secrets, "api_bearer = \"\"\n").unwrap();
+        let _ = hekma_engine::restrict_to_owner(&secrets);
+        super::run_live_reload_pass(
+            &secrets,
+            Some("api_bearer"),
+            "local-tok",
+            &resolver,
+            None,
+            None,
+            Some(&otlp_slot),
+            &otlp_opts,
+            &notifier,
+            &mut last_err,
+        );
+        assert!(last_err.is_some());
+        assert!(String::from_utf8_lossy(&notes.lock().unwrap()).contains("live reload degraded"));
+
+        // 3. Unreadable / malformed secrets file hits FileUnreadable & missing branches.
+        std::fs::write(&secrets, "not valid toml === [\n").unwrap();
+        let _ = hekma_engine::restrict_to_owner(&secrets);
+        last_err = None;
+        super::run_live_reload_pass(
+            &secrets,
+            Some("api_bearer"),
+            "local-tok",
+            &resolver,
+            None,
+            None,
+            Some(&otlp_slot),
+            &otlp_opts,
+            &notifier,
+            &mut last_err,
+        );
+        assert!(last_err.is_some());
+    }
+}
+
+type OtlpHeadersSlot = std::sync::Arc<std::sync::RwLock<Vec<(String, String)>>>;
+
+/// Run one pass of live credential / TLS certificate / OTLP header hot-reload
+/// (Phase 3B / PR 3.5). Extracted so every reload and degraded-fallback path
+/// is directly unit-tested without waiting on the 30s ticker.
+#[allow(clippy::too_many_arguments)]
+fn run_live_reload_pass(
+    secrets_file: &std::path::Path,
+    bearer_name: Option<&str>,
+    local_token: &str,
+    resolver: &control::CredentialResolver,
+    control_cert_resolver: Option<&control::tls::ReloadableCertResolver>,
+    proxy_cert_resolver: Option<&control::tls::ReloadableCertResolver>,
+    otlp_headers_slot: Option<&OtlpHeadersSlot>,
+    otlp_opts: &OtlpOptions,
+    notifier: &Notifier,
+    last_err_note: &mut Option<std::time::Instant>,
+) {
+    let mut errors: Vec<String> = Vec::new();
+    if let Some(name) = bearer_name {
+        let secret_res =
+            hekma_engine::ports::CompositeSecretResolver::env_then_file(secrets_file.to_path_buf());
+        match secret_res.require(name) {
+            Ok(sec) if !sec.expose_secret().is_empty() => {
+                let changed = resolver.replace([
+                    (local_token, control::CredentialClass::OperatorBearer),
+                    (
+                        sec.expose_secret(),
+                        control::CredentialClass::OperatorBearer,
+                    ),
+                ]);
+                if changed {
+                    notifier
+                        .note("reloaded control API bearer secret live (new credential active)");
+                }
+            }
+            Ok(_) => errors.push(format!(
+                "bearer secret {name:?} resolved empty; keeping previous credential"
+            )),
+            Err(err) => {
+                let reason = match err {
+                    hekma_engine::ports::SecretError::FileUnreadable { .. } => {
+                        "secrets file could not be read or parsed".to_string()
+                    }
+                    other => other.to_string(),
+                };
+                errors.push(format!(
+                    "could not reload bearer secret {name:?} ({reason}); keeping previous credential"
+                ));
+            }
+        }
+    }
+    if let Some(cert_res) = control_cert_resolver {
+        if let Err(err) = cert_res.reload() {
+            errors.push(format!(
+                "could not reload control API TLS cert ({err}); keeping previous cert"
+            ));
+        }
+    }
+    if let Some(cert_res) = proxy_cert_resolver {
+        if let Err(err) = cert_res.reload() {
+            errors.push(format!(
+                "could not reload metering proxy TLS cert ({err}); keeping previous cert"
+            ));
+        }
+    }
+    if let Some(slot) = otlp_headers_slot {
+        let secret_res =
+            hekma_engine::ports::CompositeSecretResolver::env_then_file(secrets_file.to_path_buf());
+        match otlp_opts.resolve_headers(&secret_res) {
+            Ok(next) => {
+                let mut guard = slot.write().unwrap_or_else(|p| p.into_inner());
+                *guard = next;
+            }
+            Err(_) => {
+                errors.push(
+                    "could not reload OTLP secret headers (secrets file or referenced \
+                     header secret could not be resolved); keeping previous headers"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if !errors.is_empty()
+        && last_err_note.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60))
+    {
+        *last_err_note = Some(std::time::Instant::now());
+        notifier.note(&format!("live reload degraded: {}", errors.join("; ")));
     }
 }
