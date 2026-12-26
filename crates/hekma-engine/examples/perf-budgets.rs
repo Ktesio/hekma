@@ -1272,14 +1272,13 @@ async fn drive_serve_load(
         let engine = Arc::clone(&engine);
         let names = names.clone();
         let retries = Arc::clone(&retries);
-        let stop_window = Arc::clone(&stop_window);
         reader_handles.push(tokio::spawn(async move {
             let mut fleet = Vec::new();
             let mut status = Vec::new();
             let mut config = Vec::new();
             let mut usage = Vec::new();
             let mut done = 0usize;
-            let mut overlaps = 0u64;
+            let mut iter_starts: Vec<Instant> = Vec::new();
             let mut consecutive_failures = 0usize;
             let mut i = task;
             while Instant::now() < deadline {
@@ -1287,6 +1286,7 @@ async fn drive_serve_load(
                 // The iteration's START is the contention proof's timestamp:
                 // did a read begin inside the stop's window?
                 let iter_started = Instant::now();
+                iter_starts.push(iter_started);
 
                 let attempt = async {
                     let t = Instant::now();
@@ -1363,23 +1363,13 @@ async fn drive_serve_load(
                     }
                 }
 
-                // Contention accounting (review round 3): did this iteration
-                // START inside the stop's measured window? The stop task
-                // records the window when the stop returns, so an iteration
-                // that began inside it sees the record here.
-                if let Some((start, end)) = stop_window.get() {
-                    if iter_started >= *start && iter_started <= *end {
-                        overlaps += 1;
-                    }
-                }
-
                 // The reader's think-time: the pace derives from the default
                 // phase's read demand (see `serve_reader_pace`) — the load
                 // model, not a spinner's cadence.
                 tokio::time::sleep(pace).await;
                 i += SERVE_READER_TASKS;
             }
-            Ok((fleet, status, config, usage, done, overlaps))
+            Ok((fleet, status, config, usage, done, iter_starts))
         }));
     }
 
@@ -1432,17 +1422,17 @@ async fn drive_serve_load(
     let mut config = Vec::new();
     let mut usage = Vec::new();
     let mut reader_iterations = Vec::with_capacity(SERVE_READER_TASKS);
-    let mut reads_started_during_stop = 0u64;
+    let mut all_iter_starts: Vec<Instant> = Vec::new();
     let mut reader_error: Option<String> = None;
     for (task, handle) in reader_handles.into_iter().enumerate() {
         match handle.await {
-            Ok(Ok((f, s, c, u, done, overlaps))) => {
+            Ok(Ok((f, s, c, u, done, iter_starts))) => {
                 fleet.push(f);
                 status.push(s);
                 config.push(c);
                 usage.push(u);
                 reader_iterations.push(done);
-                reads_started_during_stop += overlaps;
+                all_iter_starts.extend(iter_starts);
             }
             Ok(Err(reason)) => {
                 reader_error
@@ -1457,6 +1447,19 @@ async fn drive_serve_load(
     }
     let (stop_elapsed_ms, pathological_final_state, pathological_stop_cause) =
         stop_handle.await.expect("the serve stop task panicked");
+    // Contention accounting (review round 3 + Phase 3A off-lock stop): count
+    // every read iteration that STARTED inside the stop's measured window,
+    // whether it stalled behind the stop OR completed off-lock before the stop
+    // returned.
+    let reads_started_during_stop = stop_window
+        .get()
+        .map(|(start, end)| {
+            all_iter_starts
+                .iter()
+                .filter(|&&ts| ts >= *start && ts <= *end)
+                .count() as u64
+        })
+        .unwrap_or(0);
     follower_stop.store(true, Ordering::Relaxed);
     let (follower_events, follower_lagged) = follower_handle
         .await
