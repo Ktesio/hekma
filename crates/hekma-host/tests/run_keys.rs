@@ -572,7 +572,7 @@ fn credentials_are_shown_once_refresh_rotates_and_reuse_revokes() {
     for path in [
         format!("/v0/runs/{child}"),
         format!("/v0/runs/{child}/keys"),
-        "/v0/runs?all=true".to_string(),
+        "/v0/runs?view=all".to_string(),
         "/v0/export?max=1000".to_string(),
     ] {
         let answer = call("GET", &server.url(&path), BEARER_VALUE, None);
