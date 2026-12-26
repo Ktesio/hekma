@@ -1443,5 +1443,81 @@ mod tests {
             provider_env_vars(OpenAppProfile::Opencode, &override_cfg),
             ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY")
         );
+
+        // check_supported_app across claude, unsupported kind, empty/valid/invalid acp.command.
+        assert!(check_supported_app("c", "claude", Some(&empty)).is_ok());
+        assert!(check_supported_app("m", "mock", Some(&empty)).is_err());
+        assert!(check_supported_app("a1", "acp", Some(&empty)).is_ok());
+        let ok_acp = effective_from_toml("[acp]\ncommand = \"codex-acp\"\n");
+        assert!(check_supported_app("a2", "acp", Some(&ok_acp)).is_ok());
+        let bad_acp = effective_from_toml("[acp]\ncommand = \"unknown-agent\"\n");
+        assert!(check_supported_app("a3", "acp", Some(&bad_acp)).is_err());
+
+        // build_open_launch with Claude model, custody on/off, isolate_home on Linux & Windows,
+        // pass-through secrets, memory_dir, and custom cwd.
+        let claude_cfg = effective_from_toml(
+            "model = \"claude-sonnet-4-6\"\ncwd = \"/tmp/work\"\n[agent]\nFOO = \"bar\"\n",
+        );
+        let mut secrets = BTreeMap::new();
+        secrets.insert("agent.FOO".to_string(), "secret-bar".to_string());
+        secrets.insert("provider.api_key".to_string(), "real-api-key".to_string());
+        let host_env = BTreeMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
+        let plan_custody = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Claude,
+            command: "claude",
+            session_id: "ses_abc",
+            agent_home: Path::new("/tmp/home"),
+            effective: &claude_cfg,
+            resolved_secrets: &secrets,
+            metering_base_url: Some("http://127.0.0.1:8400"),
+            child_run_key: Some("hk_run_123"),
+            memory_dir: Some(Path::new("/tmp/mem")),
+            custody_on: true,
+            isolate_home: true,
+            os: OsId::Linux,
+            host_env: &host_env,
+        });
+        assert!(plan_custody.clear_env);
+        assert_eq!(
+            plan_custody.env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            plan_custody
+                .env
+                .get("ANTHROPIC_API_KEY")
+                .map(String::as_str),
+            Some("hk_run_123")
+        );
+        assert_eq!(
+            plan_custody.env.get("FOO").map(String::as_str),
+            Some("secret-bar")
+        );
+        assert!(plan_custody.env.contains_key("XDG_CONFIG_HOME"));
+
+        let plan_nocustody = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Claude,
+            command: "claude",
+            session_id: "",
+            agent_home: Path::new("/tmp/home"),
+            effective: &claude_cfg,
+            resolved_secrets: &secrets,
+            metering_base_url: None,
+            child_run_key: None,
+            memory_dir: None,
+            custody_on: false,
+            isolate_home: true,
+            os: OsId::Windows,
+            host_env: &host_env,
+        });
+        assert!(!plan_nocustody.clear_env);
+        assert_eq!(
+            plan_nocustody
+                .env
+                .get("ANTHROPIC_API_KEY")
+                .map(String::as_str),
+            Some("real-api-key")
+        );
+        assert!(plan_nocustody.env.contains_key("USERPROFILE"));
     }
 }
