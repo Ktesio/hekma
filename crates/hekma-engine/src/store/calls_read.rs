@@ -357,6 +357,152 @@ pub(super) fn segments_newest_first(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Maximum open read-only segment connections cached per engine (Phase 3B / PR 3.4).
+const SEGMENT_CACHE_CAP: usize = 16;
+
+struct CachedSegment {
+    path: PathBuf,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    conn: Connection,
+}
+
+/// Engine-owned LRU cache of read-only calls segment connections (zero global
+/// state, `embed_clean` compliant). Bounds per-connection page cache to ~512 KiB
+/// (`PRAGMA cache_size = -512`) and evicts entries automatically on file rotation
+/// (`(mtime, len)` mismatch) or SQLite read error.
+#[derive(Default)]
+pub(crate) struct CallsSegmentCache {
+    entries: std::sync::Mutex<Vec<CachedSegment>>,
+}
+
+impl CallsSegmentCache {
+    fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        Some((modified, meta.len()))
+    }
+
+    /// Checkout a cached connection for `path` (or open a fresh one). The
+    /// caller returns healthy connections via [`Self::put`] and simply drops
+    /// broken ones to evict them.
+    fn take(&self, path: &Path) -> Result<Connection, String> {
+        let stamp = Self::file_stamp(path);
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = guard.iter().position(|e| e.path == path) {
+                let entry = guard.remove(pos);
+                if entry.stamp.is_some() && entry.stamp == stamp {
+                    return Ok(entry.conn);
+                }
+                // File rotated or replaced: drop stale handle and re-open.
+            }
+        }
+        open_segment(path)
+    }
+
+    /// Return a healthy connection to the MRU end of the cache, evicting the
+    /// LRU entry when at [`SEGMENT_CACHE_CAP`].
+    fn put(&self, path: PathBuf, conn: Connection) {
+        let stamp = Self::file_stamp(&path);
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|e| e.path != path);
+        if guard.len() >= SEGMENT_CACHE_CAP {
+            guard.remove(0);
+        }
+        guard.push(CachedSegment { path, stamp, conn });
+    }
+
+    /// Drop every cached segment connection (called before retention deletes
+    /// expired segment files so open SQLite handles never block unlinking on
+    /// Windows or hold deleted FDs open on Unix — Phase 3B AI-55 fix H3).
+    pub(crate) fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+}
+
+/// Decode the 48-bit millisecond UTC timestamp embedded in a `call_<ULID>` id
+/// (Crockford Base32 first 10 chars). Returns `None` for non-ULID shapes.
+fn decode_ulid_timestamp_ms(call_id: &str) -> Option<u64> {
+    let ulid = call_id.strip_prefix("call_")?;
+    if ulid.len() < 10 {
+        return None;
+    }
+    let mut ts: u64 = 0;
+    for byte in ulid.as_bytes().iter().take(10) {
+        let val: u64 = match byte.to_ascii_uppercase() {
+            b'0' => 0,
+            b'1' | b'I' | b'L' => 1,
+            b'2' => 2,
+            b'3' => 3,
+            b'4' => 4,
+            b'5' => 5,
+            b'6' => 6,
+            b'7' => 7,
+            b'8' => 8,
+            b'9' => 9,
+            b'A' => 10,
+            b'B' => 11,
+            b'C' => 12,
+            b'D' => 13,
+            b'E' => 14,
+            b'F' => 15,
+            b'G' => 16,
+            b'H' => 17,
+            b'J' => 18,
+            b'K' => 19,
+            b'M' => 20,
+            b'N' => 21,
+            b'P' => 22,
+            b'Q' => 23,
+            b'R' => 24,
+            b'S' => 25,
+            b'T' => 26,
+            b'V' => 27,
+            b'W' => 28,
+            b'X' => 29,
+            b'Y' => 30,
+            b'Z' => 31,
+            _ => return None,
+        };
+        ts = (ts << 5) | val;
+    }
+    Some(ts)
+}
+
+/// Reorder `segments` so the UTC-date segment matching `call_id`'s ULID
+/// timestamp (and the adjacent day near UTC midnight) is probed first, falling
+/// back to newest-first for everything else.
+fn prioritize_segments_by_ulid(call_id: &str, mut segments: Vec<PathBuf>) -> Vec<PathBuf> {
+    let Some(ms) = decode_ulid_timestamp_ms(call_id) else {
+        return segments;
+    };
+    let secs = ms / 1000;
+    let exact = crate::time::format_rfc3339(secs);
+    let mut preferred_names: Vec<String> = Vec::with_capacity(2);
+    if let Some(day) = exact.get(..10) {
+        preferred_names.push(format!("{day}.db"));
+    }
+    // Calls straddling UTC midnight can land in the next day's rotated segment.
+    let next_day = crate::time::format_rfc3339(secs.saturating_add(86_400));
+    if let Some(day) = next_day.get(..10) {
+        preferred_names.push(format!("{day}.db"));
+    }
+    let mut prioritized = Vec::with_capacity(segments.len());
+    for target in &preferred_names {
+        if let Some(pos) = segments
+            .iter()
+            .position(|p| p.file_name().and_then(|n| n.to_str()) == Some(target.as_str()))
+        {
+            prioritized.push(segments.remove(pos));
+        }
+    }
+    prioritized.extend(segments);
+    prioritized
+}
+
 /// Open one segment read-only. `Err(reason)` names why the file cannot be
 /// served (it is then skipped and counted, never a failed listing).
 pub(super) fn open_segment(path: &Path) -> Result<Connection, String> {
@@ -368,6 +514,9 @@ pub(super) fn open_segment(path: &Path) -> Result<Connection, String> {
         .map_err(|err| format!("{name}: could not be read as a calls file ({err})"))?;
     conn.busy_timeout(SEGMENT_BUSY_TIMEOUT)
         .map_err(|err| format!("{name}: could not be read as a calls file ({err})"))?;
+    // Bound per-segment SQLite page cache to ~512 KiB so up to 16 cached
+    // read-only handles stay well within RSS budgets.
+    let _ = conn.execute_batch("PRAGMA cache_size = -512;");
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|err| format!("{name}: could not be read as a calls file ({err})"))?;
@@ -413,25 +562,34 @@ pub(super) fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallRec
 
 /// Read one page over the calls directory. Takes no lock, holds no
 /// transaction, sends nothing to the writer.
+#[cfg(test)]
 pub(crate) fn read_page(dir: &Path, query: &CallsQuery) -> Result<CallListing, CallError> {
-    read_page_with_budget(dir, query, CALLS_SCAN_BUDGET)
+    read_page_with_budget_and_cache(dir, query, CALLS_SCAN_BUDGET, None)
 }
 
-/// [`read_page`] with the scan budget given (the tests lower it; production
-/// always passes [`CALLS_SCAN_BUDGET`]).
-///
-/// The segments are walked TOGETHER, as one merge by call id descending:
-/// every step examines the highest id any segment still holds. So the rows
-/// a page has examined are always a prefix of the merged order, whatever
-/// ids each file holds (a call that started before a rotation and closed
-/// after, a restored backup, a clock step): the next page's keyset
-/// continues below the last of them with no gap and no duplicate, the
-/// budget counts the merged walk, and `searched_back_to` names the start of
-/// the last row examined in that order.
+/// [`read_page`] backed by the engine's [`CallsSegmentCache`].
+pub(crate) fn read_page_cached(
+    dir: &Path,
+    query: &CallsQuery,
+    cache: &CallsSegmentCache,
+) -> Result<CallListing, CallError> {
+    read_page_with_budget_and_cache(dir, query, CALLS_SCAN_BUDGET, Some(cache))
+}
+
+#[cfg(test)]
 fn read_page_with_budget(
     dir: &Path,
     query: &CallsQuery,
     budget: usize,
+) -> Result<CallListing, CallError> {
+    read_page_with_budget_and_cache(dir, query, budget, None)
+}
+
+fn read_page_with_budget_and_cache(
+    dir: &Path,
+    query: &CallsQuery,
+    budget: usize,
+    cache: Option<&CallsSegmentCache>,
 ) -> Result<CallListing, CallError> {
     // The query is validated first: a typed refusal stands whether or not
     // the store exists yet.
@@ -466,108 +624,136 @@ fn read_page_with_budget(
     // will not decode is skipped and named: the other segments still serve.
     let mut conns: Vec<(PathBuf, Connection)> = Vec::new();
     for segment in segments_newest_first(dir) {
-        match open_segment(&segment) {
+        let opened = match cache {
+            Some(c) => c.take(&segment),
+            None => open_segment(&segment),
+        };
+        match opened {
             Ok(conn) => conns.push((segment, conn)),
             Err(reason) => skipped_files.push(reason),
         }
     }
-    let mut statements: Vec<(&Path, rusqlite::Statement<'_>)> = Vec::new();
-    for (path, conn) in &conns {
-        match conn.prepare(&statement.sql) {
-            Ok(stmt) => statements.push((path.as_path(), stmt)),
-            Err(err) => skipped_files.push(unreadable_segment(path, &err)),
-        }
-    }
-    let mut walks: Vec<SegmentWalk<'_>> = Vec::new();
-    for (path, stmt) in statements.iter_mut() {
-        match stmt.query(rusqlite::params_from_iter(statement.params.iter())) {
-            Ok(rows) => {
-                let mut walk = SegmentWalk {
-                    path,
-                    rows: Some(rows),
-                    head: None,
-                };
-                walk.advance(&mut skipped_files);
-                walks.push(walk);
-            }
-            Err(err) => skipped_files.push(unreadable_segment(path, &err)),
-        }
-    }
-    let mut found: Vec<CallRecord> = Vec::new();
-    let mut examined: usize = 0;
-    let mut last_examined: Option<(String, String)> = None;
-    let mut budget_stop = false;
-    while found.len() < fetch {
-        // The segment whose next row has the highest id.
-        let Some(next) = walks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, walk)| walk.head.as_ref().map(|head| (index, head)))
-            .max_by(|a, b| a.1.call_id.cmp(&b.1.call_id))
-            .map(|(index, _)| index)
-        else {
-            break;
-        };
-        if examined >= budget {
-            budget_stop = true;
-            break;
-        }
-        let Some(record) = walks[next].head.take() else {
-            break;
-        };
-        walks[next].advance(&mut skipped_files);
-        // The same id in another segment (a replay in a re-created file) is
-        // one call: its copies are passed over, not listed twice.
-        for walk in walks.iter_mut() {
-            while walk
-                .head
-                .as_ref()
-                .is_some_and(|head| head.call_id == record.call_id)
-            {
-                walk.advance(&mut skipped_files);
+    let mut bad_segments: Vec<PathBuf> = Vec::new();
+    let listing = {
+        let mut statements: Vec<(&Path, rusqlite::Statement<'_>)> = Vec::new();
+        for (path, conn) in &conns {
+            match conn.prepare(&statement.sql) {
+                Ok(stmt) => statements.push((path.as_path(), stmt)),
+                Err(err) => {
+                    skipped_files.push(unreadable_segment(path, &err));
+                    bad_segments.push(path.clone());
+                }
             }
         }
-        examined += 1;
-        last_examined = Some((record.call_id.clone(), record.started_at.clone()));
-        if residual_matches(&resolved, &record) {
-            found.push(record);
+        let mut walks: Vec<SegmentWalk<'_>> = Vec::new();
+        for (path, stmt) in statements.iter_mut() {
+            match stmt.query(rusqlite::params_from_iter(statement.params.iter())) {
+                Ok(rows) => {
+                    let mut walk = SegmentWalk {
+                        path,
+                        rows: Some(rows),
+                        head: None,
+                        had_error: false,
+                    };
+                    walk.advance(&mut skipped_files);
+                    walks.push(walk);
+                }
+                Err(err) => {
+                    skipped_files.push(unreadable_segment(path, &err));
+                    bad_segments.push(path.to_path_buf());
+                }
+            }
         }
-    }
-    let skipped_segments = skipped_files.len() as u64;
-    if found.len() > resolved.limit {
-        found.truncate(resolved.limit);
-        let next_cursor = found
-            .last()
-            .map(|record| encode_call_cursor(&record.call_id));
-        return Ok(CallListing {
-            items: found,
-            next_cursor,
-            scan_limited: false,
-            searched_back_to: None,
-            skipped_segments,
-            skipped_files,
-        });
-    }
-    // The page did not fill. If the budget stopped the walk, the page is
-    // partial and the cursor continues from the last row examined; else
-    // every segment was read to its end and the read is exhausted.
-    let (next_cursor, scan_limited, searched_back_to) = if budget_stop {
-        (
-            last_examined.as_ref().map(|(id, _)| encode_call_cursor(id)),
-            true,
-            last_examined.as_ref().map(|(_, started)| started.clone()),
-        )
-    } else {
-        (None, false, None)
+        let mut found: Vec<CallRecord> = Vec::new();
+        let mut examined: usize = 0;
+        let mut last_examined: Option<(String, String)> = None;
+        let mut budget_stop = false;
+        while found.len() < fetch {
+            // The segment whose next row has the highest id.
+            let Some(next) = walks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, walk)| walk.head.as_ref().map(|head| (index, head)))
+                .max_by(|a, b| a.1.call_id.cmp(&b.1.call_id))
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            if examined >= budget {
+                budget_stop = true;
+                break;
+            }
+            let Some(record) = walks[next].head.take() else {
+                break;
+            };
+            walks[next].advance(&mut skipped_files);
+            // The same id in another segment (a replay in a re-created file) is
+            // one call: its copies are passed over, not listed twice.
+            for walk in walks.iter_mut() {
+                while walk
+                    .head
+                    .as_ref()
+                    .is_some_and(|head| head.call_id == record.call_id)
+                {
+                    walk.advance(&mut skipped_files);
+                }
+            }
+            examined += 1;
+            last_examined = Some((record.call_id.clone(), record.started_at.clone()));
+            if residual_matches(&resolved, &record) {
+                found.push(record);
+            }
+        }
+        for walk in &walks {
+            if walk.had_error {
+                bad_segments.push(walk.path.to_path_buf());
+            }
+        }
+        let skipped_segments = skipped_files.len() as u64;
+        if found.len() > resolved.limit {
+            found.truncate(resolved.limit);
+            let next_cursor = found
+                .last()
+                .map(|record| encode_call_cursor(&record.call_id));
+            CallListing {
+                items: found,
+                next_cursor,
+                scan_limited: false,
+                searched_back_to: None,
+                skipped_segments,
+                skipped_files,
+            }
+        } else {
+            // The page did not fill. If the budget stopped the walk, the page is
+            // partial and the cursor continues from the last row examined; else
+            // every segment was read to its end and the read is exhausted.
+            let (next_cursor, scan_limited, searched_back_to) = if budget_stop {
+                (
+                    last_examined.as_ref().map(|(id, _)| encode_call_cursor(id)),
+                    true,
+                    last_examined.as_ref().map(|(_, started)| started.clone()),
+                )
+            } else {
+                (None, false, None)
+            };
+            CallListing {
+                items: found,
+                next_cursor,
+                scan_limited,
+                searched_back_to,
+                skipped_segments,
+                skipped_files,
+            }
+        }
     };
-    Ok(CallListing {
-        items: found,
-        next_cursor,
-        scan_limited,
-        searched_back_to,
-        skipped_segments,
-        skipped_files,
-    })
+    if let Some(cache) = cache {
+        for (path, conn) in conns {
+            if !bad_segments.contains(&path) {
+                cache.put(path, conn);
+            }
+        }
+    }
+    Ok(listing)
 }
 
 /// One segment's place in the merged walk: its rows in id-descending order
@@ -577,6 +763,9 @@ struct SegmentWalk<'s> {
     /// `None` once the segment is read to its end or failed mid-walk.
     rows: Option<rusqlite::Rows<'s>>,
     head: Option<CallRecord>,
+    /// True when a SQLite error terminated the walk mid-stream so the
+    /// connection is evicted rather than returned to [`CallsSegmentCache`].
+    had_error: bool,
 }
 
 impl SegmentWalk<'_> {
@@ -598,6 +787,7 @@ impl SegmentWalk<'_> {
             Err(err) => {
                 skipped.push(unreadable_segment(self.path, &err));
                 self.rows = None;
+                self.had_error = true;
             }
         }
     }
@@ -666,8 +856,27 @@ pub(super) fn residual_matches(query: &ResolvedCallsQuery, record: &CallRecord) 
     true
 }
 
-/// The by-id probe: the newest segment that holds the id serves it.
+/// The by-id probe: probes the ULID-date segment first, then falls back to
+/// newest-first order.
+#[cfg(test)]
 pub(crate) fn read_call(dir: &Path, call_id: &str) -> Result<CallRecord, CallError> {
+    read_call_with_cache(dir, call_id, None)
+}
+
+/// [`read_call`] backed by the engine's [`CallsSegmentCache`].
+pub(crate) fn read_call_cached(
+    dir: &Path,
+    call_id: &str,
+    cache: &CallsSegmentCache,
+) -> Result<CallRecord, CallError> {
+    read_call_with_cache(dir, call_id, Some(cache))
+}
+
+fn read_call_with_cache(
+    dir: &Path,
+    call_id: &str,
+    cache: Option<&CallsSegmentCache>,
+) -> Result<CallRecord, CallError> {
     if !is_call_id(call_id) {
         return Err(CallError::InvalidCallId {
             call_id: call_id.to_string(),
@@ -675,10 +884,15 @@ pub(crate) fn read_call(dir: &Path, call_id: &str) -> Result<CallRecord, CallErr
     }
     let statement = probe_statement(call_id);
     let mut unreadable: Option<String> = None;
-    for segment in segments_newest_first(dir) {
+    let segments = prioritize_segments_by_ulid(call_id, segments_newest_first(dir));
+    for segment in segments {
         // A file the listing skips (newer schema, not SQLite) is skipped
         // here too.
-        let Ok(conn) = open_segment(&segment) else {
+        let opened = match cache {
+            Some(c) => c.take(&segment),
+            None => open_segment(&segment),
+        };
+        let Ok(conn) = opened else {
             continue;
         };
         let found = conn
@@ -689,10 +903,20 @@ pub(crate) fn read_call(dir: &Path, call_id: &str) -> Result<CallRecord, CallErr
             )
             .optional();
         match found {
-            Ok(Some(record)) => return Ok(record),
-            Ok(None) => continue,
+            Ok(Some(record)) => {
+                if let Some(c) = cache {
+                    c.put(segment, conn);
+                }
+                return Ok(record);
+            }
+            Ok(None) => {
+                if let Some(c) = cache {
+                    c.put(segment, conn);
+                }
+                continue;
+            }
             // A row that will not decode, or a file with no calls table:
-            // another segment may still serve the id, so keep looking.
+            // drop the handle (evicting it from cache) and keep looking.
             Err(err) => {
                 unreadable.get_or_insert_with(|| unreadable_segment(&segment, &err));
             }
@@ -1854,5 +2078,73 @@ mod tests {
                 .contains(crate::domain::calls::CALLS_PROBLEM_WHERE),
             "the statement repeats the index's WHERE text"
         );
+    }
+
+    #[test]
+    fn ulid_segment_routing_and_lru_cache_serve_and_evict_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("calls");
+        std::fs::create_dir_all(&dir).unwrap();
+        // BASE_MS is on 2026-11-12; create a second newer segment on 2026-11-13.
+        let id_old = call_id_at(BASE_MS, 3);
+        let id_new = call_id_at(BASE_MS + 86_400_000, 4);
+        seed_segment(&dir, "2026-11-12.db", 2, &[Row::new(&id_old, PARENT)]);
+        seed_segment(&dir, "2026-11-13.db", 2, &[Row::new(&id_new, PARENT)]);
+
+        let segs = segments_newest_first(&dir);
+        assert_eq!(segs[0].file_name().unwrap(), "2026-11-13.db");
+        let prioritized = prioritize_segments_by_ulid(&id_old, segs);
+        assert_eq!(
+            prioritized[0].file_name().unwrap(),
+            "2026-11-12.db",
+            "ULID timestamp routing must prioritize the call's UTC date segment first"
+        );
+
+        let cache = CallsSegmentCache::default();
+        let page = read_page_cached(&dir, &CallsQuery::all(), &cache).unwrap();
+        assert_eq!(page.items.len(), 2);
+        let found = read_call_cached(&dir, &id_old, &cache).unwrap();
+        assert_eq!(found.call_id, id_old);
+        assert!(
+            cache.entries.lock().unwrap().len() <= SEGMENT_CACHE_CAP,
+            "cache bounded to SEGMENT_CACHE_CAP"
+        );
+
+        // Seed more segments than SEGMENT_CACHE_CAP so LRU eviction + clear() run.
+        for day in 1..=(SEGMENT_CACHE_CAP + 3) {
+            let name = format!("2026-10-{day:02}.db");
+            let cid = call_id_at(BASE_MS - (day as u64) * 86_400_000, day as u8);
+            seed_segment(&dir, &name, 2, &[Row::new(&cid, PARENT)]);
+        }
+        let page_many = read_page_cached(&dir, &CallsQuery::all(), &cache).unwrap();
+        assert!(page_many.items.len() >= SEGMENT_CACHE_CAP);
+        assert!(cache.entries.lock().unwrap().len() <= SEGMENT_CACHE_CAP);
+        cache.clear();
+        assert!(cache.entries.lock().unwrap().is_empty());
+
+        // Exercise query resolution across all outcome / disposition / status_class filter arms.
+        for outcome in [
+            "completed",
+            "refused",
+            "upstream-error",
+            "client-disconnect",
+            "shutdown",
+            "crash",
+            "recovered",
+        ] {
+            let mut q = CallsQuery::all();
+            q.outcome = Some(outcome.to_string());
+            let _ = resolved(&q);
+        }
+        for disp in ["pass", "block", "enforce", "hold", "reroute", "reject"] {
+            let mut q = CallsQuery::all();
+            q.disposition = Some(disp.to_string());
+            let _ = resolved(&q);
+        }
+        for sc in ["2xx", "3xx", "4xx", "5xx", "refused", "transport-error"] {
+            let mut q = CallsQuery::all();
+            q.status_class = Some(sc.to_string());
+            let _ = resolved(&q);
+        }
     }
 }

@@ -395,6 +395,7 @@ impl Drop for Engine {
         if let Some(retention) = &self.retention {
             retention.abort();
         }
+        self.inner.abort_all_pending_restarts();
         // Story 15-2 (Fibery 178): before the supervised handles drop with the
         // supervisor, release every DETACHED PAUSED one — SIGCONT the child
         // and record paused→running — so a detached child is never left
@@ -463,6 +464,8 @@ pub(crate) struct EngineInner {
     /// supervisor lock and sending nothing to the writer — the read cannot
     /// slow supervision or the proxy's hot path.
     calls_dir: std::path::PathBuf,
+    /// Engine-owned LRU cache of read-only calls segment connections (Phase 3B).
+    calls_cache: Arc<crate::store::calls_read::CallsSegmentCache>,
     /// Story 23-2: the Lease and window knobs (the proxy's sweeper and the
     /// announce and heartbeat jobs read the same values).
     leases: crate::domain::runs::lease::LeaseOptions,
@@ -480,6 +483,15 @@ pub(crate) struct EngineInner {
     /// AD-18: the log-capture posture, fixed at open (read without the
     /// supervisor lock).
     log_capture: LogCaptureMode,
+    /// Phase 3B (PR 3.5): fatal engine health watch — tripped when an engine
+    /// mutex is poisoned so `hekma-host` exits non-zero instead of lingering
+    /// as a zombie host.
+    fatal_health_tx: tokio::sync::watch::Sender<Option<String>>,
+    /// Phase 3B (PR 3.5): per-instance pending delayed-restart tasks
+    /// `(generation, AbortHandle)` so `stop`, `remove`, `shutdown`, and
+    /// `restart.policy` changes cancel scheduled backoff restarts cleanly.
+    pending_restarts: Mutex<HashMap<InstanceName, (u64, tokio::task::AbortHandle)>>,
+    pending_restart_gen: std::sync::atomic::AtomicU64,
     /// AD-18: the custody cache the supervisor and the proxy share, held
     /// here too so the cache-miss test seam needs no supervisor lock.
     #[cfg(test)]
@@ -487,6 +499,27 @@ pub(crate) struct EngineInner {
 }
 
 impl EngineInner {
+    /// Cancel any pending delayed restart for `name`. Returns `true` if a
+    /// pending restart task was actually cancelled.
+    pub(crate) fn cancel_pending_restart(&self, name: &InstanceName) -> bool {
+        crate::domain::bounded::cell_scope(&self.pending_restarts, "pending_restarts", |map| {
+            if let Some((_, handle)) = map.remove(name) {
+                handle.abort();
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Abort every pending delayed restart (on shutdown or engine drop).
+    pub(crate) fn abort_all_pending_restarts(&self) {
+        crate::domain::bounded::cell_scope(&self.pending_restarts, "pending_restarts", |map| {
+            for (_, (_, handle)) in map.drain() {
+                handle.abort();
+            }
+        });
+    }
     /// Story 22-4: re-compose and re-resolve the provider-host list from
     /// the published snapshot (no lock held while resolving) and push a
     /// changed list to every live Shim (under the supervisor lock: one
@@ -924,11 +957,13 @@ impl Engine {
         // The retention pass belongs to the engine, not to the proxy: it runs
         // once now and then daily wherever this engine owns the writer, with
         // the proxy on, off or failed to bind.
+        let calls_cache = Arc::new(crate::store::calls_read::CallsSegmentCache::default());
         let retention = registry.writer().handle().map(|writer| {
             crate::store::retention_task::spawn(
                 rt.handle(),
                 writer,
                 Some(registry.calls_dir()),
+                Some(Arc::clone(&calls_cache)),
                 supervisor.diagnostic_fn(),
             )
         });
@@ -1005,11 +1040,15 @@ impl Engine {
             run_snapshot,
             credential_reader,
             calls_dir,
+            calls_cache,
             leases,
             identity_headers_flag,
             telemetry_points: Default::default(),
             bypass_feed,
             recovery: Mutex::new(None),
+            fatal_health_tx: tokio::sync::watch::channel(None).0,
+            pending_restarts: Mutex::new(HashMap::new()),
+            pending_restart_gen: std::sync::atomic::AtomicU64::new(1),
         });
 
         // (1) Orphan adoption on open (AC-B / AI-7 / AI-8). Reconcile BEFORE the
@@ -1149,11 +1188,15 @@ impl Engine {
             run_snapshot,
             credential_reader,
             calls_dir,
+            calls_cache: Arc::new(crate::store::calls_read::CallsSegmentCache::default()),
             leases: crate::domain::runs::lease::LeaseOptions::default(),
             identity_headers_flag: None,
             telemetry_points: Default::default(),
             bypass_feed: None,
             recovery: Mutex::new(None),
+            fatal_health_tx: tokio::sync::watch::channel(None).0,
+            pending_restarts: Mutex::new(HashMap::new()),
+            pending_restart_gen: std::sync::atomic::AtomicU64::new(1),
         });
         Ok(Self {
             rt: Arc::new(rt),
@@ -1718,8 +1761,10 @@ impl Engine {
             loop {
                 ticker.tick().await;
                 if inner.state_poisoned() {
+                    let msg = engine_lost(EARLIER_PANIC);
+                    let _ = inner.fatal_health_tx.send(Some(msg.clone()));
                     if !lost_said.swap(true, Ordering::SeqCst) {
-                        Self::reaper_note(&inner, engine_lost(EARLIER_PANIC)).await;
+                        Self::reaper_note(&inner, msg).await;
                     }
                     break;
                 }
@@ -1820,33 +1865,74 @@ impl Engine {
                     break;
                 }
 
-                // Time each restart's backoff, then perform it. Spawned as
-                // independent tasks so one instance's backoff does not delay
-                // another's; each holds its own Arc<EngineInner> clone.
+                // Time each restart's backoff, then perform it. Spawned while
+                // holding `pending_restarts` so neither early exit nor a
+                // concurrent `stop`/`remove`/`start` can race the insert; the
+                // spawned task consumes its `(name, gen)` slot only AFTER
+                // acquiring `registry` + `supervisor` (Phase 3B AI-55 fix M1).
                 for plan in seen.value.unwrap_or_default() {
                     let restart_inner = Arc::clone(&inner);
                     let lost_said = Arc::clone(&lost_said);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(plan.delay).await;
-                        // A lost engine cannot restart anything, and the
-                        // panic is not this agent's: the loop says it.
-                        if restart_inner.state_poisoned() {
-                            return;
-                        }
-                        let name = plan.name.as_str().to_string();
-                        let blocking_inner = Arc::clone(&restart_inner);
-                        let restarted = tokio::task::spawn_blocking(move || {
-                            let registry = blocking_inner.registry.critical();
-                            let mut supervisor = blocking_inner.supervisor.after(&registry);
-                            let _ = supervisor.restart(&registry, &name, plan.attempt, plan.delay);
-                        })
-                        .await;
-                        if let Err(err) = restarted {
-                            let lost = restart_inner.state_poisoned();
-                            let note = restart_panicked(plan.name.as_str(), err, lost);
-                            Self::reaper_said(&restart_inner, &lost_said, note, lost).await;
-                        }
-                    });
+                    let plan_name = plan.name.clone();
+                    let gen = inner
+                        .pending_restart_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::domain::bounded::cell_scope(
+                        &inner.pending_restarts,
+                        "pending_restarts",
+                        |map| {
+                            let task = tokio::spawn(async move {
+                                tokio::time::sleep(plan.delay).await;
+                                // A lost engine cannot restart anything, and the
+                                // panic is not this agent's: the loop says it.
+                                if restart_inner.state_poisoned() {
+                                    return;
+                                }
+                                let name = plan.name.as_str().to_string();
+                                let plan_iname = plan.name.clone();
+                                let blocking_inner = Arc::clone(&restart_inner);
+                                let restarted = tokio::task::spawn_blocking(move || {
+                                    let registry = blocking_inner.registry.critical();
+                                    let mut supervisor = blocking_inner.supervisor.after(&registry);
+                                    // Consume our slot atomically under registry+supervisor.
+                                    // If `stop`/`remove`/`start`/`set_restart_policy` already
+                                    // cancelled or replaced us, bail out cleanly.
+                                    let still_ours = crate::domain::bounded::cell_scope(
+                                        &blocking_inner.pending_restarts,
+                                        "pending_restarts",
+                                        |m| {
+                                            if m.get(&plan_iname).is_some_and(|(g, _)| *g == gen) {
+                                                m.remove(&plan_iname);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        },
+                                    );
+                                    if !still_ours {
+                                        return;
+                                    }
+                                    let _ = supervisor.restart(
+                                        &registry,
+                                        &name,
+                                        plan.attempt,
+                                        plan.delay,
+                                    );
+                                })
+                                .await;
+                                if let Err(err) = restarted {
+                                    let lost = restart_inner.state_poisoned();
+                                    let note = restart_panicked(plan.name.as_str(), err, lost);
+                                    Self::reaper_said(&restart_inner, &lost_said, note, lost).await;
+                                }
+                            });
+                            if let Some((_, prev)) =
+                                map.insert(plan_name, (gen, task.abort_handle()))
+                            {
+                                prev.abort();
+                            }
+                        },
+                    );
                 }
             }
         });
@@ -1857,6 +1943,7 @@ impl Engine {
         rt.spawn(async move {
             if let Err(err) = handle.await {
                 if let Some(note) = reaper_stopped(err) {
+                    let _ = inner.fatal_health_tx.send(Some(note.clone()));
                     Self::reaper_note(&inner, note).await;
                 }
             }
@@ -1864,8 +1951,16 @@ impl Engine {
         abort
     }
 
+    /// Subscribe to fatal engine health events (Phase 3B / PR 3.5): transitions
+    /// from `None` to `Some(reason)` if an engine lock is poisoned or the
+    /// reaper loop crashes, so `hekma-host` can drain and exit non-zero
+    /// instead of lingering as a zombie process.
+    pub fn fatal_health(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.inner.fatal_health_tx.subscribe()
+    }
+
     /// Emit a reaper note, if any; `lost` notes go out once per engine.
-    /// Returns `lost`: the reaper stops.
+    /// Returns `lost`: the reaper stops and trips [`Engine::fatal_health`].
     async fn reaper_said(
         inner: &Arc<EngineInner>,
         lost_said: &std::sync::atomic::AtomicBool,
@@ -1873,6 +1968,9 @@ impl Engine {
         lost: bool,
     ) -> bool {
         if let Some(note) = note {
+            if lost {
+                let _ = inner.fatal_health_tx.send(Some(note.clone()));
+            }
             if !lost || !lost_said.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 Self::reaper_note(inner, note).await;
             }
@@ -2124,6 +2222,7 @@ impl Engine {
                 let registry = inner.registry.critical();
                 let mut supervisor = inner.supervisor.after(&registry);
                 if let Ok(iname) = InstanceName::new(&name) {
+                    inner.cancel_pending_restart(&iname);
                     if supervisor.is_stopping_in_flight(&iname) {
                         return Err(stop_error_to_registry(EngineError::InvalidTransition(
                             crate::domain::LifecycleError::InvalidTransition {
@@ -2279,6 +2378,34 @@ impl Engine {
             // records above. A failed batch (`None`) falls back to each
             // row's own read, so it degrades one row at a time.
             let resolution_facts = registry.fleet_resolution_facts();
+            // Phase 3B (PR 3.3): ONE bulk read of all cumulative instance
+            // rollups and ONE bulk read of all active current-Run rollups so
+            // `fleet()` does O(1) SQLite queries regardless of Fleet size.
+            let instance_rollups = registry.all_instance_rollups().ok().flatten();
+            let live_run_ids: Vec<RunId> = instances
+                .iter()
+                .filter_map(|inst| {
+                    supervisor.current_run_id(&inst.name).or_else(|| {
+                        if inner.read_only
+                            && matches!(
+                                inst.state,
+                                LifecycleState::Starting
+                                    | LifecycleState::Running
+                                    | LifecycleState::Paused
+                                    | LifecycleState::Stopping
+                            )
+                        {
+                            records
+                                .as_ref()
+                                .and_then(|map| map.get(&inst.name))
+                                .and_then(|r| r.run_id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+            let run_rollups = registry.run_rollups_batch(&live_run_ids).ok().flatten();
             let entries = instances
                 .into_iter()
                 .map(|instance| {
@@ -2287,6 +2414,8 @@ impl Engine {
                         &supervisor,
                         records.as_ref(),
                         resolution_facts.as_ref(),
+                        instance_rollups.as_ref(),
+                        run_rollups.as_ref(),
                         instance,
                         inner.read_only,
                     )
@@ -2331,6 +2460,8 @@ impl Engine {
                 &supervisor,
                 Some(&records),
                 None,
+                None,
+                None,
                 instance,
                 inner.read_only,
             ))
@@ -2344,11 +2475,14 @@ impl Engine {
     /// their defaults rather than failing the whole Fleet (the 1-6 `list`
     /// fallback). `budget` (story 3-2), `usage` + `metering_source` (story 3-1) are
     /// all real; `budget` is `None` only when no budget is configured.
+    #[allow(clippy::too_many_arguments)]
     fn fleet_entry_for(
         registry: &Registry,
         supervisor: &Supervisor,
         records: Option<&HashMap<InstanceName, SpawnRecord>>,
         resolution_facts: Option<&crate::domain::registry_policy::FleetResolutionFacts>,
+        instance_rollups: Option<&HashMap<InstanceName, crate::ports::Rollup>>,
+        run_rollups: Option<&HashMap<RunId, crate::ports::Rollup>>,
         instance: AgentInstance,
         read_only: bool,
     ) -> FleetEntry {
@@ -2448,15 +2582,35 @@ impl Engine {
         // (`None` — never a fabricated zero), while NO current Run at all is the
         // truthful `zero()` (known-zero cached — there is nothing to be unknown
         // about a Run that does not exist).
-        let cumulative = registry.usage_totals(&instance.name).unwrap_or_default();
+        let cumulative_rollup = match instance_rollups {
+            Some(map) => Some(
+                map.get(&instance.name)
+                    .copied()
+                    .unwrap_or_else(crate::ports::Rollup::zero),
+            ),
+            None => None,
+        };
+        let cumulative = match cumulative_rollup {
+            Some(r) => r.totals,
+            None => registry.usage_totals(&instance.name).unwrap_or_default(),
+        };
         let current_run_id = supervisor
             .current_run_id(&instance.name)
             .or(persisted_run_id);
-        let current_run = match current_run_id.as_ref() {
-            Some(run_id) => registry
+        let current_run_rollup = match (current_run_id.as_ref(), run_rollups) {
+            (Some(run_id), Some(map)) => Some(
+                map.get(run_id)
+                    .copied()
+                    .unwrap_or_else(crate::ports::Rollup::zero),
+            ),
+            _ => None,
+        };
+        let current_run = match (current_run_id.as_ref(), current_run_rollup) {
+            (Some(_), Some(r)) => r.totals,
+            (Some(run_id), None) => registry
                 .run_usage_totals(&instance.name, run_id)
                 .unwrap_or_default(),
-            None => crate::domain::UsageTotals::zero(),
+            (None, _) => crate::domain::UsageTotals::zero(),
         };
         // Story 3-3 dollar surface + story 21-3 (the resolved limits): the
         // CURRENT Rate/cap/action resolve ONCE through the ONE Policy
@@ -2471,7 +2625,11 @@ impl Engine {
         // what the start seam did — the snapshot alone would always read
         // self-reported for the acp builtin.
         let effective_opt = registry
-            .effective_config(&instance.name, crate::domain::ConfigLayer::empty())
+            .effective_config_with_kind(
+                &instance.name,
+                &instance.kind,
+                crate::domain::ConfigLayer::empty(),
+            )
             .ok();
         let (resolution, breach_default_upgraded) = registry.resolved_limits_from_batch(
             &instance.name,
@@ -2503,11 +2661,17 @@ impl Engine {
         // its own persisted Rate (no retro-repricing), so these equal the ledger
         // exactly (FR-22). v1 the estimate label is always `estimated`.
         let (cumulative_cost, current_run_cost) = if rate.is_some() {
-            let cum = registry.cost_totals(&instance.name).unwrap_or_default();
-            let run = current_run_id
-                .as_ref()
-                .and_then(|run_id| registry.run_cost_totals(&instance.name, run_id).ok())
-                .unwrap_or_default();
+            let cum = match cumulative_rollup {
+                Some(r) => r.cost,
+                None => registry.cost_totals(&instance.name).unwrap_or_default(),
+            };
+            let run = match (current_run_id.as_ref(), current_run_rollup) {
+                (Some(_), Some(r)) => r.cost,
+                (Some(run_id), None) => registry
+                    .run_cost_totals(&instance.name, run_id)
+                    .unwrap_or_default(),
+                (None, _) => crate::domain::Micros::ZERO,
+            };
             (cum, run)
         } else {
             (crate::domain::Micros::ZERO, crate::domain::Micros::ZERO)
@@ -2647,6 +2811,9 @@ impl Engine {
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             let mut supervisor = inner.supervisor.after(&registry);
+            if let Ok(iname) = InstanceName::new(&name) {
+                inner.cancel_pending_restart(&iname);
+            }
             supervisor.start(&registry, &name)
         })
         .await
@@ -2668,6 +2835,9 @@ impl Engine {
         self.run_blocking(move || {
             let registry = inner.registry.critical();
             let mut supervisor = inner.supervisor.after(&registry);
+            if let Ok(iname) = InstanceName::new(&name) {
+                inner.cancel_pending_restart(&iname);
+            }
             supervisor.start_detached(&registry, &name)
         })
         .await
@@ -2712,6 +2882,19 @@ impl Engine {
             .spawn_blocking(move || {
                 let registry = prep_inner.registry.critical();
                 let mut supervisor = prep_inner.supervisor.after(&registry);
+                // Cancel any armed backoff restart WHILE holding registry +
+                // supervisor so a waking restart task cannot race between
+                // cancellation and `prepare_stop` (Phase 3B AI-55 fix M1).
+                let cancelled_pending = InstanceName::new(&prep_name)
+                    .ok()
+                    .is_some_and(|iname| prep_inner.cancel_pending_restart(&iname));
+                if cancelled_pending {
+                    if let Ok(instance) =
+                        supervisor.cancel_pending_restart_to_stopped(&registry, &prep_name)
+                    {
+                        return Ok(crate::domain::StopPrep::Settled(instance));
+                    }
+                }
                 supervisor.prepare_stop(&registry, &prep_name, window, None, None)
             })
             .await
@@ -3305,6 +3488,7 @@ impl Engine {
                 name: name.clone(),
                 reason,
             })?;
+            inner.cancel_pending_restart(&iname);
             registry
                 .set_restart_policy(&iname, policy)
                 .map_err(crate::domain::registry_error_to_engine)
@@ -3499,6 +3683,9 @@ impl Engine {
                 if let Some(note) = registry.clear_breach_default_marker(&iname) {
                     warnings.push(note);
                 }
+            }
+            if key == "restart.policy" {
+                inner.cancel_pending_restart(&iname);
             }
             if key.starts_with("budget.") || key.starts_with("cost.rate.") {
                 inner
@@ -3988,9 +4175,21 @@ impl Engine {
                     })?;
                 refuse_resume_under_held_ancestor(&registry, RunLifecycleVerb::Stop, &record)?;
                 let instance = registry.lifecycle_target(RunLifecycleVerb::Stop, &record)?;
-                let prep = supervisor
-                    .prepare_stop(&registry, &instance, window, None, None)
-                    .map_err(RunVerbError::Engine)?;
+                let cancelled_pending = InstanceName::new(&instance)
+                    .ok()
+                    .is_some_and(|iname| inner.cancel_pending_restart(&iname));
+                let prep = if cancelled_pending {
+                    match supervisor.cancel_pending_restart_to_stopped(&registry, &instance) {
+                        Ok(settled) => crate::domain::StopPrep::Settled(settled),
+                        Err(_) => supervisor
+                            .prepare_stop(&registry, &instance, window, None, None)
+                            .map_err(RunVerbError::Engine)?,
+                    }
+                } else {
+                    supervisor
+                        .prepare_stop(&registry, &instance, window, None, None)
+                        .map_err(RunVerbError::Engine)?
+                };
                 Ok::<_, RunVerbError>((instance, prep))
             })
             .await?
@@ -4254,6 +4453,22 @@ impl Engine {
             let registry = inner.registry.critical();
             let supervisor = inner.supervisor.after(&registry);
             supervisor.ingest_telemetry(&registry, report, inner.leases)
+        })
+        .await
+    }
+
+    /// Commit a batch of inbound telemetry reports in one lock acquisition and
+    /// one store-writer transaction (Phase 3B / PR 3.4).
+    pub async fn ingest_telemetry_batch(
+        &self,
+        reports: Vec<crate::domain::TelemetryReport>,
+    ) -> Result<Vec<crate::domain::TelemetryOutcome>, RunError> {
+        self.refuse_if_read_only().map_err(RunError::Store)?;
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            let registry = inner.registry.critical();
+            let supervisor = inner.supervisor.after(&registry);
+            supervisor.ingest_telemetry_batch(&registry, reports, inner.leases)
         })
         .await
     }
@@ -4679,9 +4894,11 @@ impl Engine {
         &self,
         query: crate::domain::calls::CallsQuery,
     ) -> Result<crate::domain::calls::CallListing, crate::domain::calls::CallError> {
-        let dir = self.inner.calls_dir.clone();
-        self.run_blocking(move || crate::store::calls_read::read_page(&dir, &query))
-            .await
+        let inner = Arc::clone(&self.inner);
+        self.run_blocking(move || {
+            crate::store::calls_read::read_page_cached(&inner.calls_dir, &query, &inner.calls_cache)
+        })
+        .await
     }
 
     /// One per-call record by its id (the calls store's read surface): the
@@ -4693,10 +4910,16 @@ impl Engine {
         &self,
         call_id: &str,
     ) -> Result<crate::domain::calls::CallRecord, crate::domain::calls::CallError> {
-        let dir = self.inner.calls_dir.clone();
+        let inner = Arc::clone(&self.inner);
         let call_id = call_id.to_string();
-        self.run_blocking(move || crate::store::calls_read::read_call(&dir, &call_id))
-            .await
+        self.run_blocking(move || {
+            crate::store::calls_read::read_call_cached(
+                &inner.calls_dir,
+                &call_id,
+                &inner.calls_cache,
+            )
+        })
+        .await
     }
 
     /// Seed bench Run rows under one instance (story 21-5's perf harness,
@@ -6043,6 +6266,16 @@ impl Blocking<'_> {
         self.engine
             .rt
             .block_on(self.engine.ingest_telemetry(report))
+    }
+
+    /// Blocking twin of [`Engine::ingest_telemetry_batch`].
+    pub fn ingest_telemetry_batch(
+        &self,
+        reports: Vec<crate::domain::TelemetryReport>,
+    ) -> Result<Vec<crate::domain::TelemetryOutcome>, RunError> {
+        self.engine
+            .rt
+            .block_on(self.engine.ingest_telemetry_batch(reports))
     }
 
     /// Blocking twin of [`Engine::set_disposition`].

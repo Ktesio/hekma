@@ -222,11 +222,14 @@ fn a_remote_host_that_refuses_the_bearer_says_so() {
         inbox,
         inbox_tx.clone(),
     )
-    .remote(Some(RemoteHost {
-        url: format!("http://{addr}"),
-        token: std::sync::Arc::new(hekma_engine::SecretString::new("t")),
-        ca_certs: Vec::new(),
-    }));
+    .remote(Some(std::sync::Arc::new(std::sync::Mutex::new(
+        RemoteHost {
+            url: format!("http://{addr}"),
+            token: std::sync::Arc::new(hekma_engine::SecretString::new("t")),
+            ca_certs: Vec::new(),
+            bearer_secret_ref: None,
+        },
+    ))));
     std::thread::spawn(move || feeder.run());
     match feed.recv_timeout(Duration::from_secs(10)).unwrap() {
         Feed::Source(SourceState::Lost {
@@ -238,6 +241,73 @@ fn a_remote_host_that_refuses_the_bearer_says_so() {
         other => panic!("{other:?}"),
     }
     drop(inbox_tx);
+}
+
+#[test]
+fn remote_host_connect_with_refresh_re_reads_rotated_secret_on_401() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if req.contains("authorization: bearer rotated-token") {
+                let body = r#"{"api":"hekma-control-api","version":"0.2.0","hekma_version":"0.13.0","features":[]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            } else {
+                let body = r#"{"error":{"code":"unauthorized","message":"rotated"}}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = dir.path().join("secrets.toml");
+    std::fs::write(&secrets, "top_bearer = \"rotated-token\"\n").unwrap();
+    let _ = hekma_engine::restrict_to_owner(&secrets);
+    let mut remote = RemoteHost {
+        url: format!("http://{addr}"),
+        token: std::sync::Arc::new(hekma_engine::SecretString::new("stale-token")),
+        ca_certs: Vec::new(),
+        bearer_secret_ref: Some(("top_bearer".to_string(), secrets)),
+    };
+    let client = remote
+        .connect_with_refresh()
+        .expect("should re-read rotated bearer on 401 and connect");
+    assert_eq!(client.hekma_version(), "0.13.0");
+
+    // Exercise remote_failure across every CallError variant.
+    assert_eq!(remote_failure(CallError::Refused("r".into())), "r");
+    assert_eq!(remote_failure(CallError::Unavailable("u".into())), "u");
+    assert_eq!(remote_failure(CallError::NotSent("n".into())), "n");
+    assert!(
+        remote_failure(CallError::Engine(hekma_engine::EngineError::NotFound {
+            name: "x".into()
+        }))
+        .contains("x")
+    );
+    assert!(
+        remote_failure(CallError::Registry(hekma_engine::RegistryError::NotFound {
+            name: "y".into()
+        }))
+        .contains("y")
+    );
+    assert!(
+        remote_failure(CallError::Config(hekma_engine::ConfigError::NotFound {
+            name: "z".into()
+        }))
+        .contains("z")
+    );
 }
 
 #[test]

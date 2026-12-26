@@ -81,11 +81,12 @@ fn fake(
             }
         });
     }
-    let connector = Connector::Remote(RemoteHost {
+    let connector = Connector::Remote(Arc::new(std::sync::Mutex::new(RemoteHost {
         url: format!("http://{addr}"),
         token: Arc::new(hekma_engine::SecretString::new("t")),
         ca_certs: Vec::new(),
-    });
+        bearer_secret_ref: None,
+    })));
     (connector, seen)
 }
 

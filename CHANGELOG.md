@@ -4,6 +4,14 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — store-scale optimizations (schema v33, in-memory fold→eval, batched reads, LRU calls cache, bounded writer) and zero-downtime control plane resilience.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Store Scale (Schema v33):** in-memory fold→eval handoff passes freshly folded rollups, Run chain, and cached resolutions from `insert_usage_with_rollups` directly into `evaluate()`; same-batch `open_calls` coalescing skips redundant `CallStart` writes for sub-250 ms proxied calls; candidate-first Lease sweeper skips `PARKED_RUNS_SQL` and `KEPT_FROM_BELOW_SQL` when zero silent/due Runs exist (backed by partial indexes `idx_runs_open_parent` and `idx_runs_open_silent`); `Engine::fleet()` and `listing::assemble()` collapse N+1 reads into O(1) bulk `json_each` queries plus mtime-validated `effective_config` / `metering_source` caches.
+> - **Calls Reader, Bounded Writer & Batched OTLP:** engine-owned 16-connection LRU `CallsSegmentCache` (`PRAGMA cache_size = -512`) and ULID timestamp segment routing in `read_call`; bounded `StoreWriter` (`sync_channel(8192)`) with off-writer exponential-backoff close retries and automatic rollover-detach healing; additive `Engine::ingest_telemetry_batch` committing multi-identity OTLP batches in one transaction; refcounted `Bytes` payloads in `OtlpClient`.
+> - **Control Plane Resilience:** fatal engine & Control API health watchdogs in `hekma-host` prevent zombie hosts; 30 s / `SIGHUP` live hot-reload for `--bearer-secret`, Control API & Proxy TLS certificates (`ReloadableCertResolver`), and OTLP `secret:NAME` headers; per-instance cancellable pending restarts (`stop` cancels pending backoff restarts), ±20% production backoff jitter, and sliding-window recycle-rate breaker (>10 `RestartRequested` recycles in 60 s); `hekma events` auto-reconnect with `Last-Event-ID` (`--no-reconnect` opt-out) + socket receive timeout; `hekma top --host` live `--bearer-secret` refresh on `401`.
+
 > **Unreleased — off-lock agent stops, parallel fleet shutdown drain, concurrent off-lock liveness probes, O(1) shared adaptive log tailer, and shared Shim reaper.**
 >
 > Announced ahead of the release that ships it:

@@ -703,6 +703,10 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
         estimate: EstimateLabel::Estimated,
     };
     let mut items = Vec::with_capacity(records.len());
+    // Phase 3B: bulk-fetch all per-row enrichment for the page in ~8 `json_each`
+    // queries instead of 12*N per-row SQLite round-trips. Mock stores returning
+    // `None` seamlessly fall back to per-row reads.
+    let mut batch = store.batch_page_enrichment(&records)?;
     // The Runs the sweep spares for a Run beneath them, read once and only
     // when a row is `silent`.
     let mut kept = None;
@@ -710,9 +714,18 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
         let run_id = record.run_id.clone();
         let instance = record.instance.clone();
         let process_owner = record.process_owner;
-        let labels = store.run_labels(&run_id)?;
-        let resolution = store.run_policy(&run_id)?.map(|row| row.resolution);
-        let latches = latched_breaches(&store.latches(&run_id)?);
+        let labels = match batch.as_mut() {
+            Some(b) => b.labels.remove(&run_id).unwrap_or_default(),
+            None => store.run_labels(&run_id)?,
+        };
+        let resolution = match batch.as_mut() {
+            Some(b) => b.policies.remove(&run_id),
+            None => store.run_policy(&run_id)?.map(|row| row.resolution),
+        };
+        let latches = match batch.as_mut() {
+            Some(b) => latched_breaches(&b.latches.remove(&run_id).unwrap_or_default()),
+            None => latched_breaches(&store.latches(&run_id)?),
+        };
         let (usage, cumulative_usage) = match instance.as_deref() {
             Some(name) => {
                 let iname = crate::domain::InstanceName::new(name).map_err(|err| {
@@ -721,42 +734,80 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
                         detail: format!("invalid instance name on a Run: {err}"),
                     }
                 })?;
-                let subtree = usage_of(store.run_rollup(&iname, &run_id)?);
-                let cumulative = process_owner
-                    .then(|| store.instance_rollup(&iname).map(usage_of))
-                    .transpose()?;
+                let subtree = match batch.as_ref() {
+                    Some(b) => usage_of(
+                        b.run_rollups
+                            .get(&run_id)
+                            .copied()
+                            .unwrap_or_else(crate::ports::Rollup::zero),
+                    ),
+                    None => usage_of(store.run_rollup(&iname, &run_id)?),
+                };
+                let cumulative = if process_owner {
+                    Some(match batch.as_ref() {
+                        Some(b) => usage_of(
+                            b.instance_rollups
+                                .get(&iname)
+                                .copied()
+                                .unwrap_or_else(crate::ports::Rollup::zero),
+                        ),
+                        None => usage_of(store.instance_rollup(&iname)?),
+                    })
+                } else {
+                    None
+                };
                 (subtree, cumulative)
             }
             // A wire Run (a binding's Run, a split, a hint child, the
             // unattributed Run) has no instance: its subtree rollup is
             // keyed by run id alone (story 23-1's re-key) and it has no
             // cumulative scope.
-            None => (usage_of(store.run_rollup_by_id(&run_id)?), None),
+            None => (
+                match batch.as_ref() {
+                    Some(b) => usage_of(
+                        b.run_rollups
+                            .get(&run_id)
+                            .copied()
+                            .unwrap_or_else(crate::ports::Rollup::zero),
+                    ),
+                    None => usage_of(store.run_rollup_by_id(&run_id)?),
+                },
+                None,
+            ),
         };
         let kept_on_pause = match instance.as_deref() {
-            Some(name) => store.breach_default_kept(name)?,
+            Some(name) => match batch.as_ref() {
+                Some(b) => b.kept_on_pause.contains(name),
+                None => store.breach_default_kept(name)?,
+            },
             None => false,
         };
         // A wire Run's identity (story 23-1): what the listing renders as
         // `unattributed`, `binding <name>` or the external id.
-        let identity = store.run_identity(&run_id)?;
+        let identity = match batch.as_mut() {
+            Some(b) => b.identities.remove(&run_id),
+            None => store.run_identity(&run_id)?,
+        };
         // The migration marker (story 23-1): the one pre-proxy Run the
         // legacy root route serves.
         let before_shared_proxy = legacy.as_ref().is_some_and(|legacy| legacy == &run_id);
         // Story 22-2: custody surfaces on process-owning rows only (a
         // binding's Run or a child holds no process environment to fence).
         let custody_row = if process_owner {
-            store.run_custody(&run_id)?
+            match batch.as_mut() {
+                Some(b) => b.custodies.remove(&run_id),
+                None => store.run_custody(&run_id)?,
+            }
         } else {
             None
         };
         // Story 22-4: the bypass slice, on process-owning rows only.
         let bypass = if process_owner {
-            Some(BypassView::of(
-                store.run_bypass(&run_id)?,
-                &record,
-                custody_row.as_ref(),
-            ))
+            let row = match batch.as_mut() {
+                Some(b) => b.bypasses.remove(&run_id),
+                None => store.run_bypass(&run_id)?,
+            };
+            Some(BypassView::of(row, &record, custody_row.as_ref()))
         } else {
             None
         };
@@ -794,8 +845,14 @@ pub(crate) fn assemble<S: crate::ports::RunRecords + crate::ports::RunStore + ?S
         summary.bypass = bypass;
         summary.silent_ends_at = silent_ends_at;
         // Story 23-4: the held figures the proxy reported, and the reasons.
-        let (held, oldest, last_end) = store.run_held(&run_id)?;
-        summary.dispositions = store.run_disposition_reasons(&run_id)?;
+        let (held, oldest, last_end) = match batch.as_mut() {
+            Some(b) => b.held.remove(&run_id).unwrap_or_default(),
+            None => store.run_held(&run_id)?,
+        };
+        summary.dispositions = match batch.as_mut() {
+            Some(b) => b.dispositions.remove(&run_id).unwrap_or_default(),
+            None => store.run_disposition_reasons(&run_id)?,
+        };
         summary.held_calls = held;
         summary.oldest_held_age_secs = oldest
             .as_deref()

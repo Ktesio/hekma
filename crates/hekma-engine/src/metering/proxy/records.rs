@@ -24,7 +24,7 @@ use crate::domain::calls::{CallRecord, CallStart};
 use crate::domain::pipeline::{self, EvaluationInbox, ProxiedClose, ProxiedUsage};
 use crate::domain::runs::snapshot::SnapshotPublisher;
 use crate::ports::StoreError;
-use crate::store::writer::WriterHandle;
+use crate::store::writer::{CallCoalesce, WriterHandle};
 
 /// The permit pool's size.
 pub(crate) const RECORD_PERMITS: usize = 4096;
@@ -59,6 +59,9 @@ pub(crate) struct RecordPump {
     pub diagnostics: Arc<dyn Fn(String) + Send + Sync>,
     /// Story 23-2: the Lease knobs (a close renews its Run's Lease).
     pub leases: crate::domain::runs::lease::LeaseOptions,
+    /// Engine-owned runtime handle for off-writer exponential-backoff close
+    /// retries (Phase 3B / PR 3.4 — explicit handle, zero ambient runtime).
+    pub retry_rt: Option<tokio::runtime::Handle>,
     /// cfg(test) seam: fail the next N close jobs before they write.
     #[cfg(test)]
     pub fail_closes: Arc<AtomicU64>,
@@ -95,7 +98,12 @@ impl RecordPump {
     /// only loses the crash-closure row; the close still records the call).
     pub(crate) fn start(&self, start: CallStart) {
         if let Some(handle) = self.handle() {
-            let _ = handle.submit_then(move |ctx| pipeline::record_call_start(ctx, &start), |_| {});
+            let call_id = start.call_id.clone();
+            let _ = handle.submit_coalesced(
+                Some(CallCoalesce::Start(call_id)),
+                move |ctx| pipeline::record_call_start(ctx, &start),
+                |_| {},
+            );
         }
     }
 
@@ -104,7 +112,9 @@ impl RecordPump {
     pub(crate) fn mark_held(&self, call_id: String) {
         if let Some(handle) = self.handle() {
             let at = crate::time::now_rfc3339();
-            let _ = handle.submit_then(
+            let tag = call_id.clone();
+            let _ = handle.submit_coalesced(
+                Some(CallCoalesce::MarkHeld(tag)),
                 move |ctx| ctx.store().mark_open_call_held(&call_id, &at),
                 |_| {},
             );
@@ -131,6 +141,7 @@ impl RecordPump {
         unscented: bool,
         permit: Option<OwnedSemaphorePermit>,
     ) {
+        let rt = self.retry_rt.clone();
         submit_close(
             Arc::clone(self),
             ProxiedClose {
@@ -140,7 +151,37 @@ impl RecordPump {
             },
             permit,
             0,
+            rt,
         );
+    }
+}
+
+fn close_retry_backoff(attempts: u32, busy: bool) -> Duration {
+    if busy {
+        return Duration::from_millis(25);
+    }
+    let shift = attempts.saturating_sub(1).min(7);
+    Duration::from_millis((10u64 << shift).min(1_000))
+}
+
+fn schedule_close_retry(
+    pump: Arc<RecordPump>,
+    close: ProxiedClose,
+    permit: Option<OwnedSemaphorePermit>,
+    attempts: u32,
+    busy: bool,
+    rt: Option<tokio::runtime::Handle>,
+) {
+    let delay = close_retry_backoff(attempts, busy);
+    if let Some(handle) = rt {
+        let rt_next = handle.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            submit_close(pump, close, permit, attempts, Some(rt_next));
+        });
+    } else {
+        // Non-async test context without a Tokio runtime: retry immediately.
+        submit_close(pump, close, permit, attempts, None);
     }
 }
 
@@ -149,6 +190,7 @@ fn submit_close(
     close: ProxiedClose,
     permit: Option<OwnedSemaphorePermit>,
     attempts: u32,
+    rt: Option<tokio::runtime::Handle>,
 ) {
     let Some(handle) = pump.handle() else {
         // The proxy is stopping and the writer is closing: the record is
@@ -172,8 +214,17 @@ fn submit_close(
     #[cfg(test)]
     let prerecord = Arc::clone(&pump.prerecord_closes);
     let retry_pump = Arc::clone(&pump);
+    let retry_rt = rt.clone();
     let (call_id, run_id) = (close.record.call_id.clone(), close.record.run_id.clone());
-    let sent = handle.submit_then(
+    let tag = call_id.clone();
+    // Move `permit` into an Option shared with the `try_send` Busy arm so a
+    // full bounded queue retries with backoff off the writer thread instead of
+    // dropping the record.
+    let close_for_busy = close.clone();
+    let permit_slot = Arc::new(std::sync::Mutex::new(permit));
+    let finish_permit = Arc::clone(&permit_slot);
+    let sent = handle.submit_coalesced(
+        Some(CallCoalesce::Close(tag)),
         move |ctx| {
             #[cfg(test)]
             if take_one(&fail) {
@@ -187,39 +238,64 @@ fn submit_close(
             }
             pipeline::commit_proxied_call(ctx, job_close, &runs, &inbox, &leases)
         },
-        move |outcome| match outcome {
-            Ok(()) => drop(permit),
-            Err(err) => {
-                let attempts = if matches!(err, StoreError::Busy { .. }) {
-                    attempts
-                } else {
-                    attempts + 1
-                };
-                if attempts >= MAX_RECORD_ATTEMPTS {
-                    (retry_pump.diagnostics)(format!(
-                        "call {} (Run {}) could not be recorded after {MAX_RECORD_ATTEMPTS} \
-                         attempts and was skipped; its usage was not counted ({err})",
-                        close.record.call_id,
-                        close.record.run_id.as_str()
-                    ));
-                    retry_pump.stats.skipped.fetch_add(1, Ordering::Relaxed);
-                    drop(permit);
-                } else {
-                    retry_pump.stats.retried.fetch_add(1, Ordering::Relaxed);
-                    submit_close(Arc::clone(&retry_pump), close, permit, attempts);
+        move |outcome| {
+            let permit = finish_permit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            match outcome {
+                Ok(()) => drop(permit),
+                Err(err) => {
+                    let is_busy = matches!(err, StoreError::Busy { .. });
+                    let next_attempts = if is_busy { attempts } else { attempts + 1 };
+                    if next_attempts >= MAX_RECORD_ATTEMPTS {
+                        (retry_pump.diagnostics)(format!(
+                            "call {} (Run {}) could not be recorded after {MAX_RECORD_ATTEMPTS} \
+                             attempts and was skipped; its usage was not counted ({err})",
+                            close.record.call_id,
+                            close.record.run_id.as_str()
+                        ));
+                        retry_pump.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                        drop(permit);
+                    } else {
+                        retry_pump.stats.retried.fetch_add(1, Ordering::Relaxed);
+                        schedule_close_retry(
+                            Arc::clone(&retry_pump),
+                            close,
+                            permit,
+                            next_attempts,
+                            is_busy,
+                            retry_rt,
+                        );
+                    }
                 }
             }
         },
     );
-    if sent.is_err() {
-        // The writer is gone: nothing more can be recorded, loudly.
-        (pump.diagnostics)(format!(
-            "the store writer closed before call {} (Run {}) was recorded; its usage, if any, \
-             was not counted",
-            call_id,
-            run_id.as_str()
-        ));
-        pump.stats.skipped.fetch_add(1, Ordering::Relaxed);
+    match sent {
+        Ok(()) => {}
+        Err(StoreError::Busy { .. }) => {
+            let permit = permit_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+            pump.stats.retried.fetch_add(1, Ordering::Relaxed);
+            schedule_close_retry(
+                Arc::clone(&pump),
+                close_for_busy,
+                permit,
+                attempts,
+                true,
+                rt,
+            );
+        }
+        Err(_) => {
+            // The writer is gone: nothing more can be recorded, loudly.
+            (pump.diagnostics)(format!(
+                "the store writer closed before call {} (Run {}) was recorded; its usage, if any, \
+                 was not counted",
+                call_id,
+                run_id.as_str()
+            ));
+            pump.stats.skipped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

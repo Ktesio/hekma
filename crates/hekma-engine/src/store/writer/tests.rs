@@ -544,3 +544,170 @@ fn a_batch_whose_transaction_cannot_open_answers_every_job_not_applied() {
     assert!(reader.get_instance(&name("unacked")).unwrap().is_none());
     assert!(reader.get_instance(&name("acked")).unwrap().is_none());
 }
+
+#[test]
+fn same_batch_open_call_start_and_close_coalesces_unless_held() {
+    let (_dir, writer, _reader) = writer();
+    let handle = writer.handle().expect("rw writer handle");
+    let start_fast_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start_held_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let close_fast_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // Park the writer briefly on a single acked job so the coalescing batch
+    // accumulates Start+Close (fast) and Start+MarkHeld+Close (held) in the
+    // same batch.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let gate_handle = handle.clone();
+    let blocker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(gate_handle.call_async(move |_ctx| {
+            let _ = entered_tx.send(());
+            let _ = gate_rx.recv();
+            Ok(())
+        }));
+    });
+    entered_rx.recv().unwrap();
+
+    let sf = Arc::clone(&start_fast_ran);
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Start("call-fast".to_string())),
+            move |_ctx| {
+                sf.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+    let cf = Arc::clone(&close_fast_ran);
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Close("call-fast".to_string())),
+            move |_ctx| {
+                cf.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+
+    let sh = Arc::clone(&start_held_ran);
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Start("call-held".to_string())),
+            move |_ctx| {
+                sh.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::MarkHeld("call-held".to_string())),
+            |_ctx| Ok(()),
+            |_| {},
+        )
+        .unwrap();
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Close("call-held".to_string())),
+            |_ctx| Ok(()),
+            |_| {},
+        )
+        .unwrap();
+
+    let _ = gate_tx.send(());
+    blocker.join().unwrap();
+    // Flush the batch with an acked no-op.
+    writer.call(|_ctx| Ok(())).unwrap();
+
+    assert!(
+        !start_fast_ran.load(Ordering::SeqCst),
+        "fast call Start should be coalesced away when Close is in the same batch"
+    );
+    assert!(
+        close_fast_ran.load(Ordering::SeqCst),
+        "fast call Close must still run"
+    );
+    assert!(
+        start_held_ran.load(Ordering::SeqCst),
+        "held call Start must NOT be coalesced away"
+    );
+    assert_eq!(
+        writer.stats().coalesced_open_calls.load(Ordering::Relaxed),
+        1
+    );
+
+    // Phase 3B AI-55 fix (H2): if Close fails its SAVEPOINT, the deferred Start
+    // MUST still run so crash-recovery `open_calls` is never lost.
+    let start_fallback_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (gate2_tx, gate2_rx) = std::sync::mpsc::channel::<()>();
+    let (entered2_tx, entered2_rx) = std::sync::mpsc::channel::<()>();
+    let gate2_handle = handle.clone();
+    let blocker2 = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(gate2_handle.call_async(move |_ctx| {
+            let _ = entered2_tx.send(());
+            let _ = gate2_rx.recv();
+            Ok(())
+        }));
+    });
+    entered2_rx.recv().unwrap();
+
+    let sfb = Arc::clone(&start_fallback_ran);
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Start("call-close-fails".to_string())),
+            move |_ctx| {
+                sfb.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Close("call-close-fails".to_string())),
+            |_ctx| Err(StoreError::Backend("transient close failure".to_string())),
+            |_| {},
+        )
+        .unwrap();
+    let _ = gate2_tx.send(());
+    blocker2.join().unwrap();
+    writer.call(|_ctx| Ok(())).unwrap();
+    assert!(
+        start_fallback_ran.load(Ordering::SeqCst),
+        "deferred Start MUST run when matching Close fails its savepoint"
+    );
+    assert_eq!(
+        writer.stats().coalesced_open_calls.load(Ordering::Relaxed),
+        1
+    );
+
+    // Unmatched deferred Start (when Close arrives in a later batch) MUST still run.
+    let unmatched_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let u = Arc::clone(&unmatched_ran);
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Start("call-unmatched".to_string())),
+            move |_ctx| {
+                u.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+    writer.call(|_ctx| Ok(())).unwrap();
+    assert!(
+        unmatched_ran.load(Ordering::SeqCst),
+        "deferred Start with no Close in the same batch must execute"
+    );
+}

@@ -600,6 +600,22 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
 ) -> Result<RunChanges, StoreError> {
     let mut changes = RunChanges::default();
     let at = crate::time::format_rfc3339(now_unix);
+    let silent_before = minus(now_unix, options.silent_window_secs);
+    let inactive_before = minus(now_unix, options.wire_inactivity_secs);
+
+    // Phase 3B candidate-first fast path: if there are zero `silent`
+    // non-owner Runs (nothing can be revived by `kept-by-child` and nothing
+    // can expire past `silent_window_secs`) AND zero `active` Runs due to go
+    // silent right now, skip `PARKED_RUNS_SQL` and `KEPT_FROM_BELOW_SQL`
+    // completely.
+    let has_silent = store.has_silent_non_owner_runs()?;
+    let has_going_silent = !store
+        .runs_going_silent(&at, &inactive_before, scope, 1)?
+        .is_empty();
+    if !has_silent && !has_going_silent {
+        return Ok(changes);
+    }
+
     let parked = store.parked_runs()?;
     let kept = kept_from_below(store, options, now_unix, &parked)?;
     let mut revived: Vec<&RunId> = kept
@@ -633,55 +649,59 @@ pub(crate) fn sweep<S: RunRecords + ?Sized>(
             .take(SWEEP_BATCH)
             .collect()
     };
-    let silent_before = minus(now_unix, options.silent_window_secs);
-    for run_id in swept(store.silent_runs_past(&silent_before, read)?) {
-        // Re-read: skip a Run that changed since the index read.
-        let current = store.run_record(&run_id)?;
-        let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Silent)
-        else {
-            continue;
-        };
-        let anomalies = record.anomalies.clone();
-        move_to(
-            store,
-            &mut changes,
-            record,
-            RunStatus::Ended,
-            anomalies,
-            Some("silent-window".to_string()),
-            &at,
-        )?;
-        store.set_run_lease(&run_id, None, None)?;
+    if has_silent {
+        for run_id in swept(store.silent_runs_past(&silent_before, read)?) {
+            // Re-read: skip a Run that changed since the index read.
+            let current = store.run_record(&run_id)?;
+            let Some(record) =
+                current.filter(|r| !r.process_owner && r.status == RunStatus::Silent)
+            else {
+                continue;
+            };
+            let anomalies = record.anomalies.clone();
+            move_to(
+                store,
+                &mut changes,
+                record,
+                RunStatus::Ended,
+                anomalies,
+                Some("silent-window".to_string()),
+                &at,
+            )?;
+            store.set_run_lease(&run_id, None, None)?;
+        }
     }
-    let inactive_before = minus(now_unix, options.wire_inactivity_secs);
-    for run_id in swept(store.runs_going_silent(&at, &inactive_before, scope, read)?) {
-        // Re-read: skip a Run that changed since the index read.
-        let current = store.run_record(&run_id)?;
-        let Some(record) = current.filter(|r| !r.process_owner && r.status == RunStatus::Active)
-        else {
-            continue;
-        };
-        let mut anomalies = record.anomalies.clone();
-        anomalies.push(Anomaly::GoingSilent);
-        // The two reads behind `runs_going_silent` are exclusive (a lapsed
-        // Lease, or no Lease), so the stored Lease says why the Run is quiet.
-        let cause = match store.run_lease(&run_id)?.0 {
-            Some(_) => "lease-expired",
-            None => "idle",
-        };
-        let first_event = changes.events.len();
-        move_to(
-            store,
-            &mut changes,
-            record,
-            RunStatus::Silent,
-            anomalies,
-            Some(cause.to_string()),
-            &at,
-        )?;
-        // The marking's own event names when the Run will end.
-        if let Some(event) = changes.events.get_mut(first_event) {
-            event.silent_ends_at = Some(plus(now_unix, options.silent_window_secs));
+    if has_going_silent {
+        for run_id in swept(store.runs_going_silent(&at, &inactive_before, scope, read)?) {
+            // Re-read: skip a Run that changed since the index read.
+            let current = store.run_record(&run_id)?;
+            let Some(record) =
+                current.filter(|r| !r.process_owner && r.status == RunStatus::Active)
+            else {
+                continue;
+            };
+            let mut anomalies = record.anomalies.clone();
+            anomalies.push(Anomaly::GoingSilent);
+            // The two reads behind `runs_going_silent` are exclusive (a lapsed
+            // Lease, or no Lease), so the stored Lease says why the Run is quiet.
+            let cause = match store.run_lease(&run_id)?.0 {
+                Some(_) => "lease-expired",
+                None => "idle",
+            };
+            let first_event = changes.events.len();
+            move_to(
+                store,
+                &mut changes,
+                record,
+                RunStatus::Silent,
+                anomalies,
+                Some(cause.to_string()),
+                &at,
+            )?;
+            // The marking's own event names when the Run will end.
+            if let Some(event) = changes.events.get_mut(first_event) {
+                event.silent_ends_at = Some(plus(now_unix, options.silent_window_secs));
+            }
         }
     }
     Ok(changes)

@@ -281,6 +281,7 @@ fn loop_config(endpoint: String) -> ExporterConfig {
         label_cardinality: crate::otlp::DEFAULT_LABEL_CARDINALITY,
         ca_file: None,
         counters: None,
+        shared_headers: None,
     }
 }
 

@@ -317,18 +317,25 @@ fn migrate_v12_body(
 /// pricing and saturation the old scan-based totals used.
 fn backfill_rollups(conn: &Connection) -> Result<(), StoreError> {
     // The v12 step runs before `runs` exists (v13): no parent chain yet.
-    fold_rows(conn, false)
+    fold_rows(conn, false).map(|_| ())
 }
 
 /// Fold every usage row above the `folded_through` watermark into both
 /// rollups and advance the watermark (story 21-1). The common case — called
 /// right after one insert — folds exactly that row.
 pub(super) fn fold_unfolded_rows(conn: &Connection) -> Result<(), StoreError> {
-    fold_rows(conn, true)
+    fold_rows(conn, true).map(|_| ())
+}
+
+struct RawFolded {
+    by_instance: HashMap<i64, Rollup>,
+    by_run: HashMap<String, Rollup>,
 }
 
 /// [`fold_unfolded_rows`], with the ancestor walk only once `runs` exists.
-fn fold_rows(conn: &Connection, ancestors: bool) -> Result<(), StoreError> {
+/// Returns the post-fold rollup totals for every touched instance and Run so
+/// callers can evaluate governance in memory without re-querying SQLite.
+fn fold_rows(conn: &Connection, ancestors: bool) -> Result<RawFolded, StoreError> {
     let watermark: i64 = conn
         .query_row(
             "SELECT folded_through FROM usage_rollup_meta WHERE id = 1",
@@ -377,10 +384,15 @@ fn fold_rows(conn: &Connection, ancestors: bool) -> Result<(), StoreError> {
             entry.1.add(&stored);
         }
     }
+    let mut folded = RawFolded {
+        by_instance: HashMap::with_capacity(by_instance.len()),
+        by_run: HashMap::new(),
+    };
     for (instance_id, delta) in &by_instance {
         let mut rollup = read_instance_rollup(conn, *instance_id)?;
         rollup.merge(delta);
         write_instance_rollup(conn, *instance_id, &rollup)?;
+        folded.by_instance.insert(*instance_id, rollup.as_rollup());
     }
     if !ancestors {
         // The v12 backfill (before `runs` and before v18's re-key): the
@@ -412,10 +424,12 @@ fn fold_rows(conn: &Connection, ancestors: bool) -> Result<(), StoreError> {
                 .1
                 .merge(&delta);
         }
+        folded.by_run.reserve(with_ancestors.len());
         for (run_id, (instance_id, delta)) in &with_ancestors {
             let mut rollup = read_run_rollup(conn, run_id)?;
             rollup.merge(delta);
             write_run_rollup(conn, *instance_id, run_id, &rollup)?;
+            folded.by_run.insert(run_id.clone(), rollup.as_rollup());
         }
     }
     if highest > watermark {
@@ -425,7 +439,7 @@ fn fold_rows(conn: &Connection, ancestors: bool) -> Result<(), StoreError> {
         )
         .map_err(backend)?;
     }
-    Ok(())
+    Ok(folded)
 }
 
 /// One usage row as stored (clamped columns), the unit a rollup folds.
@@ -819,21 +833,17 @@ impl SqliteStore {
     }
 }
 
-impl RunStore for SqliteStore {
-    fn insert_usage(
+impl SqliteStore {
+    /// Insert one usage row and return the freshly folded in-memory rollups so
+    /// [`crate::domain::pipeline::evaluate`] can skip redundant rollup reads.
+    pub(crate) fn insert_usage_with_rollups(
         &self,
         event: &UsageEvent,
         rate: Option<Rate>,
         generation: u64,
-    ) -> Result<RecordOutcome, StoreError> {
-        // Story 23-1: a row on a Run with no Agent Instance (a wire Run of
-        // the shared proxy) must carry a call id — the (run, call id) index
-        // is its only dedup key (the sequence key's NULL instance would be
-        // distinct on every replay).
+    ) -> Result<(RecordOutcome, crate::ports::FoldedRollups), StoreError> {
         let id = match &event.instance {
             Some(instance) => Some(self.require_instance_id(instance)?),
-            // Story 23-3: inbound telemetry carries no call id; its dedup
-            // is the durable counter diff committed with the row.
             None if event.call_id.is_none()
                 && event.metering_source != super::runs_sqlite::TELEMETRY_SOURCE =>
             {
@@ -843,8 +853,6 @@ impl RunStore for SqliteStore {
             }
             None => None,
         };
-        // The per-event effective Rate (3-3) and cached Rate (14-6), clamped
-        // into their signed columns exactly as before.
         let rate_input = rate.map(|r| clamp_tokens(r.input_micros_per_1m));
         let rate_output = rate.map(|r| clamp_tokens(r.output_micros_per_1m));
         let rate_cached = rate.and_then(|r| r.cached_micros_per_1m).map(clamp_tokens);
@@ -875,18 +883,119 @@ impl RunStore for SqliteStore {
             Ok(_) => {}
             Err(err) => {
                 return match classify_usage_insert(&err) {
-                    Some(outcome) => Ok(outcome),
+                    Some(outcome) => Ok((outcome, crate::ports::FoldedRollups::default())),
                     None => Err(StoreError::Backend(format!(
                         "usage-event insert failed: {err}"
                     ))),
                 }
             }
         }
-        // Fold the row (and any row another writer left unfolded) into both
-        // rollups from the STORED (clamped) values, so a rollup equals the
-        // sum the old per-row scan produced.
-        fold_unfolded_rows(self.conn())?;
-        Ok(RecordOutcome::Inserted)
+        let raw = fold_rows(self.conn(), true)?;
+        let instance_rollup = id.and_then(|iid| raw.by_instance.get(&iid).copied());
+        Ok((
+            RecordOutcome::Inserted,
+            crate::ports::FoldedRollups {
+                by_run: raw.by_run,
+                instance_rollup,
+            },
+        ))
+    }
+
+    pub(crate) fn query_all_instance_rollups(
+        &self,
+    ) -> Result<HashMap<InstanceName, Rollup>, StoreError> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached(&format!(
+                "SELECT a.name, {ROLLUP_COLUMNS} \
+                 FROM usage_rollup_instance r \
+                 JOIN agent_instances a ON a.id = r.instance_id"
+            ))
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let name: String = row.get(0)?;
+                let rollup = RollupRow {
+                    events: row.get::<_, i64>(1)? as u64,
+                    input: row.get::<_, i64>(2)? as u64,
+                    output: row.get::<_, i64>(3)? as u64,
+                    cached: row.get::<_, i64>(4)? as u64,
+                    cached_unknown: row.get::<_, i64>(5)? as u64,
+                    cost: Micros(row.get::<_, i64>(6)?),
+                };
+                Ok((name, rollup.as_rollup()))
+            })
+            .map_err(backend)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (name, rollup) = row.map_err(backend)?;
+            if let Ok(iname) = InstanceName::new(&name) {
+                out.insert(iname, rollup);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn query_run_rollups_batch(
+        &self,
+        run_ids: &[RunId],
+    ) -> Result<HashMap<RunId, Rollup>, StoreError> {
+        if run_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<&str> = run_ids.iter().map(RunId::as_str).collect();
+        let json = serde_json::to_string(&ids)
+            .map_err(|e| StoreError::Backend(format!("could not encode run_ids: {e}")))?;
+        let mut stmt = self
+            .conn()
+            .prepare_cached(&format!(
+                "SELECT r.run_id, {ROLLUP_COLUMNS} \
+                 FROM usage_rollup_run r \
+                 JOIN json_each(?1) j ON r.run_id = j.value"
+            ))
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([json], |row| {
+                let run_id: String = row.get(0)?;
+                let rollup = RollupRow {
+                    events: row.get::<_, i64>(1)? as u64,
+                    input: row.get::<_, i64>(2)? as u64,
+                    output: row.get::<_, i64>(3)? as u64,
+                    cached: row.get::<_, i64>(4)? as u64,
+                    cached_unknown: row.get::<_, i64>(5)? as u64,
+                    cost: Micros(row.get::<_, i64>(6)?),
+                };
+                Ok((RunId::from_wire(run_id), rollup.as_rollup()))
+            })
+            .map_err(backend)?;
+        let mut out = HashMap::with_capacity(run_ids.len());
+        for row in rows {
+            let (run_id, rollup) = row.map_err(backend)?;
+            out.insert(run_id, rollup);
+        }
+        Ok(out)
+    }
+}
+
+impl RunStore for SqliteStore {
+    fn insert_usage(
+        &self,
+        event: &UsageEvent,
+        rate: Option<Rate>,
+        generation: u64,
+    ) -> Result<RecordOutcome, StoreError> {
+        Ok(self.insert_usage_with_rollups(event, rate, generation)?.0)
+    }
+
+    fn all_instance_rollups(&self) -> Result<Option<HashMap<InstanceName, Rollup>>, StoreError> {
+        self.query_all_instance_rollups().map(Some)
+    }
+
+    fn run_rollups_batch(
+        &self,
+        run_ids: &[RunId],
+    ) -> Result<Option<HashMap<RunId, Rollup>>, StoreError> {
+        self.query_run_rollups_batch(run_ids).map(Some)
     }
 
     fn instance_rollup(&self, name: &InstanceName) -> Result<Rollup, StoreError> {

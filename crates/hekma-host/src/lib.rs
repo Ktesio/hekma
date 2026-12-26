@@ -586,17 +586,21 @@ where
                         .to_string(),
                 }));
             }
-            match control::tls::load_server_config(cert, key) {
-                Ok(config) => Some(config),
+            match control::tls::load_reloadable_server_config(cert, key) {
+                Ok((config, cert_resolver)) => Some((config, cert_resolver)),
                 Err(message) => return Err(refuse(ServeError::InvalidOptions { message })),
             }
         }
+    };
+    let (tls_config, control_cert_resolver) = match tls_config {
+        Some((cfg, res)) => (Some(cfg), Some(res)),
+        None => (None, None),
     };
     // (0.3) Story 22-5: the metering proxy beyond loopback. Its own PEM
     // pair (both or neither), only with a bind beyond loopback, and
     // REQUIRED there; read and checked (owner-only) before the lock.
     let proxy_beyond_loopback = metering_listen_addr.is_some_and(|addr| !addr.is_loopback());
-    let proxy_tls = match (&proxy_tls_cert, &proxy_tls_key) {
+    let proxy_tls_pair = match (&proxy_tls_cert, &proxy_tls_key) {
         (None, None) => None,
         (Some(_), None) | (None, Some(_)) => {
             return Err(refuse(ServeError::InvalidOptions {
@@ -614,11 +618,17 @@ where
                         .to_string(),
                 }));
             }
-            match control::tls::load_server_config(cert, key) {
-                Ok(config) => Some(hekma_engine::ProxyTls(config)),
+            match control::tls::load_reloadable_server_config(cert, key) {
+                Ok((config, cert_resolver)) => {
+                    Some((hekma_engine::ProxyTls(config), cert_resolver))
+                }
                 Err(message) => return Err(refuse(ServeError::InvalidOptions { message })),
             }
         }
+    };
+    let (proxy_tls, proxy_cert_resolver) = match proxy_tls_pair {
+        Some((cfg, res)) => (Some(cfg), Some(res)),
+        None => (None, None),
     };
     if let Some(addr) = metering_listen_addr.filter(|_| proxy_beyond_loopback) {
         if proxy_tls.is_none() {
@@ -844,6 +854,7 @@ where
     // and in the CLI's request; the resolver keeps its SHA-256.
     let local_token =
         local::mint_token().map_err(|message| refuse(ServeError::Startup { message }))?;
+    let local_token_for_reload = local_token.clone();
     let resolver = {
         let mut credentials = vec![(
             local_token.as_str(),
@@ -857,6 +868,7 @@ where
         }
         control::CredentialResolver::new(credentials)
     };
+    let resolver_for_reload = resolver.clone();
     drop(bearer);
 
     // (3) The host runtime — built BEFORE the engine opens (review finding
@@ -1212,6 +1224,9 @@ where
     // commit honored by the bus contract) and degrades visibly — every
     // drop/delivery failure is a surfaced note plus the
     // `hekma.otlp.dropped` self-metric, never an error into supervision.
+    let shared_otlp_headers = otlp_headers_resolved
+        .as_ref()
+        .map(|h| Arc::new(std::sync::RwLock::new(h.clone())));
     let exporter = match otlp_options.configured() {
         false => None,
         true => {
@@ -1237,12 +1252,64 @@ where
                     let engine = Arc::clone(&engine);
                     std::sync::Arc::new(move || engine.export_counters())
                 }),
+                shared_headers: shared_otlp_headers.clone(),
             };
             let rx = engine.subscribe();
             let exporter =
                 rt.block_on(async { otlp::OtlpExporter::start(rx, config, notifier.sink.clone()) });
             Some(exporter)
         }
+    };
+
+    // (5.7) Phase 3B (PR 3.5): live credential & TLS certificate hot-reloader
+    // (30s interval + SIGHUP on explicit Unix hosts). Keeps the last good
+    // credential/cert and logs a rate-limited diagnostic on bad reloads.
+    let reload_task = if bearer_secret.is_some()
+        || control_cert_resolver.is_some()
+        || proxy_cert_resolver.is_some()
+        || shared_otlp_headers.is_some()
+    {
+        let secrets_file = paths.secrets_file();
+        let bearer_name = bearer_secret.clone();
+        let otlp_opts_reload = otlp_options.clone();
+        let otlp_headers_slot = shared_otlp_headers.clone();
+        let reload_notifier = Notifier::over(notifier.sink.clone());
+        Some(rt.spawn(async move {
+            let mut sighup = if autostart {
+                None
+            } else {
+                signals::arm_reload().await
+            };
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await; // skip immediate tick (already loaded at startup)
+            let mut last_err_note: Option<std::time::Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    Some(()) = async {
+                        match sighup.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
+                }
+                run_live_reload_pass(
+                    &secrets_file,
+                    bearer_name.as_deref(),
+                    &local_token_for_reload,
+                    &resolver_for_reload,
+                    control_cert_resolver.as_deref(),
+                    proxy_cert_resolver.as_deref(),
+                    otlp_headers_slot.as_ref(),
+                    &otlp_opts_reload,
+                    &reload_notifier,
+                    &mut last_err_note,
+                );
+            }
+        }))
+    } else {
+        None
     };
 
     // Story 24-2: a successor now serves — tell the previous host, which
@@ -1267,6 +1334,8 @@ where
     // signal source; review finding 3): a second SIGTERM mid-drain is
     // swallowed and noted, never lethal.
     let upgrade_requests = api.upgrade_requests();
+    let mut engine_fatal = engine.fatal_health();
+    let mut api_fatal = api.fatal_health();
     let mut upgrade_link: Option<hekma_engine::handoff::Link> = None;
     let ending: Ending = match early_signal {
         Some(name) => Ending::Signal(name),
@@ -1283,6 +1352,26 @@ where
                     }),
                 }
             };
+            let fatal_wait = async {
+                let eng = async {
+                    let _ = engine_fatal.wait_for(|v| v.is_some()).await;
+                    engine_fatal
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| "engine entered fatal state".to_string())
+                };
+                let ctl = async {
+                    let _ = api_fatal.wait_for(|v| v.is_some()).await;
+                    api_fatal
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| "control API exited unexpectedly".to_string())
+                };
+                tokio::select! {
+                    msg = eng => msg,
+                    msg = ctl => msg,
+                }
+            };
             let outcome = if autostart {
                 let idle = autostart_idle_exit(
                     Arc::clone(&engine),
@@ -1295,6 +1384,7 @@ where
                         signaled = signal_wait => signaled,
                         reason = idle => Ok(Ending::Auto(reason)),
                         () = upgrade_wait => Ok(Ending::Upgrade),
+                        fatal = fatal_wait => Ok(Ending::Fatal(fatal)),
                     }
                 })
             } else {
@@ -1302,6 +1392,7 @@ where
                     tokio::select! {
                         signaled = signal_wait => signaled,
                         () = upgrade_wait => Ok(Ending::Upgrade),
+                        fatal = fatal_wait => Ok(Ending::Fatal(fatal)),
                     }
                 })
             };
@@ -1340,12 +1431,19 @@ where
             }
         },
     };
+    if let Some(task) = reload_task {
+        task.abort();
+    }
+    let fatal_reason = match &ending {
+        Ending::Fatal(reason) => Some(reason.clone()),
+        _ => None,
+    };
     let what = if handoff || matches!(ending, Ending::Upgrade) {
         "releasing agents in their own Shim and stopping the rest"
     } else {
         "stopping running and paused agents"
     };
-    match ending {
+    match &ending {
         Ending::Upgrade => notifier.note(&format!(
             "in-place upgrade; {what} (graceful window {}s) ...",
             window.as_secs_f32()
@@ -1356,6 +1454,10 @@ where
         )),
         Ending::Auto(reason) => notifier.note(&format!(
             "auto-started host exiting ({reason}); {what} (graceful window {}s) ...",
+            window.as_secs_f32()
+        )),
+        Ending::Fatal(reason) => notifier.note(&format!(
+            "fatal host error ({reason}); {what} (graceful window {}s) ...",
             window.as_secs_f32()
         )),
     }
@@ -1433,7 +1535,17 @@ where
     }
     // Story 24-2: in Handoff Mode, agents held through a Shim are released
     // (they keep running; the next host reconnects), the rest drain.
-    if handoff {
+    // Phase 3B AI-55 fix (C2): if the engine itself tripped `fatal_health`
+    // (e.g., poisoned registry/supervisor mutex), skip the lock-taking drain
+    // so shutdown logs cleanly and returns a typed fatal error instead of
+    // panicking on the poisoned lock.
+    let engine_fatal = engine.fatal_health().borrow().is_some();
+    if engine_fatal {
+        notifier.note(
+            "skipping graceful agent drain because the engine entered a fatal state \
+             (Shims remain intact for restart recovery)",
+        );
+    } else if handoff {
         let handed = engine
             .blocking()
             .shutdown_for_handoff(window, Some(&notifier.sink));
@@ -1449,16 +1561,20 @@ where
     }
     // Review finding 20: the completion notice names what ended the host —
     // the stream reads as one story (X received → ... → complete).
-    let label = match ending {
-        Ending::Signal(name) => name,
-        Ending::Auto(reason) => reason,
+    let label = match &ending {
+        Ending::Signal(name) => *name,
+        Ending::Auto(reason) => *reason,
         Ending::Upgrade => "upgrade",
+        Ending::Fatal(_) => "fatal",
     };
     notifier.note(&format!("shutdown complete ({label})"));
     // The engine drops HERE (after the block_on joined): the Drop teardown
     // never races a still-running stop.
     drop(engine);
     drop(rt);
+    if let Some(message) = fatal_reason {
+        return Err(ServeError::Startup { message });
+    }
     Ok(())
 }
 
@@ -1715,7 +1831,7 @@ fn handoff_note(handoff: bool, shim_launches: bool) -> Option<&'static str> {
 }
 
 /// Why the host's serve wait ended.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Ending {
     /// An OS shutdown signal (its name).
     Signal(&'static str),
@@ -1724,6 +1840,9 @@ enum Ending {
     /// The auto-started host's own exit (story 21-4): idle, or the state
     /// root disappeared.
     Auto(&'static str),
+    /// Phase 3B (PR 3.5): fatal engine or Control API failure; drain and exit
+    /// non-zero instead of lingering as a zombie host.
+    Fatal(String),
 }
 
 /// The explicit `--listen` listener's spec, when configured.
@@ -2288,5 +2407,187 @@ mod proxy_public_host_tests {
             matches!(&err, super::ServeError::InvalidOptions { message } if message.contains("--proxy-upstream-ca-file")),
             "expected unusable cert InvalidOptions, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn live_reload_pass_rotates_bearer_and_otlp_headers_and_notes_degraded_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets.toml");
+        std::fs::write(&secrets, "api_bearer = \"new-tok\"\notlp_key = \"val-1\"\n").unwrap();
+        let _ = hekma_engine::restrict_to_owner(&secrets);
+
+        let resolver = super::control::CredentialResolver::new([(
+            "local-tok",
+            super::control::CredentialClass::OperatorBearer,
+        )]);
+        let otlp_slot = std::sync::Arc::new(std::sync::RwLock::new(Vec::<(String, String)>::new()));
+        let otlp_opts = super::OtlpOptions {
+            headers: vec![(
+                "Authorization".to_string(),
+                super::OtlpHeaderValue::new("secret:otlp_key"),
+            )],
+            ..Default::default()
+        };
+
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct BufSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufSink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink: hekma_engine::DiagnosticSink = std::sync::Arc::new(std::sync::Mutex::new(
+            Box::new(BufSink(std::sync::Arc::clone(&notes))),
+        ));
+        let notifier = super::Notifier::over(sink);
+        let mut last_err = None;
+
+        // 1. Happy path: bearer rotates & OTLP headers resolve.
+        super::run_live_reload_pass(
+            &secrets,
+            Some("api_bearer"),
+            "local-tok",
+            &resolver,
+            None,
+            None,
+            Some(&otlp_slot),
+            &otlp_opts,
+            &notifier,
+            &mut last_err,
+        );
+        assert_eq!(otlp_slot.read().unwrap().len(), 1);
+        assert!(String::from_utf8_lossy(&notes.lock().unwrap()).contains("reloaded control API"));
+        assert!(last_err.is_none());
+
+        // 2. Empty bearer + broken OTLP secret -> degraded note recorded & rate-limited.
+        std::fs::write(&secrets, "api_bearer = \"\"\n").unwrap();
+        let _ = hekma_engine::restrict_to_owner(&secrets);
+        super::run_live_reload_pass(
+            &secrets,
+            Some("api_bearer"),
+            "local-tok",
+            &resolver,
+            None,
+            None,
+            Some(&otlp_slot),
+            &otlp_opts,
+            &notifier,
+            &mut last_err,
+        );
+        assert!(last_err.is_some());
+        assert!(String::from_utf8_lossy(&notes.lock().unwrap()).contains("live reload degraded"));
+
+        // 3. Unreadable / malformed secrets file hits FileUnreadable & missing branches.
+        std::fs::write(&secrets, "not valid toml === [\n").unwrap();
+        let _ = hekma_engine::restrict_to_owner(&secrets);
+        last_err = None;
+        super::run_live_reload_pass(
+            &secrets,
+            Some("api_bearer"),
+            "local-tok",
+            &resolver,
+            None,
+            None,
+            Some(&otlp_slot),
+            &otlp_opts,
+            &notifier,
+            &mut last_err,
+        );
+        assert!(last_err.is_some());
+    }
+}
+
+type OtlpHeadersSlot = std::sync::Arc<std::sync::RwLock<Vec<(String, String)>>>;
+
+/// Run one pass of live credential / TLS certificate / OTLP header hot-reload
+/// (Phase 3B / PR 3.5). Extracted so every reload and degraded-fallback path
+/// is directly unit-tested without waiting on the 30s ticker.
+#[allow(clippy::too_many_arguments)]
+fn run_live_reload_pass(
+    secrets_file: &std::path::Path,
+    bearer_name: Option<&str>,
+    local_token: &str,
+    resolver: &control::CredentialResolver,
+    control_cert_resolver: Option<&control::tls::ReloadableCertResolver>,
+    proxy_cert_resolver: Option<&control::tls::ReloadableCertResolver>,
+    otlp_headers_slot: Option<&OtlpHeadersSlot>,
+    otlp_opts: &OtlpOptions,
+    notifier: &Notifier,
+    last_err_note: &mut Option<std::time::Instant>,
+) {
+    let mut errors: Vec<String> = Vec::new();
+    if let Some(name) = bearer_name {
+        let secret_res =
+            hekma_engine::ports::CompositeSecretResolver::env_then_file(secrets_file.to_path_buf());
+        match secret_res.require(name) {
+            Ok(sec) if !sec.expose_secret().is_empty() => {
+                let changed = resolver.replace([
+                    (local_token, control::CredentialClass::OperatorBearer),
+                    (
+                        sec.expose_secret(),
+                        control::CredentialClass::OperatorBearer,
+                    ),
+                ]);
+                if changed {
+                    notifier
+                        .note("reloaded control API bearer secret live (new credential active)");
+                }
+            }
+            Ok(_) => errors.push(format!(
+                "bearer secret {name:?} resolved empty; keeping previous credential"
+            )),
+            Err(err) => {
+                let reason = match err {
+                    hekma_engine::ports::SecretError::FileUnreadable { .. } => {
+                        "secrets file could not be read or parsed".to_string()
+                    }
+                    other => other.to_string(),
+                };
+                errors.push(format!(
+                    "could not reload bearer secret {name:?} ({reason}); keeping previous credential"
+                ));
+            }
+        }
+    }
+    if let Some(cert_res) = control_cert_resolver {
+        if let Err(err) = cert_res.reload() {
+            errors.push(format!(
+                "could not reload control API TLS cert ({err}); keeping previous cert"
+            ));
+        }
+    }
+    if let Some(cert_res) = proxy_cert_resolver {
+        if let Err(err) = cert_res.reload() {
+            errors.push(format!(
+                "could not reload metering proxy TLS cert ({err}); keeping previous cert"
+            ));
+        }
+    }
+    if let Some(slot) = otlp_headers_slot {
+        let secret_res =
+            hekma_engine::ports::CompositeSecretResolver::env_then_file(secrets_file.to_path_buf());
+        match otlp_opts.resolve_headers(&secret_res) {
+            Ok(next) => {
+                let mut guard = slot.write().unwrap_or_else(|p| p.into_inner());
+                *guard = next;
+            }
+            Err(_) => {
+                errors.push(
+                    "could not reload OTLP secret headers (secrets file or referenced \
+                     header secret could not be resolved); keeping previous headers"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if !errors.is_empty()
+        && last_err_note.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60))
+    {
+        *last_err_note = Some(std::time::Instant::now());
+        notifier.note(&format!("live reload degraded: {}", errors.join("; ")));
     }
 }

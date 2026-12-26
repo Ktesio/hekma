@@ -598,6 +598,8 @@ pub(crate) enum ListenerSpec {
 pub(crate) struct ControlApi {
     /// The shutdown signal the host fires on its own shutdown path.
     shutdown_tx: watch::Sender<bool>,
+    /// Fatal listener-exit signal (Phase 3B / PR 3.5).
+    fatal_tx: watch::Sender<Option<String>>,
     /// The axum serve tasks, one per listener.
     tasks: Vec<JoinHandle<()>>,
     /// The TLS accept tasks (they own their sockets; aborted at shutdown).
@@ -684,6 +686,7 @@ impl BoundListeners {
             host: Arc::new(host),
         };
         let upgrade = Arc::clone(&state.upgrade);
+        let (fatal_tx, _fatal_rx) = watch::channel(None);
         let mut tasks = Vec::with_capacity(self.bound.len());
         let mut accept_tasks = Vec::new();
         for (listener, local_addr, tls) in self.bound {
@@ -694,21 +697,35 @@ impl BoundListeners {
                 ..state.clone()
             });
             let notifier = Notifier::over(sink.clone());
+            let fatal_tx_clone = fatal_tx.clone();
             let task = match tls {
-                None => spawn_serve(listener, app.clone(), shutdown_rx.clone(), notifier),
+                None => spawn_serve(
+                    listener,
+                    app.clone(),
+                    shutdown_rx.clone(),
+                    notifier,
+                    fatal_tx_clone,
+                ),
                 Some(config) => {
                     let (tls_listener, accept) =
                         tls::TlsListener::new(listener, config).map_err(|err| {
                             format!("could not start TLS on the control api ({local_addr}): {err}")
                         })?;
                     accept_tasks.push(accept);
-                    spawn_serve(tls_listener, app.clone(), shutdown_rx.clone(), notifier)
+                    spawn_serve(
+                        tls_listener,
+                        app.clone(),
+                        shutdown_rx.clone(),
+                        notifier,
+                        fatal_tx_clone,
+                    )
                 }
             };
             tasks.push(task);
         }
         Ok(ControlApi {
             shutdown_tx,
+            fatal_tx,
             tasks,
             accept_tasks,
             activity,
@@ -722,6 +739,12 @@ impl ControlApi {
     /// Story 24-2: the in-place upgrade requests (`POST /v0/host/upgrade`).
     pub(crate) fn upgrade_requests(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.upgrade)
+    }
+
+    /// Subscribe to fatal Control API listener exits (Phase 3B / PR 3.5) so
+    /// the host drains and exits non-zero instead of lingering as a zombie.
+    pub(crate) fn fatal_health(&self) -> watch::Receiver<Option<String>> {
+        self.fatal_tx.subscribe()
     }
 
     pub(crate) fn activity(&self) -> Activity {
@@ -762,6 +785,7 @@ fn spawn_serve<L>(
     app: Router,
     shutdown_rx: watch::Receiver<bool>,
     notifier: Notifier,
+    fatal_tx: watch::Sender<Option<String>>,
 ) -> JoinHandle<()>
 where
     L: axum::serve::Listener,
@@ -781,14 +805,14 @@ where
             .await;
         // The serve future ENDED. If the host's signal fired, this is the
         // normal graceful path; if NOT, the API died under us. Surface it
-        // loudly (AI-18): the operator must know the API is down while
-        // supervision continues — never a silent task end.
+        // loudly (AI-18) AND trip the host's fatal health watchdog (Phase 3B)
+        // so the host drains and exits non-zero instead of lingering as a zombie.
         if !*shutdown_rx.borrow() {
-            notifier.note(
-                "control api DOWN: its serve task ended before shutdown \
-                 (accept error or internal failure) — no further requests \
-                 will be answered; agent supervision continues",
-            );
+            let msg = "control api DOWN: its serve task ended before shutdown \
+                       (accept error or internal failure)"
+                .to_string();
+            notifier.note(&msg);
+            let _ = fatal_tx.send(Some(msg));
         }
     })
 }

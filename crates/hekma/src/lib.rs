@@ -626,6 +626,9 @@ enum Commands {
         /// Print one NDJSON record per event
         #[arg(long)]
         json: bool,
+        /// Exit immediately on disconnect instead of attempting to reconnect
+        #[arg(long)]
+        no_reconnect: bool,
     },
     /// Watch the Fleet live: Runs, budgets, burn rate and events
     #[cfg(feature = "top")]
@@ -2527,11 +2530,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             kinds,
             since,
             json,
+            no_reconnect,
         }) => cli::events::run(cli::events::EventsArgs {
             selector,
             kinds,
             since,
             json,
+            no_reconnect,
         }),
         #[cfg(feature = "top")]
         Some(Commands::Top {
@@ -3377,6 +3382,7 @@ mod tests {
             kinds,
             since,
             json,
+            no_reconnect,
         }) = parsed.command
         else {
             panic!("expected Events");
@@ -3385,6 +3391,7 @@ mod tests {
         assert_eq!(kinds.as_deref(), Some("run"));
         assert_eq!(since, Some(7));
         assert!(json);
+        assert!(!no_reconnect);
         assert!(Cli::try_parse_from(["hekma", "events", "--since", "-1"]).is_err());
         let parsed = Cli::try_parse_from(["hekma", "why", "pay-triage"]).unwrap();
         assert!(matches!(

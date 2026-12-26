@@ -395,11 +395,15 @@ impl AuthDiagnostics {
     }
 }
 
+type CredentialEntries = Vec<([u8; 32], CredentialClass)>;
+
 /// The host's credential resolver: `(sha256(credential), class)` entries,
-/// shared by every listener (the local endpoint and `--listen`).
+/// shared by every listener (the local endpoint and `--listen`). Wrapped in an
+/// `RwLock` so `--bearer-secret` rotations take effect live (30s poll / SIGHUP)
+/// without restarting the host (Phase 3B / PR 3.5).
 #[derive(Clone, Default)]
 pub(crate) struct CredentialResolver {
-    entries: std::sync::Arc<Vec<([u8; 32], CredentialClass)>>,
+    entries: std::sync::Arc<std::sync::RwLock<CredentialEntries>>,
 }
 
 impl CredentialResolver {
@@ -413,8 +417,27 @@ impl CredentialResolver {
             .map(|(value, class)| (sha256(value.as_bytes()), class))
             .collect();
         CredentialResolver {
-            entries: std::sync::Arc::new(entries),
+            entries: std::sync::Arc::new(std::sync::RwLock::new(entries)),
         }
+    }
+
+    /// Atomically replace the resolver's static credential hashes (used by
+    /// live `--bearer-secret` hot-reload while preserving the local operator
+    /// token). Returns `true` if the set actually changed.
+    pub(crate) fn replace<'a>(
+        &self,
+        credentials: impl IntoIterator<Item = (&'a str, CredentialClass)>,
+    ) -> bool {
+        let next: Vec<([u8; 32], CredentialClass)> = credentials
+            .into_iter()
+            .map(|(value, class)| (sha256(value.as_bytes()), class))
+            .collect();
+        let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        if *guard == next {
+            return false;
+        }
+        *guard = next;
+        true
     }
 
     /// Resolve a presented credential to its class. `None` (nothing
@@ -424,8 +447,9 @@ impl CredentialResolver {
     pub(crate) fn resolve(&self, presented: Option<&str>) -> Option<CredentialClass> {
         let presented = presented?;
         let digest = sha256(presented.as_bytes());
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
         let mut found = None;
-        for (hash, class) in self.entries.iter() {
+        for (hash, class) in guard.iter() {
             if constant_time_eq(&digest, hash) && found.is_none() {
                 found = Some(*class);
             }
@@ -437,7 +461,8 @@ impl CredentialResolver {
 impl std::fmt::Debug for CredentialResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never a hash, never a value — the count is a configuration fact.
-        write!(f, "CredentialResolver({} credentials)", self.entries.len())
+        let count = self.entries.read().unwrap_or_else(|p| p.into_inner()).len();
+        write!(f, "CredentialResolver({count} credentials)")
     }
 }
 
@@ -1065,5 +1090,36 @@ mod tests {
             axum::http::HeaderValue::from_static("Bearer tok-5"),
         );
         assert_eq!(presented_bearer(&headers), None);
+    }
+
+    #[test]
+    fn credential_resolver_replace_rotates_bearer_live_and_reports_change() {
+        let resolver = CredentialResolver::new([
+            ("local-tok", CredentialClass::OperatorBearer),
+            ("old-bearer", CredentialClass::OperatorBearer),
+        ]);
+        assert_eq!(
+            resolver.resolve(Some("old-bearer")),
+            Some(CredentialClass::OperatorBearer)
+        );
+        // No-op replace reports false.
+        assert!(!resolver.replace([
+            ("local-tok", CredentialClass::OperatorBearer),
+            ("old-bearer", CredentialClass::OperatorBearer),
+        ]));
+        // Rotating to a new bearer swaps atomically and invalidates the old bearer.
+        assert!(resolver.replace([
+            ("local-tok", CredentialClass::OperatorBearer),
+            ("new-bearer", CredentialClass::OperatorBearer),
+        ]));
+        assert_eq!(resolver.resolve(Some("old-bearer")), None);
+        assert_eq!(
+            resolver.resolve(Some("new-bearer")),
+            Some(CredentialClass::OperatorBearer)
+        );
+        assert_eq!(
+            resolver.resolve(Some("local-tok")),
+            Some(CredentialClass::OperatorBearer)
+        );
     }
 }

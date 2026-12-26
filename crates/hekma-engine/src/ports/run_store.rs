@@ -144,6 +144,35 @@ pub(crate) enum PauseOutcome {
     Resumed,
 }
 
+/// Post-fold rollups returned in memory by [`SqliteStore::insert_usage_with_rollups`]
+/// so [`crate::domain::pipeline::evaluate`] can reuse the freshly folded totals
+/// without re-querying SQLite on the hot proxy path.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FoldedRollups {
+    /// Post-fold per-Run subtree rollups keyed by `run_id`.
+    pub by_run: std::collections::HashMap<String, Rollup>,
+    /// Post-fold cumulative rollup for the usage event's instance, when present.
+    pub instance_rollup: Option<Rollup>,
+}
+
+/// Bulk-fetched enrichment tables for a page of [`RunRecord`]s in
+/// [`crate::domain::runs::listing::assemble`], collapsing 12*N per-row queries
+/// into O(1) `json_each` batch queries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageEnrichment {
+    pub labels: std::collections::HashMap<RunId, Vec<Label>>,
+    pub policies: std::collections::HashMap<RunId, crate::domain::runs::PolicyResolution>,
+    pub latches: std::collections::HashMap<RunId, Vec<(LatchKey, BreachAction)>>,
+    pub run_rollups: std::collections::HashMap<RunId, Rollup>,
+    pub instance_rollups: std::collections::HashMap<InstanceName, Rollup>,
+    pub kept_on_pause: std::collections::HashSet<String>,
+    pub identities: std::collections::HashMap<RunId, (String, String)>,
+    pub custodies: std::collections::HashMap<RunId, RunCustodyRow>,
+    pub bypasses: std::collections::HashMap<RunId, RunBypassRow>,
+    pub held: std::collections::HashMap<RunId, (u64, Option<String>, Option<String>)>,
+    pub dispositions: std::collections::HashMap<RunId, Vec<String>>,
+}
+
 /// The Run-scale storage port (AD-27). See the module docs.
 pub(crate) trait RunStore {
     /// Insert one usage row stamped with its launch generation and the Rate
@@ -156,6 +185,17 @@ pub(crate) trait RunStore {
         rate: Option<Rate>,
         generation: u64,
     ) -> Result<RecordOutcome, StoreError>;
+
+    /// Cumulative rollups for every instance that has recorded usage.
+    fn all_instance_rollups(
+        &self,
+    ) -> Result<Option<std::collections::HashMap<InstanceName, Rollup>>, StoreError>;
+
+    /// Subtree rollups for a batch of Run ids.
+    fn run_rollups_batch(
+        &self,
+        run_ids: &[RunId],
+    ) -> Result<Option<std::collections::HashMap<RunId, Rollup>>, StoreError>;
 
     /// The cumulative rollup for an instance (zero when it has no rows).
     fn instance_rollup(&self, name: &InstanceName) -> Result<Rollup, StoreError>;
@@ -533,6 +573,17 @@ pub(crate) trait RunRecords: PolicyRecords {
     /// `silent` since before `silent_before` — at most `limit`.
     fn silent_runs_past(&self, silent_before: &str, limit: usize)
         -> Result<Vec<RunId>, StoreError>;
+
+    /// O(1) candidate check for the Lease sweeper: whether any non-process-owning
+    /// Run is currently `silent`.
+    fn has_silent_non_owner_runs(&self) -> Result<bool, StoreError>;
+
+    /// Bulk-fetch all per-row listing enrichment for a page of Runs in O(1)
+    /// queries.
+    fn batch_page_enrichment(
+        &self,
+        records: &[RunRecord],
+    ) -> Result<Option<PageEnrichment>, StoreError>;
 
     /// The open `active` or `silent` Runs whose model calls are parked: an
     /// Operator's hold, or a breach latched under `pause` on a Run that owns

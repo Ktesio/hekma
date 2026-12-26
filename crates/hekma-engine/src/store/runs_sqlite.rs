@@ -618,6 +618,11 @@ pub(crate) const SWEEP_SILENT_SQL: &str = "SELECT run_id FROM runs \
      WHERE status <> 'ended' AND process_owner = 0 AND last_activity_at < ?1 \
      AND status = 'silent' AND updated_at < ?1 ORDER BY last_activity_at LIMIT ?2";
 
+/// O(1) candidate check for the Lease sweeper: whether any non-process-owning
+/// Run is currently `silent`, riding `idx_runs_open_silent`.
+pub(crate) const SWEEP_HAS_SILENT_SQL: &str = "SELECT 1 FROM runs \
+     WHERE status = 'silent' AND process_owner = 0 LIMIT 1";
+
 /// The Runs the sweep spares: open `active` or `silent` Runs whose model
 /// calls are parked, because they or a Run above them hold an Operator's
 /// `hold` reason or a breach latched under `pause`, or sit beneath a paused
@@ -1032,6 +1037,17 @@ pub(super) const V32_DDL: &str = "ALTER TABLE run_latches ADD COLUMN pause_outco
 /// Test-only: undo v32 (the upgrade tests rebuild older shapes).
 #[cfg(test)]
 pub(crate) const UNDO_V32_FOR_TEST: &str = "ALTER TABLE run_latches DROP COLUMN pause_outcome;";
+
+/// Schema v33 (Phase 3B): partial indexes on open parent edges and open
+/// `silent` non-owner Runs so descendant walks and candidate-first Lease
+/// sweeps never scan ended history or active Runs.
+pub(super) const V33_DDL: &str = "\
+CREATE INDEX IF NOT EXISTS idx_runs_open_parent \
+    ON runs(parent_run_id, run_id) \
+    WHERE parent_run_id IS NOT NULL AND status <> 'ended';\n\
+CREATE INDEX IF NOT EXISTS idx_runs_open_silent \
+    ON runs(updated_at, run_id) \
+    WHERE status = 'silent' AND process_owner = 0;";
 
 /// One crash-atomic runs-schema step: the DDL and its `user_version` stamp
 /// in one `BEGIN IMMEDIATE`, skipped when another process already ran it.
@@ -2035,6 +2051,345 @@ impl RunRecords for SqliteStore {
             .map_err(backend)?;
         rows.map(|row| row.map(RunId::from_wire).map_err(backend))
             .collect()
+    }
+
+    fn has_silent_non_owner_runs(&self) -> Result<bool, StoreError> {
+        let found: Option<i64> = self
+            .conn()
+            .prepare_cached(SWEEP_HAS_SILENT_SQL)
+            .map_err(backend)?
+            .query_row([], |row| row.get(0))
+            .optional()
+            .map_err(backend)?;
+        Ok(found.is_some())
+    }
+
+    fn batch_page_enrichment(
+        &self,
+        records: &[RunRecord],
+    ) -> Result<Option<crate::ports::PageEnrichment>, StoreError> {
+        use std::collections::{HashMap, HashSet};
+        let mut out = crate::ports::PageEnrichment::default();
+        if records.is_empty() {
+            return Ok(Some(out));
+        }
+        let run_ids: Vec<RunId> = records.iter().map(|r| r.run_id.clone()).collect();
+        let run_id_strs: Vec<&str> = run_ids.iter().map(RunId::as_str).collect();
+        let ids_json = serde_json::to_string(&run_id_strs)
+            .map_err(|e| StoreError::Backend(format!("could not encode run_ids: {e}")))?;
+
+        // 1. Labels (ordered by key per run_id).
+        {
+            let mut stmt = self
+                .conn()
+                .prepare_cached(
+                    "SELECT l.run_id, l.key, l.value, l.source, l.origin \
+                     FROM run_labels l JOIN json_each(?1) j ON l.run_id = j.value \
+                     ORDER BY l.run_id, l.key",
+                )
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(backend)?;
+            for row in rows {
+                let (run_id, key, value, source, origin) = row.map_err(backend)?;
+                let label = decode_label(&run_id, key, value, &source, origin)?;
+                out.labels
+                    .entry(RunId::from_wire(run_id))
+                    .or_default()
+                    .push(label);
+            }
+        }
+
+        // 2. Stored policies.
+        {
+            let mut stmt = self
+                .conn()
+                .prepare_cached(
+                    "SELECT p.run_id, p.resolution, p.inputs, p.updated_at \
+                     FROM run_policy p JOIN json_each(?1) j ON p.run_id = j.value",
+                )
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(backend)?;
+            for row in rows {
+                let (run_id, resolution, inputs, updated_at) = row.map_err(backend)?;
+                let decoded = decode_run_policy(&resolution, &inputs, &updated_at)?;
+                out.policies
+                    .insert(RunId::from_wire(run_id), decoded.resolution);
+            }
+        }
+
+        // 3. Latches.
+        {
+            let mut stmt = self
+                .conn()
+                .prepare_cached(
+                    "SELECT l.run_id, l.dimension, l.scope, l.action \
+                     FROM run_latches l JOIN json_each(?1) j ON l.run_id = j.value",
+                )
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(backend)?;
+            for row in rows {
+                let (run_id, dimension, scope, action) = row.map_err(backend)?;
+                let corrupt = || StoreError::CorruptRow {
+                    name: run_id.clone(),
+                    detail: format!("unreadable latch row ({dimension}, {scope}, {action})"),
+                };
+                let dim = [
+                    crate::domain::BreachDimension::Tokens,
+                    crate::domain::BreachDimension::Dollars,
+                ]
+                .into_iter()
+                .find(|d| d.as_str() == dimension)
+                .ok_or_else(corrupt)?;
+                let scp = [
+                    crate::domain::BreachScope::PerRun,
+                    crate::domain::BreachScope::Cumulative,
+                ]
+                .into_iter()
+                .find(|s| s.as_str() == scope)
+                .ok_or_else(corrupt)?;
+                let act = action
+                    .parse::<crate::domain::BreachAction>()
+                    .map_err(|_| corrupt())?;
+                out.latches
+                    .entry(RunId::from_wire(run_id))
+                    .or_default()
+                    .push((crate::domain::LatchKey::new(dim, scp), act));
+            }
+        }
+
+        // 4. Per-Run rollups (subtree).
+        out.run_rollups = self.query_run_rollups_batch(&run_ids)?;
+
+        // 5. Instance rollups + breach_default_upgrade markers (for instances on this page).
+        let unique_instances: HashSet<&str> = records
+            .iter()
+            .filter_map(|r| r.instance.as_deref())
+            .collect();
+        if !unique_instances.is_empty() {
+            let inst_vec: Vec<&str> = unique_instances.into_iter().collect();
+            let inst_json = serde_json::to_string(&inst_vec)
+                .map_err(|e| StoreError::Backend(format!("could not encode instances: {e}")))?;
+            // Instance rollups.
+            {
+                let mut stmt = self
+                    .conn()
+                    .prepare_cached(
+                        "SELECT a.name, r.events, r.input_tokens, r.output_tokens, \
+                         r.cached_tokens, r.cached_unknown, r.cost_micros \
+                         FROM usage_rollup_instance r \
+                         JOIN agent_instances a ON a.id = r.instance_id \
+                         JOIN json_each(?1) j ON a.name = j.value",
+                    )
+                    .map_err(backend)?;
+                let rows = stmt
+                    .query_map([&inst_json], |row| {
+                        let name: String = row.get(0)?;
+                        let input = row.get::<_, i64>(2)? as u64;
+                        let output = row.get::<_, i64>(3)? as u64;
+                        let cached = row.get::<_, i64>(4)? as u64;
+                        let cached_unknown = row.get::<_, i64>(5)? as u64;
+                        let cost = crate::domain::Micros(row.get::<_, i64>(6)?);
+                        Ok((
+                            name,
+                            crate::ports::Rollup {
+                                totals: crate::domain::UsageTotals {
+                                    input_tokens: input,
+                                    output_tokens: output,
+                                    cached_tokens: (cached_unknown == 0).then_some(cached),
+                                },
+                                cost,
+                            },
+                        ))
+                    })
+                    .map_err(backend)?;
+                for row in rows {
+                    let (name, rollup) = row.map_err(backend)?;
+                    if let Ok(iname) = InstanceName::new(&name) {
+                        out.instance_rollups.insert(iname, rollup);
+                    }
+                }
+            }
+            // Kept-on-pause markers.
+            {
+                let mut stmt = self
+                    .conn()
+                    .prepare_cached(
+                        "SELECT i.name FROM breach_default_upgrade b \
+                         JOIN agent_instances i ON i.id = b.instance_id \
+                         JOIN json_each(?1) j ON i.name = j.value",
+                    )
+                    .map_err(backend)?;
+                let rows = stmt
+                    .query_map([&inst_json], |row| row.get::<_, String>(0))
+                    .map_err(backend)?;
+                for row in rows {
+                    out.kept_on_pause.insert(row.map_err(backend)?);
+                }
+            }
+        }
+
+        // 6. Wire Run identities (earliest created_at per run_id).
+        {
+            let mut stmt = self
+                .conn()
+                .prepare_cached(
+                    "SELECT i.run_id, i.binding, i.external_id \
+                     FROM run_identities i JOIN json_each(?1) j ON i.run_id = j.value \
+                     ORDER BY i.run_id, i.created_at",
+                )
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(backend)?;
+            for row in rows {
+                let (run_id, binding, external_id) = row.map_err(backend)?;
+                out.identities
+                    .entry(RunId::from_wire(run_id))
+                    .or_insert((binding, external_id));
+            }
+        }
+
+        // 7. Custody, bypass, and held-call columns from `runs` in ONE query.
+        {
+            let mut stmt = self
+                .conn()
+                .prepare_cached(
+                    "SELECT r.run_id, r.custody_state, r.custody_reason, r.custody_origin, \
+                     r.custody_key_ref, r.bypass_detection, r.bypass_reason, r.bypass_hosts, \
+                     r.held_call_count, r.oldest_held_at, r.last_hold_end \
+                     FROM runs r JOIN json_each(?1) j ON r.run_id = j.value",
+                )
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                    ))
+                })
+                .map_err(backend)?;
+            for row in rows {
+                let (
+                    run_id_str,
+                    c_state,
+                    c_reason,
+                    c_origin,
+                    c_key_ref,
+                    b_det,
+                    b_reason,
+                    b_hosts,
+                    held_count,
+                    oldest_held,
+                    last_hold_end,
+                ) = row.map_err(backend)?;
+                let run_id = RunId::from_wire(run_id_str);
+                if let Some(state) = c_state {
+                    out.custodies.insert(
+                        run_id.clone(),
+                        crate::ports::RunCustodyRow {
+                            state,
+                            reason: c_reason.unwrap_or_else(|| "pre-custody".to_string()),
+                            origin: c_origin,
+                            key_ref: c_key_ref,
+                        },
+                    );
+                }
+                out.bypasses.insert(
+                    run_id.clone(),
+                    crate::ports::RunBypassRow {
+                        detection: b_det,
+                        reason: b_reason,
+                        hosts: b_hosts
+                            .split(',')
+                            .filter(|h| !h.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                    },
+                );
+                out.held.insert(
+                    run_id,
+                    (held_count.max(0) as u64, oldest_held, last_hold_end),
+                );
+            }
+        }
+
+        // 8. Verb disposition reasons.
+        {
+            let mut stmt = self
+                .conn()
+                .prepare_cached(
+                    "SELECT d.run_id, d.reason, d.route \
+                     FROM run_dispositions d JOIN json_each(?1) j ON d.run_id = j.value \
+                     ORDER BY d.run_id, d.reason",
+                )
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(backend)?;
+            for row in rows {
+                let (run_id, reason, route) = row.map_err(backend)?;
+                let formatted = match route {
+                    Some(route) => format!("{reason} {route}"),
+                    None => reason,
+                };
+                out.dispositions
+                    .entry(RunId::from_wire(run_id))
+                    .or_default()
+                    .push(formatted);
+            }
+        }
+
+        let _ = HashMap::<(), ()>::new();
+        Ok(Some(out))
     }
 
     fn parked_runs(&self) -> Result<std::collections::HashSet<RunId>, StoreError> {

@@ -540,6 +540,7 @@ impl MeteringProxy {
             stats: Arc::default(),
             diagnostics: Arc::clone(&deps.diagnostics),
             leases: options.leases,
+            retry_rt: Some(handle.clone()),
             #[cfg(test)]
             fail_closes: Arc::default(),
             #[cfg(test)]

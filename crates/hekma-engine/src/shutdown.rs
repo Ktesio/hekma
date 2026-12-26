@@ -224,6 +224,9 @@ async fn drain_except(
     let released = !skip.is_empty();
     let mut attempted: HashSet<String> = skip.clone();
     let mut outcomes = Vec::new();
+    // Abort any scheduled delayed backoff restarts before draining so a
+    // crashing agent cannot relaunch mid-shutdown (Phase 3B / PR 3.5).
+    engine.inner_arc().abort_all_pending_restarts();
 
     // Pass 1 — the snapshot plan.
     let found_any = stop_pass(engine, window, notes, &mut attempted, &mut outcomes).await;

@@ -33,68 +33,126 @@ const HANDSHAKE_BOUND: Duration = Duration::from_secs(10);
 /// How many completed handshakes may wait for the router's accept.
 const ACCEPT_QUEUE: usize = 64;
 
-/// Build the TLS server config from a PEM certificate chain and a PEM
-/// private key. `Err` names the file at fault (the caller maps it to the
-/// usage-class `InvalidOptions`).
-pub(crate) fn load_server_config(
-    cert_path: &Path,
-    key_path: &Path,
-) -> Result<Arc<rustls::ServerConfig>, String> {
-    // Story 22-5: both files owner-only (the secrets-file rule), for every
-    // listener this loader serves — checked before either is read.
-    for path in [cert_path, key_path] {
-        if path.exists() {
-            hekma_engine::check_owner_only_file(path)
-                .map_err(|reason| format!("the TLS file {reason}"))?;
+/// Hot-reloadable TLS certificate resolver (`rustls::server::ResolvesServerCert`,
+/// Phase 3B / PR 3.5): wraps the current `CertifiedKey` in an `RwLock` so new
+/// TLS handshakes pick up rotated PEM cert/key files on 30s poll or `SIGHUP`
+/// while preserving the last good key on parse/permission failure.
+#[derive(Debug)]
+pub(crate) struct ReloadableCertResolver {
+    cert_path: std::path::PathBuf,
+    key_path: std::path::PathBuf,
+    current: std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl ReloadableCertResolver {
+    fn load_certified_key(
+        cert_path: &Path,
+        key_path: &Path,
+    ) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+        // Story 22-5: both files owner-only (the secrets-file rule), for every
+        // listener this loader serves — checked before either is read.
+        for path in [cert_path, key_path] {
+            if path.exists() {
+                hekma_engine::check_owner_only_file(path)
+                    .map_err(|reason| format!("the TLS file {reason}"))?;
+            }
         }
-    }
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .map_err(|err| {
-            format!(
-                "could not read the TLS certificate {}: {err}",
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+            .map_err(|err| {
+                format!(
+                    "could not read the TLS certificate {}: {err}",
+                    cert_path.display()
+                )
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(|err| {
+                format!(
+                    "the TLS certificate {} is not valid PEM: {err}",
+                    cert_path.display()
+                )
+            })?;
+        if certs.is_empty() {
+            return Err(format!(
+                "the TLS certificate {} holds no PEM certificate",
                 cert_path.display()
-            )
-        })?
-        .collect::<Result<_, _>>()
-        .map_err(|err| {
+            ));
+        }
+        let key = PrivateKeyDer::from_pem_file(key_path).map_err(|err| {
             format!(
-                "the TLS certificate {} is not valid PEM: {err}",
-                cert_path.display()
+                "could not read a PEM private key from {}: {err}",
+                key_path.display()
             )
         })?;
-    if certs.is_empty() {
-        return Err(format!(
-            "the TLS certificate {} holds no PEM certificate",
-            cert_path.display()
-        ));
-    }
-    let key = PrivateKeyDer::from_pem_file(key_path).map_err(|err| {
-        format!(
-            "could not read a PEM private key from {}: {err}",
-            key_path.display()
-        )
-    })?;
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    // The key is parsed on its own first: a key this build cannot use is
-    // named as that, and only a key that parses can then be blamed on the
-    // pairing with the certificate.
-    if let Err(err) = provider.key_provider.load_private_key(key.clone_key()) {
-        return Err(unusable_key_message(key_path, &key, &err));
-    }
-    let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| format!("could not configure TLS: {err}"))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|err| {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key.clone_key())
+            .map_err(|err| unusable_key_message(key_path, &key, &err))?;
+        let certified = rustls::sign::CertifiedKey::new(certs, signing_key);
+        certified.keys_match().map_err(|err| {
             format!(
                 "the TLS key {} does not fit the certificate {}: {err}",
                 key_path.display(),
                 cert_path.display()
             )
         })?;
-    Ok(Arc::new(config))
+        Ok(Arc::new(certified))
+    }
+
+    /// Re-read `cert_path` and `key_path` from disk and swap the active
+    /// `CertifiedKey`. On any error the last good key stays active and `Err`
+    /// explains why.
+    pub(crate) fn reload(&self) -> Result<(), String> {
+        let next = Self::load_certified_key(&self.cert_path, &self.key_path)?;
+        let mut guard = self.current.write().unwrap_or_else(|p| p.into_inner());
+        *guard = next;
+        Ok(())
+    }
+}
+
+impl rustls::server::ResolvesServerCert for ReloadableCertResolver {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(
+            &self.current.read().unwrap_or_else(|p| p.into_inner()),
+        ))
+    }
+}
+
+/// Build a hot-reloadable TLS server config and return its resolver handle so
+/// the host can reload rotated cert/key PEM files live (Phase 3B / PR 3.5).
+pub(crate) fn load_reloadable_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(Arc<rustls::ServerConfig>, Arc<ReloadableCertResolver>), String> {
+    let certified = ReloadableCertResolver::load_certified_key(cert_path, key_path)?;
+    let resolver = Arc::new(ReloadableCertResolver {
+        cert_path: cert_path.to_path_buf(),
+        key_path: key_path.to_path_buf(),
+        current: std::sync::RwLock::new(certified),
+    });
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| format!("could not configure TLS: {err}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn rustls::server::ResolvesServerCert>);
+    Ok((Arc::new(config), resolver))
+}
+
+/// Build the TLS server config from a PEM certificate chain and a PEM
+/// private key. `Err` names the file at fault (the caller maps it to the
+/// usage-class `InvalidOptions`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn load_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    load_reloadable_server_config(cert_path, key_path).map(|(cfg, _)| cfg)
 }
 
 /// Why a private key that parsed as PEM cannot be used for TLS. An EC key
@@ -513,5 +571,54 @@ mod tests {
             accepted.is_err(),
             "with no accept task left, accept parks instead of resolving"
         );
+    }
+
+    #[test]
+    fn reloadable_cert_resolver_reloads_valid_pem_and_keeps_last_good_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_path, key_path) = write_pair(dir.path());
+        let (_cfg, resolver) = load_reloadable_server_config(&cert_path, &key_path).unwrap();
+        let first_der = resolver
+            .current
+            .read()
+            .unwrap()
+            .cert
+            .first()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+
+        // Corrupt the cert file: reload must fail AND retain the previous CertifiedKey.
+        std::fs::write(&cert_path, b"not-a-valid-pem").unwrap();
+        assert!(resolver.reload().is_err());
+        assert_eq!(
+            resolver
+                .current
+                .read()
+                .unwrap()
+                .cert
+                .first()
+                .unwrap()
+                .as_ref(),
+            first_der.as_slice()
+        );
+
+        // Write a fresh valid cert/key pair: reload succeeds and swaps the cert.
+        let fresh = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(&cert_path, fresh.cert.pem()).unwrap();
+        std::fs::write(&key_path, fresh.signing_key.serialize_pem()).unwrap();
+        hekma_engine::restrict_to_owner(&cert_path).unwrap();
+        hekma_engine::restrict_to_owner(&key_path).unwrap();
+        resolver.reload().unwrap();
+        let second_der = resolver
+            .current
+            .read()
+            .unwrap()
+            .cert
+            .first()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        assert_ne!(first_der, second_der);
     }
 }

@@ -420,10 +420,14 @@ fn only_the_commit_choke_point_writes_the_usage_ledger() {
             if trimmed.starts_with("//")
                 || trimmed.contains("fn record_usage_event(")
                 || trimmed.contains("fn insert_usage(")
+                || trimmed.contains("fn insert_usage_with_rollups(")
             {
                 continue;
             }
-            if line.contains("record_usage_event(") || line.contains("insert_usage(") {
+            if line.contains("record_usage_event(")
+                || line.contains("insert_usage(")
+                || line.contains("insert_usage_with_rollups(")
+            {
                 writer_files.insert(
                     path.strip_prefix(&src)
                         .unwrap_or(path)
@@ -433,10 +437,14 @@ fn only_the_commit_choke_point_writes_the_usage_ledger() {
             }
         }
     });
-    let allowed: std::collections::BTreeSet<String> = ["domain/pipeline.rs", "store/sqlite.rs"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let allowed: std::collections::BTreeSet<String> = [
+        "domain/pipeline.rs",
+        "store/sqlite.rs",
+        "store/run_store_sqlite.rs",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let violations: Vec<&String> = writer_files.difference(&allowed).collect();
     assert!(
         violations.is_empty(),

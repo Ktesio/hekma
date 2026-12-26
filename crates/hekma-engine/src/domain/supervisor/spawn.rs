@@ -1503,6 +1503,7 @@ impl Supervisor {
         // that contract (the growth machinery could never engage).
         if restart.is_none() {
             self.instances.requested_restart_streaks.remove(&name);
+            self.instances.requested_recycle_timestamps.remove(&name);
         }
         // Story 19-2: kept for the post-insert `block` evaluation (both move
         // into the `Supervised` below).

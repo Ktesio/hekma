@@ -846,6 +846,90 @@ impl Supervisor {
         })
     }
 
+    /// Commit a batch of inbound telemetry reports in ONE lock acquisition and
+    /// ONE store-writer transaction (Phase 3B / PR 3.4), eliminating per-identity
+    /// SQLite commit overhead for multi-identity OTLP metric exports.
+    pub(crate) fn ingest_telemetry_batch(
+        &self,
+        registry: &Registry,
+        reports: Vec<crate::domain::TelemetryReport>,
+        leases: crate::domain::runs::lease::LeaseOptions,
+    ) -> Result<Vec<crate::domain::TelemetryOutcome>, RunError> {
+        use crate::domain::runs::telemetry::{ingest, Ingested};
+        use crate::domain::TelemetryOutcome;
+        if reports.is_empty() {
+            return Ok(Vec::new());
+        }
+        for report in &reports {
+            runs::announce::validate(&report.external_id, &report.labels)?;
+        }
+        let publisher = std::sync::Arc::clone(registry.run_publisher());
+        let inbox = self.proxy_inbox();
+        let weight = reports.len();
+        let run_ids: Vec<RunId> = (0..reports.len()).map(|_| RunId::mint()).collect();
+        let now = crate::time::now_unix_secs();
+        let domain_error: std::sync::Arc<std::sync::Mutex<Option<RunError>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let err_slot = std::sync::Arc::clone(&domain_error);
+        let batch_result = registry.writer().call_weighted(weight, move |ctx| {
+            let mut results = Vec::with_capacity(reports.len());
+            for (report, run_id) in reports.into_iter().zip(run_ids) {
+                match ingest(ctx, &report, run_id, &leases, now, &publisher, &inbox) {
+                    Ok(Ok(ingested)) => results.push(ingested),
+                    Ok(Err(run_err)) => {
+                        // Phase 3B AI-55 fix (H1): stash domain RunError and return
+                        // `Err(StoreError)` so StoreWriter rolls back the ENTIRE batch
+                        // SAVEPOINT and drops all preceding `after_commit` hooks.
+                        *err_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(run_err);
+                        return Err(crate::ports::StoreError::Backend(
+                            "telemetry batch rolled back on domain refusal".to_string(),
+                        ));
+                    }
+                    Err(store_err) => return Err(store_err),
+                }
+            }
+            Ok(results)
+        });
+        if let Some(run_err) = domain_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            return Err(run_err);
+        }
+        let batch_ingested = batch_result.map_err(RunError::Store)?;
+        let mut outcomes = Vec::with_capacity(batch_ingested.len());
+        for ingested in batch_ingested {
+            outcomes.push(match ingested {
+                Ingested::Committed {
+                    run,
+                    deltas,
+                    rebased,
+                    skipped_labels,
+                } => TelemetryOutcome::Committed {
+                    run: Box::new(registry.run_view(&run)?),
+                    input: deltas[0],
+                    output: deltas[1],
+                    cached: deltas[2],
+                    rebased,
+                    skipped_labels,
+                },
+                Ingested::NoDelta {
+                    run,
+                    skipped_labels,
+                } => TelemetryOutcome::NoDelta {
+                    run: Box::new(registry.run_view(&run)?),
+                    skipped_labels,
+                },
+                Ingested::SkippedWireRun { run, points } => TelemetryOutcome::SkippedWireRun {
+                    run: Box::new(registry.run_view(&run)?),
+                    points,
+                },
+            });
+        }
+        Ok(outcomes)
+    }
+
     /// A wire disposition verb on one Run (story 23-4) and its events.
     pub(crate) fn set_disposition(
         &self,

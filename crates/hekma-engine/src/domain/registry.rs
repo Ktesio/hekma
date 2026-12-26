@@ -251,6 +251,10 @@ pub enum RemoveDisposition {
     Delete,
 }
 
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+type ConfigCacheMap = std::collections::HashMap<InstanceName, (FileStamp, String, EffectiveConfig)>;
+type MeteringSourceCacheMap = std::collections::HashMap<InstanceName, (FileStamp, String)>;
+
 /// The registry service: the engine's registration capability.
 ///
 /// Owns a resolved [`EnginePaths`] (path authority) and a [`StateStore`]. Open
@@ -297,6 +301,13 @@ pub struct Registry {
     /// agrees with the sweeper). The library default until the engine sets
     /// it at open.
     pub(crate) leases: crate::domain::runs::lease::LeaseOptions,
+    /// Phase 3B (PR 3.3): per-instance resolved-config cache validated against
+    /// `config.toml`'s `(modified, len)` + kind, eliminating redundant TOML
+    /// reads/parses on every `fleet()` call. Zero globals (`embed_clean`).
+    config_cache: std::sync::Mutex<ConfigCacheMap>,
+    /// Phase 3B (PR 3.3): per-instance `metering_source` cache validated
+    /// against `adapter.json`'s `(modified, len)`.
+    metering_source_cache: std::sync::Mutex<MeteringSourceCacheMap>,
 }
 
 impl Registry {
@@ -422,6 +433,8 @@ impl Registry {
             writer_data_version: std::sync::Arc::default(),
             policy_data_version: std::sync::Mutex::new(None),
             leases: crate::domain::runs::lease::LeaseOptions::default(),
+            config_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            metering_source_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         // Story 23-1: anchor the reader's change counter so the engine's own
         // open-time jobs (the policy sweep below) never read as a foreign
@@ -1135,6 +1148,8 @@ impl Registry {
             writer_data_version: std::sync::Arc::default(),
             policy_data_version: std::sync::Mutex::new(None),
             leases: crate::domain::runs::lease::LeaseOptions::default(),
+            config_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            metering_source_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         // Fingerprint first, then load (see the writer open above).
         let baseline = registry.store.policies_fingerprint();
@@ -1762,7 +1777,43 @@ impl Registry {
             ctx.after_commit(move || publisher.publish_changes(Vec::new(), gone));
             Ok(())
         })?;
+        self.invalidate_instance_caches(&name);
         Ok(name)
+    }
+
+    fn invalidate_instance_caches(&self, name: &InstanceName) {
+        self.config_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name);
+        self.metering_source_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name);
+    }
+
+    fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        Some((modified, meta.len()))
+    }
+
+    /// Bulk-read cumulative rollups for every instance in 1 query (Phase 3B).
+    pub(crate) fn all_instance_rollups(
+        &self,
+    ) -> Result<Option<std::collections::HashMap<InstanceName, crate::ports::Rollup>>, RegistryError>
+    {
+        use crate::ports::RunStore as _;
+        Ok(self.store.all_instance_rollups()?)
+    }
+
+    /// Bulk-read per-Run rollups for a batch of Run ids in 1 query (Phase 3B).
+    pub(crate) fn run_rollups_batch(
+        &self,
+        run_ids: &[RunId],
+    ) -> Result<Option<std::collections::HashMap<RunId, crate::ports::Rollup>>, RegistryError> {
+        use crate::ports::RunStore as _;
+        Ok(self.store.run_rollups_batch(run_ids)?)
     }
 
     /// List the whole Fleet, ordered by name (delegates to the store).
@@ -2041,7 +2092,26 @@ impl Registry {
     /// the Fleet read surfaces it (AC-C). A corrupt/missing snapshot surfaces the same
     /// [`RegistryError::Io`] as the other snapshot reads.
     pub(crate) fn metering_source(&self, name: &InstanceName) -> Result<String, RegistryError> {
-        Ok(self.read_adapter_snapshot(name)?.metering_source)
+        let path = self.adapter_snapshot_path(name);
+        let stamp = Self::file_stamp(&path);
+        if let Some(cached) = self
+            .metering_source_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .filter(|(s, _)| *s == stamp && stamp.is_some())
+            .map(|(_, src)| src.clone())
+        {
+            return Ok(cached);
+        }
+        let source = self.read_adapter_snapshot(name)?.metering_source;
+        if stamp.is_some() {
+            self.metering_source_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(name.clone(), (stamp, source.clone()));
+        }
+        Ok(source)
     }
 
     /// Resolve ONE secret name fail-closed (story 22-2, the custody start
@@ -2371,9 +2441,38 @@ impl Registry {
         // empty resolve) AND capture its kind in ONE lookup — the kind selects the
         // kind-defaults layer, so there is no second store round-trip.
         let instance = self.require_instance(name)?;
+        self.effective_config_with_kind(name, &instance.kind, overrides)
+    }
 
+    /// Resolve effective config when the caller already verified the instance
+    /// and holds its `kind` (used by `Engine::fleet` to skip per-row DB lookup
+    /// and cache parsed `config.toml` keyed by `(mtime, len, kind)`).
+    pub(crate) fn effective_config_with_kind(
+        &self,
+        name: &InstanceName,
+        instance_kind: &str,
+        overrides: ConfigLayer,
+    ) -> Result<EffectiveConfig, ConfigError> {
+        let can_cache = overrides.is_empty();
+        let stamp = if can_cache {
+            Self::file_stamp(&self.paths.instance_config(name))
+        } else {
+            None
+        };
+        if can_cache {
+            if let Some(cached) = self
+                .config_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(name)
+                .filter(|(s, k, _)| *s == stamp && k == instance_kind)
+                .map(|(_, _, cfg)| cfg.clone())
+            {
+                return Ok(cached);
+            }
+        }
         let engine = engine_defaults_layer()?;
-        let kind = kind_defaults_layer(&instance.kind);
+        let kind = kind_defaults_layer(instance_kind);
         let instance_layer = self.instance_config_layer(name)?;
         let mut effective = config::resolve([engine, kind, instance_layer, overrides]);
         // Drop the reserved IDENTITY key (review patch #4): `materialize_home`
@@ -2384,6 +2483,15 @@ impl Registry {
         // settable key. (It stays in the on-disk file as a human-readable marker;
         // we only filter the RESOLVED view.)
         effective.remove(RESERVED_IDENTITY_KEY);
+        if can_cache {
+            self.config_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    name.clone(),
+                    (stamp, instance_kind.to_string(), effective.clone()),
+                );
+        }
         Ok(effective)
     }
 
@@ -2482,6 +2590,10 @@ impl Registry {
                 detail: format!("could not write the instance config: {source}"),
             }
         })?;
+        self.config_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name);
         Ok(warnings)
     }
 

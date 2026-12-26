@@ -876,6 +876,10 @@ struct InstanceState {
     /// pacing history along with the chain, 18-3 review); mirrors
     /// `poll_error_streaks`' per-instance shape.
     requested_restart_streaks: HashMap<InstanceName, u32>,
+    /// Phase 3B (PR 3.5): sliding-window timestamps for `ExitClass::RestartRequested`
+    /// recycles so a fast-looping adapter trips the recycle-rate breaker.
+    requested_recycle_timestamps:
+        HashMap<InstanceName, std::collections::VecDeque<std::time::Instant>>,
     /// AI-12 (loop 1): the LAST poll error's text per handle (truncated at
     /// [`POLL_ERROR_CAUSE_MAX_CHARS`]), so the persistent-poll-failure crash
     /// cause can carry the actual why — not just the bare count. Updated on
