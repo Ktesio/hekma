@@ -234,6 +234,24 @@ mod tests {
         drop(g2);
         drop(g3);
         assert_eq!(tracker.in_flight_micros("run-1"), 0);
+
+        // Exercise try_reserve_with_budget + record_observed_cost baseline tracking.
+        let g4 = tracker
+            .try_reserve_with_budget("run-2", Micros(2_500_000), rate, Micros::ZERO, body)
+            .expect("first strict reservation fits");
+        tracker.record_observed_cost("run-2", Micros(0)); // zero delta ignored
+        tracker.record_observed_cost("run-2", Micros(1_600_000));
+        // Now observed (1.6M) + in_flight (~1.0M) + next (~1.0M) > 2.5M -> Exhausted!
+        assert!(tracker
+            .try_reserve_with_budget("run-2", Micros(2_500_000), rate, Micros(1_000_000), body)
+            .is_err());
+        drop(g4);
+        // After dropping g4, observed (1.6M) + next (~1.0M) > 2.5M still exhausted,
+        // while raising the cap to 3.0M allows it again.
+        let g5 = tracker
+            .try_reserve_with_budget("run-2", Micros(3_000_000), rate, Micros(1_700_000), body)
+            .expect("raised cap permits reservation");
+        drop(g5);
     }
 
     #[test]

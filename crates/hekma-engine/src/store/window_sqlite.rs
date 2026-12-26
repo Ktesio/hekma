@@ -839,4 +839,85 @@ mod tests {
             .unwrap();
         assert!(!store.get_policy_window_limits("default").unwrap().is_set());
     }
+
+    #[test]
+    fn instance_finops_config_binding_lookups_and_active_window_latches_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("state.db")).unwrap();
+
+        // Missing config returns empty defaults.
+        assert_eq!(
+            store.get_instance_finops_config("coder").unwrap(),
+            (WindowBudget::none(), None, None, false)
+        );
+
+        let mut wb = WindowBudget::none();
+        wb.hourly_tokens = Some(10_000);
+        wb.daily_dollars_micros = Some(Micros(5_000_000));
+        store
+            .set_instance_finops_config("coder", &wb, Some(3_750_000), Some(15_000_000), true)
+            .unwrap();
+        assert_eq!(
+            store.get_instance_finops_config("coder").unwrap(),
+            (wb, Some(3_750_000), Some(15_000_000), true)
+        );
+
+        // Clearing every field deletes the row cleanly.
+        store
+            .set_instance_finops_config("coder", &WindowBudget::none(), None, None, false)
+            .unwrap();
+        assert_eq!(
+            store.get_instance_finops_config("coder").unwrap(),
+            (WindowBudget::none(), None, None, false)
+        );
+
+        // Seed two runs: one with run_identities binding:team-a, one via bound run_labels.
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO runs (run_id, control_depth, wire_path, status, anomalies, process_owner, created_at, updated_at)
+                 VALUES ('run_BIND1', 'announced', 1, 'active', '', 0, '2026-12-24T10:00:00Z', '2026-12-24T10:00:00Z'),
+                        ('run_BIND2', 'announced', 1, 'active', '', 0, '2026-12-24T10:00:00Z', '2026-12-24T10:00:00Z');
+                 INSERT INTO run_identities (run_id, binding, external_id, created_at)
+                 VALUES ('run_BIND1', 'binding:team-a', 'ext-1', '2026-12-24T10:00:00Z');
+                 INSERT INTO run_labels (run_id, key, value, source)
+                 VALUES ('run_BIND2', 'binding', 'team-a', 'binding');",
+            )
+            .unwrap();
+        let r1 = RunId::from_wire("run_BIND1");
+        let r2 = RunId::from_wire("run_BIND2");
+        assert_eq!(
+            store.run_binding_name(&r1).unwrap().as_deref(),
+            Some("team-a")
+        );
+        assert_eq!(
+            store.run_binding_name(&r2).unwrap().as_deref(),
+            Some("team-a")
+        );
+        let open = store.open_runs_for_binding("team-a").unwrap();
+        assert_eq!(open.len(), 2);
+
+        // Active window latches filter to active UTC buckets & cumulative scopes.
+        let buckets = UtcBuckets::from_rfc3339("2026-12-24T10:05:00Z").unwrap();
+        store
+            .insert_window_latch(
+                &r1,
+                BreachDimension::Tokens,
+                &format!("window:hourly:{}", buckets.hourly),
+                BreachAction::Block,
+                "2026-12-24T10:05:00Z",
+            )
+            .unwrap();
+        store
+            .insert_window_latch(
+                &r1,
+                BreachDimension::Dollars,
+                "window:hourly:2026-12-24T09",
+                BreachAction::Pause,
+                "2026-12-24T09:59:00Z",
+            )
+            .unwrap();
+        let active = store.active_window_latches(&r1, &buckets).unwrap();
+        assert_eq!(active, vec![(BreachDimension::Tokens, BreachAction::Block)]);
+    }
 }

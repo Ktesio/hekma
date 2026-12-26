@@ -600,3 +600,54 @@ async fn a_full_run_window_evicts_the_oldest_series_and_names_them_at_the_flush(
         "exactly TWO series (66 observed − 64 kept) are named:\n{text}"
     );
 }
+
+#[tokio::test]
+async fn spool_records_failed_batch_replays_on_recovery_and_updates_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool_dir = dir.path().join("otlp-spool");
+    let health = std::sync::Arc::new(std::sync::RwLock::new(super::OtlpHealthSnapshot::default()));
+
+    let make_cfg = |endpoint: String| ExporterConfig {
+        endpoint,
+        headers: Vec::new(),
+        flush_interval: Duration::from_millis(50),
+        service_instance_id: "spool-test".to_string(),
+        exposition: crate::Exposition::V2,
+        label_keys: Vec::new(),
+        label_cardinality: 64,
+        ca_file: None,
+        counters: None,
+        shared_headers: None,
+        spool_dir: Some(spool_dir.clone()),
+        health: Some(std::sync::Arc::clone(&health)),
+    };
+
+    // 1. Failing collector (503) causes batch to spool to disk and record last_error.
+    let (bad_endpoint, _) = answering_collector("503 Service Unavailable", "");
+    let (_sink_handle, sink) = SharedSink::sink();
+    let (tx, rx) = tokio::sync::broadcast::channel(16);
+    let exporter = OtlpExporter::start(rx, make_cfg(bad_endpoint), sink);
+    let _ = tx.send(transition(1));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = exporter.shutdown(Duration::from_secs(5)).await;
+    {
+        let h = health.read().unwrap();
+        assert!(h.configured);
+        assert!(h.spool_pending_bytes > 0, "{h:?}");
+    }
+
+    // 2. Healthy collector replays the spooled batch and clears spool_pending_bytes.
+    let (ok_endpoint, _) = answering_collector("200 OK", "");
+    let (_sink_handle2, sink2) = SharedSink::sink();
+    let (tx2, rx2) = tokio::sync::broadcast::channel(16);
+    let exporter2 = OtlpExporter::start(rx2, make_cfg(ok_endpoint), sink2);
+    let _ = tx2.send(transition(2));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = exporter2.shutdown(Duration::from_secs(5)).await;
+    {
+        let h = health.read().unwrap();
+        assert_eq!(h.spool_pending_bytes, 0, "{h:?}");
+        assert!(h.exported_batches >= 1, "{h:?}");
+        assert!(h.last_success_at.is_some(), "{h:?}");
+    }
+}
