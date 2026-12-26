@@ -566,4 +566,45 @@ mod tests {
         assert_eq!(redactor.push(chunk.clone()), chunk);
         assert!(redactor.finish().is_empty());
     }
+
+    #[test]
+    fn redaction_helpers_cover_empty_tie_breaks_and_tail_flush_paths() {
+        assert!(redaction_needles(b"").is_empty());
+        assert_eq!(find_bytes(b"abc", b""), None);
+        assert_eq!(find_bytes(b"ab", b"abc"), None);
+
+        // Tie-break: when a shorter needle and longer needle start at the same
+        // offset (even if the shorter needle appears first), the longer match wins.
+        let needles = vec![b"sk".to_vec(), b"sk-long".to_vec()];
+        assert_eq!(
+            find_earliest_needle(b"prefix sk-long suffix", &needles),
+            Some((7, 7))
+        );
+        // Earlier offset still wins over a later longer needle.
+        assert_eq!(
+            find_earliest_needle(b"sk and sk-long", &needles),
+            Some((0, 2))
+        );
+
+        // Empty chunk push on active redactor returns empty without corrupting state.
+        let mut redactor = SlidingRedactor::for_secret(b"sk-secret");
+        assert!(redactor.push(Bytes::new()).is_empty());
+        // Holdback of a partial prefix that never completes: finish() flushes it intact.
+        assert!(redactor.push(Bytes::from_static(b"sk-sec")).is_empty());
+        assert_eq!(redactor.finish(), Bytes::from_static(b"sk-sec"));
+
+        // ProxyBody::Full implements Body::poll_frame, is_end_stream, and size_hint.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use http_body_util::BodyExt;
+            let body = ProxyBody::Full(http_body_util::Full::new(Bytes::from_static(b"hello")));
+            assert!(!body.is_end_stream());
+            assert_eq!(body.size_hint().exact(), Some(5));
+            let collected = body.collect().await.unwrap().to_bytes();
+            assert_eq!(collected, Bytes::from_static(b"hello"));
+        });
+    }
 }
