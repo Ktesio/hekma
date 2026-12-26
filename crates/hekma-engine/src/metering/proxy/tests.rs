@@ -1881,6 +1881,7 @@ fn streaming_sse_edge_cases_cover_bodyless_413_idle_timeout_disconnect_and_gzip_
         None,
         false,
         None,
+        None,
     );
     assert_eq!(
         shared.pump.stats.skipped.load(Ordering::Relaxed),
