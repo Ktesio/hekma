@@ -2342,3 +2342,62 @@ fn engine_reads_acp_session_id_and_pass_through_secrets_independently() {
         Err(hekma_engine::ConfigError::InvalidName { .. })
     ));
 }
+
+#[test]
+fn acp_authenticate_fallback_recovers_session_new_and_session_load() {
+    let base = TempDir::new().unwrap();
+    let engine = open(&base, None);
+    let name = "acp-auth-fallback";
+    register_acp(&engine, base.path(), name);
+    configure_and_start(&engine, name, "require-auth", &["--advertise-load"]);
+
+    let blocking = engine.blocking();
+    // First start: session/new returns -32000 → engine calls authenticate → retries session/new.
+    let started = blocking.start(name).expect("start with auth fallback");
+    assert_eq!(started.state, LifecycleState::Running);
+    let sid = blocking.acp_session_id(name).unwrap().expect("session id");
+    assert!(!sid.is_empty());
+    blocking.stop(name, None).expect("stop first run");
+
+    // Second start: session/load returns -32000 → engine calls authenticate → retries session/load.
+    let resumed = blocking.start(name).expect("resume with auth fallback");
+    assert_eq!(resumed.state, LifecycleState::Running);
+    blocking.stop(name, None).expect("stop second run");
+}
+
+#[test]
+fn claude_adapter_ingests_stream_json_usage_and_persists_session_id() {
+    let base = TempDir::new().unwrap();
+    let engine = open(&base, None);
+    let blocking = engine.blocking();
+    let bin = hekma_conformance::fake_acp_agent_bin();
+    let name = "claude-stream-cov";
+    blocking.register(name, "claude").expect("register claude");
+    blocking
+        .set_config(name, "claude.command", &bin.to_string_lossy())
+        .expect("set claude.command");
+
+    let started = blocking.start(name).expect("start claude");
+    assert_eq!(started.state, LifecycleState::Running);
+    blocking
+        .send_input(name, "hello claude")
+        .expect("send turn");
+
+    poll_until(
+        "claude stream-json usage ingested & session persisted",
+        || {
+            let totals = blocking.fleet_entry(name).ok().map(|e| e.usage);
+            let sid = blocking.acp_session_id(name).ok().flatten();
+            totals
+                .map(|u| {
+                    u.cumulative_input_tokens >= 40
+                        && u.cumulative_output_tokens >= 42
+                        && u.cumulative_cached_tokens >= Some(15)
+                })
+                .unwrap_or(false)
+                && sid.as_deref() == Some("claude-sess-1")
+        },
+    );
+
+    blocking.stop(name, None).expect("stop claude");
+}

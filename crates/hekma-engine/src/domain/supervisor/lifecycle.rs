@@ -294,6 +294,10 @@ impl Supervisor {
                             .lookup(&name)
                             .map(|instance| crate::acp::is_acp_kind(&instance.kind))
                             .unwrap_or(false);
+                        let is_claude = registry
+                            .lookup(&name)
+                            .map(|instance| crate::adapter::claude::is_claude_kind(&instance.kind))
+                            .unwrap_or(false);
                         self.instances.running.insert(
                             name.clone(),
                             Supervised {
@@ -308,6 +312,9 @@ impl Supervisor {
                                 stderr_usage_park_attempts: None,
                                 sentinel_lines_seen: false,
                                 is_acp,
+                                is_claude,
+                                claude_usage_seq: 0,
+                                claude_session_id: record.acp_session_id.clone(),
                                 capture_mode: None,
                                 launch_generation: registry
                                     .launch_generation(&name)

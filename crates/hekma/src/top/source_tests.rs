@@ -239,3 +239,175 @@ fn a_remote_host_that_refuses_the_bearer_says_so() {
     }
     drop(inbox_tx);
 }
+
+#[test]
+fn host_snapshot_detail_and_feeder_drive_a_real_service_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_base = dir.path().to_path_buf();
+    let stop_flag = std::sync::Arc::new((
+        std::sync::atomic::AtomicBool::new(false),
+        std::sync::Mutex::new(Option::<std::task::Waker>::None),
+    ));
+    let stop_flag_srv = std::sync::Arc::clone(&stop_flag);
+    let host_thread = std::thread::spawn(move || {
+        hekma_host::serve_with_signal(
+            hekma_host::ServeOptions {
+                state_base: Some(state_base),
+                ..hekma_host::ServeOptions::default()
+            },
+            move |_sink| {
+                let flag = std::sync::Arc::clone(&stop_flag_srv);
+                std::future::poll_fn(move |cx| {
+                    if flag.0.load(std::sync::atomic::Ordering::Acquire) {
+                        std::task::Poll::Ready(Ok("test-stop"))
+                    } else {
+                        *flag.1.lock().unwrap() = Some(cx.waker().clone());
+                        if flag.0.load(std::sync::atomic::Ordering::Acquire) {
+                            std::task::Poll::Ready(Ok("test-stop"))
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    }
+                })
+            },
+        )
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let host = loop {
+        if let Some(found) = find_host(dir.path()) {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "service host did not come up");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Register and start a manifest-backed fake_agent via the Control API so
+    // host_snapshot and host_detail read a real process-owning Run, its agent
+    // log, Fleet, Policies, Calls, and Host tabs.
+    let bin = hekma_conformance::fake_agent_bin();
+    let manifest_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        manifest_dir.path().join("adapter.toml"),
+        format!(
+            "contract_version = \"1.0.0\"\n\n\
+             [adapter]\nkind = \"top-fake\"\n\n\
+             [lifecycle.start]\nexec = {exec:?}\nargs = [\"--linger-ms\", \"60000\"]\n\n\
+             [capabilities.interaction]\nlinux = \"guaranteed\"\nmacos = \"guaranteed\"\nwindows = \"guaranteed\"\n\n\
+             [metering]\nsource = \"self-reported\"\n",
+            exec = bin.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    host.call(
+        "POST",
+        "/v0/instances",
+        Some(&serde_json::json!({
+            "name": "top-bot",
+            "manifest": manifest_dir.path().join("adapter.toml").to_string_lossy()
+        })),
+    )
+    .unwrap();
+    host.call("POST", "/v0/instances/top-bot/start", None)
+        .unwrap();
+    let runs_doc = host
+        .call("GET", "/v0/runs?view=all&limit=10", None)
+        .unwrap()
+        .expect("runs document");
+    let run_id = runs_doc["items"][0]["run_id"]
+        .as_str()
+        .or_else(|| runs_doc["items"][0]["record"]["run_id"].as_str())
+        .unwrap_or_else(|| panic!("expected run_id in runs_doc: {runs_doc}"))
+        .to_string();
+
+    let session = Session::start(&host, None);
+    for tab in Tab::ALL {
+        let want = Want {
+            tab,
+            pages: 1,
+            selector: (tab == Tab::Runs).then(|| "env=prod".to_string()),
+            detail: None,
+        };
+        let snap = host_snapshot(&host, &want, &session, 50).expect("host_snapshot");
+        if tab == Tab::Policies {
+            assert!(snap.policies.is_some());
+        } else if tab == Tab::Calls {
+            assert!(snap.calls.is_some());
+        } else if tab == Tab::Host {
+            assert!(snap.host.is_some());
+        }
+    }
+
+    // host_detail: open Run + missing Run (Gone).
+    let mut log_engine = None;
+    let detail = host_detail(&host, &session, dir.path(), &run_id, false, &mut log_engine);
+    assert!(
+        matches!(detail.data, DetailData::Open(_)),
+        "expected Open detail, got {:?}",
+        detail.data
+    );
+    let gone = host_detail(
+        &host,
+        &session,
+        dir.path(),
+        "run_01JZ6Q9G3S8V2X7K4M1N5P0R2T",
+        true,
+        &mut log_engine,
+    );
+    assert!(matches!(gone.data, DetailData::Gone), "{:?}", gone.data);
+
+    // Drive Feeder live against the host with requests and synthetic stream items.
+    let (out, feed) = std::sync::mpsc::channel();
+    let (inbox_tx, inbox) = std::sync::mpsc::channel();
+    let feeder = Feeder::new(
+        dir.path().to_path_buf(),
+        false,
+        50,
+        None,
+        out,
+        inbox,
+        inbox_tx.clone(),
+    );
+    let feeder_thread = std::thread::spawn(move || feeder.run());
+
+    let mut saw_live = false;
+    let mut saw_snap = false;
+    let wait_until = Instant::now() + Duration::from_secs(10);
+    while !(saw_live && saw_snap) && Instant::now() < wait_until {
+        match feed.recv_timeout(Duration::from_millis(200)) {
+            Ok(Feed::Source(SourceState::Live { .. })) => saw_live = true,
+            Ok(Feed::Snapshot(_)) => saw_snap = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_live && saw_snap,
+        "feeder should connect live and send snapshot"
+    );
+
+    let _ = inbox_tx.send(Inbox::Request(Request::Detail(Some(run_id))));
+    let _ = inbox_tx.send(Inbox::Request(Request::Selector(Some("env=prod".into()))));
+    let _ = inbox_tx.send(Inbox::Request(Request::Tab(Tab::Host)));
+    let _ = inbox_tx.send(Inbox::Request(Request::Retry));
+    let mut saw_detail = false;
+    let detail_until = Instant::now() + Duration::from_secs(5);
+    while !saw_detail && Instant::now() < detail_until {
+        if let Ok(Feed::Detail(_)) = feed.recv_timeout(Duration::from_millis(200)) {
+            saw_detail = true;
+        }
+    }
+    assert!(saw_detail, "feeder should deliver Run detail");
+
+    drop(feed);
+    let _ = inbox_tx.send(Inbox::Request(Request::Retry));
+    drop(inbox_tx);
+    let _ = feeder_thread.join();
+    let _ = host.call("POST", "/v0/instances/top-bot/stop", None);
+    stop_flag
+        .0
+        .store(true, std::sync::atomic::Ordering::Release);
+    if let Some(w) = stop_flag.1.lock().unwrap().take() {
+        w.wake();
+    }
+    let _ = host_thread.join().unwrap();
+}

@@ -2411,10 +2411,17 @@ pub fn logs(name: &str, args: LogsArgs) -> Result<(), Box<dyn std::error::Error>
         json,
         tail,
         stream,
+        raw,
     } = args;
     let engine = open_read_only_engine()?;
     let facade = engine.blocking();
-    let mut view = LogView::new(name, json, stream);
+    let decode_protocol = !raw
+        && !json
+        && facade
+            .fleet_entry(name)
+            .map(|entry| matches!(entry.kind.as_str(), "acp" | "claude"))
+            .unwrap_or(false);
+    let mut view = LogView::new(name, json, stream, decode_protocol);
 
     // Fix pass (M1, review of #80): `read_agent_log` returns the byte-cursor
     // it reached ALONGSIDE its one-shot dump — this primes the follow loop's
@@ -2589,6 +2596,8 @@ pub struct LogsArgs {
     pub tail: Option<usize>,
     /// `--stream`: one stream only.
     pub stream: Option<LogStreamArg>,
+    /// `--raw`: print raw protocol lines without ACP/Claude human decoding.
+    pub raw: bool,
 }
 
 impl LogsArgs {
@@ -2631,6 +2640,7 @@ struct LogView {
     name: String,
     json: bool,
     stream: Option<LogStreamArg>,
+    decode_protocol: bool,
     /// The `(at, text)` of every engine line a budget breach wrote, read
     /// from the instance's recorded transitions (`None` until an engine line
     /// first needs it).
@@ -2642,18 +2652,31 @@ struct LogView {
 }
 
 impl LogView {
-    fn new(name: &str, json: bool, stream: Option<LogStreamArg>) -> Self {
+    fn new(name: &str, json: bool, stream: Option<LogStreamArg>, decode_protocol: bool) -> Self {
         Self {
             name: name.to_string(),
             json,
             stream,
+            decode_protocol,
             breaches: None,
             reread: false,
         }
     }
 
     fn keeps(&self, line: &LogLine) -> bool {
-        self.stream.is_none_or(|stream| stream.matches(line.stream))
+        if !self.stream.is_none_or(|stream| stream.matches(line.stream)) {
+            return false;
+        }
+        if self.decode_protocol
+            && line.stream == hekma_engine::LogStream::AgentOut
+            && matches!(
+                super::chat::decode_agent_line(&line.text),
+                super::chat::DecodedLog::Silent
+            )
+        {
+            return false;
+        }
+        true
     }
 
     /// The lines this view keeps, the last `tail` of them when given.
@@ -2871,7 +2894,19 @@ fn emit_log_lines(
         } else {
             let breach =
                 view.is_breach(line, || facade.transition_events(&name).unwrap_or_default());
-            human_log_line(look, line, breach)
+            if view.decode_protocol && line.stream == hekma_engine::LogStream::AgentOut {
+                match super::chat::decode_agent_line(&line.text) {
+                    super::chat::DecodedLog::Text(decoded) => {
+                        let mut display = line.clone();
+                        display.text = decoded;
+                        human_log_line(look, &display, breach)
+                    }
+                    super::chat::DecodedLog::Silent => continue,
+                    super::chat::DecodedLog::Passthrough => human_log_line(look, line, breach),
+                }
+            } else {
+                human_log_line(look, line, breach)
+            }
         };
         if let Err(err) = writeln!(out, "{rendered}") {
             return classify_stdout_write(err);
@@ -3919,7 +3954,7 @@ pub(crate) fn open_read_only_engine() -> Result<Engine, Box<dyn std::error::Erro
 /// here) holds a live attributed capture for `name` (story 21-4). Any doubt
 /// — no host, an older host without the field, a failed read — is `false`,
 /// which keeps the raw fallback on (a duplicate line beats a silent follow).
-fn host_holds_live_capture(name: &str) -> bool {
+pub(crate) fn host_holds_live_capture(name: &str) -> bool {
     let Ok(root) = state_root() else {
         return false;
     };
@@ -7579,7 +7614,7 @@ mod tests {
             log_line(LogStream::AgentOut, "o3", "t5"),
         ];
         let texts = |kept: Vec<LogLine>| kept.into_iter().map(|l| l.text).collect::<Vec<_>>();
-        let all = LogView::new("logsy", false, None);
+        let all = LogView::new("logsy", false, None, false);
         assert_eq!(texts(all.last(lines.clone(), None)).len(), 5);
         assert_eq!(texts(all.last(lines.clone(), Some(2))), ["r1", "o3"]);
         assert_eq!(
@@ -7587,11 +7622,11 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(texts(all.last(lines.clone(), Some(99))).len(), 5);
-        let out = LogView::new("logsy", false, Some(LogStreamArg::Out));
+        let out = LogView::new("logsy", false, Some(LogStreamArg::Out), false);
         assert_eq!(texts(out.last(lines.clone(), Some(2))), ["o2", "o3"]);
-        let err = LogView::new("logsy", false, Some(LogStreamArg::Err));
+        let err = LogView::new("logsy", false, Some(LogStreamArg::Err), false);
         assert_eq!(texts(err.last(lines.clone(), None)), ["r1"]);
-        let engine = LogView::new("logsy", true, Some(LogStreamArg::Engine));
+        let engine = LogView::new("logsy", true, Some(LogStreamArg::Engine), false);
         assert_eq!(texts(engine.last(lines, None)), ["e1"]);
     }
 
@@ -7602,7 +7637,7 @@ mod tests {
         use hekma_engine::LogStream;
         let event = breach_event("2026-12-13T10:00:05Z");
         let text = event.engine_line_text();
-        let mut view = LogView::new("logsy", false, None);
+        let mut view = LogView::new("logsy", false, None, false);
         let reads = std::cell::Cell::new(0);
         let read = || {
             reads.set(reads.get() + 1);
@@ -7703,7 +7738,8 @@ mod tests {
                 follow: true,
                 json: false,
                 tail: None,
-                stream: None
+                stream: None,
+                raw: false,
             }
         );
     }

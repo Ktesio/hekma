@@ -3,6 +3,7 @@ pub mod binding;
 pub(crate) mod breach_confirm;
 pub mod budget;
 pub mod calls;
+pub mod chat;
 pub mod doctor;
 pub mod events;
 pub(crate) mod fanout;

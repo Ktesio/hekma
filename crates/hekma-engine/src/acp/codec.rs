@@ -231,6 +231,11 @@ pub fn initialize_params() -> Value {
     })
 }
 
+/// Build the `authenticate` request params (ACP v1 optional auth handshake).
+pub fn authenticate_params(method_id: &str) -> Value {
+    json!({ "methodId": method_id })
+}
+
 /// Build the `session/new` request params: the Agent Home as cwd, no MCP
 /// servers (spine AD-19: the handshake shape).
 pub fn session_new_params(cwd: &std::path::Path) -> Value {

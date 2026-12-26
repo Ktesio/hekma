@@ -123,21 +123,16 @@ impl Supervisor {
         // directions (the transport IS the pipe pair), and its stdout is the
         // protocol stream the connection's reader consumes.
         let is_acp = crate::acp::is_acp_kind(&kind);
-        // Story 14-2 (D4, spine AD-19): the session id PERSISTED by a previous
-        // Run — the resume offer for this start's handshake. Read BEFORE any
-        // side effect (a pure record read; the write-ahead commit at (6)
-        // clears it, and the established id is re-persisted post-handshake).
-        // A read failure is surfaced honestly and start proceeds without a
-        // resume offer (a fresh session) — surfaced-not-silent (AI-18).
-        let resume_session: Option<String> = if is_acp {
+        let is_claude = crate::adapter::claude::is_claude_kind(&kind);
+        // Story 14-2 (D4, spine AD-19) & Phase 2B (`claude`): read the session
+        // id persisted by a previous Run so `acp` offers `session/load` and
+        // `claude` passes `--resume <session_id>`.
+        let resume_session: Option<String> = if is_acp || is_claude {
             match registry.spawn_record(&name) {
                 Ok(record) => record.and_then(|r| r.acp_session_id),
                 Err(err) => {
-                    // A distinct local name (not `notice`): the embed-clean
-                    // audit pins the `emit_diagnostic(&notice)` shape to the
-                    // ONE memory-delivery route (DC-10).
                     let resume_read_notice = format!(
-                        "{}: the previous ACP session id could not be read from the spawn \
+                        "{}: the previous session id could not be read from the spawn \
                          record ({err}); a fresh session will open",
                         name.as_str(),
                     );
@@ -173,24 +168,17 @@ impl Supervisor {
         let mut launch = match persisted_launch {
             Some(launch) => launch,
             None if is_acp => crate::acp::resolve_acp_launch(&name, &effective)?,
+            None if is_claude => {
+                crate::adapter::claude::resolve_claude_launch(&effective, resume_session.as_deref())
+            }
             None => adapter::resolve_start_launch(&kind, manifest_path.as_deref())
                 .map_err(|e| launch_to_engine(&name, e))?,
         };
 
-        // Read the declared Metering Source (story 3-1) from the persisted adapter
-        // snapshot — stamped on every UsageEvent ingested during this Run. Read here
-        // (a pure snapshot read) before any side effect; a corrupt snapshot surfaces
-        // the same way the launch-facts read above would.
-        //
-        // Story 14-3 (T2, spine AD-19): the acp kind's ACTIVE source is resolved
-        // from its effective config instead of the (always self-reported) snapshot
-        // — the operator's `metering.upstream_base_url` key opts the instance into
-        // the engine-observed loopback channel, exactly the key an observed
-        // MANIFEST agent honors. The snapshot stays untouched (a registration
-        // record); the Fleet read resolves the same way, so the surfaced source
-        // matches what this start does.
         let metering_source = if is_acp {
             crate::acp::resolve_acp_metering_source(&effective).to_string()
+        } else if is_claude {
+            crate::adapter::claude::resolve_claude_metering_source(&effective).to_string()
         } else {
             registry
                 .metering_source(&name)
@@ -270,8 +258,10 @@ impl Supervisor {
         // too — a hand-set value never reaches the mapping or the snapshot.
         let _ = effective.remove(super::config::RUN_KEY_KEY);
         let _ = effective.remove(super::config::RUN_REFRESH_KEY_KEY);
-        let mapping = adapter::resolve_config_mapping(&kind, manifest_path.as_deref())
-            .map_err(|e| launch_to_engine(&name, e))?;
+        let provider_format = config::resolve_provider_format(&effective);
+        let mapping =
+            adapter::resolve_config_mapping_for(&kind, manifest_path.as_deref(), provider_format)
+                .map_err(|e| launch_to_engine(&name, e))?;
 
         // (2b-run-key) Story 22-1 (P1): THIS launch's Run Key, minted from
         // the OS random source BEFORE any state change — an RNG failure
@@ -1048,6 +1038,14 @@ impl Supervisor {
             // (`fail_launch_detail` transitions `starting → failed` and closes
             // the Run).
             self.settle_terminal_record(registry, &name, policy);
+            if is_claude && resume_session.is_some() {
+                let _ = registry.set_acp_session_id(&name, None);
+                self.emit_diagnostic(&format!(
+                    "{}: cleared persisted Claude session id after immediate startup exit so \
+                     the next start opens a fresh session instead of retrying --resume",
+                    name.as_str(),
+                ));
+            }
             return Err(self.fail_launch_detail(registry, &name, detail));
         }
 
@@ -1081,18 +1079,28 @@ impl Supervisor {
             let stdin_state = self.shared.backend.take_stdin(&mut handle);
             let stdout = self.shared.backend.take_stdout(&mut handle);
             let capture = self.shared.backend.log_capture(&handle);
-            match crate::acp::AcpConnection::start(
+            let acp_options = crate::acp::AcpConnectionOptions {
+                permission_mode: config::resolve_acp_permission_mode(&effective),
+                permission_timeout: config::resolve_acp_permission_timeout(&effective),
+                approvals: Some(Arc::clone(&self.approvals)),
+                runtime_handle: self.runtime_handle.clone(),
+                emit_prompt_usage: metering_source != "engine-observed",
+            };
+            let handshake_timeout = config::resolve_acp_handshake_timeout(&effective);
+            match crate::acp::AcpConnection::start_with_options(
                 name.as_str(),
                 stdin_state,
                 stdout,
                 agent_log_path.clone(),
                 capture,
+                acp_options,
             ) {
                 Ok(connection) => {
-                    match crate::acp::handshake(
+                    match crate::acp::handshake_with_timeout(
                         &connection,
                         &working_dir,
                         resume_session.as_deref(),
+                        handshake_timeout,
                     ) {
                         Ok(outcome) => {
                             // Story 14-2 (D4): persist the established session id
@@ -1518,6 +1526,9 @@ impl Supervisor {
                 // Story 14-3 (T2): carried beside the handle so the drain
                 // cadence gates the stderr channel without a re-read.
                 is_acp,
+                is_claude,
+                claude_usage_seq: 0,
+                claude_session_id: resume_session,
                 // Story 12-4: a fresh Run starts with no parked observed events.
                 // Story 21-1: this launch's generation (committed with the
                 // record above). The breach latch is durable (`run_latches`),
@@ -1616,22 +1627,27 @@ impl Supervisor {
             .and_then(toml::Value::as_str)
             .and_then(crate::domain::config::secret_name)
             .map(str::to_string);
-        if provider_ref.is_none() && metering_source == "engine-observed" {
+        let custody_opted_out = effective
+            .value(PROVIDER_CUSTODY_KEY)
+            .and_then(toml::Value::as_str)
+            == Some("off");
+        if provider_ref.is_none() && metering_source == "engine-observed" && !custody_opted_out {
             return Err(refuse(
                 "this agent meters through Hekma's proxy, so Hekma must hold its provider \
-                 key: set 'provider.api_key' to a secret:NAME reference, or switch the \
-                 adapter's metering source to self-reported"
+                 key: set 'provider.api_key' to a secret:NAME reference, opt out explicitly \
+                 with 'provider.custody = off' (for OAuth/subscription-logged-in agents), or \
+                 switch the adapter's metering source to self-reported"
                     .to_string(),
             ));
         }
-        let custody_on = provider_ref.is_some()
-            && effective
-                .value(PROVIDER_CUSTODY_KEY)
-                .and_then(toml::Value::as_str)
-                != Some("off");
+        let custody_on = provider_ref.is_some() && !custody_opted_out;
         let Some(key_name) = provider_ref else {
             return Ok(CustodyStart::Off {
-                reason: "no-held-key",
+                reason: if custody_opted_out {
+                    "opted-out"
+                } else {
+                    "no-held-key"
+                },
                 key_ref: None,
             });
         };

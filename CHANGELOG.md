@@ -4,6 +4,16 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — native `--kind claude` adapter, provider-aware `--kind acp`, interactive ACP approvals, multi-app `--open`, readable logs, and `hekma agent chat`.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Added: first-party `--kind claude` adapter (`claude` CLI `stream-json`):** supervises Claude Code directly (`claude -p --input-format stream-json --output-format stream-json --verbose`) with `ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY`, automatic `--resume <session_id>` persistence, self-reported usage capture, and `--open` support — zero third-party wrapper required. Configurable executable via `claude.command`.
+> - **Added: provider-format & subscription metering for `--kind acp`:** `provider.format = openai|anthropic|gemini` maps `provider.upstream` and `provider.api_key` to `OPENAI_*`, `ANTHROPIC_*`, or `GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY`. With `provider.custody = off`, `provider.upstream` alone now enables `engine-observed` proxy metering without requiring `provider.api_key` (supporting OAuth / subscription agents).
+> - **Hardened ACP Transport:** configurable `acp.handshake_timeout_secs` (1..=300, default 15) with optional `authenticate` fallback when `initialize` advertises `authMethods`; `_auth/status_update` PII frames are scrubbed before persisting `agent.log`; sanitized JSON-RPC error messages surface in diagnostics; `session/prompt` result `usage` fields feed `KTESIO_USAGE` when not proxy-metered.
+> - **Added: interactive ACP permission approvals (`acp.permission_mode = ask`):** parks `session/request_permission` requests in a bounded timeout-enforced `ApprovalRegistry` (`acp.permission_timeout_secs`, default 120) exposed via `Engine::list_pending_approvals` / `decide_approval`, `GET /v0/approvals`, `POST /v0/approvals/{id}/decide`, `hekma agent approvals`, and `hekma agent approve <id> --allow|--deny [--always]`.
+> - **Added: multi-app `--open`, human-readable `agent logs`, and `hekma agent chat`:** `hekma agent start <name> --open` now supports `opencode`, `claude`, `codex`, `gemini`, `aider`, `goose`, and `hermes` via `OpenAppProfile`; `hekma agent logs` decodes ACP JSON-RPC and Claude `stream-json` lines by default (`--raw` prints verbatim); `hekma agent chat <name>` provides a turn-by-turn terminal REPL with inline approval prompts.
+
 > **Unreleased — streaming SSE relay, HTTP/2 upstream pooling, and multi-provider usage parsing.**
 >
 > Announced ahead of the release that ships it:

@@ -608,6 +608,12 @@ struct Supervised {
     /// sentinel channel is stdout) — a plain fact carried beside the handle
     /// so the drain cadence never re-reads the registry per tick.
     is_acp: bool,
+    /// Phase 2B: whether this Run's instance is the native `claude` kind.
+    is_claude: bool,
+    /// Monotonic sequence counter for Claude `stream-json` self-reported usage.
+    claude_usage_seq: u64,
+    /// Last persisted Claude `stream-json` session UUID (to avoid redundant DB writes).
+    claude_session_id: Option<String>,
     /// Story 17-4 (review finding 11): the capture posture THIS ENGINE used
     /// when it spawned this process — the per-Run truth the metadata-mode
     /// unlink and the capture-read refusal consult, never the engine's
@@ -939,6 +945,11 @@ pub struct Supervisor {
     /// built outside the engine) leaves the start path seeding nothing —
     /// the cache's refresher still holds what it re-resolves.
     custody_cache: Option<Arc<crate::domain::custody::CustodyCache>>,
+    /// Phase 2B: engine runtime handle (used for interactive ACP permission
+    /// timeout tasks).
+    runtime_handle: Option<tokio::runtime::Handle>,
+    /// Phase 2B: live pending ACP permission approval registry.
+    approvals: Arc<crate::acp::ApprovalRegistry>,
     /// Story 17-4 — the engine's log-capture posture (the AD-12 amendment),
     /// set open-time via [`Supervisor::set_serve_options`] from
     /// `EngineOptions::log_capture`. Resolved into each spawn's
@@ -1342,6 +1353,8 @@ impl Supervisor {
             proxy_url: None,
             child_env_allowlist: false,
             custody_cache: None,
+            runtime_handle: None,
+            approvals: Arc::new(crate::acp::ApprovalRegistry::new()),
             serve_options_applied: false,
             log_capture_mode: LogCaptureMode::default(),
             #[cfg(test)]
@@ -1383,7 +1396,7 @@ impl Supervisor {
     /// historical runtime-handle parameter is accepted and ignored; the
     /// signature stays so embedders and the engine's open path compile
     /// unchanged.
-    pub fn with_runtime(_runtime: tokio::runtime::Handle) -> Self {
+    pub fn with_runtime(runtime: tokio::runtime::Handle) -> Self {
         Self {
             instances: InstanceState::default(),
             shared: SupervisorShared {
@@ -1405,6 +1418,8 @@ impl Supervisor {
             proxy_url: None,
             child_env_allowlist: false,
             custody_cache: None,
+            runtime_handle: Some(runtime),
+            approvals: Arc::new(crate::acp::ApprovalRegistry::new()),
             serve_options_applied: false,
             log_capture_mode: LogCaptureMode::default(),
             #[cfg(test)]
@@ -1467,6 +1482,8 @@ impl Supervisor {
             proxy_url: None,
             child_env_allowlist: false,
             custody_cache: None,
+            runtime_handle: None,
+            approvals: Arc::new(crate::acp::ApprovalRegistry::new()),
             serve_options_applied: false,
             log_capture_mode: LogCaptureMode::default(),
             #[cfg(test)]
@@ -1500,6 +1517,11 @@ impl Supervisor {
             spawn_recheck_fault_names: std::collections::HashSet::new(),
             pending_restarts: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Access the live interactive ACP permission approval registry (Phase 2B).
+    pub(crate) fn approvals(&self) -> Arc<crate::acp::ApprovalRegistry> {
+        Arc::clone(&self.approvals)
     }
 
     /// A clone of this supervisor's event bus (story 7-2) — the engine holds it

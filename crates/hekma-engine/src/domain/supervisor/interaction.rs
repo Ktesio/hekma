@@ -159,13 +159,18 @@ impl Supervisor {
             });
         }
 
-        // (4) AC-F: append exactly one trailing newline if absent, so a
-        // line-oriented agent (`BufRead::read_line`) receives a complete
-        // line.
-        let mut bytes = text.as_bytes().to_vec();
-        if !text.ends_with('\n') {
-            bytes.push(b'\n');
-        }
+        // (4) AC-F: for `--kind claude`, encode the prompt as a single
+        // `stream-json` user turn; for every other line-oriented agent,
+        // append exactly one trailing newline if absent.
+        let bytes = if supervised.is_claude {
+            crate::adapter::claude::encode_user_turn(text).into_bytes()
+        } else {
+            let mut raw = text.as_bytes().to_vec();
+            if !text.ends_with('\n') {
+                raw.push(b'\n');
+            }
+            raw
+        };
         // Fix pass (CRITICAL finding): this write is now BOUNDED to
         // `STDIN_WRITE_TIMEOUT` (`write_stdin`'s new contract) rather than
         // the story's original unbounded `write_all` — still runs while

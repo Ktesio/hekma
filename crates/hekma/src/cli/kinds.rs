@@ -160,6 +160,7 @@ pub(crate) fn needs_an_adapter(command: &str) -> Option<&'static AcpAgent> {
 fn describe(kind: &str) -> &'static str {
     match kind {
         "acp" => "Any Agent Client Protocol agent; name it with --command",
+        "claude" => "Claude Code CLI native adapter (stream-json, zero external adapter)",
         "hermes" => "The Hermes gateway. Deprecated: use --command hermes-acp",
         "mock" => "A fixture for trying out commands; it cannot be started",
         _ => "—",

@@ -327,6 +327,9 @@ fn router(state: ApiState) -> Router {
         // Story 21-4: the routes every CLI write needs (AD-20's one
         // data-path owner).
         .route("/v0/instances/{name}/send", post(routes::send))
+        // Interactive ACP tool-permission approvals (Operator bearer only).
+        .route("/v0/approvals", get(routes::approvals_list))
+        .route("/v0/approvals/{id}/decide", post(routes::approval_decide))
         .route(
             "/v0/instances/{name}/memory",
             put(routes::memory_put).delete(routes::memory_delete),

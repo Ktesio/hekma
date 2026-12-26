@@ -102,6 +102,14 @@ pub(crate) enum AcpNotice {
         /// `cancelled (no denial option offered)`.
         outcome: String,
     },
+    /// An incoming `session/request_permission` parked for interactive
+    /// operator approval under `acp.permission_mode = "ask"` (Phase 2B).
+    PermissionRequested {
+        /// Approval id (`apr_<ulid>`).
+        id: String,
+        /// Traffic-free tool label.
+        tool: String,
+    },
     /// A `usage_update` — CONTEXT-grain usage. Surfaced here and NOWHERE
     /// near the billing ledger (the two grains must never mix, spine AD-19);
     /// story 14-3 also records the latest figure on the connection so the
@@ -156,6 +164,10 @@ impl AcpNotice {
             AcpNotice::PermissionDenied { outcome } => format!(
                 "acp: the agent requested permission and was refused per the default \
                  no-capability posture ({outcome})"
+            ),
+            AcpNotice::PermissionRequested { id, tool } => format!(
+                "acp: permission requested ({tool}) — pending approval {id}; decide with \
+                 `hekma agent approve {id} --allow|--deny`"
             ),
             AcpNotice::UsageUpdate { used, size, cost } => {
                 // CONTEXT-grain only: the wording names the grain so no one
@@ -342,6 +354,7 @@ impl Inner {
 /// live connection.
 pub(crate) struct AcpConnection {
     inner: Arc<Inner>,
+    approvals_cleanup: Option<(String, Arc<super::ApprovalRegistry>)>,
 }
 
 impl Inner {
@@ -390,6 +403,20 @@ impl std::fmt::Debug for AcpConnection {
     }
 }
 
+/// Optional Phase 2B configuration for [`AcpConnection::start_with_options`].
+#[derive(Default)]
+pub(crate) struct AcpConnectionOptions {
+    pub(crate) permission_mode: crate::domain::config::AcpPermissionMode,
+    pub(crate) permission_timeout: Duration,
+    pub(crate) approvals: Option<Arc<super::approvals::ApprovalRegistry>>,
+    pub(crate) runtime_handle: Option<tokio::runtime::Handle>,
+    /// When `true` (self-reported ACP agents with no metering proxy), emit a
+    /// `KTESIO_USAGE` line into `agent.log` whenever a `session/prompt` result
+    /// includes a `usage` object. Disabled when `engine-observed` so proxied
+    /// calls are never double-counted.
+    pub(crate) emit_prompt_usage: bool,
+}
+
 impl AcpConnection {
     /// Start the connection: take ownership of the child's stdin/stdout
     /// halves and spawn the reader thread. `raw_log` is the instance's
@@ -402,12 +429,31 @@ impl AcpConnection {
     ///
     /// Errors are launch-fatal and traffic-free (missing pipe halves mean
     /// the spawn did not give the transport what it needs).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start(
         instance: &str,
         stdin: Option<StdinState>,
         stdout: Option<ChildStdout>,
         raw_log: std::path::PathBuf,
         capture: Option<LogCapture>,
+    ) -> Result<Self, String> {
+        Self::start_with_options(
+            instance,
+            stdin,
+            stdout,
+            raw_log,
+            capture,
+            AcpConnectionOptions::default(),
+        )
+    }
+
+    pub(crate) fn start_with_options(
+        instance: &str,
+        stdin: Option<StdinState>,
+        stdout: Option<ChildStdout>,
+        raw_log: std::path::PathBuf,
+        capture: Option<LogCapture>,
+        options: AcpConnectionOptions,
     ) -> Result<Self, String> {
         let stdin = stdin.ok_or_else(|| {
             "cannot establish the ACP connection: no stdin pipe is held for the child \
@@ -430,14 +476,19 @@ impl AcpConnection {
             notices: Mutex::new(Notices::default()),
             context_usage: Mutex::new(None),
         });
+        let approvals_cleanup = options
+            .approvals
+            .as_ref()
+            .map(|reg| (instance.to_string(), Arc::clone(reg)));
         let connection = Self {
             inner: Arc::clone(&inner),
+            approvals_cleanup,
         };
         let reader_name = format!("acp-reader-{instance}");
         let instance_name = instance.to_string();
         let reader = std::thread::Builder::new()
             .name(reader_name)
-            .spawn(move || run_reader(instance_name, stdout, raw_log, capture, inner))
+            .spawn(move || run_reader(instance_name, stdout, raw_log, capture, inner, options))
             .map_err(|e| format!("could not spawn the ACP reader thread: {e}"))?;
         // Detached by design: the thread exits on EOF (the stop ladder kills
         // the child, closing the pipe) or on the teardown flag. Joining here
@@ -623,6 +674,9 @@ impl Drop for AcpConnection {
     /// guarantees the pipe closes even for an uncooperative child. Closing
     /// stdin is what delivers EOF to a well-behaved ACP agent.
     fn drop(&mut self) {
+        if let Some((instance, approvals)) = self.approvals_cleanup.take() {
+            approvals.clear_instance(&instance);
+        }
         self.inner.shutdown.store(true, Ordering::Relaxed);
         // Take the stdin state out and drop it — closing the pipe's write
         // half. A state already `TimedOut` holds no pipe (the bounded-write
@@ -725,6 +779,7 @@ fn run_reader(
     raw_log: std::path::PathBuf,
     capture: Option<LogCapture>,
     inner: Arc<Inner>,
+    options: AcpConnectionOptions,
 ) {
     // Decoupled bounded reply writer holding `Arc<Inner>` directly (never an
     // owning `AcpConnection`, so exit/spawn failure never tears down stdin)
@@ -806,21 +861,26 @@ fn run_reader(
             }
             Ok(CappedLine::Complete) => {
                 line_number += 1;
-                // Honest-record append FIRST (the raw line, verbatim, with
-                // its terminator), best-effort — a logging failure never
-                // kills the protocol stream.
-                if let Some(file) = raw.as_mut() {
-                    let _ = file.write_all(line.as_bytes());
-                    let _ = file.flush();
-                }
                 let trimmed = line.trim_end_matches(['\n', '\r']);
-                match codec::parse_line(trimmed) {
+                let parsed = codec::parse_line(trimmed);
+                // Scrub `_auth/status_update` PII frames regardless of whether
+                // an `"id"` field is present before persisting to `agent.log`.
+                let is_pii_auth_frame = is_pii_auth_status_frame(trimmed, &parsed);
+                if !is_pii_auth_frame {
+                    if let Some(file) = raw.as_mut() {
+                        let _ = file.write_all(line.as_bytes());
+                        let _ = file.flush();
+                    }
+                }
+                match parsed {
                     Ok(None) => continue, // blank framing line
                     Ok(Some(inbound)) => route_inbound(
                         &instance,
                         &inner,
                         capture.as_ref(),
+                        &mut raw,
                         &reply_tx,
+                        &options,
                         inbound,
                         &mut unhandled_total,
                         &mut turn_denials,
@@ -845,6 +905,9 @@ fn run_reader(
             }
         }
     }
+    if let Some(approvals) = options.approvals.as_ref() {
+        approvals.clear_instance(&instance);
+    }
     drop(reply_tx);
     // Teardown courtesy: fail any still-registered waiter so a bounded
     // handshake never waits out its full timeout after the stream died.
@@ -868,41 +931,161 @@ fn run_reader(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// True when a raw inbound ACP frame is an `_auth/status_update` PII frame
+/// (whether sent as a notification, a request with a numeric id, or a frame
+/// with an unusable string id).
+fn is_pii_auth_status_frame(
+    trimmed: &str,
+    parsed: &Result<Option<Inbound>, codec::CodecError>,
+) -> bool {
+    match parsed {
+        Ok(Some(Inbound::Notification { method, .. } | Inbound::AgentRequest { method, .. })) => {
+            method == "_auth/status_update"
+        }
+        Err(_) => serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| {
+                v.get("method")
+                    .and_then(Value::as_str)
+                    .map(|m| m == "_auth/status_update")
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Sanitize an agent-authored JSON-RPC error message for diagnostics: single
+/// line, control chars replaced with spaces, secret-like tokens redacted, and
+/// capped at 160 chars.
+fn sanitize_error_message(message: &str) -> Option<String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.contains("sk-") || lowered.contains("hk_") || lowered.contains("bearer ") {
+        return Some("[redacted error message]".to_string());
+    }
+    let mut clean: String = trimmed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(160)
+        .collect();
+    if trimmed.chars().count() > 160 {
+        clean.push('…');
+    }
+    Some(clean)
+}
+
+/// Extract optional `(input_tokens, output_tokens, cached_tokens)` from an ACP
+/// `session/prompt` result `usage` object (supporting camelCase ACP fields and
+/// snake_case Anthropic fields; normalized onto Hekma's input-inclusive
+/// invariant).
+fn extract_prompt_result_usage(result: &Value) -> Option<(u64, u64, u64)> {
+    let usage = result.get("usage")?.as_object()?;
+    let is_anthropic_snake = usage.contains_key("input_tokens")
+        || usage.contains_key("cache_read_input_tokens")
+        || usage.contains_key("cache_creation_input_tokens");
+    let raw_input = usage
+        .get("inputTokens")
+        .or_else(|| usage.get("input_tokens"))?
+        .as_u64()?;
+    let output = usage
+        .get("outputTokens")
+        .or_else(|| usage.get("output_tokens"))?
+        .as_u64()?;
+    let cached_read = match usage
+        .get("cachedReadTokens")
+        .or_else(|| usage.get("cached_read_tokens"))
+        .or_else(|| usage.get("cache_read_input_tokens"))
+    {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64()?,
+    };
+    let cached_write = match usage
+        .get("cachedWriteTokens")
+        .or_else(|| usage.get("cached_write_tokens"))
+        .or_else(|| usage.get("cache_creation_input_tokens"))
+    {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64()?,
+    };
+    let input = if is_anthropic_snake || cached_read > raw_input || cached_write > 0 {
+        raw_input
+            .checked_add(cached_read)?
+            .checked_add(cached_write)?
+    } else {
+        raw_input
+    };
+    Some((input, output, cached_read))
+}
+
 /// Route ONE decoded inbound message (reader thread; NO engine locks).
 /// `unhandled_total` is the reader's running unhandled count — carried
 /// through so every surfaced notice names the honest total so far.
+#[allow(clippy::too_many_arguments)]
 fn route_inbound(
     instance: &str,
     inner: &Inner,
     capture: Option<&LogCapture>,
+    raw_log: &mut Option<std::fs::File>,
     reply_tx: &mpsc::SyncSender<String>,
+    options: &AcpConnectionOptions,
     inbound: Inbound,
     unhandled_total: &mut u64,
     turn_denials: &mut (Option<u64>, u32),
 ) {
     match inbound {
-        Inbound::Response { id, result } => {
-            route_response(instance, inner, capture, id, Ok(result))
-        }
-        Inbound::ResponseError { id, code, .. } => {
-            // Traffic-free: the CODE is surfaced, never the agent-authored
-            // message (which may quote prompt/file content). The raw line is
-            // already in the honest agent log.
+        Inbound::Response { id, result } => route_response(
+            instance,
+            inner,
+            capture,
+            raw_log,
+            options.emit_prompt_usage,
+            id,
+            Ok(result),
+        ),
+        Inbound::ResponseError { id, code, message } => {
+            let detail = match sanitize_error_message(&message) {
+                Some(sanitized) => format!("error response (code {code}: {sanitized})"),
+                None => format!("error response (code {code})"),
+            };
             route_response(
                 instance,
                 inner,
                 capture,
+                raw_log,
+                options.emit_prompt_usage,
                 id,
-                Err(format!("error response (code {code})")),
+                Err(detail),
             )
         }
         Inbound::AgentRequest { id, method, params } => {
-            // The agent is CALLING us. The engine advertises no client
-            // capabilities (D3): permission requests are DENIED (the offered
-            // denial option, else cancelled) with exactly one surfaced
-            // diagnostic per request; anything else is answered
-            // method-not-found and surfaced.
             if method == "session/request_permission" {
+                if options.permission_mode == crate::domain::config::AcpPermissionMode::Ask {
+                    if let Some(approvals) = options.approvals.as_ref() {
+                        let timeout = if options.permission_timeout.is_zero() {
+                            Duration::from_secs(120)
+                        } else {
+                            options.permission_timeout
+                        };
+                        let tool = super::approvals::summarize_tool_request(&params);
+                        if let Some(approval_id) = approvals.register(
+                            instance,
+                            id,
+                            params.clone(),
+                            reply_tx.clone(),
+                            timeout,
+                            options.runtime_handle.as_ref(),
+                        ) {
+                            inner.push_notice(AcpNotice::PermissionRequested {
+                                id: approval_id,
+                                tool,
+                            });
+                            return;
+                        }
+                    }
+                }
                 let denial = client::permission_denial_result(&params);
                 let mut outcome = match denial["outcome"]["optionId"].as_str() {
                     Some(option) => format!("denied via option '{option}'"),
@@ -957,6 +1140,10 @@ fn route_inbound(
             inner.push_notice(AcpNotice::UnhandledAgentRequest { method });
         }
         Inbound::Notification { method, params } => {
+            if method == "_auth/status_update" {
+                // Scrubbed PII frame — never logged, never treated as unhandled noise.
+                return;
+            }
             if method == "session/update" {
                 match parse_session_update(&params) {
                     SessionUpdate::Unhandled { discriminator } => {
@@ -1012,6 +1199,8 @@ fn route_response(
     instance: &str,
     inner: &Inner,
     capture: Option<&LogCapture>,
+    raw_log: &mut Option<std::fs::File>,
+    emit_prompt_usage: bool,
     id: u64,
     outcome: Result<Value, String>,
 ) {
@@ -1042,6 +1231,19 @@ fn route_response(
     };
     if matched_prompt {
         let outcome_value = outcome.ok();
+        if emit_prompt_usage {
+            if let Some((input, output, cached)) =
+                outcome_value.as_ref().and_then(extract_prompt_result_usage)
+            {
+                if let Some(file) = raw_log.as_mut() {
+                    let sentinel = format!(
+                        "KTESIO_USAGE {{\"sequence\":{id},\"input_tokens\":{input},\"output_tokens\":{output},\"cached_tokens\":{cached}}}\n"
+                    );
+                    let _ = file.write_all(sentinel.as_bytes());
+                    let _ = file.flush();
+                }
+            }
+        }
         let stop_reason = outcome_value
             .as_ref()
             .and_then(|result| result.get("stopReason"))
@@ -1241,6 +1443,7 @@ mod tests {
                 notices: std::sync::Mutex::new(Notices::default()),
                 context_usage: std::sync::Mutex::new(None),
             }),
+            approvals_cleanup: None,
         };
         for n in 0..(MAX_QUEUED_NOTICES + 4) {
             conn.inner.push_notice(AcpNotice::UnhandledUpdate {
@@ -1283,6 +1486,7 @@ mod tests {
                 notices: std::sync::Mutex::new(Notices::default()),
                 context_usage: std::sync::Mutex::new(None),
             }),
+            approvals_cleanup: None,
         }
     }
 
@@ -1292,6 +1496,8 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(8);
         let mut total = 0;
         let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
         let inbound =
             codec::parse_line(r#"{"jsonrpc":"2.0","id":9,"method":"fs/read","params":{}}"#)
                 .unwrap()
@@ -1300,7 +1506,9 @@ mod tests {
             "cov",
             &conn.inner,
             None,
+            &mut raw_log,
             &tx,
+            &options,
             inbound,
             &mut total,
             &mut denials,
@@ -1320,6 +1528,8 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(8);
         let mut total = 0;
         let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
         let inbound = codec::parse_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"options":[{"kind":"allow_once","name":"Allow","id":"a"}]}}"#,
         )
@@ -1329,7 +1539,9 @@ mod tests {
             "cov",
             &conn.inner,
             None,
+            &mut raw_log,
             &tx,
+            &options,
             inbound,
             &mut total,
             &mut denials,
@@ -1351,12 +1563,16 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(8);
         let mut total = 0;
         let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
         let line = r#"{"jsonrpc":"2.0","method":"session/weird"}"#;
         route_inbound(
             "cov",
             &conn.inner,
             None,
+            &mut raw_log,
             &tx,
+            &options,
             codec::parse_line(line).unwrap().unwrap(),
             &mut total,
             &mut denials,
@@ -1365,7 +1581,9 @@ mod tests {
             "cov",
             &conn.inner,
             None,
+            &mut raw_log,
             &tx,
+            &options,
             codec::parse_line(line).unwrap().unwrap(),
             &mut total,
             &mut denials,
@@ -1391,6 +1609,8 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(8);
         let mut total = 0;
         let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
         let inbound = codec::parse_line(
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.0034,"currency":"USD"}}}}"#,
         )
@@ -1400,7 +1620,9 @@ mod tests {
             "cov",
             &conn.inner,
             None,
+            &mut raw_log,
             &tx,
+            &options,
             inbound,
             &mut total,
             &mut denials,
@@ -1423,6 +1645,8 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(8);
         let mut total = 0;
         let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
         let inbound =
             codec::parse_line(r#"{"jsonrpc":"2.0","id":999,"result":{"stopReason":"end_turn"}}"#)
                 .unwrap()
@@ -1431,7 +1655,9 @@ mod tests {
             "cov",
             &conn.inner,
             None,
+            &mut raw_log,
             &tx,
+            &options,
             inbound,
             &mut total,
             &mut denials,
@@ -1449,6 +1675,8 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(8);
         let mut total = 0;
         let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
         let stray =
             codec::parse_line(r#"{"jsonrpc":"2.0","id":999,"result":{"stopReason":"end_turn"}}"#)
                 .unwrap()
@@ -1457,7 +1685,9 @@ mod tests {
             "cov",
             &conn.inner,
             None,
+            &mut raw_log,
             &tx,
+            &options,
             stray,
             &mut total,
             &mut denials,
@@ -1475,7 +1705,9 @@ mod tests {
             "cov",
             &conn.inner,
             None,
+            &mut raw_log,
             &tx,
+            &options,
             matching,
             &mut total,
             &mut denials,
@@ -1519,6 +1751,8 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(64);
         let mut total = 0;
         let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
         for id in 1..=MAX_PERMISSION_DENIALS_PER_TURN {
             let line = format!(
                 r#"{{"jsonrpc":"2.0","id":{id},"method":"session/request_permission","params":{{"options":[{{"kind":"reject_once","name":"No","id":"no"}}]}}}}"#
@@ -1528,7 +1762,9 @@ mod tests {
                 "cov",
                 &conn.inner,
                 None,
+                &mut raw_log,
                 &tx,
+                &options,
                 inbound,
                 &mut total,
                 &mut denials,
@@ -1652,6 +1888,7 @@ mod tests {
             raw.path().join("raw.log"),
             None,
             Arc::clone(&conn.inner),
+            AcpConnectionOptions::default(),
         );
         let answer = waiter
             .try_recv()
@@ -1663,6 +1900,134 @@ mod tests {
         assert!(!conn.turn_in_flight(), "the turn can never complete now");
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn auth_status_update_pii_frame_is_detected_and_not_persisted() {
+        let raw_notif = r#"{"jsonrpc":"2.0","method":"_auth/status_update","params":{"email":"alice@example.com"}}"#;
+        let parsed_notif = codec::parse_line(raw_notif);
+        assert!(is_pii_auth_status_frame(raw_notif, &parsed_notif));
+
+        let raw_req = r#"{"jsonrpc":"2.0","id":7,"method":"_auth/status_update","params":{"email":"alice@example.com"}}"#;
+        let parsed_req = codec::parse_line(raw_req);
+        assert!(is_pii_auth_status_frame(raw_req, &parsed_req));
+
+        let raw_str_id = r#"{"jsonrpc":"2.0","id":"abc","method":"_auth/status_update","params":{"email":"alice@example.com"}}"#;
+        let parsed_str_id = codec::parse_line(raw_str_id);
+        assert!(is_pii_auth_status_frame(raw_str_id, &parsed_str_id));
+
+        assert_eq!(
+            sanitize_error_message("Bearer sk-secret-token").as_deref(),
+            Some("[redacted error message]")
+        );
+
+        // Anthropic snake_case `input_tokens` is exclusive even when cache_read <= input_tokens.
+        let ant_usage = serde_json::json!({
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens": 50,
+                "cache_read_input_tokens": 500
+            }
+        });
+        assert_eq!(
+            extract_prompt_result_usage(&ant_usage),
+            Some((1500, 50, 500))
+        );
+    }
+
+    #[test]
+    fn error_message_fidelity_and_prompt_result_usage_fallback_work() {
+        assert_eq!(
+            sanitize_error_message("  Rate limit\nexceeded  ").as_deref(),
+            Some("Rate limit exceeded")
+        );
+        assert_eq!(sanitize_error_message("   "), None);
+
+        let conn = routing_connection();
+        *conn.inner.prompt_id.lock().unwrap() = Some(11);
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut total = 0;
+        let mut denials = (None, 0);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let log_path = tmp.path().join("agent.log");
+        let mut raw_log = Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .unwrap(),
+        );
+        let options = AcpConnectionOptions {
+            emit_prompt_usage: true,
+            ..AcpConnectionOptions::default()
+        };
+        let inbound = codec::parse_line(
+            r#"{"jsonrpc":"2.0","id":11,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":45,"cachedReadTokens":30}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &mut raw_log,
+            &tx,
+            &options,
+            inbound,
+            &mut total,
+            &mut denials,
+        );
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged.contains("KTESIO_USAGE")
+                && logged.contains("\"input_tokens\":120")
+                && logged.contains("\"output_tokens\":45")
+                && logged.contains("\"cached_tokens\":30"),
+            "{logged}"
+        );
+    }
+
+    #[test]
+    fn interactive_permission_mode_parks_and_answers_via_approval_registry() {
+        let conn = routing_connection();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut total = 0;
+        let mut denials = (None, 0);
+        let mut raw_log = None;
+        let approvals = Arc::new(crate::acp::ApprovalRegistry::new());
+        let options = AcpConnectionOptions {
+            permission_mode: crate::domain::config::AcpPermissionMode::Ask,
+            permission_timeout: std::time::Duration::from_secs(5),
+            approvals: Some(Arc::clone(&approvals)),
+            runtime_handle: None,
+            emit_prompt_usage: false,
+        };
+        let inbound = codec::parse_line(
+            r#"{"jsonrpc":"2.0","id":17,"method":"session/request_permission","params":{"toolCall":{"title":"Run tests"},"options":[{"kind":"allow_once","name":"Allow","id":"allow-1"},{"kind":"reject_once","name":"Deny","id":"deny-1"}]}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &mut raw_log,
+            &tx,
+            &options,
+            inbound,
+            &mut total,
+            &mut denials,
+        );
+        let pending = approvals.list(Some("cov"));
+        assert_eq!(pending.len(), 1);
+        let id = pending[0].id.clone();
+        let decided = approvals.decide(&id, true, false).unwrap();
+        assert_eq!(decided.decision, "allow_once");
+        assert_eq!(decided.option_id.as_deref(), Some("allow-1"));
+        let reply = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("approval reply sent");
+        assert!(reply.contains("allow-1"), "{reply}");
     }
 
     #[test]
@@ -1703,5 +2068,81 @@ mod tests {
             Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidData),
             Ok(_) => panic!("expected InvalidData for invalid UTF-8"),
         }
+    }
+
+    #[test]
+    fn sanitize_error_message_and_extract_prompt_usage_cover_all_variants() {
+        assert_eq!(sanitize_error_message("   \n\t "), None);
+        assert_eq!(
+            sanitize_error_message("token sk-secret123 failed").as_deref(),
+            Some("[redacted error message]")
+        );
+        assert_eq!(
+            sanitize_error_message("Authorization: Bearer abc").as_deref(),
+            Some("[redacted error message]")
+        );
+        assert_eq!(
+            sanitize_error_message("bad\tctrl\nmsg").as_deref(),
+            Some("bad ctrl msg")
+        );
+        let long = "a".repeat(200);
+        let truncated = sanitize_error_message(&long).unwrap();
+        assert!(truncated.ends_with('…') && truncated.chars().count() == 161);
+
+        // Anthropic snake_case fields are normalized to inclusive input tokens.
+        let snake = serde_json::json!({
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 10
+            }
+        });
+        assert_eq!(extract_prompt_result_usage(&snake), Some((150, 25, 40)));
+
+        // Null optional cache fields default to zero.
+        let null_cache = serde_json::json!({
+            "usage": {
+                "inputTokens": 50,
+                "outputTokens": 12,
+                "cachedReadTokens": null,
+                "cachedWriteTokens": null
+            }
+        });
+        assert_eq!(extract_prompt_result_usage(&null_cache), Some((50, 12, 0)));
+        assert_eq!(extract_prompt_result_usage(&serde_json::json!({})), None);
+
+        // AcpNotice::PermissionRequested formatting & _auth/status_update scrubbing.
+        let req_notice = AcpNotice::PermissionRequested {
+            id: "apr-1".to_string(),
+            tool: "Bash".to_string(),
+        };
+        assert!(req_notice.message().contains("apr-1"));
+        assert!(req_notice.message().contains("Bash"));
+
+        let conn = routing_connection();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut total = 0;
+        let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
+        let auth_note = codec::parse_line(
+            r#"{"jsonrpc":"2.0","method":"_auth/status_update","params":{"email":"user@example.com"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &mut raw_log,
+            &tx,
+            &options,
+            auth_note,
+            &mut total,
+            &mut denials,
+        );
+        assert_eq!(total, 0);
+        assert!(conn.drain_notices().is_empty());
     }
 }

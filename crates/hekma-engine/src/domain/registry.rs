@@ -2494,7 +2494,9 @@ impl Registry {
         name: &InstanceName,
     ) -> Result<String, ConfigError> {
         let instance = self.require_instance(name)?;
-        if crate::acp::is_acp_kind(&instance.kind) {
+        if crate::acp::is_acp_kind(&instance.kind)
+            || crate::adapter::claude::is_claude_kind(&instance.kind)
+        {
             let effective = self.effective_config(name, ConfigLayer::empty())?;
             return Ok(crate::acp::resolve_acp_metering_source(&effective).to_string());
         }
@@ -3367,7 +3369,9 @@ fn planned_metering_source(
     resolved: &ResolvedAdapter,
     layer: &toml::value::Table,
 ) -> Result<String, ConfigError> {
-    if !crate::acp::is_acp_kind(resolved.kind()) {
+    if !crate::acp::is_acp_kind(resolved.kind())
+        && !crate::adapter::claude::is_claude_kind(resolved.kind())
+    {
         return Ok(resolved.metering_source().as_str().to_string());
     }
     let effective = config::resolve([

@@ -179,6 +179,56 @@ pub(crate) async fn config_put(
     }))
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct ApprovalsQuery {
+    pub instance: Option<String>,
+}
+
+/// `GET /v0/approvals` — list pending interactive ACP permission approvals.
+pub(crate) async fn approvals_list(
+    State(state): State<ApiState>,
+    Query(query): Query<ApprovalsQuery>,
+) -> Json<dto::ApprovalsDocument> {
+    let approvals = state
+        .engine
+        .list_pending_approvals(query.instance.as_deref())
+        .await;
+    Json(dto::ApprovalsDocument {
+        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+        approvals,
+    })
+}
+
+/// `POST /v0/approvals/{id}/decide` — resolve one pending interactive ACP
+/// permission approval (`decision`: `"allow"` or `"deny"`, optional `always`).
+pub(crate) async fn approval_decide(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<dto::ApprovalDecideRequest>,
+) -> ApiResult<Json<dto::ApprovalDecideDocument>> {
+    let allow = match request.decision.trim().to_ascii_lowercase().as_str() {
+        "allow" => true,
+        "deny" => false,
+        other => {
+            return Err(ApiError::new(
+                super::error::ApiErrorKind::InvalidBody,
+                format!("decision must be 'allow' or 'deny', got '{other}'"),
+            ));
+        }
+    };
+    let result = state
+        .engine
+        .decide_approval(&id, allow, request.always)
+        .await?;
+    Ok(Json(dto::ApprovalDecideDocument {
+        schema_version: dto::CONTROL_API_SCHEMA_VERSION,
+        id: result.id,
+        instance: result.instance,
+        decision: result.decision,
+        option_id: result.option_id,
+    }))
+}
+
 /// Render the effective config into the CLI-mirroring leaf list (the ONE
 /// display path — masked secrets — and the winning layer tag, read from the
 /// engine, never re-derived; the exact `config_json` projection of
@@ -5021,5 +5071,45 @@ mod tests {
         let accepted = super::upgrade_accepted();
         assert_eq!(accepted["schema_version"], dto::CONTROL_API_SCHEMA_VERSION);
         assert_eq!(accepted["upgrading"], true);
+    }
+
+    #[tokio::test]
+    async fn approvals_routes_list_empty_and_validate_decisions() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (state, _shutdown) =
+            super::super::test_support::writable_api_state_at(root.path().to_path_buf());
+        let listed = super::approvals_list(
+            State(state.clone()),
+            Query(super::ApprovalsQuery { instance: None }),
+        )
+        .await;
+        assert_eq!(listed.0.schema_version, dto::CONTROL_API_SCHEMA_VERSION);
+        assert!(listed.0.approvals.is_empty());
+
+        let invalid = super::approval_decide(
+            State(state.clone()),
+            Path("apr_missing".to_string()),
+            ApiJson(dto::ApprovalDecideRequest {
+                decision: "maybe".to_string(),
+                always: false,
+            }),
+        )
+        .await
+        .err()
+        .expect("invalid decision must fail");
+        assert!(invalid.error_object().to_string().contains("invalid_body"));
+
+        let missing = super::approval_decide(
+            State(state),
+            Path("apr_missing".to_string()),
+            ApiJson(dto::ApprovalDecideRequest {
+                decision: "allow".to_string(),
+                always: false,
+            }),
+        )
+        .await
+        .err()
+        .expect("unknown approval id must 404");
+        assert!(missing.error_object().to_string().contains("not_found"));
     }
 }

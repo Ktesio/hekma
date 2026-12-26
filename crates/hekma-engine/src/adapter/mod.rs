@@ -32,6 +32,7 @@
 //! share the same declared shape.
 
 mod builtin;
+pub mod claude;
 
 use std::path::{Path, PathBuf};
 
@@ -526,6 +527,21 @@ pub fn resolve_config_mapping(
     kind: &str,
     manifest_path: Option<&Path>,
 ) -> Result<ConfigMapping, LaunchResolveError> {
+    resolve_config_mapping_for(
+        kind,
+        manifest_path,
+        crate::domain::config::ProviderFormat::default(),
+    )
+}
+
+/// Provider-format-aware counterpart of [`resolve_config_mapping`] used by the
+/// start path so `acp` instances can select `openai` / `anthropic` / `gemini`
+/// env vars via `provider.format`.
+pub(crate) fn resolve_config_mapping_for(
+    kind: &str,
+    manifest_path: Option<&Path>,
+    format: crate::domain::config::ProviderFormat,
+) -> Result<ConfigMapping, LaunchResolveError> {
     let mapping = match manifest_path {
         Some(path) => {
             let text = std::fs::read_to_string(path).map_err(|e| {
@@ -543,7 +559,7 @@ pub fn resolve_config_mapping(
             manifest.config_mapping()
         }
         // A native adapter's mapping is code-declared; an unknown kind → empty.
-        None => native_config_mapping(kind).unwrap_or_default(),
+        None => builtin::native_config_mapping_for(kind, format).unwrap_or_default(),
     };
     // Validate the mapping SYMMETRICALLY for both kinds (AD-6 — symmetric trust):
     // a manifest mapping is validated at registration, but re-checked here; a
