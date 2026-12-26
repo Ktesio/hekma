@@ -405,9 +405,14 @@ pub async fn apply_declarative(
                 });
             }
             Some(current) => {
+                let mut cur_labels = current.labels.clone();
+                cur_labels.sort();
+                let mut want_labels = labels.clone();
+                want_labels.sort();
                 let changed = current.prefix != spec.prefix
                     || current.upstream != spec.upstream
-                    || current.custodied_key != spec.custodied_key;
+                    || current.custodied_key != spec.custodied_key
+                    || cur_labels != want_labels;
                 if changed {
                     if !dry_run {
                         let patch = hekma_engine::BindingPatch {
@@ -505,20 +510,32 @@ pub async fn apply_declarative(
             }
             if spec.autostart {
                 if let Some(hook) = &spec.pre_start {
+                    let hook = hook.clone();
                     let cwd = spec
                         .cwd
                         .as_deref()
-                        .map(Path::new)
-                        .unwrap_or_else(|| Path::new("."));
-                    run_lifecycle_hook("pre_start", hook, cwd)?;
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    tokio::task::spawn_blocking(move || {
+                        run_lifecycle_hook("pre_start", &hook, &cwd)
+                    })
+                    .await
+                    .map_err(|e| format!("agent `{name}` pre_start task failed: {e}"))??;
                 }
-                let _ = engine.start(name).await;
-                actions.push(ApplyAction {
-                    resource: "agent".into(),
-                    name: name.clone(),
-                    action: "start".into(),
-                    detail: None,
-                });
+                match engine.start(name).await {
+                    Ok(_) => actions.push(ApplyAction {
+                        resource: "agent".into(),
+                        name: name.clone(),
+                        action: "start".into(),
+                        detail: None,
+                    }),
+                    Err(hekma_engine::EngineError::InvalidTransition(_)) => {
+                        // Already running — idempotent.
+                    }
+                    Err(err) => {
+                        return Err(format!("start agent `{name}`: {err}"));
+                    }
+                }
             }
         }
     }
@@ -539,7 +556,7 @@ pub fn run_lifecycle_hook(phase: &str, command: &str, cwd: &Path) -> Result<(), 
     };
     cmd.current_dir(cwd)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::null());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("{phase} hook could not spawn: {e}"))?;

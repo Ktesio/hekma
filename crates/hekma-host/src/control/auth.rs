@@ -598,9 +598,10 @@ pub(crate) async fn require_bearer(
         value.set_sensitive(true);
     }
     let method = request.method().clone();
-    let family = RouteFamily::of(&method, request.uri().path());
+    let path = request.uri().path().to_string();
+    let family = RouteFamily::of(&method, &path);
     let presented = presented_bearer(request.headers()).map(str::to_string);
-    let authority = match authorize(&state, &method, presented.as_deref(), family).await {
+    let authority = match authorize(&state, &method, &path, presented.as_deref(), family).await {
         Ok(authority) => authority,
         Err(refusal) => return refusal.into_response(),
     };
@@ -622,10 +623,24 @@ fn counts_as_activity(method: &Method, headers: &axum::http::HeaderMap) -> bool 
     !(method == Method::GET && headers.contains_key(crate::PASSIVE_READ_HEADER))
 }
 
+fn scoped_bearer_path_allowed(path: &str) -> bool {
+    if matches!(
+        path,
+        "/v0/version" | "/healthz" | "/readyz" | "/v0/runs" | "/v0/events"
+    ) {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v0/runs/") {
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    false
+}
+
 fn static_authority(
     class: CredentialClass,
     scope: Option<hekma_engine::Selector>,
     method: &Method,
+    path: &str,
     family: RouteFamily,
 ) -> Result<Authority, ApiError> {
     if !class.allows(family) {
@@ -641,7 +656,7 @@ fn static_authority(
             }
         }
         CredentialClass::ScopedBearer => {
-            if matches!(*method, Method::GET | Method::HEAD) {
+            if matches!(*method, Method::GET | Method::HEAD) && scoped_bearer_path_allowed(path) {
                 match scope {
                     Some(sel) => Ok(Authority::ScopedOperator(sel)),
                     None => Err(ApiError::forbidden()),
@@ -658,12 +673,13 @@ fn static_authority(
 async fn authorize(
     state: &ApiState,
     method: &Method,
+    path: &str,
     presented: Option<&str>,
     family: RouteFamily,
 ) -> Result<Authority, ApiError> {
     let Some((class, secret)) = presented.and_then(hekma_engine::parse_presented) else {
         return match state.resolver.resolve_with_scope(presented) {
-            Some((class, scope)) => static_authority(class, scope, method, family),
+            Some((class, scope)) => static_authority(class, scope, method, path, family),
             None => {
                 state.auth_diagnostics.unresolved(presented);
                 Err(ApiError::unauthorized())
@@ -672,7 +688,7 @@ async fn authorize(
     };
     let presented = presented.unwrap_or_default();
     if class == TokenClass::Announce {
-        return authorize_announcer(state, method, presented, family).await;
+        return authorize_announcer(state, method, path, presented, family).await;
     }
     // Resolve before anything is locked or written: the lock-free snapshot,
     // then one read on the engine's credential reader. Only a credential
@@ -693,7 +709,7 @@ async fn authorize(
             // An operator secret that happens to have a token's shape still
             // resolves as the static bearer.
             if let Some((class, scope)) = state.resolver.resolve_with_scope(Some(presented)) {
-                return static_authority(class, scope, method, family);
+                return static_authority(class, scope, method, path, family);
             }
             state.auth_diagnostics.unresolved(Some(presented));
             return Err(ApiError::unauthorized());
@@ -725,6 +741,7 @@ async fn authorize(
 async fn authorize_announcer(
     state: &ApiState,
     method: &Method,
+    path: &str,
     presented: &str,
     family: RouteFamily,
 ) -> Result<Authority, ApiError> {
@@ -739,7 +756,7 @@ async fn authorize_announcer(
         Ok(AnnounceCredentialState::Revoked) => Err(ApiError::credential_revoked()),
         Ok(AnnounceCredentialState::Unknown) => {
             if let Some((class, scope)) = state.resolver.resolve_with_scope(Some(presented)) {
-                return static_authority(class, scope, method, family);
+                return static_authority(class, scope, method, path, family);
             }
             state.auth_diagnostics.unresolved(Some(presented));
             Err(ApiError::unauthorized())

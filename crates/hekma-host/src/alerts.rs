@@ -186,6 +186,38 @@ pub struct AlertDispatcher {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Maximum concurrent outbound alert webhook deliveries.
+const MAX_INFLIGHT_ALERTS: usize = 16;
+
+type SharedAlertClient = hyper_util::client::legacy::Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    http_body_util::Full<bytes::Bytes>,
+>;
+
+fn build_alert_http_client() -> Result<SharedAlertClient, String> {
+    use hyper_util::client::legacy::connect::HttpConnector;
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config error: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http);
+    Ok(Client::builder(TokioExecutor::new()).build(https))
+}
+
 impl AlertDispatcher {
     /// Start background alert dispatching (non-blocking, bounded).
     pub fn start(
@@ -196,6 +228,8 @@ impl AlertDispatcher {
     ) -> Self {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let notifier = Notifier::over(diag_sink);
+        let shared_client = build_alert_http_client().ok().map(std::sync::Arc::new);
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_ALERTS));
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -206,15 +240,27 @@ impl AlertDispatcher {
                             if notify_desktop {
                                 send_desktop_notification(&alert);
                             }
+                            let Some(client) = shared_client.as_ref() else {
+                                continue;
+                            };
                             for sink in &sinks {
                                 if !sink.config.wants(&alert.category) {
                                     continue;
                                 }
+                                let Ok(permit) = std::sync::Arc::clone(&permits).try_acquire_owned() else {
+                                    notifier.note(&format!(
+                                        "alert delivery queue saturated ({MAX_INFLIGHT_ALERTS} in flight); dropping {} alert for {}",
+                                        alert.category, sink.config.kind
+                                    ));
+                                    continue;
+                                };
                                 let sink = sink.clone();
                                 let alert = alert.clone();
+                                let client = std::sync::Arc::clone(client);
                                 let notifier = Notifier::over(notifier.sink.clone());
                                 tokio::spawn(async move {
-                                    if let Err(err) = deliver_webhook(&sink, &alert).await {
+                                    let _permit = permit;
+                                    if let Err(err) = deliver_webhook_with_client(&client, &sink, &alert).await {
                                         notifier.note(&format!(
                                             "alert delivery failed for {} ({err})",
                                             sink.config.kind
@@ -245,35 +291,23 @@ pub async fn deliver_webhook(
     sink: &ResolvedAlertSink,
     alert: &AlertNotification,
 ) -> Result<(), String> {
+    let client = build_alert_http_client()?;
+    deliver_webhook_with_client(&client, sink, alert).await
+}
+
+async fn deliver_webhook_with_client(
+    client: &SharedAlertClient,
+    sink: &ResolvedAlertSink,
+    alert: &AlertNotification,
+) -> Result<(), String> {
     use bytes::Bytes;
     use http_body_util::Full;
-    use hyper_util::client::legacy::connect::HttpConnector;
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
 
     let payload = Bytes::from(format_payload(&sink.config.kind, alert));
     let sig = sink
         .hmac_secret
         .as_deref()
         .map(|s| sign_hmac_sha256(s.as_bytes(), &payload));
-
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS config error: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let mut http = HttpConnector::new();
-    http.enforce_http(false);
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_or_http()
-        .enable_http1()
-        .wrap_connector(http);
-    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
 
     let mut last_err = String::new();
     for attempt in 0..3u32 {
@@ -308,12 +342,20 @@ pub async fn deliver_webhook(
 fn send_desktop_notification(alert: &AlertNotification) {
     #[cfg(target_os = "macos")]
     {
-        let script = format!(
-            "display notification {:?} with title {:?}",
-            alert.summary, alert.title
-        );
+        // Pass title & summary strictly via AppleScript argv so untrusted text
+        // can never break out of string literals or inject AppleScript.
         let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title (item 2 of argv)",
+                "-e",
+                "end run",
+                "--",
+                &alert.summary,
+                &alert.title,
+            ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
@@ -321,7 +363,7 @@ fn send_desktop_notification(alert: &AlertNotification) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("notify-send")
-            .args([&alert.title, &alert.summary])
+            .args(["--", &alert.title, &alert.summary])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();

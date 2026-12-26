@@ -145,6 +145,24 @@ fn health_probes_rbac_cors_strict_query_body_limit_logs_and_apply_work_end_to_en
         .unwrap();
     assert_eq!(sc_conflict.status().as_u16(), 403);
 
+    // Scoped bearer is strictly refused on unscoped routes (/v0/fleet, /v0/events/export, logs).
+    for unscoped in [
+        format!("http://{addr}/v0/fleet"),
+        format!("http://{addr}/v0/events/export"),
+        format!("http://{addr}/v0/instances/worker/logs"),
+    ] {
+        let resp = client
+            .get(&unscoped)
+            .header("Authorization", "Bearer scoped-secret-val")
+            .call()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "scoped bearer must be refused on {unscoped}"
+        );
+    }
+
     // 5. Strict query parameter validation on /v0/runs & /v0/events.
     let bad_q = client
         .get(format!("http://{addr}/v0/runs?bogus=1"))
@@ -227,6 +245,16 @@ kind = "mock"
     let logs_json: serde_json::Value = logs_resp.into_body().read_json().unwrap();
     assert_eq!(logs_json["instance"], "worker");
     assert!(logs_json["lines"].is_array());
+
+    // Invalid tail parameter returns versioned JSON 400 (never plain-text extractor rejection).
+    let bad_tail = client
+        .get(format!("http://{addr}/v0/instances/worker/logs?tail=abc"))
+        .header("Authorization", "Bearer admin-secret-val")
+        .call()
+        .unwrap();
+    assert_eq!(bad_tail.status().as_u16(), 400);
+    let bad_tail_json: serde_json::Value = bad_tail.into_body().read_json().unwrap();
+    assert_eq!(bad_tail_json["error"]["code"], "invalid-tail");
 
     let _ = stop_tx.send(());
     handle.join().unwrap().unwrap();

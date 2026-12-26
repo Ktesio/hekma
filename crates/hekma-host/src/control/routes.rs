@@ -210,7 +210,7 @@ pub(crate) async fn readyz(State(state): State<ApiState>) -> Response {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct InstanceLogsQuery {
-    pub tail: Option<usize>,
+    pub tail: Option<String>,
 }
 
 /// `GET /v0/instances/{name}/logs?tail=N` — bounded agent log tail over HTTP
@@ -219,8 +219,12 @@ pub(crate) struct InstanceLogsQuery {
 pub(crate) async fn instance_logs(
     State(state): State<ApiState>,
     Path(name): Path<String>,
+    RawQuery(raw_query): RawQuery,
     Query(query): Query<InstanceLogsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    reject_unknown_query_params(raw_query.as_deref(), &["tail"])?;
+    hekma_engine::InstanceName::new(&name)
+        .map_err(|err| ApiError::new(super::error::ApiErrorKind::InvalidName, err.to_string()))?;
     if state.log_capture == hekma_engine::LogCaptureMode::Off {
         return Err(ApiError::new(
             super::error::ApiErrorKind::Conflict,
@@ -228,7 +232,18 @@ pub(crate) async fn instance_logs(
         )
         .with_code("log-capture-off"));
     }
-    let tail = query.tail.unwrap_or(200).clamp(1, 2000);
+    let tail = match query.tail.as_deref() {
+        None => 200,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| {
+                ApiError::invalid_query_param(
+                    "invalid-tail",
+                    format!("tail `{raw}` must be a positive integer"),
+                )
+            })?
+            .clamp(1, 2000),
+    };
     let (lines, total_bytes) = state.engine.read_agent_log(&name).await?;
     let total_lines = lines.len();
     let skip = total_lines.saturating_sub(tail);
@@ -1123,7 +1138,7 @@ pub(crate) async fn run_show(
     match state.engine.run(&run_id).await {
         Ok(view) => {
             if let Some(scope) = authority.label_scope() {
-                if !scope.matches(&view.labels, hekma_engine::SelectorScope::Any) {
+                if !scope.matches(&view.labels, hekma_engine::SelectorScope::BoundOnly) {
                     return Err(ApiError::forbidden());
                 }
             }

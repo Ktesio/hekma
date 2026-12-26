@@ -29,6 +29,9 @@ pub enum ShimClientError {
     Unexpected,
 }
 
+/// Maximum client-side buffered pushed stdout bytes (matches Shim server's 4 MiB ring).
+const CLIENT_STDOUT_CAP_BYTES: usize = 4 * 1024 * 1024;
+
 /// One connected, admitted engine.
 pub struct ShimClient {
     writer: Box<dyn ShimStream>,
@@ -39,6 +42,7 @@ pub struct ShimClient {
     pushed_bypass: Option<Box<super::proto::BypassReport>>,
     /// Phase 4B (PR 4.6): pushed child stdout chunks received between RPC replies.
     pushed_stdout: VecDeque<Vec<u8>>,
+    pushed_stdout_bytes: usize,
     default_bound: Duration,
 }
 
@@ -68,6 +72,7 @@ impl ShimClient {
             pushed: None,
             pushed_bypass: None,
             pushed_stdout: VecDeque::new(),
+            pushed_stdout_bytes: 0,
             default_bound: bound,
         };
         let outcome = client.call(Op::Hello {
@@ -106,7 +111,7 @@ impl ShimClient {
             }
             let trimmed = text.trim();
             if let Some(chunk) = decode_stdout_push_frame(trimmed) {
-                self.pushed_stdout.push_back(chunk);
+                self.push_stdout_bounded(chunk);
                 continue;
             }
             match serde_json::from_str::<ShimFrame>(trimmed) {
@@ -135,8 +140,24 @@ impl ShimClient {
         }
     }
 
+    fn push_stdout_bounded(&mut self, chunk: Vec<u8>) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pushed_stdout_bytes = self.pushed_stdout_bytes.saturating_add(chunk.len());
+        self.pushed_stdout.push_back(chunk);
+        while self.pushed_stdout_bytes > CLIENT_STDOUT_CAP_BYTES {
+            if let Some(evicted) = self.pushed_stdout.pop_front() {
+                self.pushed_stdout_bytes = self.pushed_stdout_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Drain all pushed child output chunks received so far.
     pub fn drain_pushed_output(&mut self) -> Vec<Vec<u8>> {
+        self.pushed_stdout_bytes = 0;
         self.pushed_stdout.drain(..).collect()
     }
 
@@ -147,6 +168,7 @@ impl ShimClient {
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, ShimClientError> {
         if let Some(chunk) = self.pushed_stdout.pop_front() {
+            self.pushed_stdout_bytes = self.pushed_stdout_bytes.saturating_sub(chunk.len());
             return Ok(Some(chunk));
         }
         self.reader.get_ref().set_read_bound(Some(timeout))?;
