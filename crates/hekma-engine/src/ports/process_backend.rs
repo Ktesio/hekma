@@ -3096,5 +3096,46 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         assert_eq!(tailer.active_count(), 0);
+
+        // Exercise Default, Debug, and Metadata capture mode through SharedLogTailer.
+        let tailer_default = SharedLogTailer::default();
+        assert!(format!("{tailer_default:?}").contains("SharedLogTailer"));
+        let out_m = dir.path().join("m-out.log");
+        let err_m = dir.path().join("m-err.log");
+        let attr_m = dir.path().join("m-attr.log");
+        std::fs::write(&out_m, b"").unwrap();
+        std::fs::write(&err_m, b"").unwrap();
+        let cap_m = tailer_default.spawn_capture(
+            out_m.clone(),
+            err_m.clone(),
+            attr_m.clone(),
+            "gamma".to_string(),
+            LogCaptureMode::Metadata,
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&out_m)
+            .unwrap()
+            .write_all(b"meta line\n")
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&err_m)
+            .unwrap()
+            .write_all(b"err line\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&attr_m)
+                .map(|s| s.contains("sha256"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(std::fs::read_to_string(&attr_m).unwrap().contains("sha256"));
+        cap_m.signal_stop();
+        drop(tailer_default);
     }
 }

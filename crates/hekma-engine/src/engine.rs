@@ -8820,5 +8820,24 @@ mod tests {
             child.view.record.parent_run_id.as_ref().map(|r| r.as_str()),
             Some("run_LEASED_ROOT")
         );
+
+        // Exercise transition_events_on_inner and instance_state_on_inner directly.
+        let rt = engine.rt_handle();
+        let inner = engine.inner_arc();
+        let bad = engine
+            .rt
+            .block_on(Engine::transition_events_on_inner(
+                rt.clone(),
+                Arc::clone(&inner),
+                "BAD NAME".to_string(),
+            ))
+            .unwrap_err();
+        assert!(matches!(bad, EngineError::InvalidName { .. }));
+        let missing = engine.rt.block_on(Engine::instance_state_on_inner(
+            rt,
+            inner,
+            "missing-agent".to_string(),
+        ));
+        assert_eq!(missing, None);
     }
 }
