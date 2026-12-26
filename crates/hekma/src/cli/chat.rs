@@ -856,10 +856,75 @@ mod tests {
                 .unwrap()
         );
         assert!(String::from_utf8_lossy(&out).contains("Read README"));
+        assert!(
+            prompt_pending_approvals(&client, "chat-bot", &mut Cursor::new(b"a\n"), &mut out)
+                .unwrap()
+        );
+        assert!(
+            prompt_pending_approvals(&client, "chat-bot", &mut Cursor::new(b"n\n"), &mut out)
+                .unwrap()
+        );
         out.clear();
         assert!(
             prompt_pending_approvals(&client, "chat-bot", &mut Cursor::new(b""), &mut out).unwrap()
         );
+
+        // Cover every decode_acp_session_update arm + format_approval_decision_line variants.
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"hi"}}}}"#
+            ),
+            DecodedLog::Text("hi".into())
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","text":"hmm"}}}"#
+            ),
+            DecodedLog::Text("[thought] hmm".into())
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","text":""}}}"#
+            ),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","title":"Read","status":"done"}}}"#
+            ),
+            DecodedLog::Text("[tool] Read (done)".into())
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"plan","entries":[1,2]}}}"#
+            ),
+            DecodedLog::Text("[plan] 2 step(s)".into())
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":10,"size":100}}}"#
+            ),
+            DecodedLog::Text("[context] 10/100 tokens".into())
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update"}}}"#
+            ),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":"bad"}}"#
+            ),
+            DecodedLog::Silent
+        );
+        assert!(format_approval_decision_line("a", "b", true, true).contains("allowed (always)"));
+        assert!(format_approval_decision_line("a", "b", false, true).contains("denied (always)"));
+        assert!(format_approval_decision_line("a", "b", false, false).contains("denied."));
 
         // 2. Drive approvals_via_client(), approve_via_client(), and chat_with_io()
         //    directly against the mock HostClient (zero process-global env mutation!).
