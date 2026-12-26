@@ -199,13 +199,17 @@ pub(crate) fn announce(
     if let Some(hash) = &claim.created_by {
         store.set_run_created_by(&run_id, hash.as_bytes())?;
     }
+    // Issue #476: resolve Policies BEFORE recording `Created` so
+    // `RunEvent.policies` is populated on the `created` event, while still
+    // emitting any policy-derived follow-up events after `Created`.
+    let policy_changes = super::policy::resolve_run(store, &run_id, None, &at)?;
     ops::note_created(
         store,
         &mut changes,
         &record,
         held.then(|| "parent-paused".to_string()),
     )?;
-    changes.extend(super::policy::resolve_run(store, &run_id, None, &at)?);
+    changes.extend(policy_changes);
     if let Some(entry) = ops::refreshed_entry(store, &run_id)? {
         changes.entries.push(entry);
     }

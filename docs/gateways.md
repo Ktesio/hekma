@@ -70,7 +70,7 @@ For an agent Hekma starts, metered on the wire (`engine-observed`).
 
 ## Key custody through a gateway
 
-[Key custody](run-keys.md#key-custody-preview--not-yet-supported) is a preview. A held key is only ever sent over `https` to an origin and paths pinned for it. A gateway is not in the built-in provider table, so declare its origin, and the paths it serves, beside the key in the secrets file. A reroute route may carry its own custodied key. Under key custody, a route with its own key swaps that key in for the Run's. A route without one takes a custodied Run's calls only on the origin the Run's key is pinned to, with the Run's key; a reroute to any other origin is refused when you set it. A call that is not under custody is forwarded to the route with whatever key the client sent, and a route's own key does not apply.
+[Key custody](run-keys.md#key-custody) is a preview. A held key is only ever sent over `https` to an origin and paths pinned for it. A gateway is not in the built-in provider table, so declare its origin, and the paths it serves, beside the key in the secrets file. A reroute route may carry its own custodied key. Under key custody, a route with its own key swaps that key in for the Run's. A route without one takes a custodied Run's calls only on the origin the Run's key is pinned to, with the Run's key; a reroute to any other origin is refused when you set it. A call that is not under custody is forwarded to the route with whatever key the client sent, and a route's own key does not apply.
 
 ## What these recipes are
 

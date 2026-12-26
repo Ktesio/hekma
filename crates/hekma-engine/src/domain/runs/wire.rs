@@ -206,15 +206,17 @@ pub(crate) fn ensure_wire_run(
         limits: super::RunLimits::default(),
         identity: Some((namespace, external)),
     })?;
+    // Issue #476: resolve Policies BEFORE recording `Created` so
+    // `RunEvent.policies` is populated on the `created` event, while still
+    // emitting any policy-derived follow-up events after `Created`.
+    let policy_changes = super::policy::resolve_run(store, &run_id, None, at)?;
     ops::note_created(
         store,
         &mut changes,
         &record,
         held.then(|| "parent-paused".to_string()),
     )?;
-    changes.extend(super::policy::resolve_run(store, &run_id, None, at)?);
-    // The created note ran before the resolution; the freshest entry (its
-    // resolution and identity) publishes last.
+    changes.extend(policy_changes);
     if let Some(entry) = ops::refreshed_entry(store, &run_id)? {
         changes.entries.push(entry);
     }

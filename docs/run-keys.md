@@ -1,17 +1,17 @@
 ---
 title: "Run Keys and key custody"
-description: "Each Run's own credential: issued per launch, shown once, stored as a hash, revoked on exit, end or demand. Key custody is in preview; Scent-Check Modes act at the metering proxy; bypass detection is a preview for agents in their own Shim."
+description: "Each Run's own credential: issued per launch, shown once, stored as a hash, revoked on exit, end or demand. Key custody swaps Run Keys for provider keys at the metering proxy; Scent-Check Modes act at the proxy; bypass detection runs for agents in their own Shim."
 ---
 
 # Run Keys and key custody
 
-> **New in 0.12.0.** Run Keys, Scent-Check Modes and the authenticated proxy beyond loopback shipped in 0.12.0. Key custody ships as a preview, not yet supported, and bypass detection as a preview, for agents in their own Shim; see [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
+> **GA in 0.14.0.** Run Keys, Scent-Check Modes, the authenticated proxy beyond loopback, and Key Custody are supported production features; see [Status and roadmap](https://hekma.ktesio.dev/docs/status/#roadmap).
 
 > This page mirrors [hekma.ktesio.dev/docs/run-keys/](https://hekma.ktesio.dev/docs/run-keys/), where it is kept current.
 
 A **Run Key** is a [Run](runs.md)'s own credential. Whoever holds it can act on that Run and the child Runs beneath it as the Run's **Caller**: open a child Run, close a child, and tighten limits. It cannot read the fleet, change configuration, set Policies, raise a limit, or touch any other Run.
 
-With [key custody](#key-custody-preview--not-yet-supported) (a preview), a Run Key replaces your provider key: Hekma puts the Run Key in the agent's API-key slot and keeps the real key inside Hekma. Without it, the agent holds the provider key you configured.
+With [key custody](#key-custody), a Run Key replaces your provider key: Hekma puts the Run Key in the agent's API-key slot and keeps the real key inside Hekma. Without it, the agent holds the provider key you configured.
 
 ## What works
 
@@ -109,11 +109,9 @@ A Run Key heartbeats its own Run or one beneath it with `POST /v0/runs/{id}/hear
 
 A child open's `external_id` makes a retry safe: the same id returns the same Run. Ids are scoped by who opens. The Operator and Hosts share one namespace; each Run's keys have their own, so a Run Key can neither take over nor discover an id the Operator or a Host uses.
 
-## Key custody (preview — not yet supported)
+## Key custody
 
-> **Preview.** Key custody ships in 0.12.0, but it is not yet supported: it becomes supported when the pending security rulings are recorded and its test criteria pass in CI. Until then, treat it as a preview whose behaviour may change.
-
-With key custody, Hekma holds your provider key and the agent never sees it. The agent gets a Run Key in its API-key slot and the metering proxy's address as its base URL. When a call arrives, the proxy checks the Run Key, swaps in your real key, and sends the call to the provider.
+With key custody, Hekma holds your provider key and the agent never sees it. The agent gets a Run Key in its API-key slot and the metering proxy's address as its base URL. When a call arrives, the proxy checks the Run Key, swaps in your real key, and sends the call to the provider. Upstreams default to HTTPS (custom private CAs via `--proxy-upstream-ca-file`; local/RFC1918/Tailscale HTTP requires explicit per-secret `[custody.NAME] allow_insecure_http = true`).
 
 ### Turning it on
 
@@ -214,7 +212,7 @@ Key custody keeps your provider key away from the agent. It is not a sandbox.
 
 A **Scent-Check Mode**, set per [Policy](policies.md), decides what the metering proxy does with a call that carries no credential Hekma issued.
 
-A call is **scented** when a valid Run Key identifies it: sent in `x-hekma-run-key`, or in the API-key slot under [key custody](#key-custody-preview--not-yet-supported). Every other call is **unscented**, including:
+A call is **scented** when a valid Run Key identifies it: sent in `x-hekma-run-key`, or in the API-key slot under [key custody](#key-custody). Every other call is **unscented**, including:
 
 - a call on a labelled endpoint binding, or a split Run beneath it;
 - a call that lands on the unattributed Run;
@@ -238,7 +236,7 @@ A call is **scented** when a valid Run Key identifies it: sent in `x-hekma-run-k
 
 ## Bypass detection (preview)
 
-When an agent runs in its own [Shim](hosting.md#agents-in-their-own-shim-a-preview), the Shim checks the agent's process tree every 5 seconds for established TCP connections to a known provider host, and reports what it finds on the agent's Run.
+When an agent runs in its own [Shim](hosting.md#agents-in-their-own-shim), the Shim checks the agent's process tree every 5 seconds for established TCP connections to a known provider host, and reports what it finds on the agent's Run.
 
 **The provider-host list.** The built-in provider hosts (the ones key custody knows), every endpoint binding's upstream, every open Run's upstream, and every origin pinned beside a held key. Every agent is checked against the whole list, so an agent calling a provider that is not its own is noticed too. Hekma resolves the hosts to addresses, re-resolves them every 60 seconds and keeps the last good addresses when a lookup fails. When a binding, a Run's upstream or a custody origin changes, it re-composes the list within one 5-second poll, so a new binding is watched without waiting for the minute. The Shim compares each connection's address and port.
 

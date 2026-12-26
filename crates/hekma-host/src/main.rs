@@ -27,21 +27,22 @@
 //! Both state-dir env overrides the engine honors (`HEKMA_STATE_DIR` and
 //! the legacy `KTESIO_STATE_DIR`) are named in the help.
 
-#[cfg(not(tarpaulin_include))]
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    // The hidden internal `shim` command: with `HEKMA_SHIM=1` this binary is
-    // its own Shim program, exactly as `hekma shim` is for `hekma serve`.
-    if args.first().map(String::as_str) == Some("shim") {
-        run_shim(&args[1..]);
-    }
+enum CliAction {
+    Help,
+    Version,
+    Serve(Box<hekma_host::ServeOptions>),
+}
+
+fn parse_cli_args(
+    args: &[String],
+    handoff_env: Option<&str>,
+    shim_exe: Option<std::path::PathBuf>,
+) -> Result<CliAction, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_usage();
-        std::process::exit(0);
+        return Ok(CliAction::Help);
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("hekma-host {}", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
+        return Ok(CliAction::Version);
     }
     let mut state_dir: Option<std::path::PathBuf> = None;
     let mut stop_window: Option<u64> = None;
@@ -66,6 +67,12 @@ fn main() {
     let mut tls_key: Option<std::path::PathBuf> = None;
     let mut handoff_from: Option<std::path::PathBuf> = None;
     let mut handoff_flag: Option<bool> = None;
+    let mut config_file: Option<std::path::PathBuf> = None;
+    let mut notify_desktop = false;
+    let mut health_unauthenticated: Option<bool> = None;
+    let mut ro_bearer_secret: Option<String> = None;
+    let mut scoped_bearer_secrets: Vec<(String, String)> = Vec::new();
+    let mut cors_origins: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -73,7 +80,7 @@ fn main() {
                 i += 1;
                 match args.get(i) {
                     Some(dir) => state_dir = Some(std::path::PathBuf::from(dir)),
-                    None => usage_error("--state-dir needs a directory argument"),
+                    None => return Err("--state-dir needs a directory argument".to_string()),
                 }
             }
             "--stop-window" => {
@@ -89,11 +96,13 @@ fn main() {
                     {
                         stop_window = Some(secs)
                     }
-                    _ => usage_error(&format!(
-                        "--stop-window needs a whole number of seconds from {} to {}",
-                        hekma_host::MIN_STOP_WINDOW_SECS,
-                        hekma_host::MAX_STOP_WINDOW_SECS
-                    )),
+                    _ => {
+                        return Err(format!(
+                            "--stop-window needs a whole number of seconds from {} to {}",
+                            hekma_host::MIN_STOP_WINDOW_SECS,
+                            hekma_host::MAX_STOP_WINDOW_SECS
+                        ))
+                    }
                 }
             }
             "--metering-listen" => {
@@ -103,10 +112,13 @@ fn main() {
                         metering_listen = port;
                         metering_listen_addr = addr;
                     }
-                    Some(Err(message)) => usage_error(&message),
-                    None => usage_error(
-                        "--metering-listen needs a port (0-65535) or an IP:PORT address",
-                    ),
+                    Some(Err(message)) => return Err(message),
+                    None => {
+                        return Err(
+                            "--metering-listen needs a port (0-65535) or an IP:PORT address"
+                                .to_string(),
+                        )
+                    }
                 }
             }
             "--proxy-tls-cert"
@@ -126,12 +138,12 @@ fn main() {
                         "--proxy-upstream-ca-file" => {
                             proxy_upstream_ca_file = Some(std::path::PathBuf::from(value));
                         }
-                        _ => match hekma_host::normalize_proxy_public_host(value) {
-                            Ok(host) => proxy_public_host = Some(host),
-                            Err(message) => usage_error(&message),
-                        },
+                        _ => {
+                            proxy_public_host =
+                                Some(hekma_host::normalize_proxy_public_host(value)?);
+                        }
                     },
-                    _ => usage_error(&format!("{flag} needs a value")),
+                    _ => return Err(format!("{flag} needs a value")),
                 }
             }
             "--listen" => {
@@ -141,7 +153,11 @@ fn main() {
                     .and_then(|v| v.parse::<std::net::SocketAddr>().ok())
                 {
                     Some(addr) => control_listen = Some(addr),
-                    None => usage_error("--listen needs a socket address like 127.0.0.1:8477"),
+                    None => {
+                        return Err(
+                            "--listen needs a socket address like 127.0.0.1:8477".to_string()
+                        )
+                    }
                 }
             }
             "--bearer-secret" => {
@@ -156,12 +172,15 @@ fn main() {
                     Some(name) if !name.starts_with('-') => {
                         bearer_secret = Some(name.clone());
                     }
-                    Some(_) => usage_error(
-                        "--bearer-secret needs a secret NAME (the env var or secrets-file \
-                         key), not a flag-looking value; e.g. `--bearer-secret \
-                         CONTROL_BEARER`",
-                    ),
-                    None => usage_error("--bearer-secret needs a secret NAME"),
+                    Some(_) => {
+                        return Err(
+                            "--bearer-secret needs a secret NAME (the env var or secrets-file \
+                             key), not a flag-looking value; e.g. `--bearer-secret \
+                             CONTROL_BEARER`"
+                                .to_string(),
+                        )
+                    }
+                    None => return Err("--bearer-secret needs a secret NAME".to_string()),
                 }
             }
             // Story 24-2: internal — this host is an in-place upgrade's
@@ -170,14 +189,16 @@ fn main() {
                 i += 1;
                 match args.get(i) {
                     Some(channel) => handoff_from = Some(std::path::PathBuf::from(channel)),
-                    None => usage_error("--handoff-from needs the handoff channel's path"),
+                    None => {
+                        return Err("--handoff-from needs the handoff channel's path".to_string())
+                    }
                 }
             }
             "--handoff" | "--no-handoff" => {
                 let on = args[i] == "--handoff";
                 // The two are mutually exclusive, as on `hekma serve`.
                 if handoff_flag.is_some_and(|earlier| earlier != on) {
-                    usage_error("--handoff and --no-handoff cannot be used together");
+                    return Err("--handoff and --no-handoff cannot be used together".to_string());
                 }
                 handoff_flag = Some(on);
             }
@@ -194,7 +215,10 @@ fn main() {
                 {
                     Some(mode) => log_capture = Some(mode),
                     None => {
-                        usage_error("--log-capture needs one of \"full\", \"metadata\", or \"off\"")
+                        return Err(
+                            "--log-capture needs one of \"full\", \"metadata\", or \"off\""
+                                .to_string(),
+                        )
                     }
                 }
             }
@@ -207,11 +231,12 @@ fn main() {
                     // guard here mirrors `--bearer-secret` (a swallowed
                     // neighbor is a usage error, not a value).
                     Some(url) if !url.starts_with('-') => otlp_endpoint = Some(url.clone()),
-                    Some(_) => usage_error(
-                        "--otlp-endpoint needs a collector URL like \
-                         http://127.0.0.1:4318",
-                    ),
-                    None => usage_error("--otlp-endpoint needs a collector URL"),
+                    Some(_) => {
+                        return Err("--otlp-endpoint needs a collector URL like \
+                             http://127.0.0.1:4318"
+                            .to_string())
+                    }
+                    None => return Err("--otlp-endpoint needs a collector URL".to_string()),
                 }
             }
             "--otlp-headers" => {
@@ -222,18 +247,23 @@ fn main() {
                     // raw text is held verbatim and never printed (the
                     // redacting newtype wraps it inside the options).
                     Some(spec) if !spec.starts_with('-') => otlp_headers = Some(spec.clone()),
-                    Some(_) => usage_error(
-                        "--otlp-headers needs name=value pairs like \
-                         authorization=secret:OTLP_AUTH",
-                    ),
-                    None => usage_error("--otlp-headers needs name=value pairs"),
+                    Some(_) => {
+                        return Err("--otlp-headers needs name=value pairs like \
+                             authorization=secret:OTLP_AUTH"
+                            .to_string())
+                    }
+                    None => return Err("--otlp-headers needs name=value pairs".to_string()),
                 }
             }
             "--otlp-flush-interval" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
                     Some(secs) => otlp_flush_interval = Some(secs),
-                    None => usage_error("--otlp-flush-interval needs a whole number of seconds"),
+                    None => {
+                        return Err(
+                            "--otlp-flush-interval needs a whole number of seconds".to_string()
+                        )
+                    }
                 }
             }
             "--otlp-exposition" | "--otlp-label-keys" | "--otlp-ca-file" | "--otlp-spool-dir" => {
@@ -248,14 +278,14 @@ fn main() {
                         }
                         _ => otlp_ca_file = Some(std::path::PathBuf::from(value)),
                     },
-                    _ => usage_error(&format!("{flag} needs a value")),
+                    _ => return Err(format!("{flag} needs a value")),
                 }
             }
             "--otlp-label-cardinality" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
                     Some(n) => otlp_label_cardinality = Some(n),
-                    None => usage_error("--otlp-label-cardinality needs a whole number"),
+                    None => return Err("--otlp-label-cardinality needs a whole number".to_string()),
                 }
             }
             "--tls-cert" => {
@@ -264,7 +294,7 @@ fn main() {
                     Some(path) if !path.starts_with('-') => {
                         tls_cert = Some(std::path::PathBuf::from(path))
                     }
-                    _ => usage_error("--tls-cert needs a PEM certificate file path"),
+                    _ => return Err("--tls-cert needs a PEM certificate file path".to_string()),
                 }
             }
             "--tls-key" => {
@@ -273,17 +303,63 @@ fn main() {
                     Some(path) if !path.starts_with('-') => {
                         tls_key = Some(std::path::PathBuf::from(path))
                     }
-                    _ => usage_error("--tls-key needs a PEM private key file path"),
+                    _ => return Err("--tls-key needs a PEM private key file path".to_string()),
                 }
             }
-            other => usage_error(&format!("unknown argument {other:?}")),
+            "--config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(path) if !path.starts_with('-') => {
+                        config_file = Some(std::path::PathBuf::from(path))
+                    }
+                    _ => return Err("--config needs a hekma.toml file path".to_string()),
+                }
+            }
+            "--notify-desktop" => {
+                notify_desktop = true;
+            }
+            "--no-health-unauthenticated" => {
+                health_unauthenticated = Some(false);
+            }
+            "--ro-bearer-secret" => {
+                i += 1;
+                match args.get(i) {
+                    Some(name) if !name.starts_with('-') => ro_bearer_secret = Some(name.clone()),
+                    _ => return Err("--ro-bearer-secret needs a secret NAME".to_string()),
+                }
+            }
+            "--scoped-bearer-secret" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.split_once('=')) {
+                    Some((name, sel))
+                        if !name.is_empty() && !name.starts_with('-') && !sel.is_empty() =>
+                    {
+                        scoped_bearer_secrets.push((name.to_string(), sel.to_string()))
+                    }
+                    _ => {
+                        return Err("--scoped-bearer-secret needs NAME=key=value[,key=value...]"
+                            .to_string())
+                    }
+                }
+            }
+            "--cors-origin" => {
+                i += 1;
+                match args.get(i) {
+                    Some(origin) if !origin.starts_with('-') => cors_origins.push(origin.clone()),
+                    _ => {
+                        return Err("--cors-origin needs an origin like https://console.example"
+                            .to_string())
+                    }
+                }
+            }
+            other => return Err(format!("unknown argument {other:?}")),
         }
         i += 1;
     }
     // The OTLP flags parse through the ONE site both surfaces share; a
     // malformed combination (bad scheme, out-of-bounds interval, headers
     // without an endpoint) is the same usage refusal as any bad flag value.
-    let mut otlp = match hekma_host::OtlpOptions::from_flags(
+    let mut otlp = hekma_host::OtlpOptions::from_flags(
         otlp_endpoint,
         otlp_headers.as_deref(),
         otlp_flush_interval,
@@ -295,20 +371,14 @@ fn main() {
             otlp_label_cardinality,
             otlp_ca_file,
         )
-    }) {
-        Ok(options) => options,
-        Err(message) => usage_error(&message),
-    };
+    })?;
     otlp.spool_dir = otlp_spool_dir;
     // The same resolution as `hekma serve`: the flag, then HEKMA_HANDOFF,
     // then off (not chosen).
-    let chosen_handoff = match hekma_host::handoff_mode(
-        handoff_flag,
-        std::env::var("HEKMA_HANDOFF").ok().as_deref(),
-    ) {
-        Ok(chosen) => chosen,
-        Err(message) => usage_error(&message),
-    };
+    let chosen_handoff = hekma_host::handoff_mode(handoff_flag, handoff_env)?;
+    // Phase 4B (Ruling A4): Shim & Handoff graduate to default-on on Unix
+    // when neither flag nor env overrides them.
+    let handoff = chosen_handoff.unwrap_or(shim_exe.is_some());
     let options = hekma_host::ServeOptions {
         state_base: state_dir,
         stop_window,
@@ -335,10 +405,44 @@ fn main() {
             token
         }),
         handoff_from,
-        shim_exe: hekma_host::shim_exe_from_env(),
-        handoff: chosen_handoff.unwrap_or(false),
+        shim_exe,
+        handoff,
         handoff_chosen: chosen_handoff.is_some(),
+        config_file,
+        notify_desktop,
+        health_unauthenticated,
+        ro_bearer_secret,
+        scoped_bearer_secrets,
+        cors_origins,
         ..hekma_host::ServeOptions::default()
+    };
+    Ok(CliAction::Serve(Box::new(options)))
+}
+
+#[cfg(not(tarpaulin_include))]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The hidden internal `shim` command: with `HEKMA_SHIM=1` this binary is
+    // its own Shim program, exactly as `hekma shim` is for `hekma serve`.
+    if args.first().map(String::as_str) == Some("shim") {
+        run_shim(&args[1..]);
+    }
+    let handoff_env = std::env::var("HEKMA_HANDOFF").ok();
+    let options = match parse_cli_args(
+        &args,
+        handoff_env.as_deref(),
+        hekma_host::shim_exe_from_env(),
+    ) {
+        Ok(CliAction::Help) => {
+            print_usage();
+            std::process::exit(0);
+        }
+        Ok(CliAction::Version) => {
+            println!("hekma-host {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        Ok(CliAction::Serve(opts)) => *opts,
+        Err(message) => usage_error(&message),
     };
     match hekma_host::serve(options) {
         Ok(()) => std::process::exit(0),
@@ -431,11 +535,20 @@ fn usage_text() -> String {
                                   (default: 200)\n    \
          --otlp-ca-file <pem>     A root to trust for an https collector\n    \
          --otlp-spool-dir <dir>   Optional bounded disk ring-spool (16 MiB) for OTLP batches\n    \
+         --config <hekma.toml>    Declarative fleet config reconciled at startup\n    \
+         --notify-desktop         Emit local OS desktop alerts on breaches & holds\n    \
+         --no-health-unauthenticated\n    \
+                                  Require bearer auth on /healthz and /readyz\n    \
+         --ro-bearer-secret <name>\n    \
+                                  Read-only Control API bearer secret NAME\n    \
+         --scoped-bearer-secret <NAME=key=value,...>\n    \
+                                  Label-scoped read-only Control API bearer secret\n    \
+         --cors-origin <origin>   Allowlisted browser Origin for CORS (repeatable)\n    \
          -h, --help               Print this help\n    \
          -V, --version            Print the version\n\
      \n\
      ENVIRONMENT:\n    \
-         HEKMA_SHIM=1             Launch each agent in its own Shim (a preview; Unix)\n    \
+         HEKMA_SHIM=1|0           Launch each agent in its own Shim (default: on on Unix)\n    \
          HEKMA_HANDOFF=on|off     Handoff Mode, when no flag says\n\
      \n\
      The full operator surface is `hekma serve --help`."
@@ -475,5 +588,178 @@ fn run_shim(args: &[String]) -> ! {
             );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_covers_help_version_all_flags_and_errors() {
+        assert!(matches!(
+            parse_cli_args(&s(&["--help"]), None, None).unwrap(),
+            CliAction::Help
+        ));
+        assert!(matches!(
+            parse_cli_args(&s(&["-V"]), None, None).unwrap(),
+            CliAction::Version
+        ));
+        assert!(usage_text().contains("--no-health-unauthenticated"));
+
+        let full = s(&[
+            "--state-dir",
+            "/tmp/hekma-state",
+            "--stop-window",
+            "45",
+            "--metering-listen",
+            "127.0.0.1:4100",
+            "--proxy-tls-cert",
+            "/tmp/proxy.crt",
+            "--proxy-tls-key",
+            "/tmp/proxy.key",
+            "--proxy-public-host",
+            "proxy.example.com",
+            "--proxy-upstream-ca-file",
+            "/tmp/upstream-ca.pem",
+            "--listen",
+            "127.0.0.1:8477",
+            "--bearer-secret",
+            "ADMIN_TOKEN",
+            "--handoff-from",
+            "/tmp/handoff.sock",
+            "--handoff",
+            "--log-capture",
+            "metadata",
+            "--otlp-endpoint",
+            "http://127.0.0.1:4318",
+            "--otlp-headers",
+            "authorization=secret:OTLP_AUTH",
+            "--otlp-flush-interval",
+            "15",
+            "--otlp-exposition",
+            "v2",
+            "--otlp-label-keys",
+            "team,env",
+            "--otlp-label-cardinality",
+            "50",
+            "--otlp-spool-dir",
+            "/tmp/otlp-spool",
+            "--tls-cert",
+            "/tmp/tls.crt",
+            "--tls-key",
+            "/tmp/tls.key",
+            "--config",
+            "/tmp/hekma.toml",
+            "--notify-desktop",
+            "--no-health-unauthenticated",
+            "--ro-bearer-secret",
+            "RO_TOKEN",
+            "--scoped-bearer-secret",
+            "TEAM_TOKEN=team=core",
+            "--cors-origin",
+            "https://console.example",
+        ]);
+        let CliAction::Serve(opts) = parse_cli_args(&full, None, None).unwrap() else {
+            panic!("expected Serve");
+        };
+        assert_eq!(opts.stop_window, Some(45));
+        assert_eq!(opts.metering_listen_port, 4100);
+        assert_eq!(opts.proxy_public_host.as_deref(), Some("proxy.example.com"));
+        assert_eq!(opts.bearer_secret.as_deref(), Some("ADMIN_TOKEN"));
+        assert!(opts.handoff);
+        assert!(opts.handoff_chosen);
+        assert!(opts.notify_desktop);
+        assert_eq!(opts.health_unauthenticated, Some(false));
+        assert_eq!(opts.ro_bearer_secret.as_deref(), Some("RO_TOKEN"));
+        assert_eq!(
+            opts.scoped_bearer_secrets,
+            vec![("TEAM_TOKEN".to_string(), "team=core".to_string())]
+        );
+        assert_eq!(
+            opts.cors_origins,
+            vec!["https://console.example".to_string()]
+        );
+        assert_eq!(
+            opts.otlp.spool_dir,
+            Some(std::path::PathBuf::from("/tmp/otlp-spool"))
+        );
+
+        // Default handoff follows shim_exe presence when neither flag nor env is set.
+        let CliAction::Serve(default_on) =
+            parse_cli_args(&[], None, Some(std::path::PathBuf::from("/bin/hekma"))).unwrap()
+        else {
+            panic!("expected Serve");
+        };
+        assert!(default_on.handoff);
+        assert!(!default_on.handoff_chosen);
+
+        let CliAction::Serve(opt_out) = parse_cli_args(
+            &s(&["--no-handoff"]),
+            None,
+            Some(std::path::PathBuf::from("/bin/hekma")),
+        )
+        .unwrap() else {
+            panic!("expected Serve");
+        };
+        assert!(!opt_out.handoff);
+        assert!(opt_out.handoff_chosen);
+
+        // Exercise every error branch.
+        for bad in [
+            vec!["--state-dir"],
+            vec!["--stop-window"],
+            vec!["--stop-window", "0"],
+            vec!["--metering-listen"],
+            vec!["--metering-listen", "not-a-port"],
+            vec!["--proxy-tls-cert"],
+            vec!["--proxy-tls-key", "-bad"],
+            vec!["--proxy-public-host", "https://has-scheme"],
+            vec!["--proxy-upstream-ca-file"],
+            vec!["--listen"],
+            vec!["--listen", "bad-addr"],
+            vec!["--bearer-secret"],
+            vec!["--bearer-secret", "--listen"],
+            vec!["--handoff-from"],
+            vec!["--handoff", "--no-handoff"],
+            vec!["--log-capture"],
+            vec!["--log-capture", "bogus"],
+            vec!["--otlp-endpoint"],
+            vec!["--otlp-endpoint", "--listen"],
+            vec!["--otlp-headers"],
+            vec!["--otlp-headers", "--listen"],
+            vec!["--otlp-flush-interval"],
+            vec!["--otlp-flush-interval", "abc"],
+            vec!["--otlp-exposition"],
+            vec!["--otlp-label-keys", "-bad"],
+            vec!["--otlp-ca-file"],
+            vec![
+                "--otlp-endpoint",
+                "https://127.0.0.1:4318",
+                "--otlp-ca-file",
+                "/nonexistent-ca.pem",
+            ],
+            vec!["--otlp-spool-dir"],
+            vec!["--otlp-label-cardinality"],
+            vec!["--otlp-label-cardinality", "nan"],
+            vec!["--tls-cert"],
+            vec!["--tls-key"],
+            vec!["--config"],
+            vec!["--ro-bearer-secret"],
+            vec!["--scoped-bearer-secret"],
+            vec!["--scoped-bearer-secret", "NO_EQUALS"],
+            vec!["--cors-origin"],
+            vec!["--unknown-flag"],
+        ] {
+            assert!(
+                parse_cli_args(&s(&bad), None, None).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        assert!(parse_cli_args(&[], Some("bogus"), None).is_err());
     }
 }

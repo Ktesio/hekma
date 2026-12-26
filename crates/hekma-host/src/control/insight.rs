@@ -119,13 +119,18 @@ pub(crate) async fn decorate(
             object.insert("verbs".into(), verbs);
         }
         if let Some(rates) = &rates {
-            let rate = rates
+            let mut rate_val = rates
                 .get(&run_id)
                 .cloned()
                 .flatten()
                 .and_then(|rate| serde_json::to_value(rate).ok())
                 .unwrap_or(serde_json::Value::Null);
-            object.insert("rate".into(), rate);
+            // Phase 4B (PR 4.5): enrich `?include=rate` with derived dollar
+            // burn-rate (micro-dollars/min) and dollar-cap ETA when priced.
+            if let Some(rate_obj) = rate_val.as_object_mut() {
+                enrich_dollar_burn_rate(rate_obj, object);
+            }
+            object.insert("rate".into(), rate_val);
         }
         if includes.latched {
             let latched = match state.engine.latched_since(&run_id).await {
@@ -305,6 +310,59 @@ pub(crate) fn event_streams(state: &ApiState) -> serde_json::Value {
     })
 }
 
+fn enrich_dollar_burn_rate(
+    rate_obj: &mut serde_json::Map<String, serde_json::Value>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) {
+    let Some(tok_per_sec_milli) = rate_obj
+        .get("tokens_per_sec_milli")
+        .and_then(|v| v.as_u64())
+    else {
+        return;
+    };
+    let Some(usage) = object.get("usage") else {
+        return;
+    };
+    let total_tokens = usage
+        .get("input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .saturating_add(
+            usage
+                .get("output_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        );
+    let cost_micros = usage
+        .get("cost_micros")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0) as u128;
+    if total_tokens == 0 || cost_micros == 0 || tok_per_sec_milli == 0 {
+        return;
+    }
+    let tok_per_min = (tok_per_sec_milli as u128 * 60) / 1000;
+    let dollars_per_min_micros = ((tok_per_min.saturating_mul(cost_micros))
+        / (total_tokens as u128))
+        .min(u64::MAX as u128) as u64;
+    rate_obj.insert(
+        "dollars_per_minute_micros".into(),
+        serde_json::json!(dollars_per_min_micros),
+    );
+    if dollars_per_min_micros > 0 {
+        if let Some(cap) = object
+            .get("limits")
+            .and_then(|v| v.get("dollars_per_run_micros"))
+            .and_then(|v| v.as_u64())
+        {
+            let remaining = (cap as u128).saturating_sub(cost_micros);
+            let eta_secs = ((remaining.saturating_mul(60)) / (dollars_per_min_micros as u128))
+                .min(u64::MAX as u128) as u64;
+            rate_obj.insert("dollar_eta_secs".into(), serde_json::json!(eta_secs));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +440,44 @@ mod tests {
     fn version_features_name_every_addition_once() {
         let unique: std::collections::BTreeSet<_> = FEATURES.iter().collect();
         assert_eq!(unique.len(), FEATURES.len());
+    }
+
+    #[tokio::test]
+    async fn enrich_dollar_burn_rate_and_enrich_runs_compute_burn_and_eta() {
+        let mut rate = serde_json::json!({ "tokens_per_sec_milli": 100_000u64 }); // 100 tok/s = 6000 tok/min
+        let run_obj = serde_json::json!({
+            "usage": {
+                "input_tokens": 1_000u64,
+                "output_tokens": 1_000u64,
+                "cost_micros": 2_000_000i64
+            },
+            "limits": {
+                "dollars_per_run_micros": 8_000_000u64
+            }
+        });
+        enrich_dollar_burn_rate(rate.as_object_mut().unwrap(), run_obj.as_object().unwrap());
+        // 6000 tok/min * $2 / 2000 tok = $6/min = 6_000_000 micros/min; remaining $6 -> ETA 60s.
+        assert_eq!(rate["dollars_per_minute_micros"], 6_000_000u64);
+        assert_eq!(rate["dollar_eta_secs"], 60u64);
+
+        // Also exercise decorate over a live state (verbs, rate, latched).
+        let (state, _shutdown) = super::super::test_support::quiet_api_state();
+        let mut items = vec![serde_json::json!({
+            "run_id": "run_01JZ6Q9G3S8V2X7K4M1N5P0R2T"
+        })];
+        decorate(
+            &state,
+            &mut items,
+            Includes {
+                verbs: true,
+                rate: true,
+                latched: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(items[0].get("verbs").is_some());
+        assert!(items[0].get("rate").is_some());
+        assert!(items[0].get("latched_since").is_some());
     }
 }

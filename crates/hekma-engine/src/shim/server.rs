@@ -9,12 +9,14 @@
 //! launched within [`super::SHIM_IDLE_LINGER`], or its child's exit
 //! acknowledged (or unacknowledged for [`super::SHIM_EXIT_LINGER`]).
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::proto::{
-    decode_bytes, ErrorCode, ExitRecord, Op, Outcome, Request, ShimFrame, ShimStatus, Version,
+    decode_bytes, encode_stdout_push_frame, parse_subscribe_stdout_request, ErrorCode, ExitRecord,
+    Op, Outcome, Request, ShimFrame, ShimStatus, Version,
 };
 use super::secret;
 use crate::ports::{ProcessBackend, ProcessStatus};
@@ -67,6 +69,10 @@ pub enum ShimExit {
     Unacknowledged,
 }
 
+/// Maximum buffered stdout bytes kept across controller disconnect/reconnect
+/// (ACP-in-Shim upgrade handoff buffer, 4 MiB).
+const STDOUT_RING_CAP_BYTES: usize = 4 * 1024 * 1024;
+
 struct Inner {
     backend: crate::backends::Backend,
     handle: Option<crate::backends::Handle>,
@@ -78,20 +84,72 @@ struct Inner {
     /// Story 22-4: what to compare the tree against, and when next.
     bypass: Option<super::proto::BypassConfig>,
     next_bypass: Option<Instant>,
+    /// Phase 4B (PR 4.6): ACP-in-Shim piped stdout subscription & reconnect ring.
+    stdout_subscribed: bool,
+    stdout_ring: VecDeque<Vec<u8>>,
+    stdout_ring_bytes: usize,
 }
 
 impl Inner {
-    /// Write one frame to the controller; a failed write drops it.
-    fn send(&mut self, frame: &ShimFrame) {
+    /// Write one raw line to the controller; a failed write drops it.
+    fn send_raw_line(&mut self, line: &str) {
         let failed = match self.controller.as_mut() {
             Some(writer) => writer
-                .write_all(frame.line().as_bytes())
+                .write_all(line.as_bytes())
                 .and_then(|()| writer.flush())
                 .is_err(),
             None => false,
         };
         if failed {
             self.controller = None;
+            self.stdout_subscribed = false;
+        }
+    }
+
+    /// Write one frame to the controller; a failed write drops it.
+    fn send(&mut self, frame: &ShimFrame) {
+        self.send_raw_line(&frame.line());
+    }
+
+    /// Push one child stdout chunk to the subscribed controller, or buffer it
+    /// in the bounded 4 MiB ring for replay on reconnect.
+    fn push_stdout_chunk(&mut self, chunk: Vec<u8>) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.stdout_subscribed && self.controller.is_some() {
+            let line = encode_stdout_push_frame(&chunk);
+            self.send_raw_line(&line);
+            if self.controller.is_some() {
+                return;
+            }
+        }
+        self.stdout_ring_bytes = self.stdout_ring_bytes.saturating_add(chunk.len());
+        self.stdout_ring.push_back(chunk);
+        while self.stdout_ring_bytes > STDOUT_RING_CAP_BYTES {
+            if let Some(evicted) = self.stdout_ring.pop_front() {
+                self.stdout_ring_bytes = self.stdout_ring_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Subscribe the current controller to child output push frames and flush
+    /// any chunks buffered during disconnect/startup.
+    fn subscribe_child_output(&mut self, id: u64) {
+        self.stdout_subscribed = true;
+        self.send(&ShimFrame::Reply {
+            id,
+            outcome: Outcome::Done,
+        });
+        while let Some(chunk) = self.stdout_ring.pop_front() {
+            self.stdout_ring_bytes = self.stdout_ring_bytes.saturating_sub(chunk.len());
+            let line = encode_stdout_push_frame(&chunk);
+            self.send_raw_line(&line);
+            if self.controller.is_none() {
+                break;
+            }
         }
     }
 
@@ -166,16 +224,16 @@ impl Inner {
         }
     }
 
-    fn dispatch(&mut self, op: Op) -> Outcome {
-        match op {
+    fn dispatch(&mut self, op: Op) -> (Outcome, Option<std::process::ChildStdout>) {
+        let outcome = match op {
             Op::Hello { .. } => Outcome::error(ErrorCode::WrongState),
             Op::Spawn { spec } => {
                 if self.status.launched {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 }
                 let bypass = spec.bypass.clone().map(|config| *config);
                 let Some(spec) = spec.spec() else {
-                    return Outcome::error(ErrorCode::BadFrame);
+                    return (Outcome::error(ErrorCode::BadFrame), None);
                 };
                 let launched = self.backend.spawn(&spec);
                 // The request's environment leaves memory here, launched or
@@ -183,27 +241,31 @@ impl Inner {
                 drop(spec);
                 self.status.env_dropped = true;
                 match launched {
-                    Ok(handle) => {
+                    Ok(mut handle) => {
                         let print = self.backend.fingerprint(&handle);
                         self.status.launched = true;
                         self.status.child = Some((print.pid, print.start_time));
                         self.status.has_stdin = self.backend.has_stdin(&handle);
+                        let stdout_pipe = self.backend.take_stdout(&mut handle);
                         self.handle = Some(handle);
                         // Story 22-4: detection starts with the child.
                         self.status.bypass.state = "unreported".to_string();
                         self.next_bypass = bypass.as_ref().map(|_| Instant::now());
                         self.bypass = bypass;
-                        Outcome::Spawned {
-                            pid: print.pid,
-                            start_time: print.start_time,
-                        }
+                        return (
+                            Outcome::Spawned {
+                                pid: print.pid,
+                                start_time: print.start_time,
+                            },
+                            stdout_pipe,
+                        );
                     }
                     Err(_) => Outcome::error(ErrorCode::Backend),
                 }
             }
             Op::Stop { graceful_ms } => {
                 let Some(handle) = self.handle.as_mut() else {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 };
                 match self
                     .backend
@@ -221,7 +283,7 @@ impl Inner {
             Op::Pause | Op::Resume => {
                 let pause = matches!(op, Op::Pause);
                 let Some(handle) = self.handle.as_mut() else {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 };
                 let done = if pause {
                     self.backend.pause(handle)
@@ -235,7 +297,7 @@ impl Inner {
             }
             Op::Poll => {
                 if !self.status.launched {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 }
                 self.poll_child();
                 Outcome::Polled {
@@ -244,13 +306,13 @@ impl Inner {
             }
             Op::WriteStdin { data } => {
                 let Some(bytes) = decode_bytes(&data) else {
-                    return Outcome::error(ErrorCode::BadFrame);
+                    return (Outcome::error(ErrorCode::BadFrame), None);
                 };
                 let Some(handle) = self.handle.as_mut() else {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 };
                 if self.status.exit.is_some() {
-                    return Outcome::error(ErrorCode::ChildGone);
+                    return (Outcome::error(ErrorCode::ChildGone), None);
                 }
                 match self.backend.write_stdin(handle, &bytes) {
                     Ok(()) => Outcome::Done,
@@ -262,7 +324,7 @@ impl Inner {
             },
             Op::AckExit => {
                 if self.status.exit.is_none() {
-                    return Outcome::error(ErrorCode::WrongState);
+                    return (Outcome::error(ErrorCode::WrongState), None);
                 }
                 self.acknowledged = true;
                 Outcome::Done
@@ -276,7 +338,8 @@ impl Inner {
                 self.bypass = Some(bypass);
                 Outcome::Done
             }
-        }
+        };
+        (outcome, None)
     }
 }
 
@@ -372,22 +435,59 @@ fn admit(
             fn drop(&mut self) {
                 let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
                 guard.controller = None;
+                guard.stdout_subscribed = false;
             }
         }
         let _release = Release(Arc::clone(&inner));
         while let Some(line) = read_line(&mut reader) {
-            let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
-            let frame = match serde_json::from_str::<Request>(line.trim()) {
-                Ok(request) => ShimFrame::Reply {
-                    id: request.id,
-                    outcome: guard.dispatch(request.op),
-                },
-                Err(_) => ShimFrame::Reply {
-                    id: 0,
-                    outcome: Outcome::error(ErrorCode::BadFrame),
-                },
+            if let Some(req_id) = parse_subscribe_stdout_request(&line) {
+                let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+                guard.subscribe_child_output(req_id);
+                continue;
+            }
+            let (frame, stdout_pipe) = {
+                let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+                let (frame, pipe) = match serde_json::from_str::<Request>(line.trim()) {
+                    Ok(request) => {
+                        let (outcome, pipe) = guard.dispatch(request.op);
+                        (
+                            ShimFrame::Reply {
+                                id: request.id,
+                                outcome,
+                            },
+                            pipe,
+                        )
+                    }
+                    Err(_) => (
+                        ShimFrame::Reply {
+                            id: 0,
+                            outcome: Outcome::error(ErrorCode::BadFrame),
+                        },
+                        None,
+                    ),
+                };
+                guard.send(&frame);
+                (frame, pipe)
             };
-            guard.send(&frame);
+            let _ = frame;
+            if let Some(mut stdout) = stdout_pipe {
+                let pump_inner = Arc::clone(&inner);
+                let _ = std::thread::Builder::new()
+                    .name("hekma-shim-stdout".into())
+                    .spawn(move || {
+                        let mut buf = [0u8; 8192];
+                        loop {
+                            match stdout.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let mut guard =
+                                        pump_inner.lock().unwrap_or_else(|p| p.into_inner());
+                                    guard.push_stdout_chunk(buf[..n].to_vec());
+                                }
+                            }
+                        }
+                    });
+            }
         }
         drop(stream);
     });
@@ -404,6 +504,9 @@ pub fn serve(listener: &dyn ShimListener, config: ShimConfig) -> ShimExit {
         acknowledged: false,
         bypass: None,
         next_bypass: None,
+        stdout_subscribed: false,
+        stdout_ring: VecDeque::new(),
+        stdout_ring_bytes: 0,
     }));
     let started = Instant::now();
     loop {

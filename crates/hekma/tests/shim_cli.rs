@@ -342,10 +342,20 @@ fn crash_with(mode: Option<&str>) -> (i64, Option<String>, bool, String) {
     sm7_holds(state_dir, cleanup);
     // Story 24-3: the new host's one summary of what it reconciled.
     let recovery = &host_doc(state_dir)["recovery"];
+    // Story 24-3 + Ruling A4 (GA graduation): on Unix, Handoff Mode defaults
+    // to `on` unless opted out (`--no-handoff` / `HEKMA_HANDOFF=off`).
     let (posture, kept, cleaned) = match mode {
         Some("off") => ("off", 0, 1),
         Some("on") => ("on", 1, 0),
-        _ => ("unknown", 1, 0),
+        _ => (
+            if std::env::consts::FAMILY == "unix" {
+                "on"
+            } else {
+                "unknown"
+            },
+            1,
+            0,
+        ),
     };
     assert_eq!(recovery["change"], "recovered", "{recovery}");
     assert_eq!(recovery["posture"], posture, "{recovery}");
@@ -391,7 +401,11 @@ fn after_a_crash_with_handoff_on_or_unchosen_the_next_host_keeps_its_agents() {
     assert!(log.contains("reconnected to its 1 agent(s): svc"), "{log}");
     let (_pid, cause, alive_after, log) = crash_with(None);
     assert!(alive_after && cause.is_none(), "kept: {cause:?}");
-    assert!(log.contains("adopted, not stopped: svc"), "{log}");
+    if std::env::consts::FAMILY == "unix" {
+        assert!(log.contains("reconnected to its 1 agent(s): svc"), "{log}");
+    } else {
+        assert!(log.contains("adopted, not stopped: svc"), "{log}");
+    }
 }
 
 /// SM-7 (story 24-3): SIGTERM with Handoff Mode off stops the agent — the

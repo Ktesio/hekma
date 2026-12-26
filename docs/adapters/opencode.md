@@ -36,7 +36,7 @@ As registered above, opencode talks to its model provider directly, so Hekma
 counts no tokens and a budget never triggers. To meter it, send its model
 calls through Hekma's [metering proxy](../metering-proxy.md): Hekma gives the
 agent the proxy's address in `OPENAI_BASE_URL` and its key in `OPENAI_API_KEY`
-(its launch Run Key under [key custody](../run-keys.md#key-custody-preview--not-yet-supported),
+(its launch Run Key under [key custody](../run-keys.md#key-custody),
 or the real key when `provider.custody` is `off`), and opencode needs a
 provider that reads both. This works with an OpenAI-compatible endpoint.
 
@@ -51,7 +51,7 @@ hekma agent register my-opencode --command opencode --args acp \
 
 - Replace the address and each `MODEL`, and store the key as `MY_KEY` in the
   state directory's `secrets.toml`.
-- Under [key custody](../run-keys.md#key-custody-preview--not-yet-supported)
+- Under [key custody](../run-keys.md#key-custody)
   (on by default), Hekma puts this launch's Run Key in `OPENAI_API_KEY` and the
   proxy swaps in `MY_KEY` over HTTPS to a built-in provider origin or one
   declared under `[custody.MY_KEY]` in `secrets.toml`. For a plain `http`

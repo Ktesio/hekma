@@ -424,6 +424,12 @@ impl Supervisor {
                 .backend
                 .log_capture(&supervised.handle)
                 .is_some()
+                || (self
+                    .shared
+                    .backend
+                    .shim_endpoint(&supervised.handle)
+                    .is_some()
+                    && self.log_capture_mode() != LogCaptureMode::Off)
         })
     }
 

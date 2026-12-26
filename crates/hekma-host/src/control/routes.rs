@@ -100,6 +100,192 @@ pub(crate) async fn status(
     }))
 }
 
+/// Reject any unknown query parameter name in `raw` with a versioned JSON
+/// `400 unknown-query-param` envelope (Phase 4B / PR 4.5).
+pub(crate) fn reject_unknown_query_params(raw: Option<&str>, allowed: &[&str]) -> ApiResult<()> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if !key.is_empty() && !allowed.contains(&key) {
+            return Err(ApiError::invalid_query_param(
+                "unknown-query-param",
+                format!(
+                    "unknown query parameter `{key}` (allowed: {})",
+                    allowed.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Intersect an optional caller `Selector` with a scoped bearer token's
+/// mandatory label scope (`--scoped-bearer-secret`, Phase 4B / PR 4.5).
+/// Conflicting values for a scoped key return `403 forbidden`.
+pub(crate) fn enforce_scoped_selector(
+    caller: Option<hekma_engine::Selector>,
+    scope: Option<&hekma_engine::Selector>,
+) -> ApiResult<Option<hekma_engine::Selector>> {
+    let Some(scope) = scope else {
+        return Ok(caller);
+    };
+    let mut terms: std::collections::BTreeMap<String, String> = scope
+        .terms()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(caller_sel) = caller {
+        for (k, v) in caller_sel.terms() {
+            if let Some(bound) = terms.get(k) {
+                if bound != v {
+                    return Err(ApiError::forbidden());
+                }
+            } else {
+                terms.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let expr = terms
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let combined = expr.parse::<hekma_engine::Selector>().map_err(|err| {
+        ApiError::invalid_query_param("invalid-selector", format!("selector: {err}"))
+    })?;
+    Ok(Some(combined))
+}
+
+/// `GET /healthz` — lightweight liveness probe (Phase 4B / PR 4.5, Ruling A4).
+/// Returns `200 {"status":"ok"}` while healthy, or `503` if the engine entered
+/// a fatal state.
+pub(crate) async fn healthz(State(state): State<ApiState>) -> Response {
+    if let Some(reason) = state.engine.fatal_health().borrow().clone() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "unhealthy",
+                "reason": reason,
+            })),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))).into_response()
+}
+
+/// `GET /readyz` — readiness probe verifying the SQLite store is responsive
+/// and the engine has not tripped a fatal state (Phase 4B / PR 4.5, Ruling A4).
+pub(crate) async fn readyz(State(state): State<ApiState>) -> Response {
+    if let Some(reason) = state.engine.fatal_health().borrow().clone() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "reason": reason,
+            })),
+        )
+            .into_response();
+    }
+    match state.engine.policies().await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "reason": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct InstanceLogsQuery {
+    pub tail: Option<String>,
+}
+
+/// `GET /v0/instances/{name}/logs?tail=N` — bounded agent log tail over HTTP
+/// for `hekma top --host` and remote operators (Phase 4B / PR 4.5). Respects
+/// `log_capture != Off` and never exposes secrets.
+pub(crate) async fn instance_logs(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+    RawQuery(raw_query): RawQuery,
+    Query(query): Query<InstanceLogsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    reject_unknown_query_params(raw_query.as_deref(), &["tail"])?;
+    hekma_engine::InstanceName::new(&name)
+        .map_err(|err| ApiError::new(super::error::ApiErrorKind::InvalidName, err.to_string()))?;
+    if state.log_capture == hekma_engine::LogCaptureMode::Off {
+        return Err(ApiError::new(
+            super::error::ApiErrorKind::Conflict,
+            "agent log capture is disabled (--log-capture off)",
+        )
+        .with_code("log-capture-off"));
+    }
+    let tail = match query.tail.as_deref() {
+        None => 200,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| {
+                ApiError::invalid_query_param(
+                    "invalid-tail",
+                    format!("tail `{raw}` must be a positive integer"),
+                )
+            })?
+            .clamp(1, 2000),
+    };
+    let (lines, total_bytes) = state.engine.read_agent_log(&name).await?;
+    let total_lines = lines.len();
+    let skip = total_lines.saturating_sub(tail);
+    let kept: Vec<hekma_engine::LogLine> = lines.into_iter().skip(skip).collect();
+    Ok(Json(serde_json::json!({
+        "schema_version": dto::CONTROL_API_SCHEMA_VERSION,
+        "instance": name,
+        "lines": kept,
+        "truncated": skip > 0,
+        "total_bytes": total_bytes,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ApplyRequest {
+    pub toml: String,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// `POST /v0/apply` — idempotently reconcile a declarative `hekma.toml`
+/// document against this host's Engine (Phase 4B / PR 4.4, Operator only).
+pub(crate) async fn apply_declarative_route(
+    State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
+    ApiJson(req): ApiJson<ApplyRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !matches!(authority, super::auth::Authority::Operator) {
+        return Err(ApiError::forbidden());
+    }
+    let cfg = crate::declarative::DeclarativeConfig::parse_toml(&req.toml)
+        .map_err(ApiError::invalid_body)?;
+    let report = crate::declarative::apply_declarative(&state.engine, &cfg, req.dry_run)
+        .await
+        .map_err(|msg| ApiError::new(super::error::ApiErrorKind::Conflict, msg))?;
+    Ok(Json(serde_json::json!({
+        "schema_version": dto::CONTROL_API_SCHEMA_VERSION,
+        "dry_run": report.dry_run,
+        "actions": report.actions,
+    })))
+}
+
 /// `GET /v0/instances/{name}/capabilities` — the effective Capability
 /// Declaration projected onto the current OS.
 pub(crate) async fn capabilities(
@@ -797,8 +983,14 @@ pub(crate) struct RunsListQuery {
 /// refusal), everything else the engine's mapped error.
 pub(crate) async fn runs_list(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
+    RawQuery(raw_query): RawQuery,
     Query(query): Query<RunsListQuery>,
 ) -> ApiResult<Response> {
+    reject_unknown_query_params(
+        raw_query.as_deref(),
+        &["selector", "view", "limit", "cursor", "include"],
+    )?;
     let includes = super::insight::parse_includes(query.include.as_deref())?;
     let view = match &query.view {
         None => hekma_engine::ListingView::Exceptions,
@@ -809,12 +1001,13 @@ pub(crate) async fn runs_list(
             )
         })?,
     };
-    let selector = match &query.selector {
+    let caller_selector = match &query.selector {
         None => None,
         Some(raw) => Some(raw.parse::<hekma_engine::Selector>().map_err(|err| {
             ApiError::invalid_query_param("invalid-selector", format!("selector: {err}"))
         })?),
     };
+    let selector = enforce_scoped_selector(caller_selector, authority.label_scope())?;
     // The limit parses INSIDE the handler so every failure is a versioned
     // envelope (never axum's plain-text extractor rejection). Absent, it is
     // the documented default page (50 — `hekma ps`'s default, so the two
@@ -945,12 +1138,18 @@ pub(crate) async fn run_open(
 /// a `404`.
 pub(crate) async fn run_show(
     State(state): State<ApiState>,
+    Extension(authority): Extension<super::auth::Authority>,
     Path(run_id): Path<String>,
     Query(query): Query<super::insight::IncludeQuery>,
 ) -> ApiResult<Response> {
     let includes = super::insight::parse_includes(query.include.as_deref())?;
     match state.engine.run(&run_id).await {
         Ok(view) => {
+            if let Some(scope) = authority.label_scope() {
+                if !scope.matches(&view.labels, hekma_engine::SelectorScope::BoundOnly) {
+                    return Err(ApiError::forbidden());
+                }
+            }
             let document = dto::RunDocument {
                 schema_version: dto::CONTROL_API_SCHEMA_VERSION,
                 run: view,

@@ -94,6 +94,19 @@ pub struct ServeFlags {
     pub autostart: bool,
     /// The hidden `--idle-window <secs>` (story 21-4).
     pub idle_window: Option<u64>,
+    /// Phase 4B (PR 4.4): `--config <hekma.toml>` declarative fleet config.
+    pub config: Option<String>,
+    /// Phase 4B (PR 4.4): `--notify-desktop` local OS desktop alerts.
+    pub notify_desktop: bool,
+    /// Phase 4B (PR 4.5, Ruling A4): `--no-health-unauthenticated` opts out of
+    /// unauthenticated `/healthz` and `/readyz`.
+    pub no_health_unauthenticated: bool,
+    /// Phase 4B (PR 4.5): `--ro-bearer-secret <NAME>`.
+    pub ro_bearer_secret: Option<String>,
+    /// Phase 4B (PR 4.5): `--scoped-bearer-secret <NAME=key=value,...>`.
+    pub scoped_bearer_secrets: Vec<String>,
+    /// Phase 4B (PR 4.5): `--cors-origin <ORIGIN>`.
+    pub cors_origins: Vec<String>,
 }
 
 /// `hekma serve [--stop-window <secs>] [--metering-listen <port>]
@@ -146,6 +159,27 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         message,
         ..Default::default()
     })?;
+    let mut parsed_scoped = Vec::with_capacity(flags.scoped_bearer_secrets.len());
+    for raw in &flags.scoped_bearer_secrets {
+        match raw.split_once('=') {
+            Some((name, sel)) if !name.trim().is_empty() && !sel.trim().is_empty() => {
+                parsed_scoped.push((name.trim().to_string(), sel.trim().to_string()));
+            }
+            _ => {
+                return Err(Box::new(ServeOptionsInvalid {
+                    message: format!(
+                        "--scoped-bearer-secret expects NAME=key=value[,key=value...] (got {raw:?})"
+                    ),
+                    ..Default::default()
+                }));
+            }
+        }
+    }
+    let shim_exe = hekma_host::shim_exe_from_env();
+    // Phase 4B (Ruling A4): graduate Shim & Handoff to default-on on Unix
+    // unless explicitly opted out via `--no-handoff`, `HEKMA_HANDOFF=off`,
+    // or `HEKMA_SHIM=0`.
+    let handoff = chosen_handoff.unwrap_or(shim_exe.is_some());
     let options = hekma_host::ServeOptions {
         state_base: flags.state_dir.map(PathBuf::from),
         stop_window: flags.stop_window,
@@ -193,9 +227,9 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
         build_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         autostart_idle_override: flags.idle_window.map(std::time::Duration::from_secs),
         set_token_ttl_override: None,
-        // Story 24-1: the Shim preview — this binary is its own Shim
+        // Graduated Shim on Unix (Ruling A4): this binary is its own Shim
         // program (the hidden `hekma shim`).
-        shim_exe: hekma_host::shim_exe_from_env(),
+        shim_exe,
         // Story 24-2: a successor's one-time token, taken out of the
         // environment so no agent this host starts inherits it.
         handoff_token: flags
@@ -203,9 +237,18 @@ pub fn run(flags: ServeFlags) -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .and_then(|_| take_handoff_token()),
         handoff_from: flags.handoff_from,
-        // Story 24-2: the flag, then HEKMA_HANDOFF, then off.
-        handoff: chosen_handoff.unwrap_or(false),
+        handoff,
         handoff_chosen: chosen_handoff.is_some(),
+        config_file: flags.config.map(PathBuf::from),
+        notify_desktop: flags.notify_desktop,
+        health_unauthenticated: if flags.no_health_unauthenticated {
+            Some(false)
+        } else {
+            None
+        },
+        ro_bearer_secret: flags.ro_bearer_secret,
+        scoped_bearer_secrets: parsed_scoped,
+        cors_origins: flags.cors_origins,
     };
     hekma_host::serve(options).map_err(|err| {
         // The typed refusal carries its full holder-naming/remediation text
