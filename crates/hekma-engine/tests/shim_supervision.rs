@@ -962,3 +962,82 @@ fn an_open_whose_shim_stays_busy_names_the_agent_and_gives_its_lease_back() {
     drop(second);
     first.blocking().stop("busy", None).unwrap();
 }
+
+/// Phase 4B (PR 4.6): ACP-in-Shim child stdout streaming via `subscribe_child_output`,
+/// `read_stdout_chunk`, ring-buffer replay on reconnect, and `drain_pushed_output`.
+#[test]
+fn shim_streams_and_replays_child_stdout_chunks_over_control_socket() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let sock = hekma_engine::shim::socket_path(dir.path(), "acp-cov");
+    let secret: [u8; 32] = [0x42; 32];
+    let hash_hex =
+        hekma_engine::shim::secret::to_hex(&hekma_engine::shim::secret::secret_hash(&secret));
+    let sock_srv = sock.clone();
+    let server = std::thread::spawn(move || {
+        hekma_engine::shim::run(&sock_srv, &hash_hex).expect("shim::run should bind and serve")
+    });
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() {
+        assert!(
+            Instant::now() < ready_deadline,
+            "shim socket did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (mut client, _) =
+        hekma_engine::shim::connect(&sock, &secret, Duration::from_secs(5)).unwrap();
+    let bin = hekma_conformance::fake_agent_bin();
+    let spec = hekma_engine::shim::proto::ShimSpawn {
+        exec: bin.to_string_lossy().to_string(),
+        args: vec!["--linger-ms".into(), "60000".into()],
+        working_dir: dir.path().to_path_buf(),
+        env: std::collections::BTreeMap::new(),
+        log_file: None,
+        attributed_log_path: None,
+        stderr_log_file: None,
+        instance_name: "shim-acp-cov".to_string(),
+        pipe_stdin: true,
+        detach: false,
+        pipe_stdout: true,
+        inherit_env: true,
+        capture_mode: "full".to_string(),
+        bypass: None,
+    };
+    let (_pid, _start) = client.spawn(spec).unwrap();
+    // Wait briefly so the child emits its startup line into the Shim's ring buffer
+    // BEFORE we subscribe, proving reconnect/startup ring replay works.
+    std::thread::sleep(Duration::from_millis(150));
+    client.subscribe_child_output().unwrap();
+
+    let mut collected = String::new();
+    for chunk in client.drain_pushed_output() {
+        collected.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !collected.contains("ready") && Instant::now() < deadline {
+        if let Some(chunk) = client
+            .read_stdout_chunk(Duration::from_millis(200))
+            .unwrap()
+        {
+            collected.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(
+        collected.contains("ready"),
+        "expected child stdout streamed via Shim, got: {collected:?}"
+    );
+    // Timeout read when child is idle returns Ok(None).
+    assert_eq!(
+        client.read_stdout_chunk(Duration::from_millis(50)).unwrap(),
+        None
+    );
+
+    let _ = client.stop(Duration::from_secs(2)).unwrap();
+    let _ = client.ack_exit();
+    drop(client);
+    let _ = server.join();
+}

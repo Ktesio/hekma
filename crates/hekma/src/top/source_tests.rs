@@ -285,4 +285,27 @@ fn remote_host_connect_with_refresh_re_reads_rotated_secret_on_401() {
         .connect_with_refresh()
         .expect("should re-read rotated bearer on 401 and connect");
     assert_eq!(client.hekma_version(), "0.13.0");
+
+    // Exercise remote_failure across every CallError variant.
+    assert_eq!(remote_failure(CallError::Refused("r".into())), "r");
+    assert_eq!(remote_failure(CallError::Unavailable("u".into())), "u");
+    assert_eq!(remote_failure(CallError::NotSent("n".into())), "n");
+    assert!(
+        remote_failure(CallError::Engine(hekma_engine::EngineError::NotFound {
+            name: "x".into()
+        }))
+        .contains("x")
+    );
+    assert!(
+        remote_failure(CallError::Registry(hekma_engine::RegistryError::NotFound {
+            name: "y".into()
+        }))
+        .contains("y")
+    );
+    assert!(
+        remote_failure(CallError::Config(hekma_engine::ConfigError::NotFound {
+            name: "z".into()
+        }))
+        .contains("z")
+    );
 }

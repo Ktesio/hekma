@@ -1446,3 +1446,80 @@ fn commit_run_usage_inner(
     ctx.after_commit(move || inbox.push(commit));
     Ok(())
 }
+
+#[cfg(test)]
+mod window_policy_tests {
+    use super::*;
+    use crate::domain::{Micros, PolicyLimits, PolicyRecord, Selector, WindowBudget};
+    use crate::ports::PolicyRecords as _;
+
+    #[test]
+    fn resolve_policy_window_budget_honors_dominance_incomparable_min_and_default_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SqliteStore::open(&dir.path().join("state.db")).unwrap();
+
+        // Empty window table returns unset WindowBudget.
+        assert!(!resolve_policy_window_budget(&store, &[]).unwrap().is_set());
+
+        // Seed default + broad `env=prod` + specific `env=prod,team=core` + incomparable `tier=gold`.
+        let mut def_wb = WindowBudget::none();
+        def_wb.monthly_tokens = Some(1_000_000);
+        def_wb.monthly_dollars_micros = Some(Micros(100_000_000));
+        store.set_policy_window_limits("default", &def_wb).unwrap();
+
+        let p_prod = PolicyRecord {
+            name: "prod".to_string(),
+            selector: Some("env=prod".parse::<Selector>().unwrap()),
+            limits: PolicyLimits::default(),
+            rates: std::collections::BTreeMap::new(),
+        };
+        let p_core = PolicyRecord {
+            name: "prod-core".to_string(),
+            selector: Some("env=prod,team=core".parse::<Selector>().unwrap()),
+            limits: PolicyLimits::default(),
+            rates: std::collections::BTreeMap::new(),
+        };
+        let p_gold = PolicyRecord {
+            name: "gold".to_string(),
+            selector: Some("tier=gold".parse::<Selector>().unwrap()),
+            limits: PolicyLimits::default(),
+            rates: std::collections::BTreeMap::new(),
+        };
+        store.put_policy(&p_prod).unwrap();
+        store.put_policy(&p_core).unwrap();
+        store.put_policy(&p_gold).unwrap();
+
+        let mut wb_prod = WindowBudget::none();
+        wb_prod.hourly_tokens = Some(10_000);
+        wb_prod.daily_tokens = Some(50_000);
+        store.set_policy_window_limits("prod", &wb_prod).unwrap();
+
+        // Specific selector `env=prod,team=core` dominates `env=prod` even when granting a higher hourly cap.
+        let mut wb_core = WindowBudget::none();
+        wb_core.hourly_tokens = Some(25_000);
+        wb_core.daily_dollars_micros = Some(Micros(20_000_000));
+        store
+            .set_policy_window_limits("prod-core", &wb_core)
+            .unwrap();
+
+        // Incomparable `tier=gold` tightens daily_dollars_micros to min(20M, 12M) = 12M.
+        let mut wb_gold = WindowBudget::none();
+        wb_gold.daily_dollars_micros = Some(Micros(12_000_000));
+        wb_gold.binding_cumulative_tokens = Some(500_000);
+        store.set_policy_window_limits("gold", &wb_gold).unwrap();
+
+        let labels = vec![
+            ("env".to_string(), "prod".to_string()),
+            ("team".to_string(), "core".to_string()),
+            ("tier".to_string(), "gold".to_string()),
+        ];
+        let resolved = resolve_policy_window_budget(&store, &labels).unwrap();
+        assert_eq!(resolved.hourly_tokens, Some(25_000));
+        assert_eq!(resolved.daily_tokens, Some(50_000));
+        assert_eq!(resolved.daily_dollars_micros, Some(Micros(12_000_000)));
+        assert_eq!(resolved.binding_cumulative_tokens, Some(500_000));
+        // Unset monthly fields fall back to default.
+        assert_eq!(resolved.monthly_tokens, Some(1_000_000));
+        assert_eq!(resolved.monthly_dollars_micros, Some(Micros(100_000_000)));
+    }
+}

@@ -1475,5 +1475,60 @@ mod tests {
             rendered.contains("RATE gpt-4o") && rendered.contains("cached per 1M tokens"),
             "{rendered}"
         );
+
+        // Exercise parse_window_and_tier_flags across all 8 window fields & extended rate tiers.
+        let full_flags = LimitFlags {
+            tokens_hourly: Some(1_000),
+            tokens_daily: Some(10_000),
+            tokens_monthly: Some(100_000),
+            dollars_hourly: Some("1.50".to_string()),
+            dollars_daily: Some("15".to_string()),
+            dollars_monthly: Some("150.25".to_string()),
+            binding_tokens_cumulative: Some(500_000),
+            binding_dollars_cumulative: Some("250".to_string()),
+            rate_input: Some("3.00".to_string()),
+            rate_output: Some("15.00".to_string()),
+            rate_cached: Some("0.30".to_string()),
+            rate_cache_write: Some("3.75".to_string()),
+            rate_reasoning: Some("30.00".to_string()),
+            ..LimitFlags::default()
+        };
+        let parsed = parse_window_and_tier_flags(Some("claude-sonnet-4"), &full_flags).unwrap();
+        assert_eq!(parsed.window.hourly_tokens, Some(1_000));
+        assert_eq!(parsed.window.daily_tokens, Some(10_000));
+        assert_eq!(parsed.window.monthly_tokens, Some(100_000));
+        assert_eq!(parsed.window.hourly_dollars_micros, Some(Micros(1_500_000)));
+        assert_eq!(parsed.window.daily_dollars_micros, Some(Micros(15_000_000)));
+        assert_eq!(
+            parsed.window.monthly_dollars_micros,
+            Some(Micros(150_250_000))
+        );
+        assert_eq!(parsed.window.binding_cumulative_tokens, Some(500_000));
+        assert_eq!(
+            parsed.window.binding_cumulative_dollars_micros,
+            Some(Micros(250_000_000))
+        );
+        let tier = parsed.rate_tier.expect("rate tier parsed");
+        assert_eq!(tier.model, "claude-sonnet-4");
+        assert_eq!(tier.cache_write, Some(3_750_000));
+        assert_eq!(tier.reasoning, Some(30_000_000));
+
+        // Omitting --rate-for when --rate-cache-write or --rate-reasoning is set fails clearly.
+        let err = parse_window_and_tier_flags(None, &full_flags)
+            .err()
+            .expect("must fail without --rate-for");
+        assert!(err.to_string().contains("--rate-for"), "{err}");
+
+        // Invalid dollar string in window flags fails validation.
+        let bad_flags = LimitFlags {
+            dollars_hourly: Some("not-a-number".to_string()),
+            ..LimitFlags::default()
+        };
+        assert!(parse_window_and_tier_flags(None, &bad_flags).is_err());
+
+        // Empty flags yield an unset WindowBudget and no rate_tier.
+        let empty_parsed = parse_window_and_tier_flags(None, &LimitFlags::default()).unwrap();
+        assert!(!empty_parsed.window.is_set());
+        assert!(empty_parsed.rate_tier.is_none());
     }
 }

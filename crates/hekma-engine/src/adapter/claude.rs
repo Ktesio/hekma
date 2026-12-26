@@ -366,4 +366,81 @@ mod tests {
 
         assert!(parse_stream_json_line("plain non-json text").is_none());
     }
+
+    #[test]
+    fn builtin_claude_adapter_and_remaining_stream_json_branches_behave_honestly() {
+        assert!(is_claude_kind("claude"));
+        assert!(!is_claude_kind("acp"));
+
+        let no_upstream = effective("");
+        assert_eq!(
+            resolve_claude_metering_source(&no_upstream),
+            "self-reported"
+        );
+        let with_upstream =
+            effective("[metering]\nupstream_base_url = \"https://api.anthropic.com\"\n");
+        assert_eq!(
+            resolve_claude_metering_source(&with_upstream),
+            "engine-observed"
+        );
+
+        let adapter = BuiltinClaude::new();
+        assert_eq!(adapter.kind(), "claude");
+        assert_eq!(adapter.metering_source(), MeteringSource::SelfReported);
+        assert_eq!(
+            adapter
+                .capabilities()
+                .support(hekma_adapter_api::Capability::Interaction, OsId::Linux),
+            SupportLevel::Guaranteed
+        );
+        let mapping = adapter.config_mapping();
+        assert!(mapping
+            .target(crate::domain::METERING_BASE_URL_KEY)
+            .is_some());
+        assert!(mapping
+            .target(crate::domain::config::PROVIDER_API_KEY_KEY)
+            .is_some());
+        assert!(mapping.target("model").is_some());
+
+        // system/init variants: session only, no session/model, non-init subtype.
+        let init_sid =
+            parse_stream_json_line(r#"{"type":"system","subtype":"init","session_id":"s-1"}"#)
+                .unwrap();
+        assert_eq!(
+            init_sid.display_text.as_deref(),
+            Some("[claude init] session=s-1")
+        );
+        let init_bare = parse_stream_json_line(r#"{"type":"system","subtype":"init"}"#).unwrap();
+        assert_eq!(init_bare.display_text.as_deref(), Some("[claude init]"));
+        let sys_other = parse_stream_json_line(r#"{"type":"system","subtype":"hook"}"#).unwrap();
+        assert_eq!(sys_other.display_text, None);
+
+        // assistant thinking block + unknown block + empty text.
+        let thought = parse_stream_json_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan step"},{"type":"text","text":""},{"type":"other"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(thought.display_text.as_deref(), Some("[thought] plan step"));
+
+        // result error with message and without message, plus null/absent cache fields.
+        let err_msg = parse_stream_json_line(
+            r#"{"type":"result","subtype":"error","is_error":true,"result":"rate limited","usage":{"input_tokens":10,"output_tokens":0,"cache_creation_input_tokens":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            err_msg.display_text.as_deref(),
+            Some("[claude error: error] rate limited")
+        );
+        assert_eq!(err_msg.usage, Some((10, 0, 0)));
+
+        let err_bare = parse_stream_json_line(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            err_bare.display_text.as_deref(),
+            Some("[claude error: error_during_execution]")
+        );
+        assert!(parse_stream_json_line(r#"{"type":"unknown_event"}"#).is_none());
+    }
 }

@@ -104,5 +104,78 @@ mod tests {
         let bad = dir.path().join("bad.toml");
         std::fs::write(&bad, "unknown_section = true\n").unwrap();
         assert!(run(bad, true, false, Some(dir.path().display().to_string())).is_err());
+
+        // Mock Service Host returning empty, populated (with/without detail), and JSON reports.
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let call_num_srv = Arc::clone(&call_num);
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while stop_rx.try_recv().is_err() {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.starts_with("GET /v0/version ") {
+                        r#"{"api":"hekma-control-api","version":"0.2.0","hekma_version":"0.13.0","features":[]}"#.to_string()
+                    } else {
+                        match call_num_srv.fetch_add(1, Ordering::Relaxed) {
+                            0 => r#"{"dry_run":true,"actions":[]}"#.to_string(),
+                            1 => r#"{"dry_run":false,"actions":[]}"#.to_string(),
+                            2 => r#"{"dry_run":true,"actions":[{"resource":"policy","name":"default","action":"update","detail":"daily=$25"},{"resource":"agent","name":"bot","action":"register"}]}"#.to_string(),
+                            _ => r#"{"dry_run":false,"actions":[{"resource":"agent","name":"bot","action":"start"}]}"#.to_string(),
+                        }
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+        std::fs::write(
+            dir.path().join("control.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "pid": std::process::id(),
+                "addr": addr.to_string(),
+                "token": "tok",
+                "hekma_version": env!("CARGO_PKG_VERSION"),
+                "autostarted": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let valid = dir.path().join("hekma.toml");
+        std::fs::write(&valid, "[policies.default]\nbreach_action = \"warn\"\n").unwrap();
+        let sd = Some(dir.path().display().to_string());
+        run(valid.clone(), true, false, sd.clone()).unwrap();
+        run(valid.clone(), false, false, sd.clone()).unwrap();
+        run(valid.clone(), true, false, sd.clone()).unwrap();
+        run(valid, false, true, sd).unwrap();
+
+        // Exercise call_err variants.
+        let _ = call_err(CallError::Refused("r".into()));
+        let _ = call_err(CallError::Engine(hekma_engine::EngineError::NotFound {
+            name: "a".into(),
+        }));
+        let _ = call_err(CallError::Registry(hekma_engine::RegistryError::NotFound {
+            name: "b".into(),
+        }));
+        let _ = call_err(CallError::Config(hekma_engine::ConfigError::NotFound {
+            name: "c".into(),
+        }));
+        let _ = stop_tx.send(());
+        let _ = srv.join();
     }
 }

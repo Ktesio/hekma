@@ -187,21 +187,15 @@ pub(crate) trait RunStore {
     ) -> Result<RecordOutcome, StoreError>;
 
     /// Cumulative rollups for every instance that has recorded usage.
-    /// Default returns `None` so lightweight test stubs fall back to per-row reads.
     fn all_instance_rollups(
         &self,
-    ) -> Result<Option<std::collections::HashMap<InstanceName, Rollup>>, StoreError> {
-        Ok(None)
-    }
+    ) -> Result<Option<std::collections::HashMap<InstanceName, Rollup>>, StoreError>;
 
     /// Subtree rollups for a batch of Run ids.
-    /// Default returns `None` so lightweight test stubs fall back to per-row reads.
     fn run_rollups_batch(
         &self,
-        _run_ids: &[RunId],
-    ) -> Result<Option<std::collections::HashMap<RunId, Rollup>>, StoreError> {
-        Ok(None)
-    }
+        run_ids: &[RunId],
+    ) -> Result<Option<std::collections::HashMap<RunId, Rollup>>, StoreError>;
 
     /// The cumulative rollup for an instance (zero when it has no rows).
     fn instance_rollup(&self, name: &InstanceName) -> Result<Rollup, StoreError>;
@@ -581,20 +575,15 @@ pub(crate) trait RunRecords: PolicyRecords {
         -> Result<Vec<RunId>, StoreError>;
 
     /// O(1) candidate check for the Lease sweeper: whether any non-process-owning
-    /// Run is currently `silent`. Defaults to `true` (conservative) for mock stores.
-    fn has_silent_non_owner_runs(&self) -> Result<bool, StoreError> {
-        Ok(true)
-    }
+    /// Run is currently `silent`.
+    fn has_silent_non_owner_runs(&self) -> Result<bool, StoreError>;
 
     /// Bulk-fetch all per-row listing enrichment for a page of Runs in O(1)
-    /// queries. Returns `Ok(None)` on stub stores so callers fall back to
-    /// per-row reads.
+    /// queries.
     fn batch_page_enrichment(
         &self,
-        _records: &[RunRecord],
-    ) -> Result<Option<PageEnrichment>, StoreError> {
-        Ok(None)
-    }
+        records: &[RunRecord],
+    ) -> Result<Option<PageEnrichment>, StoreError>;
 
     /// The open `active` or `silent` Runs whose model calls are parked: an
     /// Operator's hold, or a breach latched under `pause` on a Run that owns

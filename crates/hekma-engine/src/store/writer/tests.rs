@@ -691,4 +691,23 @@ fn same_batch_open_call_start_and_close_coalesces_unless_held() {
         writer.stats().coalesced_open_calls.load(Ordering::Relaxed),
         1
     );
+
+    // Unmatched deferred Start (when Close arrives in a later batch) MUST still run.
+    let unmatched_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let u = Arc::clone(&unmatched_ran);
+    handle
+        .submit_coalesced(
+            Some(CallCoalesce::Start("call-unmatched".to_string())),
+            move |_ctx| {
+                u.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+    writer.call(|_ctx| Ok(())).unwrap();
+    assert!(
+        unmatched_ran.load(Ordering::SeqCst),
+        "deferred Start with no Close in the same batch must execute"
+    );
 }

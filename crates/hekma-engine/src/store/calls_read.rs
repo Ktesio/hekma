@@ -2109,5 +2109,42 @@ mod tests {
             cache.entries.lock().unwrap().len() <= SEGMENT_CACHE_CAP,
             "cache bounded to SEGMENT_CACHE_CAP"
         );
+
+        // Seed more segments than SEGMENT_CACHE_CAP so LRU eviction + clear() run.
+        for day in 1..=(SEGMENT_CACHE_CAP + 3) {
+            let name = format!("2026-10-{day:02}.db");
+            let cid = call_id_at(BASE_MS - (day as u64) * 86_400_000, day as u8);
+            seed_segment(&dir, &name, 2, &[Row::new(&cid, PARENT)]);
+        }
+        let page_many = read_page_cached(&dir, &CallsQuery::all(), &cache).unwrap();
+        assert!(page_many.items.len() >= SEGMENT_CACHE_CAP);
+        assert!(cache.entries.lock().unwrap().len() <= SEGMENT_CACHE_CAP);
+        cache.clear();
+        assert!(cache.entries.lock().unwrap().is_empty());
+
+        // Exercise query resolution across all outcome / disposition / status_class filter arms.
+        for outcome in [
+            "completed",
+            "refused",
+            "upstream-error",
+            "client-disconnect",
+            "shutdown",
+            "crash",
+            "recovered",
+        ] {
+            let mut q = CallsQuery::all();
+            q.outcome = Some(outcome.to_string());
+            let _ = resolved(&q);
+        }
+        for disp in ["pass", "block", "enforce", "hold", "reroute", "reject"] {
+            let mut q = CallsQuery::all();
+            q.disposition = Some(disp.to_string());
+            let _ = resolved(&q);
+        }
+        for sc in ["2xx", "3xx", "4xx", "5xx", "refused", "transport-error"] {
+            let mut q = CallsQuery::all();
+            q.status_class = Some(sc.to_string());
+            let _ = resolved(&q);
+        }
     }
 }

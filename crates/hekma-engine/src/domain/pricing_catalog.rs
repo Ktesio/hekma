@@ -561,5 +561,42 @@ mod tests {
             assert_eq!(e.catalog_version, BUILTIN_CATALOG_VERSION);
             assert_eq!(e.to_tiers().provenance, PriceProvenance::Catalog);
         }
+
+        // Cover version suffix branches (-latest, -preview, -exp, -v2.1, @tag, bad suffixes).
+        let mut rates = BTreeMap::new();
+        rates.insert(
+            "gemini-2.5-pro".to_string(),
+            Rate::new(1_250_000, 10_000_000),
+        );
+        assert!(resolve_model_rate(&rates, "gemini-2.5-pro-latest").is_some());
+        assert!(resolve_model_rate(&rates, "gemini-2.5-pro-preview").is_some());
+        assert!(resolve_model_rate(&rates, "gemini-2.5-pro-exp").is_some());
+        assert!(resolve_model_rate(&rates, "gemini-2.5-pro-v2.1").is_some());
+        assert!(resolve_model_rate(&rates, "gemini-2.5-pro@2026").is_some());
+        assert!(resolve_model_rate(&rates, "gemini-2.5-pro-").is_none());
+        assert!(resolve_model_rate(&rates, "gemini-2.5-pro--2026").is_none());
+        assert!(resolve_model_rate(&rates, "gemini-2.5-pro:").is_none());
+
+        // resolve_model_rate_tiers with and without an explicit tier entry.
+        let mut tiers = BTreeMap::new();
+        assert_eq!(
+            resolve_model_rate_tiers(&rates, &tiers, "gemini-2.5-pro-latest")
+                .unwrap()
+                .1
+                .base
+                .input_micros_per_1m,
+            1_250_000
+        );
+        tiers.insert(
+            "gemini-2.5-pro".to_string(),
+            RateTiers::from_rate(Rate::new(1_250_000, 10_000_000))
+                .with_reasoning(20_000_000)
+                .with_cache_write(2_000_000),
+        );
+        let (_, resolved) =
+            resolve_model_rate_tiers(&rates, &tiers, "gemini-2.5-pro-preview").unwrap();
+        assert_eq!(resolved.reasoning_micros_per_1m, Some(20_000_000));
+        assert_eq!(resolved.cache_write_micros_per_1m, Some(2_000_000));
+        assert!(resolve_model_rate_tiers(&rates, &tiers, "unknown-model").is_none());
     }
 }

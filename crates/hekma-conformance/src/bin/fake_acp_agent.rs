@@ -404,6 +404,7 @@ fn main() {
     let mut advertise_load = false;
     let mut fail_load = false;
     let mut linger_on_eof = false;
+    let mut claude_stream = false;
     let mut dump_env: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -411,6 +412,13 @@ fn main() {
             "--mode" => {
                 if let Some(m) = args.next() {
                     mode = m;
+                }
+            }
+            "--output-format" => {
+                if let Some(fmt) = args.next() {
+                    if fmt == "stream-json" {
+                        claude_stream = true;
+                    }
                 }
             }
             "--delay-ms" => {
@@ -447,6 +455,31 @@ fn main() {
     // free of the fact.
     if let Ok(home) = std::env::var("HERMES_HOME") {
         eprintln!("fake_acp_agent: HERMES_HOME={home}");
+    }
+
+    if claude_stream {
+        let mut stdout = std::io::stdout();
+        let _ = writeln!(
+            stdout,
+            r#"{{"type":"system","subtype":"init","session_id":"claude-sess-1","model":"claude-sonnet-4-6"}}"#
+        );
+        let _ = stdout.flush();
+        let stdin = std::io::stdin();
+        let mut reader = std::io::BufReader::new(stdin.lock());
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let _ = writeln!(
+                stdout,
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"claude reply"}}]}}}}"#
+            );
+            let _ = writeln!(
+                stdout,
+                r#"{{"type":"result","subtype":"success","session_id":"claude-sess-1","usage":{{"input_tokens":20,"cache_creation_input_tokens":5,"cache_read_input_tokens":15,"output_tokens":42}}}}"#
+            );
+            let _ = stdout.flush();
+            line.clear();
+        }
+        return;
     }
 
     // A READER THREAD feeds parsed inbound messages to the main loop, so a
@@ -578,6 +611,7 @@ fn main() {
     // The per-turn counter the sentinel-stderr mode stamps (a per-Run
     // monotonic sequence, the sentinel convention's dedup ordinal).
     let mut next_turn_sequence: u64 = 0;
+    let mut authenticated = false;
 
     while let Ok(message) = rx.recv() {
         let Inbound::Request {
@@ -649,6 +683,11 @@ fn main() {
                           "isAuthenticated": false }
                     ]);
                 }
+                if mode == "require-auth" {
+                    initialize_result["authMethods"] = serde_json::json!([
+                        { "id": "oauth", "description": "Fake OAuth" }
+                    ]);
+                }
                 emit(&response(id, initialize_result));
                 if mode == "version-counter" {
                     // The engine will close the connection; exit promptly so
@@ -663,7 +702,20 @@ fn main() {
                     let _ = stdout.flush();
                 }
             }
+            ("authenticate", _) => {
+                authenticated = true;
+                emit(&response(id, serde_json::json!({ "authenticated": true })));
+            }
             ("session/new", _) => {
+                if mode == "require-auth" && !authenticated {
+                    let mut stdout = std::io::stdout();
+                    let _ = writeln!(
+                        stdout,
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"authentication required"}}}}"#
+                    );
+                    let _ = stdout.flush();
+                    continue;
+                }
                 if mode == "error-session-new" || mode == "bare-session-new" {
                     // The handshake-fault family, session half: initialize
                     // succeeded, but the SESSION step refuses. `error-
@@ -703,6 +755,15 @@ fn main() {
                 emit(&response(id, new_result));
             }
             ("session/load", _) => {
+                if mode == "require-auth" && !authenticated {
+                    let mut stdout = std::io::stdout();
+                    let _ = writeln!(
+                        stdout,
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"authentication required"}}}}"#
+                    );
+                    let _ = stdout.flush();
+                    continue;
+                }
                 // Story 14-2: the resume request. Receipt is logged to STDERR
                 // (stdout stays pure ACP) naming the REQUESTED session id, so
                 // the tests can pin that the engine resumed THE SAME id it

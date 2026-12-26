@@ -745,5 +745,32 @@ pre_start = "echo starting"
                 .unwrap_err();
             assert!(start_err.contains("start agent `bot`"), "{start_err}");
         });
+
+        // Exercise validation error paths in DeclarativeConfig::parse_toml and apply_declarative.
+        for bad in [
+            "[policies.p1]\nbreach_action = \"warn\"\n",
+            "[policies.p1]\nselector = \"bad selector==\"\n",
+            "[agents.\"BAD NAME\"]\nkind = \"mock\"\n",
+            "[agents.a1]\nautostart = false\n",
+            "[[alerts]]\nkind = \"pagerduty\"\nurl = \"https://example.com\"\n",
+            "[[alerts]]\nkind = \"slack\"\nurl = \"ftp://example.com\"\n",
+        ] {
+            assert!(
+                DeclarativeConfig::parse_toml(bad).is_err(),
+                "expected invalid declarative TOML to fail: {bad}"
+            );
+        }
+        for bad_apply in [
+            "[policies.default]\nbreach_action = \"explode\"\n",
+            "[policies.default]\nscent_check = \"bogus\"\n",
+            "[policies.default]\ndollars_per_run = \"not-money\"\n",
+        ] {
+            let parsed = DeclarativeConfig::parse_toml(bad_apply).unwrap();
+            assert!(
+                rt.block_on(apply_declarative(&engine, &parsed, true))
+                    .is_err(),
+                "expected apply_declarative to reject: {bad_apply}"
+            );
+        }
     }
 }

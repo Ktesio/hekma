@@ -9391,6 +9391,102 @@ fn health_unauthenticated_opt_out_guards_healthz_and_readyz_behind_bearer() {
         200
     );
 
+    // Exercise Phase 4A/4B routes: window-limits, rate-tiers, load-catalog, telemetry, approvals.
+    let auth = "Bearer admin-secret-val";
+    assert_eq!(
+        client
+            .put(format!("http://{addr}/v0/policies/default/window-limits"))
+            .header("Authorization", auth)
+            .send_json(serde_json::json!({
+                "hourly_tokens": 5000,
+                "daily_dollars_micros": 10000000
+            }))
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let wl: serde_json::Value = client
+        .get(format!("http://{addr}/v0/policies/default/window-limits"))
+        .header("Authorization", auth)
+        .call()
+        .unwrap()
+        .into_body()
+        .read_json()
+        .unwrap();
+    assert_eq!(wl["hourly_tokens"], 5000);
+
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/v0/policies/default/load-catalog"))
+            .header("Authorization", auth)
+            .send_json(serde_json::json!({
+                "catalog": "builtin",
+                "overwrite": false,
+                "dry_run": true
+            }))
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/v0/policies/default/load-catalog"))
+            .header("Authorization", auth)
+            .send_json(serde_json::json!({
+                "catalog": "builtin",
+                "overwrite": false,
+                "dry_run": false
+            }))
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .put(format!(
+                "http://{addr}/v0/policies/default/rate-tiers/gpt-4o"
+            ))
+            .header("Authorization", auth)
+            .send_json(serde_json::json!({
+                "base": { "input_micros_per_1m": 2500000, "output_micros_per_1m": 10000000 },
+                "cache_write_micros_per_1m": 3000000,
+                "reasoning_micros_per_1m": 15000000
+            }))
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let tiers_resp = client
+        .get(format!("http://{addr}/v0/policies/default/rate-tiers"))
+        .header("Authorization", auth)
+        .call()
+        .unwrap();
+    assert_eq!(tiers_resp.status().as_u16(), 200);
+
+    let telemetry_resp = client
+        .get(format!("http://{addr}/v0/telemetry"))
+        .header("Authorization", auth)
+        .call()
+        .unwrap();
+    assert_eq!(telemetry_resp.status().as_u16(), 200);
+
+    let approvals_resp = client
+        .get(format!("http://{addr}/v0/approvals"))
+        .header("Authorization", auth)
+        .call()
+        .unwrap();
+    assert_eq!(approvals_resp.status().as_u16(), 200);
+    let missing_approve = client
+        .post(format!("http://{addr}/v0/approvals/apr_missing/decide"))
+        .header("Authorization", auth)
+        .send_json(serde_json::json!({ "decision": "deny", "always": false }))
+        .unwrap();
+    assert_eq!(missing_approve.status().as_u16(), 404);
+
     let _ = stop_tx.send(());
     handle.join().unwrap().unwrap();
 }

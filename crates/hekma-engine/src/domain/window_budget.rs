@@ -656,5 +656,45 @@ mod tests {
         assert_eq!(breaches.len(), 2);
         assert_eq!(breaches[0].window, Some(TimeWindow::Hourly));
         assert_eq!(breaches[1].window, Some(TimeWindow::Daily));
+
+        // Cover TimeWindow & WindowScopeKind wire parsing + Display.
+        for w in TimeWindow::ALL {
+            assert_eq!(TimeWindow::from_wire(w.as_str()), Some(w));
+            assert_eq!(w.to_string(), w.as_str());
+        }
+        assert_eq!(TimeWindow::from_wire("weekly"), None);
+        for sk in [WindowScopeKind::Instance, WindowScopeKind::Binding] {
+            assert_eq!(WindowScopeKind::from_wire(sk.as_str()), Some(sk));
+        }
+        assert_eq!(WindowScopeKind::from_wire("fleet"), None);
+
+        // Full merge_fallback and tighten across all 8 fields.
+        let a = WindowBudget {
+            hourly_tokens: Some(100),
+            daily_tokens: None,
+            monthly_tokens: Some(3000),
+            hourly_dollars_micros: Some(Micros(10)),
+            daily_dollars_micros: None,
+            monthly_dollars_micros: Some(Micros(300)),
+            binding_cumulative_tokens: Some(5000),
+            binding_cumulative_dollars_micros: None,
+        };
+        let b2 = WindowBudget {
+            hourly_tokens: Some(50),
+            daily_tokens: Some(500),
+            monthly_tokens: Some(4000),
+            hourly_dollars_micros: Some(Micros(5)),
+            daily_dollars_micros: Some(Micros(50)),
+            monthly_dollars_micros: Some(Micros(200)),
+            binding_cumulative_tokens: Some(4000),
+            binding_cumulative_dollars_micros: Some(Micros(900)),
+        };
+        let m = a.merge_fallback(&b2);
+        assert_eq!(m.daily_tokens, Some(500));
+        assert_eq!(m.binding_cumulative_dollars_micros, Some(Micros(900)));
+        let t = a.tighten(&b2);
+        assert_eq!(t.hourly_tokens, Some(50));
+        assert_eq!(t.monthly_dollars_micros, Some(Micros(200)));
+        assert_eq!(t.binding_cumulative_tokens, Some(4000));
     }
 }
