@@ -32,7 +32,7 @@ use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -930,6 +930,10 @@ fn rotate_generations(base: &Path, generations: u8) {
 /// already tolerates), cheap enough (two small file reads per tick) not to
 /// be wasteful.
 const LOG_TAIL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Maximum idle poll interval for the shared adaptive log tailer (backs off
+/// exponentially from 20 ms to 250 ms while an agent produces no new bytes,
+/// snapping immediately back to 20 ms as soon as output arrives).
+const LOG_TAIL_MAX_BACKOFF_MS: u64 = 250;
 
 /// The MAXIMUM number of new bytes [`tail_new_lines`] reads (and thus the
 /// most it ever hands to ONE [`append_attributed_lines`] batch) per call
@@ -1063,6 +1067,10 @@ pub struct LogCapture {
     /// leaking a thread per stop/restart for the remainder of the engine's
     /// life.
     stop: Arc<AtomicBool>,
+    /// Optional handle to the owning engine's [`SharedLogTailerInner`] so
+    /// `signal_stop` notifies the condvar under the tailer's state lock (no
+    /// lost wakeups).
+    tailer: Option<std::sync::Weak<SharedLogTailerInner>>,
     /// This capture's posture (story 17-4): Full writes attributed line
     /// content; Metadata writes hashed metadata records only.
     mode: LogCaptureMode,
@@ -1075,8 +1083,8 @@ impl LogCapture {
     /// trailing partial line (no `\n` yet) is left for the next pass —
     /// mirrors [`crate::domain::supervisor`]'s `plan_follow`'s "only
     /// complete lines" rule.
-    fn catch_up_locked(&self, cursors: &mut TailCursors) {
-        tail_new_lines(
+    fn catch_up_locked(&self, cursors: &mut TailCursors) -> bool {
+        let out_progressed = tail_new_lines_if_grown(
             &self.stdout_raw,
             &mut cursors.stdout,
             LogStream::AgentOut,
@@ -1084,7 +1092,7 @@ impl LogCapture {
             &self.attributed_log_path,
             self.mode,
         );
-        tail_new_lines(
+        let err_progressed = tail_new_lines_if_grown(
             &self.stderr_raw,
             &mut cursors.stderr,
             LogStream::AgentErr,
@@ -1092,19 +1100,18 @@ impl LogCapture {
             &self.attributed_log_path,
             self.mode,
         );
+        out_progressed || err_progressed
     }
 
-    /// Lock `cursors` and fold in any newly-written content. Idempotent and
-    /// safe to call concurrently with the background tailer thread or
-    /// another [`LogCapture::send_engine_line`] call (the mutex serializes
-    /// every caller); a redundant call (nothing new since the last one) is
-    /// a cheap no-op.
-    fn catch_up(&self) {
+    /// Lock `cursors` and fold in any newly-written content. Returns `true`
+    /// when either stream advanced. Idempotent and safe to call concurrently
+    /// with the shared tailer or another [`LogCapture::send_engine_line`] call.
+    fn catch_up(&self) -> bool {
         let mut cursors = self
             .cursors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.catch_up_locked(&mut cursors);
+        self.catch_up_locked(&mut cursors)
     }
 
     /// Catch up any pending agent output, THEN append an `Engine`-attributed
@@ -1206,14 +1213,22 @@ impl LogCapture {
     /// truncate can actually fire instead of deferring into an at-rest
     /// over-cap file. Same lock discipline as every other fold.
     pub(crate) fn catch_up_now(&self) {
-        self.catch_up();
+        let _ = self.catch_up();
     }
 
-    /// Signal the background tailer thread to perform one final catch-up
-    /// pass and exit (fix pass, review of #80). Called from the process
-    /// handle's `Drop` impl so a tailer thread never outlives its instance.
+    /// Signal the shared adaptive tailer to perform one final catch-up pass
+    /// and unregister this capture (never outlives its instance). Acquires
+    /// the tailer state lock before notifying the condvar so a wakeup can
+    /// never be lost between the worker checking `stop` and sleeping.
     pub(crate) fn signal_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        if let Some(inner) = self.tailer.as_ref().and_then(std::sync::Weak::upgrade) {
+            let _guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.wake.notify_one();
+        }
     }
 }
 
@@ -1244,6 +1259,7 @@ impl LogCapture {
 /// re-reading from the start (which would re-attribute already-seen bytes).
 /// This should not normally happen for these append-only raw captures; it is
 /// a defensive guard, not an expected path.
+#[cfg(test)]
 fn tail_new_lines(
     path: &Path,
     cursor: &mut u64,
@@ -1252,28 +1268,43 @@ fn tail_new_lines(
     attributed_log_path: &Path,
     mode: LogCaptureMode,
 ) {
+    let _ = tail_new_lines_if_grown(path, cursor, stream, instance, attributed_log_path, mode);
+}
+
+/// Stat `path` first (zero held FDs across polls — handles file replacement,
+/// avoids Windows sharing violations on unlink/delete, and keeps FD usage O(1)
+/// at 1,000+ agents), opening the file only when bytes have arrived.
+fn tail_new_lines_if_grown(
+    path: &Path,
+    cursor: &mut u64,
+    stream: LogStream,
+    instance: &str,
+    attributed_log_path: &Path,
+    mode: LogCaptureMode,
+) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return;
-    };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return;
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
+        return false;
     };
     if len <= *cursor {
         if len < *cursor {
             *cursor = len; // shrink guard — never re-read from the start.
+            return true;
         }
-        return;
+        return false;
     }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
     if file.seek(SeekFrom::Start(*cursor)).is_err() {
-        return;
+        return false;
     }
     // Cap this pass's read to MAX_TAIL_BYTES_PER_PASS — a large backlog is
     // handled across MULTIPLE passes, never in one unbounded read.
     let want = (len - *cursor).min(MAX_TAIL_BYTES_PER_PASS);
     let mut buf = vec![0u8; want as usize];
     if file.read_exact(&mut buf).is_err() {
-        return;
+        return false;
     }
     // Only whole, COMPLETE lines: up to the last '\n' WITHIN this bounded
     // window, further capped to at most MAX_TAIL_LINES_PER_PASS lines (the
@@ -1292,7 +1323,7 @@ fn tail_new_lines(
         .last()
         .unwrap_or(0);
     if consumable == 0 {
-        return;
+        return false;
     }
     // The consumed window's raw line slices, computed ONLY in Metadata mode
     // (split BEFORE any UTF-8 lossiness, `str::lines`-compatible: the final
@@ -1349,25 +1380,250 @@ fn tail_new_lines(
         LogCaptureMode::Off => {}
     }
     *cursor += consumable as u64;
+    true
 }
 
-/// Spawn the per-instance background tailer thread (fix pass, review of
-/// #80) — the pull-based replacement for the old two blocking pipe-reader
-/// threads. Loops [`LOG_TAIL_POLL_INTERVAL`], calling
-/// [`LogCapture::catch_up`] on its OWN clone of `capture` — the SAME method
-/// (and the SAME `cursors` mutex) [`LogCapture::send_engine_line`]'s inline
-/// catch-up uses, so the two can never race each other into a
-/// double-append or a torn rotation. Exits once `capture`'s `stop` flag is
-/// observed set, after ONE final catch-up pass (so nothing the process
-/// wrote right before being killed is stranded). Returns the
-/// [`thread::JoinHandle`] so tests can `join` it deterministically after
-/// signaling `stop`; production callers ([`spawn_output_capture`])
-/// intentionally discard it (fire-and-forget) — the thread's lifetime is
-/// bounded by `stop`, not by anyone joining it.
+/// One registered capture entry inside an engine-owned O(1) shared adaptive log
+/// tailer.
+struct SharedTailEntry {
+    capture: LogCapture,
+    next_poll: Instant,
+    backoff_ms: u64,
+}
+
+struct SharedTailerState {
+    entries: Vec<SharedTailEntry>,
+    started: bool,
+    shutdown: bool,
+}
+
+#[derive(Debug)]
+struct SharedLogTailerInner {
+    state: Mutex<SharedTailerState>,
+    wake: std::sync::Condvar,
+}
+
+impl std::fmt::Debug for SharedTailerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTailerState")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+/// Owner-side drop guard: when the last owning [`SharedLogTailer`] handle
+/// drops, immediately mark shutdown and wake the sleeping multiplexer thread
+/// (instead of waiting for a timeout or holding a strong cycle).
+struct SharedLogTailerGuard {
+    inner: Arc<SharedLogTailerInner>,
+}
+
+impl Drop for SharedLogTailerGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.shutdown = true;
+        self.inner.wake.notify_all();
+    }
+}
+
+/// Engine-owned, portable, OS-cfg-free O(1) shared adaptive log tailer
+/// (Phase 3A / PR 3.2). Zero global/static state (`embed_clean` compliant):
+/// each backend instance owns its own tailer, starts the single multiplexer
+/// thread lazily on the first spawned agent, and wakes + shuts it down
+/// immediately on drop.
+#[derive(Clone)]
+pub(crate) struct SharedLogTailer {
+    guard: Arc<SharedLogTailerGuard>,
+}
+
+impl std::fmt::Debug for SharedLogTailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedLogTailer").finish_non_exhaustive()
+    }
+}
+
+impl Default for SharedLogTailer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedLogTailer {
+    pub(crate) fn new() -> Self {
+        Self {
+            guard: Arc::new(SharedLogTailerGuard {
+                inner: Arc::new(SharedLogTailerInner {
+                    state: Mutex::new(SharedTailerState {
+                        entries: Vec::new(),
+                        started: false,
+                        shutdown: false,
+                    }),
+                    wake: std::sync::Condvar::new(),
+                }),
+            }),
+        }
+    }
+
+    pub(crate) fn spawn_capture(
+        &self,
+        stdout_raw_path: PathBuf,
+        stderr_raw_path: PathBuf,
+        attributed_log_path: PathBuf,
+        instance: String,
+        mode: LogCaptureMode,
+    ) -> LogCapture {
+        let cursors = Arc::new(Mutex::new(TailCursors {
+            stdout: std::fs::metadata(&stdout_raw_path)
+                .map(|m| m.len())
+                .unwrap_or(0),
+            stderr: std::fs::metadata(&stderr_raw_path)
+                .map(|m| m.len())
+                .unwrap_or(0),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture = LogCapture {
+            instance,
+            stdout_raw: stdout_raw_path,
+            stderr_raw: stderr_raw_path,
+            attributed_log_path,
+            cursors,
+            stop,
+            tailer: Some(Arc::downgrade(&self.guard.inner)),
+            mode,
+        };
+        self.register(capture.clone());
+        capture
+    }
+
+    fn register(&self, capture: LogCapture) {
+        let inner = &self.guard.inner;
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.push(SharedTailEntry {
+            capture,
+            next_poll: Instant::now() + LOG_TAIL_POLL_INTERVAL,
+            backoff_ms: LOG_TAIL_POLL_INTERVAL.as_millis() as u64,
+        });
+        if !state.started {
+            let worker_inner = Arc::clone(inner);
+            if thread::Builder::new()
+                .name("hekma-log-tailer".to_string())
+                .spawn(move || run_shared_log_tailer(worker_inner))
+                .is_ok()
+            {
+                state.started = true;
+            }
+        }
+        inner.wake.notify_one();
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.guard
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+}
+
+fn run_shared_log_tailer(inner: Arc<SharedLogTailerInner>) {
+    let min_ms = LOG_TAIL_POLL_INTERVAL.as_millis() as u64;
+    loop {
+        let (due, shutting_down): (Vec<SharedTailEntry>, bool) = {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while state.entries.is_empty() && !state.shutdown {
+                state = inner
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if state.shutdown {
+                (std::mem::take(&mut state.entries), true)
+            } else {
+                let now = Instant::now();
+                let mut due = Vec::new();
+                let mut remaining = Vec::with_capacity(state.entries.len());
+                let mut earliest: Option<Instant> = None;
+                for entry in state.entries.drain(..) {
+                    if entry.capture.stop.load(Ordering::Acquire) || entry.next_poll <= now {
+                        due.push(entry);
+                    } else {
+                        earliest = Some(match earliest {
+                            Some(prev) => prev.min(entry.next_poll),
+                            None => entry.next_poll,
+                        });
+                        remaining.push(entry);
+                    }
+                }
+                state.entries = remaining;
+                if due.is_empty() {
+                    if let Some(deadline) = earliest {
+                        let wait = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(LOG_TAIL_MAX_BACKOFF_MS));
+                        if !wait.is_zero() {
+                            let _ = inner
+                                .wake
+                                .wait_timeout(state, wait)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    }
+                    continue;
+                }
+                (due, false)
+            }
+        };
+
+        let mut requeue = Vec::with_capacity(due.len());
+        for mut entry in due {
+            let should_stop = shutting_down || entry.capture.stop.load(Ordering::Acquire);
+            let progressed = entry.capture.catch_up();
+            if !should_stop {
+                entry.backoff_ms = if progressed {
+                    min_ms
+                } else {
+                    entry
+                        .backoff_ms
+                        .saturating_mul(2)
+                        .min(LOG_TAIL_MAX_BACKOFF_MS)
+                };
+                entry.next_poll = Instant::now() + Duration::from_millis(entry.backoff_ms);
+                requeue.push(entry);
+            }
+        }
+
+        if shutting_down {
+            break;
+        }
+        if !requeue.is_empty() {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.shutdown {
+                state.entries.extend(requeue);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn spawn_tailer_thread(capture: LogCapture) -> thread::JoinHandle<()> {
     thread::spawn(move || loop {
         let should_stop = capture.stop.load(Ordering::Relaxed);
-        capture.catch_up();
+        let _ = capture.catch_up();
         if should_stop {
             break;
         }
@@ -1375,40 +1631,9 @@ fn spawn_tailer_thread(capture: LogCapture) -> thread::JoinHandle<()> {
     })
 }
 
-/// Wire the shared output-capture primitive into a freshly spawned process
-/// (story 4-2, Task 2/3; fix pass, review of #80): starts ONE background
-/// tailer thread (pull-based, reading the two crash-immune raw files —
-/// [`spawn_tailer_thread`]) and returns a [`LogCapture`] the caller (a
-/// backend's `spawn()`) stores on the process handle — the supervisor later
-/// clones it to send `Engine`-attributed lines (Task 4) via
-/// [`LogCapture::send_engine_line`], which writes SYNCHRONOUSLY (H1 fix —
-/// no writer thread, no channel, for either the tailer's own catch-up or an
-/// engine line).
-///
-/// `stdout_raw_path`/`stderr_raw_path` are the ALREADY-OPEN direct redirect
-/// targets ([`SpawnSpec::log_file`]/[`SpawnSpec::stderr_log_file`]) — this
-/// function takes only their PATHS (never a live pipe/fd), since it reads
-/// them the same way any later reader would (a `File::open` by path), which
-/// is exactly what makes this mechanism crash-immune: nothing here depends
-/// on any handle the spawning engine session holds.
-///
-/// The tailer's cursors start at the CURRENT length of each raw file (read
-/// here, before this new process can have written a single byte) rather than
-/// `0` — a stop→start reuses the SAME append-only raw files (mirrors
-/// `Supervisor::agent_log_len`'s identical "anchor at the pre-spawn length"
-/// reasoning for the usage-ingestion cursor), so starting at `0` would
-/// re-tail an entire prior Run's history into `output.log` again.
-///
-/// Called identically from both backends (mirrors `write_stdin_bounded`'s
-/// "ONE shared implementation called identically from both `backends/unix`
-/// and `backends/windows`" precedent). An ADOPTED handle never calls this —
-/// there is no OS-portable way to recover which raw files a bare PID was
-/// writing to independent of the registry path authority already computing
-/// them, and more fundamentally no live tailer thread survives the engine
-/// process that spawned it, so an adopted handle gets no [`LogCapture`] at
-/// all (mirrors `stdin`'s `None`-on-adoption precedent); this is not a
-/// functional gap for reading/following (AC-H), since reading only ever
-/// needs the FILE these threads keep writing to, never a live handle.
+/// Test-only standalone capture helper (production backends call
+/// `self.tailer.spawn_capture(...)` on their engine-owned [`SharedLogTailer`]).
+#[cfg(test)]
 pub(crate) fn spawn_output_capture(
     stdout_raw_path: PathBuf,
     stderr_raw_path: PathBuf,
@@ -1432,6 +1657,7 @@ pub(crate) fn spawn_output_capture(
         attributed_log_path,
         cursors,
         stop,
+        tailer: None,
         mode,
     };
     let _tailer_handle = spawn_tailer_thread(capture.clone());
@@ -2373,6 +2599,7 @@ mod tests {
             attributed_log_path: dir.path().join("output.log"),
             cursors: Arc::new(Mutex::new(TailCursors::default())),
             stop: Arc::clone(&stop),
+            tailer: None,
             mode: LogCaptureMode::default(),
         };
         let handle = spawn_tailer_thread(capture);
@@ -2795,5 +3022,120 @@ mod tests {
         assert!(backend.take_stdin(&mut handle).is_none());
         assert!(backend.take_stdout(&mut handle).is_none());
         assert!(!backend.has_stdin(&handle));
+    }
+
+    #[test]
+    fn shared_adaptive_log_tailer_multiplexes_and_unregisters_on_stop() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let out_a = dir.path().join("a-out.log");
+        let err_a = dir.path().join("a-err.log");
+        let attr_a = dir.path().join("a-attr.log");
+        let out_b = dir.path().join("b-out.log");
+        let err_b = dir.path().join("b-err.log");
+        let attr_b = dir.path().join("b-attr.log");
+        std::fs::write(&out_a, b"").unwrap();
+        std::fs::write(&err_a, b"").unwrap();
+        std::fs::write(&out_b, b"").unwrap();
+        std::fs::write(&err_b, b"").unwrap();
+
+        let tailer = SharedLogTailer::new();
+        let cap_a = tailer.spawn_capture(
+            out_a.clone(),
+            err_a,
+            attr_a.clone(),
+            "alpha".to_string(),
+            LogCaptureMode::Full,
+        );
+        let cap_b = tailer.spawn_capture(
+            out_b.clone(),
+            err_b,
+            attr_b.clone(),
+            "beta".to_string(),
+            LogCaptureMode::Full,
+        );
+        assert!(tailer.active_count() >= 2);
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&out_a)
+            .unwrap()
+            .write_all(b"hello alpha\n")
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&out_b)
+            .unwrap()
+            .write_all(b"hello beta\n")
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let a_ok = std::fs::read_to_string(&attr_a)
+                .map(|s| s.contains("hello alpha"))
+                .unwrap_or(false);
+            let b_ok = std::fs::read_to_string(&attr_b)
+                .map(|s| s.contains("hello beta"))
+                .unwrap_or(false);
+            if a_ok && b_ok {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(std::fs::read_to_string(&attr_a)
+            .unwrap()
+            .contains("hello alpha"));
+        assert!(std::fs::read_to_string(&attr_b)
+            .unwrap()
+            .contains("hello beta"));
+
+        cap_a.signal_stop();
+        cap_b.signal_stop();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && tailer.active_count() > 0 {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(tailer.active_count(), 0);
+
+        // Exercise Default, Debug, and Metadata capture mode through SharedLogTailer.
+        let tailer_default = SharedLogTailer::default();
+        assert!(format!("{tailer_default:?}").contains("SharedLogTailer"));
+        let out_m = dir.path().join("m-out.log");
+        let err_m = dir.path().join("m-err.log");
+        let attr_m = dir.path().join("m-attr.log");
+        std::fs::write(&out_m, b"").unwrap();
+        std::fs::write(&err_m, b"").unwrap();
+        let cap_m = tailer_default.spawn_capture(
+            out_m.clone(),
+            err_m.clone(),
+            attr_m.clone(),
+            "gamma".to_string(),
+            LogCaptureMode::Metadata,
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&out_m)
+            .unwrap()
+            .write_all(b"meta line\n")
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&err_m)
+            .unwrap()
+            .write_all(b"err line\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&attr_m)
+                .map(|s| s.contains("sha256"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(std::fs::read_to_string(&attr_m).unwrap().contains("sha256"));
+        cap_m.signal_stop();
+        drop(tailer_default);
     }
 }

@@ -7,6 +7,29 @@ use crate::domain::liveness::{self, LivenessSignal, WindowDecision};
 use crate::domain::runs::ops::RunFate;
 use crate::ports::StoreError;
 
+/// Off-lock liveness probe target stamped with the Run/resume identity so a
+/// probe collected before a restart or pause/resume cycle is never applied to
+/// a different Run or resumed instance (Phase 3A AI-55 fix).
+pub(crate) struct LivenessTarget {
+    pub(crate) name: InstanceName,
+    pub(crate) check: hekma_adapter_api::LivenessCheck,
+    pub(crate) home: std::path::PathBuf,
+    pub(crate) run_id: RunId,
+    pub(crate) launch_generation: u64,
+    pub(crate) running_since: std::time::Instant,
+}
+
+/// Completed off-lock liveness probe result carrying the target's Run/resume
+/// identity and completion timestamp so sibling HTTP latency can never inflate
+/// another instance's `failing_since` elapsed window.
+pub(crate) struct PrefetchedLiveness {
+    pub(crate) run_id: RunId,
+    pub(crate) launch_generation: u64,
+    pub(crate) running_since: std::time::Instant,
+    pub(crate) signal: LivenessSignal,
+    pub(crate) probed_at: std::time::Instant,
+}
+
 impl Supervisor {
     /// Story 24-3 (the 18-1 deferral): an adopted live process whose row
     /// says `starting` — its host died during the start. Without a declared
@@ -234,7 +257,50 @@ impl Supervisor {
     /// verbatim. A paused instance is NEVER probed (a suspended process cannot
     /// heartbeat — the exact-`running` guard, silent by design), and an
     /// instance with no declared check behaves byte-identically to before.
+    /// Collect `http-get` liveness probe targets for every running instance so
+    /// the engine's reaper loop can evaluate network probes concurrently
+    /// OFF-LOCK (Phase 3A / PR 3.1). Fast local `heartbeat-file` checks stay
+    /// inline in `poll_once_with_liveness` (one microsecond `stat`) so slow
+    /// sibling HTTP probes can never age out fast heartbeat windows.
+    pub(crate) fn collect_liveness_targets(&self, registry: &Registry) -> Vec<LivenessTarget> {
+        self.instances
+            .running
+            .iter()
+            .filter_map(|(name, supervised)| {
+                let check = supervised.liveness_check.as_ref()?;
+                if !matches!(check, hekma_adapter_api::LivenessCheck::HttpGet { .. }) {
+                    return None;
+                }
+                let running = registry
+                    .lookup(name)
+                    .is_ok_and(|inst| inst.state == LifecycleState::Running);
+                if !running {
+                    return None;
+                }
+                Some(LivenessTarget {
+                    name: name.clone(),
+                    check: check.clone(),
+                    home: registry.agent_home(name),
+                    run_id: supervised.run_id.clone(),
+                    launch_generation: supervised.launch_generation,
+                    running_since: supervised.running_since,
+                })
+            })
+            .collect()
+    }
+
     pub fn poll_once(&mut self, registry: &Registry) -> Vec<RestartPlan> {
+        self.poll_once_with_liveness(registry, None)
+    }
+
+    /// Run one reaper poll pass, consuming any `prefetched_liveness` probe
+    /// signals evaluated concurrently off-lock so `http-get` liveness timeouts
+    /// never hold the global engine locks.
+    pub(crate) fn poll_once_with_liveness(
+        &mut self,
+        registry: &Registry,
+        prefetched_liveness: Option<&std::collections::HashMap<InstanceName, PrefetchedLiveness>>,
+    ) -> Vec<RestartPlan> {
         // First, INGEST self-reported usage from every running instance's captured
         // output (story 3-1): the reaper is the natural cadence for draining the
         // agent-output log into the Usage Ledger while an instance is `running`.
@@ -803,16 +869,19 @@ impl Supervisor {
         // `WindowDecision`; expiry runs the crash-path sequence verbatim.
         let surviving: Vec<InstanceName> = self.instances.running.keys().cloned().collect();
         for name in surviving {
-            // Read the declared check + the open window (if any) up front, so
+            // Read the declared check + the open window + identity up front, so
             // the mutable borrows below start clean.
-            let (check, failing_since) = {
+            let (check, failing_since_instant, run_id, launch_generation, running_since) = {
                 let Some(supervised) = self.instances.running.get(&name) else {
                     continue;
                 };
                 match &supervised.liveness_check {
                     Some(check) => (
                         check.clone(),
-                        supervised.liveness_failing_since.map(|t| t.elapsed()),
+                        supervised.liveness_failing_since,
+                        supervised.run_id.clone(),
+                        supervised.launch_generation,
+                        supervised.running_since,
                     ),
                     // No declared check: process liveness only — the
                     // byte-identical pre-1.1.0 behavior (and the adopted
@@ -878,8 +947,25 @@ impl Supervisor {
                 }
             }
             let max_age_ms = check.max_age_ms();
-            let failing_now =
-                liveness::evaluate(&check, &registry.agent_home(&name)) == LivenessSignal::Failing;
+            let matched_prefetched =
+                prefetched_liveness
+                    .and_then(|map| map.get(&name))
+                    .filter(|p| {
+                        p.run_id == run_id
+                            && p.launch_generation == launch_generation
+                            && p.running_since == running_since
+                    });
+            let (failing_now, failing_since) = match matched_prefetched {
+                Some(p) => (
+                    p.signal == LivenessSignal::Failing,
+                    failing_since_instant.map(|since| p.probed_at.saturating_duration_since(since)),
+                ),
+                None => (
+                    liveness::evaluate(&check, &registry.agent_home(&name))
+                        == LivenessSignal::Failing,
+                    failing_since_instant.map(|since| since.elapsed()),
+                ),
+            };
             match liveness::window_decision(failing_since, failing_now, max_age_ms) {
                 WindowDecision::Healthy => {}
                 WindowDecision::WithinWindow { .. } => {

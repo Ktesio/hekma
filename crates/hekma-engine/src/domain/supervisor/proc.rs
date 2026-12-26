@@ -53,6 +53,7 @@ pub(crate) struct ShimLauncher {
 pub(crate) struct ProcBackend {
     direct: backends::Backend,
     shim: Option<ShimLauncher>,
+    shim_reaper: backends::SharedShimReaper,
     /// Story 22-4: the provider-host list a new Shim starts with.
     bypass: Option<std::sync::Arc<crate::domain::bypass::BypassFeed>>,
 }
@@ -109,6 +110,7 @@ impl ProcBackend {
         ProcBackend {
             direct: backends::current(),
             shim: None,
+            shim_reaper: backends::SharedShimReaper::new(),
             bypass: None,
         }
     }
@@ -202,12 +204,11 @@ impl ProcBackend {
             "--launch-id".into(),
             id.clone().into(),
         ];
-        backends::spawn_shim_process(&launcher.exe, &args, &log).map_err(|err| {
-            BackendError::Spawn {
+        backends::spawn_shim_process_reaped(&launcher.exe, &args, &log, &self.shim_reaper)
+            .map_err(|err| BackendError::Spawn {
                 exec: launcher.exe.display().to_string(),
                 detail: format!("the Shim could not be started: {err}"),
-            }
-        })?;
+            })?;
         let mut client = connect_with_retry(&socket, &secret, SHIM_LISTEN_BOUND)
             .map_err(|err| control("shim-connect", err))?;
         // The Shim starts with a cleared environment, so a launch that

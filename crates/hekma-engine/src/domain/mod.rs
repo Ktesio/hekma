@@ -161,6 +161,7 @@ pub use restart::{is_crash_loop, BackoffSchedule, RestartPolicy, MAX_CONSECUTIVE
 pub(crate) use resync::read_committed;
 pub use secret::{SecretString, REDACTED};
 pub(crate) use supervisor::registry_to_engine as registry_error_to_engine;
+pub(crate) use supervisor::{execute_stop_off_lock, PrefetchedLiveness, StopPrep, StopWork};
 pub use supervisor::{DiagnosticSink, DrainOutcome, RestartPlan, Supervisor, DEFAULT_STOP_WINDOW};
 // cfg(test) only (epic 20-1 coverage seam): the stop-fault vocabulary the
 // engine-level test arming (`Engine::arm_test_stop_fault`) names — never

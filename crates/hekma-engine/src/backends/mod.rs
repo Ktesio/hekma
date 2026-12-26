@@ -375,14 +375,129 @@ pub fn shim_supported() -> bool {
     cfg!(unix)
 }
 
-/// Spawn the Shim program DETACHED, like [`spawn_detached_process`], but
-/// with a cleared environment (story 24-1, R2.3's Shim half): only `PATH`,
-/// `HOME` and `TMPDIR` pass, so no provider variable rides into the Shim.
-/// The agent's own environment travels in its launch request.
-pub fn spawn_shim_process(
+struct ShimReaperState {
+    children: Vec<std::process::Child>,
+    started: bool,
+    owner_dropped: bool,
+}
+
+struct SharedShimReaperInner {
+    state: std::sync::Mutex<ShimReaperState>,
+    wake: std::sync::Condvar,
+}
+
+/// Owner-side drop guard: wakes the sleeping reaper immediately on drop while
+/// allowing the worker thread to finish reaping any still-live Shim children
+/// before exiting (no `<defunct>` zombies left behind if an engine drops
+/// while Shims are still alive in Handoff mode).
+struct SharedShimReaperGuard {
+    inner: std::sync::Arc<SharedShimReaperInner>,
+}
+
+impl Drop for SharedShimReaperGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.owner_dropped = true;
+        self.inner.wake.notify_all();
+    }
+}
+
+/// Engine-owned O(1) background reaper for spawned Shim processes (Phase 3A /
+/// PR 3.2). Zero global/static state (`embed_clean` compliant): starts its
+/// single reaper thread lazily on the first Shim spawn and exits cleanly on
+/// drop once all tracked Shim children have been reaped.
+#[derive(Clone)]
+pub(crate) struct SharedShimReaper {
+    guard: std::sync::Arc<SharedShimReaperGuard>,
+}
+
+impl SharedShimReaper {
+    pub(crate) fn new() -> Self {
+        Self {
+            guard: std::sync::Arc::new(SharedShimReaperGuard {
+                inner: std::sync::Arc::new(SharedShimReaperInner {
+                    state: std::sync::Mutex::new(ShimReaperState {
+                        children: Vec::new(),
+                        started: false,
+                        owner_dropped: false,
+                    }),
+                    wake: std::sync::Condvar::new(),
+                }),
+            }),
+        }
+    }
+
+    pub(crate) fn track(&self, child: std::process::Child) {
+        let inner = &self.guard.inner;
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.children.push(child);
+        if !state.started {
+            let worker_inner = std::sync::Arc::clone(inner);
+            if std::thread::Builder::new()
+                .name("hekma-shim-reaper".to_string())
+                .spawn(move || run_shared_shim_reaper(worker_inner))
+                .is_ok()
+            {
+                state.started = true;
+            }
+        }
+        inner.wake.notify_one();
+    }
+
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.guard
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .children
+            .len()
+    }
+}
+
+fn run_shared_shim_reaper(inner: std::sync::Arc<SharedShimReaperInner>) {
+    loop {
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.children.is_empty() && !state.owner_dropped {
+            state = inner
+                .wake
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state
+            .children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        if state.children.is_empty() && state.owner_dropped {
+            break;
+        }
+        if !state.children.is_empty() {
+            let _ = inner
+                .wake
+                .wait_timeout(state, std::time::Duration::from_millis(250))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Spawn the Shim program DETACHED, like [`spawn_detached_process`], with a
+/// cleared environment (only `PATH`, `HOME`, `TMPDIR`, `SystemRoot`), and
+/// register it with the engine-owned O(1) [`SharedShimReaper`].
+pub(crate) fn spawn_shim_process_reaped(
     exe: &std::path::Path,
     args: &[std::ffi::OsString],
     log: &std::path::Path,
+    reaper: &SharedShimReaper,
 ) -> std::io::Result<u32> {
     let out = std::fs::OpenOptions::new()
         .create(true)
@@ -401,16 +516,9 @@ pub fn spawn_shim_process(
             command.env(key, value);
         }
     }
-    let mut child = spawn_detached_command(&mut command)?;
+    let child = spawn_detached_command(&mut command)?;
     let pid = child.id();
-    // The engine is the Shim's parent: reap it when it leaves, so a
-    // long-running host never collects zombies (the Shim outliving the
-    // engine is unaffected — the thread dies with the engine).
-    let _ = std::thread::Builder::new()
-        .name("hekma-shim-reaper".to_string())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    reaper.track(child);
     Ok(pid)
 }
 
@@ -424,5 +532,25 @@ mod tests {
         // (Behavioral spawn/stop coverage lives in the supervisor + conformance
         // integration tests; this only proves the selection compiles + builds.)
         let _backend = current();
+    }
+
+    #[test]
+    fn shared_shim_reaper_tracks_and_reaps_exited_child() {
+        let reaper = SharedShimReaper::new();
+        let mut cmd = std::process::Command::new(hekma_conformance::fake_agent_bin());
+        cmd.args(["--exit-fast", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd.spawn().expect("spawn short-lived fake agent");
+        reaper.track(child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if reaper.pending_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(reaper.pending_count(), 0);
     }
 }

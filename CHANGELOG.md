@@ -4,6 +4,15 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — off-lock agent stops, parallel fleet shutdown drain, concurrent off-lock liveness probes, O(1) shared adaptive log tailer, and shared Shim reaper.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Concurrency & Scale (AD-18 Lock Split):** `Engine::stop` and `Engine::remove` now drop both global `registry` and `supervisor` locks across the blocking `backend.stop` ladder (guarding in-flight stops via `stopping_in_flight`), preventing slow agent stops from stalling concurrent `fleet()`, `show()`, and lifecycle operations.
+> - **Parallel Fleet Shutdown Drain:** `Engine::shutdown` fans out live agent stops concurrently via `JoinSet` (bounded concurrency 64) while preserving deterministic fleet-ordered `DrainOutcome` reporting, draining N slow agents in ~`1 × stop_window` instead of `N × stop_window`.
+> - **Concurrent Off-Lock Liveness Probes:** Declared `[liveness]` probes in the crash reaper now evaluate concurrently off-lock (bounded parallelism 32) before applying window decisions under lock.
+> - **O(1) Thread Footprint:** Replaced per-agent OS log-tailer threads with a single portable, OS-cfg-free `SharedLogTailer` caching open file handles with per-instance adaptive cadence (`20 ms` active → `250 ms` idle, 0% CPU when empty), and replaced per-Shim reaper threads with a single `SharedShimReaper`.
+
 > **Unreleased — native `--kind claude` adapter, provider-aware `--kind acp`, interactive ACP approvals, multi-app `--open`, readable logs, and `hekma agent chat`.**
 >
 > Announced ahead of the release that ships it:
