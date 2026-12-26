@@ -109,6 +109,10 @@ pub struct ServeOptions {
     /// loopback use, shown in the proxy's URLs (display only; without it
     /// the bind address is shown).
     pub proxy_public_host: Option<String>,
+    /// Extra PEM root CA certificate file (`--proxy-upstream-ca-file`) trusted
+    /// by the metering proxy's outbound TLS client alongside `webpki-roots`,
+    /// enabling key custody against private-CA and Tailscale HTTPS gateways.
+    pub proxy_upstream_ca_file: Option<PathBuf>,
     /// Story 23-1 / 21-8 (`--no-identity-headers`, `--identity-headers`):
     /// this run's override of the stored outbound identity-header setting
     /// (`x-hekma-run-id` and `x-hekma-labels`, the run id and labels sent
@@ -248,6 +252,7 @@ impl std::fmt::Debug for ServeOptions {
             .field("proxy_tls_cert", &self.proxy_tls_cert)
             .field("proxy_tls_key", &self.proxy_tls_key)
             .field("proxy_public_host", &self.proxy_public_host)
+            .field("proxy_upstream_ca_file", &self.proxy_upstream_ca_file)
             .field("control_listen", &self.control_listen)
             .field("bearer_secret", &self.bearer_secret)
             .field("log_capture", &self.log_capture)
@@ -462,6 +467,7 @@ where
         proxy_tls_cert,
         proxy_tls_key,
         proxy_public_host,
+        proxy_upstream_ca_file,
         identity_headers,
         proxy_allowed_hosts,
         proxy_allowed_origins,
@@ -650,6 +656,27 @@ where
                 ip_for_display(addr)
             ),
         }));
+    }
+    if let Some(ca_path) = &proxy_upstream_ca_file {
+        let certs = match otlp::client::load_ca_file(ca_path) {
+            Ok(certs) => certs,
+            Err(message) => {
+                return Err(refuse(ServeError::InvalidOptions {
+                    message: message.replace("--otlp-ca-file", "--proxy-upstream-ca-file"),
+                }));
+            }
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in certs {
+            if let Err(err) = roots.add(cert) {
+                return Err(refuse(ServeError::InvalidOptions {
+                    message: format!(
+                        "--proxy-upstream-ca-file {} contains an unusable certificate: {err}",
+                        ca_path.display()
+                    ),
+                }));
+            }
+        }
     }
     // The public host is a bare name or IP for display in `https://<host>:<port>`:
     // checked here too, for embedders that skip the flag parser.
@@ -931,7 +958,7 @@ where
         control::NoteTap::default()
     };
     let engine = Arc::new(
-        hekma_engine::Engine::open_with_options(
+        hekma_engine::Engine::open_with_options_and_upstream_ca(
             state_base.clone(),
             hekma_engine::EngineOptions {
                 // Story 23-1: the shared Metering Proxy — sticky per state
@@ -987,6 +1014,7 @@ where
                 // sink the host notices use — one interleaved, honest stream.
                 diagnostics: Some(note_tap.sink_over(notifier.sink.clone())),
             },
+            proxy_upstream_ca_file,
         )
         .map_err(|err| ServeError::Startup {
             message: err.to_string(),
@@ -2426,5 +2454,38 @@ mod proxy_public_host_tests {
         );
         assert_eq!(ip_for_display("::".parse().unwrap()), "[::]");
         assert_eq!(ip_for_display("192.0.2.7".parse().unwrap()), "192.0.2.7");
+    }
+
+    #[test]
+    fn proxy_upstream_ca_file_rejects_missing_and_invalid_pem_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let missing = tmp.path().join("missing.pem");
+        let opts = super::ServeOptions {
+            state_base: Some(tmp.path().to_path_buf()),
+            proxy_upstream_ca_file: Some(missing),
+            ..super::ServeOptions::default()
+        };
+        let err = super::serve_with_signal(opts, |_| async { Ok("test") }).unwrap_err();
+        assert!(
+            matches!(&err, super::ServeError::InvalidOptions { message } if message.contains("--proxy-upstream-ca-file")),
+            "expected InvalidOptions naming --proxy-upstream-ca-file, got: {err:?}"
+        );
+
+        let bogus = tmp.path().join("bogus.pem");
+        std::fs::write(
+            &bogus,
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let opts = super::ServeOptions {
+            state_base: Some(tmp.path().to_path_buf()),
+            proxy_upstream_ca_file: Some(bogus),
+            ..super::ServeOptions::default()
+        };
+        let err = super::serve_with_signal(opts, |_| async { Ok("test") }).unwrap_err();
+        assert!(
+            matches!(&err, super::ServeError::InvalidOptions { message } if message.contains("--proxy-upstream-ca-file")),
+            "expected unusable cert InvalidOptions, got: {err:?}"
+        );
     }
 }

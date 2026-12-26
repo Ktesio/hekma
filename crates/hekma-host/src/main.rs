@@ -50,6 +50,7 @@ fn main() {
     let mut proxy_tls_cert: Option<std::path::PathBuf> = None;
     let mut proxy_tls_key: Option<std::path::PathBuf> = None;
     let mut proxy_public_host: Option<String> = None;
+    let mut proxy_upstream_ca_file: Option<std::path::PathBuf> = None;
     let mut control_listen: Option<std::net::SocketAddr> = None;
     let mut bearer_secret: Option<String> = None;
     let mut log_capture: Option<hekma_engine::LogCaptureMode> = None;
@@ -108,7 +109,10 @@ fn main() {
                     ),
                 }
             }
-            "--proxy-tls-cert" | "--proxy-tls-key" | "--proxy-public-host" => {
+            "--proxy-tls-cert"
+            | "--proxy-tls-key"
+            | "--proxy-public-host"
+            | "--proxy-upstream-ca-file" => {
                 let flag = args[i].clone();
                 i += 1;
                 match args.get(i) {
@@ -118,6 +122,9 @@ fn main() {
                         }
                         "--proxy-tls-key" => {
                             proxy_tls_key = Some(std::path::PathBuf::from(value));
+                        }
+                        "--proxy-upstream-ca-file" => {
+                            proxy_upstream_ca_file = Some(std::path::PathBuf::from(value));
                         }
                         _ => match hekma_host::normalize_proxy_public_host(value) {
                             Ok(host) => proxy_public_host = Some(host),
@@ -310,6 +317,7 @@ fn main() {
         proxy_tls_cert,
         proxy_tls_key,
         proxy_public_host,
+        proxy_upstream_ca_file,
         control_listen,
         bearer_secret,
         // Story 17-4 (review finding 17): the parsed flag (absent = the

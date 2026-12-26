@@ -1452,5 +1452,28 @@ mod tests {
             summary.contains("in/out/cached"),
             "limits_summary must render cached rate: {summary}"
         );
+
+        let mut rates = std::collections::BTreeMap::new();
+        rates.insert(
+            "gpt-4o".to_string(),
+            Rate {
+                input_micros_per_1m: 2_500_000,
+                output_micros_per_1m: 10_000_000,
+                cached_micros_per_1m: Some(1_250_000),
+            },
+        );
+        let record = PolicyRecord {
+            name: "default".to_string(),
+            selector: None,
+            limits,
+            rates,
+        };
+        let look = ui::Look::stdout();
+        let card = policy_card(look, &record);
+        let rendered = card.render(look, 120).join("\n");
+        assert!(
+            rendered.contains("RATE gpt-4o") && rendered.contains("cached per 1M tokens"),
+            "{rendered}"
+        );
     }
 }
