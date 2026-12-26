@@ -549,4 +549,76 @@ mod tests {
         assert!(reg.list(Some("a")).is_empty());
         assert_eq!(reg.list(Some("b")).len(), 1);
     }
+
+    #[test]
+    fn timeout_task_expires_entry_and_cancel_paths_abort_timers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let reg = Arc::new(ApprovalRegistry::new());
+            let handle = tokio::runtime::Handle::current();
+
+            // 1. Auto-expiration via runtime timer sends denial.
+            let (tx1, rx1) = mpsc::sync_channel::<String>(2);
+            let params_no_reject = json!({
+                "title": "Run tool",
+                "options": [{ "kind": "allow_once", "name": "Allow", "id": "a1" }]
+            });
+            let id1 = reg
+                .register(
+                    "auto",
+                    10,
+                    params_no_reject.clone(),
+                    tx1,
+                    Duration::from_millis(20),
+                    Some(&handle),
+                )
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(reg.list(Some("auto")).is_empty());
+            let msg = rx1.try_recv().expect("timeout denial delivered");
+            assert!(msg.contains("cancelled"), "{msg}");
+            assert!(!reg.expire(&id1));
+
+            // 2. Manual decide aborts active timer + exercises deny fallback (no reject option -> cancelled).
+            let (tx2, rx2) = mpsc::sync_channel::<String>(2);
+            let id2 = reg
+                .register(
+                    "manual",
+                    11,
+                    params_no_reject,
+                    tx2,
+                    Duration::from_secs(60),
+                    Some(&handle),
+                )
+                .unwrap();
+            let res = reg.decide(&id2, false, true).unwrap();
+            assert_eq!(res.decision, "cancelled");
+            assert!(rx2.try_recv().is_ok());
+
+            // 3. clear_instance aborts active timer cleanly.
+            let (tx3, _rx3) = mpsc::sync_channel::<String>(2);
+            let _ = reg.register(
+                "cleared",
+                12,
+                json!({}),
+                tx3,
+                Duration::from_secs(60),
+                Some(&handle),
+            );
+            reg.clear_instance("cleared");
+            assert!(reg.list(Some("cleared")).is_empty());
+
+            // 4. permission_deny_result fallback when reject option has only `reject_once` vs `reject_always`.
+            let only_always_deny = json!({
+                "options": [{ "kind": "reject_always", "name": "Block always" }]
+            });
+            let (_, dec_once) = permission_deny_result(&only_always_deny, false);
+            assert_eq!(dec_once, "deny_once");
+            let (_, dec_always) = permission_deny_result(&only_always_deny, true);
+            assert_eq!(dec_always, "deny_always");
+        });
+    }
 }
