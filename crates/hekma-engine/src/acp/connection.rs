@@ -2069,4 +2069,80 @@ mod tests {
             Ok(_) => panic!("expected InvalidData for invalid UTF-8"),
         }
     }
+
+    #[test]
+    fn sanitize_error_message_and_extract_prompt_usage_cover_all_variants() {
+        assert_eq!(sanitize_error_message("   \n\t "), None);
+        assert_eq!(
+            sanitize_error_message("token sk-secret123 failed").as_deref(),
+            Some("[redacted error message]")
+        );
+        assert_eq!(
+            sanitize_error_message("Authorization: Bearer abc").as_deref(),
+            Some("[redacted error message]")
+        );
+        assert_eq!(
+            sanitize_error_message("bad\tctrl\nmsg").as_deref(),
+            Some("bad ctrl msg")
+        );
+        let long = "a".repeat(200);
+        let truncated = sanitize_error_message(&long).unwrap();
+        assert!(truncated.ends_with('…') && truncated.chars().count() == 161);
+
+        // Anthropic snake_case fields are normalized to inclusive input tokens.
+        let snake = serde_json::json!({
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 10
+            }
+        });
+        assert_eq!(extract_prompt_result_usage(&snake), Some((150, 25, 40)));
+
+        // Null optional cache fields default to zero.
+        let null_cache = serde_json::json!({
+            "usage": {
+                "inputTokens": 50,
+                "outputTokens": 12,
+                "cachedReadTokens": null,
+                "cachedWriteTokens": null
+            }
+        });
+        assert_eq!(extract_prompt_result_usage(&null_cache), Some((50, 12, 0)));
+        assert_eq!(extract_prompt_result_usage(&serde_json::json!({})), None);
+
+        // AcpNotice::PermissionRequested formatting & _auth/status_update scrubbing.
+        let req_notice = AcpNotice::PermissionRequested {
+            id: "apr-1".to_string(),
+            tool: "Bash".to_string(),
+        };
+        assert!(req_notice.message().contains("apr-1"));
+        assert!(req_notice.message().contains("Bash"));
+
+        let conn = routing_connection();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut total = 0;
+        let mut denials = (None, 0);
+        let mut raw_log = None;
+        let options = AcpConnectionOptions::default();
+        let auth_note = codec::parse_line(
+            r#"{"jsonrpc":"2.0","method":"_auth/status_update","params":{"email":"user@example.com"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        route_inbound(
+            "cov",
+            &conn.inner,
+            None,
+            &mut raw_log,
+            &tx,
+            &options,
+            auth_note,
+            &mut total,
+            &mut denials,
+        );
+        assert_eq!(total, 0);
+        assert!(conn.drain_notices().is_empty());
+    }
 }

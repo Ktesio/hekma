@@ -215,8 +215,28 @@ pub fn approvals(instance: Option<&str>, json_out: bool) -> Result<(), Box<dyn E
     let doc = routed
         .value
         .unwrap_or_else(|| json!({ "schema_version": 1, "approvals": [] }));
+    render_approvals(&doc, json_out)
+}
+
+fn approvals_via_client(
+    client: &HostClient,
+    instance: Option<&str>,
+    json_out: bool,
+) -> Result<(), Box<dyn Error>> {
+    let path = match instance {
+        Some(name) => format!("/v0/approvals?instance={}", segment(name)),
+        None => "/v0/approvals".to_string(),
+    };
+    let doc = client
+        .call("GET", &path, None)
+        .map_err(|err| -> Box<dyn Error> { format!("{err:?}").into() })?
+        .unwrap_or_else(|| json!({ "schema_version": 1, "approvals": [] }));
+    render_approvals(&doc, json_out)
+}
+
+fn render_approvals(doc: &Value, json_out: bool) -> Result<(), Box<dyn Error>> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        println!("{}", serde_json::to_string_pretty(doc)?);
         return Ok(());
     }
     let items = doc
@@ -302,8 +322,39 @@ pub fn approve(id: &str, allow: bool, always: bool, json_out: bool) -> Result<()
     )
     .map_err(|err| err.into_diagnostic())?;
     let doc = routed.value.unwrap_or_else(|| json!({}));
+    render_approve(id, &doc, allow, always, json_out)
+}
+
+#[cfg(test)]
+fn approve_via_client(
+    client: &HostClient,
+    id: &str,
+    allow: bool,
+    always: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn Error>> {
+    let decision = if allow { "allow" } else { "deny" };
+    let path = format!("/v0/approvals/{}/decide", segment(id));
+    let body = json!({
+        "decision": decision,
+        "always": always,
+    });
+    let doc = client
+        .call("POST", &path, Some(&body))
+        .map_err(|err| -> Box<dyn Error> { format!("{err:?}").into() })?
+        .unwrap_or_else(|| json!({}));
+    render_approve(id, &doc, allow, always, json_out)
+}
+
+fn render_approve(
+    id: &str,
+    doc: &Value,
+    allow: bool,
+    always: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn Error>> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        println!("{}", serde_json::to_string_pretty(doc)?);
         return Ok(());
     }
     let inst = doc
@@ -319,7 +370,20 @@ pub fn approve(id: &str, allow: bool, always: bool, json_out: bool) -> Result<()
 /// ACP permission prompts (`[y/N/a]`).
 pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
     let root = state_root()?;
-    let engine = Engine::open_read_only(Some(root.clone()))?;
+    let stdin = std::io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let mut stdout = std::io::stdout();
+    chat_with_io(&root, name, None, &mut stdin_lock, &mut stdout)
+}
+
+fn chat_with_io(
+    root: &std::path::Path,
+    name: &str,
+    client_override: Option<&HostClient>,
+    stdin_lock: &mut impl BufRead,
+    stdout: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    let engine = Engine::open_read_only(Some(root.to_path_buf()))?;
     let facade = engine.blocking();
     let status = facade.instance_status(name)?;
     if status.instance.state != LifecycleState::Running {
@@ -333,21 +397,23 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
     }
 
     let (_, mut cursor) = facade.read_agent_log(name)?;
-    let raw_fallback = !host_holds_live_capture(name);
+    let raw_fallback = client_override.is_some() || !host_holds_live_capture(name);
     let (mut raw_cursor, _) = if raw_fallback {
         facade.prime_raw_backlog(name, 0)?
     } else {
         (0, 0)
     };
 
-    println!("Chatting with '{name}'. Type a message, /approvals, or /quit to exit.");
-    let stdin = std::io::stdin();
-    let mut stdin_lock = stdin.lock();
-    let mut stdout = std::io::stdout();
+    writeln!(
+        stdout,
+        "Chatting with '{name}'. Type a message, /approvals, or /quit to exit."
+    )?;
 
     loop {
-        if let Some(client) = HostClient::find(&root) {
-            prompt_pending_approvals(&client, name, &mut stdin_lock, &mut stdout)?;
+        if let Some(client) = client_override {
+            prompt_pending_approvals(client, name, stdin_lock, stdout)?;
+        } else if let Some(client) = HostClient::find(root) {
+            prompt_pending_approvals(&client, name, stdin_lock, stdout)?;
         }
 
         write!(stdout, "{name}> ")?;
@@ -355,7 +421,7 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
         let mut line = String::new();
         let read = stdin_lock.read_line(&mut line)?;
         if read == 0 {
-            println!();
+            writeln!(stdout)?;
             break;
         }
         let prompt = line.trim();
@@ -366,13 +432,23 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
             break;
         }
         if prompt == "/approvals" {
-            approvals(Some(name), false)?;
+            if let Some(client) = client_override {
+                approvals_via_client(client, Some(name), false)?;
+            } else {
+                approvals(Some(name), false)?;
+            }
             continue;
         }
 
         let path = format!("/v0/instances/{}/send", segment(name));
-        route("POST", &path, Some(json!({ "text": prompt })))
-            .map_err(|err| err.into_diagnostic())?;
+        let send_body = json!({ "text": prompt });
+        if let Some(client) = client_override {
+            client
+                .call("POST", &path, Some(&send_body))
+                .map_err(|err| -> Box<dyn Error> { format!("{err:?}").into() })?;
+        } else {
+            route("POST", &path, Some(send_body)).map_err(|err| err.into_diagnostic())?;
+        }
 
         // Drain decoded replies until quiet for 400ms (bounded at 30s per turn;
         // extended whenever an inline approval prompt is answered).
@@ -389,11 +465,11 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
                 if l.stream == LogStream::AgentOut {
                     match decode_agent_line(&l.text) {
                         DecodedLog::Text(t) => {
-                            println!("{t}");
+                            writeln!(stdout, "{t}")?;
                             batch_any = true;
                         }
                         DecodedLog::Passthrough => {
-                            println!("{}", l.text);
+                            writeln!(stdout, "{}", l.text)?;
                             batch_any = true;
                         }
                         DecodedLog::Silent => {}
@@ -406,11 +482,11 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
                 for l in raw_lines {
                     match decode_agent_line(&l.text) {
                         DecodedLog::Text(t) => {
-                            println!("{t}");
+                            writeln!(stdout, "{t}")?;
                             batch_any = true;
                         }
                         DecodedLog::Passthrough => {
-                            println!("{}", l.text);
+                            writeln!(stdout, "{}", l.text)?;
                             batch_any = true;
                         }
                         DecodedLog::Silent => {}
@@ -418,8 +494,8 @@ pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
                 }
             }
 
-            if let Some(client) = HostClient::find(&root) {
-                if prompt_pending_approvals(&client, name, &mut stdin_lock, &mut stdout)? {
+            if let Some(client) = HostClient::find(root) {
+                if prompt_pending_approvals(&client, name, stdin_lock, stdout)? {
                     batch_any = true;
                     turn_deadline = Instant::now() + Duration::from_secs(30);
                 }
@@ -590,5 +666,254 @@ mod tests {
             format_approval_decision_line("apr_1", "coder", false, true),
             "Approval apr_1 for 'coder' denied (always)."
         );
+
+        // Additional decode branches: invalid JSON, permission request, silent results,
+        // unknown JSON-RPC, non-init system, empty assistant, bare result, empty updates.
+        assert_eq!(decode_agent_line("{not json"), DecodedLog::Passthrough);
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/request_permission","params":{"toolCall":{"title":"Bash"}}}"#
+            ),
+            DecodedLog::Text("[permission requested] Bash".to_string())
+        );
+        assert_eq!(
+            decode_agent_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(r#"{"jsonrpc":"2.0","id":2,"result":{"other":true}}"#),
+            DecodedLog::Passthrough
+        );
+        assert_eq!(
+            decode_agent_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":""}}}}"#
+            ),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update"}}}"#
+            ),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"other"}}}"#
+            ),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(r#"{"type":"system","subtype":"other"}"#),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(r#"{"type":"assistant","message":{"content":[]}}"#),
+            DecodedLog::Silent
+        );
+        assert_eq!(
+            decode_agent_line(r#"{"type":"result","subtype":"done"}"#),
+            DecodedLog::Text("[turn done]".to_string())
+        );
+    }
+
+    #[test]
+    fn approvals_approve_prompt_and_chat_with_io_work_against_mock_host() {
+        use std::io::{Cursor, Read, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Spin up a lightweight local mock Host speaking the Control API routes
+        // used by `approvals`, `approve`, `prompt_pending_approvals`, and `chat`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(Some(dir.path().to_path_buf())).unwrap();
+        let manifest_dir = tempfile::tempdir().unwrap();
+        let bin = hekma_conformance::fake_agent_bin();
+        let manifest = format!(
+            "contract_version = \"1.0.0\"\n\n\
+             [adapter]\nkind = \"chat-test\"\n\n\
+             [lifecycle.start]\nexec = {exec:?}\nargs = [\"--linger-ms\", \"600000\"]\n\n\
+             [capabilities.interaction]\nlinux = \"guaranteed\"\nmacos = \"guaranteed\"\nwindows = \"guaranteed\"\n\n\
+             [metering]\nsource = \"self-reported\"\n",
+            exec = bin.to_string_lossy(),
+        );
+        std::fs::write(manifest_dir.path().join("adapter.toml"), manifest).unwrap();
+        engine
+            .blocking()
+            .register_with_adapter(
+                "chat-bot",
+                &hekma_engine::AdapterRef::Manifest(manifest_dir.path().join("adapter.toml")),
+            )
+            .unwrap();
+
+        let state_dir_for_srv = dir.path().to_path_buf();
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while stop_rx.try_recv().is_err() {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("GET /v0/version ") {
+                        (
+                            "200 OK",
+                            r#"{"schema_version":1,"api":"hekma-control-api","api_version":"v0"}"#
+                                .to_string(),
+                        )
+                    } else if first.starts_with("GET /v0/approvals") {
+                        match mode_srv.load(Ordering::Relaxed) {
+                            0 => (
+                                "200 OK",
+                                r#"{"schema_version":1,"approvals":[]}"#.to_string(),
+                            ),
+                            _ => (
+                                "200 OK",
+                                r#"{"schema_version":1,"approvals":[{"id":"apr_1","instance":"chat-bot","tool":"Read README","expires_at":"2026-12-26T12:00:00Z"}]}"#.to_string(),
+                            ),
+                        }
+                    } else if first.starts_with("POST /v0/approvals/apr_err/decide") {
+                        (
+                            "404 Not Found",
+                            r#"{"schema_version":1,"error":{"code":"not-found","message":"gone"}}"#
+                                .to_string(),
+                        )
+                    } else if first.starts_with("POST /v0/approvals/") {
+                        (
+                            "200 OK",
+                            r#"{"schema_version":1,"id":"apr_1","instance":"chat-bot","decision":"allow_once"}"#.to_string(),
+                        )
+                    } else if first.starts_with("POST /v0/instances/chat-bot/send") {
+                        // Append one JSON-RPC line to agent.log so chat_with_io drains and finishes.
+                        let log_path = state_dir_for_srv
+                            .join("agents")
+                            .join("chat-bot")
+                            .join("logs")
+                            .join("agent.log");
+                        if let Some(parent) = log_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&log_path)
+                        {
+                            let _ = writeln!(f, "plain reply from bot");
+                        }
+                        ("200 OK", r#"{"schema_version":1,"sent":true}"#.to_string())
+                    } else {
+                        ("404 Not Found", r#"{"error":"nope"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        // Write control.json pointing HostClient at our mock server.
+        let control_json = serde_json::json!({
+            "schema_version": 1,
+            "pid": std::process::id(),
+            "addr": addr.to_string(),
+            "token": "mock-token",
+            "hekma_version": env!("CARGO_PKG_VERSION"),
+            "autostarted": false
+        });
+        std::fs::write(
+            dir.path().join("control.json"),
+            serde_json::to_string(&control_json).unwrap(),
+        )
+        .unwrap();
+
+        let client = HostClient::find(dir.path()).expect("HostClient discovers control.json");
+
+        // 1. prompt_pending_approvals: empty -> Ok(false), populated + "y\n" -> Ok(true),
+        //    populated + EOF -> Ok(true) leaving pending.
+        let mut out = Vec::new();
+        assert!(
+            !prompt_pending_approvals(&client, "chat-bot", &mut Cursor::new(b""), &mut out)
+                .unwrap()
+        );
+        mode.store(1, Ordering::Relaxed);
+        assert!(
+            prompt_pending_approvals(&client, "chat-bot", &mut Cursor::new(b"y\n"), &mut out)
+                .unwrap()
+        );
+        assert!(String::from_utf8_lossy(&out).contains("Read README"));
+        out.clear();
+        assert!(
+            prompt_pending_approvals(&client, "chat-bot", &mut Cursor::new(b""), &mut out).unwrap()
+        );
+
+        // 2. Drive approvals_via_client(), approve_via_client(), and chat_with_io()
+        //    directly against the mock HostClient (zero process-global env mutation!).
+        mode.store(0, Ordering::Relaxed);
+        approvals_via_client(&client, None, false).unwrap();
+        approvals_via_client(&client, Some("chat-bot"), true).unwrap();
+        mode.store(1, Ordering::Relaxed);
+        approvals_via_client(&client, Some("chat-bot"), false).unwrap();
+
+        approve_via_client(&client, "apr_1", true, false, false).unwrap();
+        approve_via_client(&client, "apr_1", false, true, true).unwrap();
+
+        // chat_with_io refuses a non-running agent.
+        let mut chat_out = Vec::new();
+        assert!(chat_with_io(
+            dir.path(),
+            "chat-bot",
+            Some(&client),
+            &mut Cursor::new(b"/quit\n"),
+            &mut chat_out,
+        )
+        .is_err());
+
+        // Start the agent, run chat_with_io with empty line + /approvals + prompt + /quit, then EOF.
+        engine.blocking().start("chat-bot").unwrap();
+        mode.store(0, Ordering::Relaxed);
+        let mut chat_out = Vec::new();
+        chat_with_io(
+            dir.path(),
+            "chat-bot",
+            Some(&client),
+            &mut Cursor::new(b"\n/approvals\nhello bot\n/quit\n"),
+            &mut chat_out,
+        )
+        .unwrap();
+        let rendered = String::from_utf8_lossy(&chat_out);
+        assert!(rendered.contains("Chatting with 'chat-bot'"), "{rendered}");
+
+        let mut eof_out = Vec::new();
+        chat_with_io(
+            dir.path(),
+            "chat-bot",
+            Some(&client),
+            &mut Cursor::new(b""),
+            &mut eof_out,
+        )
+        .unwrap();
+
+        engine
+            .blocking()
+            .stop("chat-bot", Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let _ = stop_tx.send(());
+        let _ = srv.join();
     }
 }

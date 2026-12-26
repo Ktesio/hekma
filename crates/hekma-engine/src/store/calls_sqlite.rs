@@ -1469,4 +1469,43 @@ mod rotation_tests {
             0
         );
     }
+
+    #[test]
+    fn ensure_calls_attached_heals_detached_head_and_backs_off_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("state.db")).unwrap();
+        let seg = dir.path().join("calls.db");
+        store.attach_calls(Some(&seg)).unwrap();
+
+        // Simulate a detached head (as after a failed midnight rollover).
+        store.conn().execute_batch("DETACH DATABASE calls").unwrap();
+        {
+            let mut head = store.calls_head.lock().unwrap();
+            head.attached = false;
+            head.retry_at = None;
+        }
+        // First ensure_calls_attached heals immediately.
+        store.ensure_calls_attached();
+        assert!(store.calls_head.lock().unwrap().attached);
+
+        // Pointing at a directory path fails attach and sets the 60s retry backoff.
+        let bad_dir = dir.path().join("not-a-db-file");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        store.conn().execute_batch("DETACH DATABASE calls").unwrap();
+        {
+            let mut head = store.calls_head.lock().unwrap();
+            head.attached = false;
+            head.path = Some(bad_dir);
+            head.retry_at = None;
+        }
+        store.ensure_calls_attached();
+        {
+            let head = store.calls_head.lock().unwrap();
+            assert!(!head.attached);
+            assert!(head.retry_at.is_some());
+        }
+        // Subsequent call during the backoff window is a fast no-op.
+        store.ensure_calls_attached();
+        assert!(!store.calls_head.lock().unwrap().attached);
+    }
 }

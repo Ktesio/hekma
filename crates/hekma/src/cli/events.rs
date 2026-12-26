@@ -703,5 +703,56 @@ mod tests {
             None,
         );
         assert_eq!(classify(engine.as_ref()), ExitCode::NotFound);
+
+        // silent_note & try_reconnect_until deadline expiry.
+        assert!(silent_note(std::time::Duration::from_secs(45)).contains("45 s"));
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming().take(2) {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let body = r#"{"api":"hekma-control-api","version":"0.2.0","hekma_version":"0.13.0","features":[]}"#;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        std::fs::write(
+            dir.path().join("control.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "pid": std::process::id(),
+                "addr": addr.to_string(),
+                "token": "tok",
+                "hekma_version": env!("CARGO_PKG_VERSION"),
+                "autostarted": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut host = HostClient::find(dir.path()).expect("initial host");
+        let mut attempt = 0u32;
+        assert!(try_reconnect_until(
+            dir.path(),
+            &mut host,
+            &mut attempt,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        ));
+        assert!(attempt >= 1);
+        let empty = tempfile::tempdir().unwrap();
+        let mut attempt2 = 0u32;
+        assert!(!try_reconnect_until(
+            empty.path(),
+            &mut host,
+            &mut attempt2,
+            std::time::Instant::now(),
+        ));
+        let _ = srv.join();
     }
 }

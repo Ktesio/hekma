@@ -1388,4 +1388,60 @@ mod tests {
         assert!(text.contains("hekma agent stop coder"), "{text}");
         assert!(err.is::<AgentOpenFailed>());
     }
+
+    #[test]
+    fn open_app_profiles_cover_all_supported_agents_and_provider_env_vars() {
+        for (cmd, expected) in [
+            ("opencode", OpenAppProfile::Opencode),
+            ("claude", OpenAppProfile::Claude),
+            ("claude-agent-acp", OpenAppProfile::Claude),
+            ("codex", OpenAppProfile::Codex),
+            ("codex-acp", OpenAppProfile::Codex),
+            ("gemini", OpenAppProfile::Gemini),
+            ("aider", OpenAppProfile::Aider),
+            ("goose", OpenAppProfile::Goose),
+            ("hermes", OpenAppProfile::Hermes),
+            ("hermes-acp", OpenAppProfile::Hermes),
+        ] {
+            let p = OpenAppProfile::from_command(cmd).expect(cmd);
+            assert_eq!(p, expected, "{cmd}");
+            let _ = p.default_provider_format();
+            let _ = p.interactive_exec(cmd);
+            let _ = p.launch_args("ses_1", Path::new("/work"));
+            let _ = p.launch_args("", Path::new("/work"));
+        }
+        assert!(OpenAppProfile::from_command("unknown-tool").is_none());
+
+        // resolve_open_profile for native claude and acp hermes kinds.
+        let empty = effective_from_toml("");
+        assert_eq!(
+            resolve_open_profile("claude", Some(&empty)),
+            Some((OpenAppProfile::Claude, "claude".to_string()))
+        );
+        let acp_hermes = effective_from_toml("[acp]\ncommand = \"hermes-acp\"\n");
+        assert_eq!(
+            resolve_open_profile("acp", Some(&acp_hermes)),
+            Some((OpenAppProfile::Hermes, "hermes-acp".to_string()))
+        );
+        assert!(resolve_open_profile("mock", Some(&empty)).is_none());
+
+        // provider_env_vars across openai, anthropic, gemini.
+        assert_eq!(
+            provider_env_vars(OpenAppProfile::Codex, &empty),
+            ("OPENAI_BASE_URL", "OPENAI_API_KEY")
+        );
+        assert_eq!(
+            provider_env_vars(OpenAppProfile::Claude, &empty),
+            ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY")
+        );
+        assert_eq!(
+            provider_env_vars(OpenAppProfile::Gemini, &empty),
+            ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY")
+        );
+        let override_cfg = effective_from_toml("[provider]\nformat = \"anthropic\"\n");
+        assert_eq!(
+            provider_env_vars(OpenAppProfile::Opencode, &override_cfg),
+            ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY")
+        );
+    }
 }

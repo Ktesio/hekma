@@ -3151,4 +3151,118 @@ mod tests {
             Err(ConfigError::InvalidValue { .. })
         ));
     }
+
+    #[test]
+    fn phase2b_provider_format_claude_and_acp_permission_keys_validate_and_resolve() {
+        // ProviderFormat parsing and env mappings.
+        assert_eq!(
+            ProviderFormat::parse("openai"),
+            Some(ProviderFormat::OpenAi)
+        );
+        assert_eq!(
+            ProviderFormat::parse(" Anthropic "),
+            Some(ProviderFormat::Anthropic)
+        );
+        assert_eq!(
+            ProviderFormat::parse("GEMINI"),
+            Some(ProviderFormat::Gemini)
+        );
+        assert_eq!(ProviderFormat::parse("bedrock"), None);
+
+        assert_eq!(ProviderFormat::OpenAi.base_url_env_var(), "OPENAI_BASE_URL");
+        assert_eq!(
+            ProviderFormat::Anthropic.base_url_env_var(),
+            "ANTHROPIC_BASE_URL"
+        );
+        assert_eq!(
+            ProviderFormat::Gemini.base_url_env_var(),
+            "GOOGLE_GEMINI_BASE_URL"
+        );
+        assert_eq!(ProviderFormat::OpenAi.api_key_env_var(), "OPENAI_API_KEY");
+        assert_eq!(
+            ProviderFormat::Anthropic.api_key_env_var(),
+            "ANTHROPIC_API_KEY"
+        );
+        assert_eq!(ProviderFormat::Gemini.api_key_env_var(), "GEMINI_API_KEY");
+
+        // AcpPermissionMode parsing.
+        assert_eq!(
+            AcpPermissionMode::parse("deny"),
+            Some(AcpPermissionMode::Deny)
+        );
+        assert_eq!(
+            AcpPermissionMode::parse(" ASK "),
+            Some(AcpPermissionMode::Ask)
+        );
+        assert_eq!(AcpPermissionMode::parse("allow"), None);
+
+        // Effective resolvers: defaults, integer/string values, and clamps.
+        let empty = resolve(one_layer(SourceLayer::Instance, ""));
+        assert_eq!(resolve_provider_format(&empty), ProviderFormat::OpenAi);
+        assert_eq!(resolve_acp_permission_mode(&empty), AcpPermissionMode::Deny);
+        assert_eq!(
+            resolve_acp_handshake_timeout(&empty),
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(
+            resolve_acp_permission_timeout(&empty),
+            std::time::Duration::from_secs(120)
+        );
+
+        let configured = resolve(one_layer(
+            SourceLayer::Instance,
+            "[provider]\nformat = \"anthropic\"\n[acp]\npermission_mode = \"ask\"\nhandshake_timeout_secs = 45\npermission_timeout_secs = \"300\"\n",
+        ));
+        assert_eq!(
+            resolve_provider_format(&configured),
+            ProviderFormat::Anthropic
+        );
+        assert_eq!(
+            resolve_acp_permission_mode(&configured),
+            AcpPermissionMode::Ask
+        );
+        assert_eq!(
+            resolve_acp_handshake_timeout(&configured),
+            std::time::Duration::from_secs(45)
+        );
+        assert_eq!(
+            resolve_acp_permission_timeout(&configured),
+            std::time::Duration::from_secs(300)
+        );
+
+        let clamped = resolve(one_layer(
+            SourceLayer::Instance,
+            "[acp]\nhandshake_timeout_secs = \"999\"\npermission_timeout_secs = 1\n",
+        ));
+        assert_eq!(
+            resolve_acp_handshake_timeout(&clamped),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            resolve_acp_permission_timeout(&clamped),
+            std::time::Duration::from_secs(5)
+        );
+
+        // Write-time validation for all 5 keys (valid & invalid arms).
+        assert!(validate_write(PROVIDER_FORMAT_KEY, "gemini").is_ok());
+        assert!(validate_write(PROVIDER_FORMAT_KEY, "unknown").is_err());
+
+        assert!(validate_write(CLAUDE_COMMAND_KEY, "claude").is_ok());
+        assert!(validate_write(CLAUDE_COMMAND_KEY, "   ").is_err());
+        assert!(validate_write(CLAUDE_COMMAND_KEY, "secret:BIN").is_err());
+
+        assert!(validate_write(ACP_HANDSHAKE_TIMEOUT_SECS_KEY, "30").is_ok());
+        assert!(validate_write(ACP_HANDSHAKE_TIMEOUT_SECS_KEY, "0").is_err());
+        assert!(validate_write(ACP_HANDSHAKE_TIMEOUT_SECS_KEY, "301").is_err());
+        assert!(validate_write(ACP_HANDSHAKE_TIMEOUT_SECS_KEY, "abc").is_err());
+
+        assert!(validate_write(ACP_PERMISSION_MODE_KEY, "ask").is_ok());
+        assert!(validate_write(ACP_PERMISSION_MODE_KEY, "deny").is_ok());
+        assert!(validate_write(ACP_PERMISSION_MODE_KEY, "auto").is_err());
+
+        assert!(validate_write(ACP_PERMISSION_TIMEOUT_SECS_KEY, "60").is_ok());
+        assert!(validate_write(ACP_PERMISSION_TIMEOUT_SECS_KEY, "4").is_err());
+        assert!(validate_write(ACP_PERMISSION_TIMEOUT_SECS_KEY, "601").is_err());
+        assert!(validate_write(ACP_PERMISSION_TIMEOUT_SECS_KEY, "nope").is_err());
+    }
 }
