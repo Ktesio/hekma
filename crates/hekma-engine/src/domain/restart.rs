@@ -179,19 +179,20 @@ impl BackoffSchedule {
         Duration::from_nanos(clamped.min(u64::MAX as u128) as u64)
     }
 
-    /// [`Self::delay_for`] with ±20% jitter (Phase 3B / PR 3.5) to prevent
-    /// thundering-herd restarts after a shared upstream or host fault. Clamped
-    /// to `[1ms, self.cap]`. Deterministic given `jitter_seed` for unit tests.
+    /// [`Self::delay_for`] with +0..25% positive jitter (Phase 3B / PR 3.5) to
+    /// prevent thundering-herd restarts after a shared upstream or host fault
+    /// while preserving the AD-15 floor (`delay >= base`) and cap (`<= cap`).
+    /// Deterministic given `jitter_seed` for unit tests.
     pub fn delay_for_jittered(&self, consecutive_failures: u32, jitter_seed: u64) -> Duration {
         let base = self.delay_for(consecutive_failures);
         let base_ms = base.as_millis() as u64;
         if base_ms == 0 {
             return base;
         }
-        // Spread in [-20%, +20%]: map seed % 41 -> -20..=+20 percent.
-        let pct_offset = (jitter_seed % 41) as i64 - 20;
-        let delta = (base_ms as i128 * pct_offset as i128) / 100;
-        let jittered_ms = (base_ms as i128 + delta).max(1) as u64;
+        // Spread in [0%, +25%]: map seed % 26 -> 0..=25 percent, clamped to self.cap.
+        let pct_offset = jitter_seed % 26;
+        let delta = ((base_ms as u128 * pct_offset as u128) / 100) as u64;
+        let jittered_ms = base_ms.saturating_add(delta);
         let cap_ms = (self.cap.as_millis() as u64).max(1);
         Duration::from_millis(jittered_ms.min(cap_ms))
     }
@@ -488,13 +489,14 @@ mod tests {
         for seed in 0..50u64 {
             let d1 = sched.delay_for_jittered(1, seed);
             assert!(
-                d1 >= Duration::from_millis(800) && d1 <= Duration::from_millis(1200),
+                d1 >= Duration::from_millis(1000) && d1 <= Duration::from_millis(1250),
                 "attempt 1 jitter out of bounds: {d1:?}"
             );
             let d_cap = sched.delay_for_jittered(20, seed);
-            assert!(
-                d_cap >= Duration::from_secs(48) && d_cap <= Duration::from_secs(60),
-                "capped jitter out of bounds: {d_cap:?}"
+            assert_eq!(
+                d_cap,
+                Duration::from_secs(60),
+                "capped jitter must remain clamped at cap: {d_cap:?}"
             );
         }
     }
