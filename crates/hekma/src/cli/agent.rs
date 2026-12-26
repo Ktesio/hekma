@@ -2502,7 +2502,10 @@ pub fn logs(name: &str, args: LogsArgs) -> Result<(), Box<dyn std::error::Error>
         raw_cursor = next_raw_cursor;
 
         let status = facade.instance_status(name).map_err(map_engine_error)?;
-        if status.instance.state != LifecycleState::Running {
+        if !matches!(
+            status.instance.state,
+            LifecycleState::Running | LifecycleState::Stopping
+        ) {
             // Test-only drain-entry marker (LOGS_FOLLOW_DRAIN_MARKER_ENV):
             // the observable proof the steady-state loop has ended — the
             // status check above already ran, so no steady-state read can
