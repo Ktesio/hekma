@@ -420,10 +420,16 @@ fn only_the_commit_choke_point_writes_the_usage_ledger() {
             if trimmed.starts_with("//")
                 || trimmed.contains("fn record_usage_event(")
                 || trimmed.contains("fn insert_usage(")
+                || trimmed.contains("fn insert_usage_with_rollups(")
+                || trimmed.contains("fn insert_usage_with_rollups_and_extra_cost(")
             {
                 continue;
             }
-            if line.contains("record_usage_event(") || line.contains("insert_usage(") {
+            if line.contains("record_usage_event(")
+                || line.contains("insert_usage(")
+                || line.contains("insert_usage_with_rollups(")
+                || line.contains("insert_usage_with_rollups_and_extra_cost(")
+            {
                 writer_files.insert(
                     path.strip_prefix(&src)
                         .unwrap_or(path)

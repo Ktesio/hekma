@@ -1003,7 +1003,7 @@ fn fold_and_evaluate_windows(
     let mut tripped_bindings: Vec<(String, BreachDimension, String, BreachAction)> = Vec::new();
 
     for (scope_kind, scope_key, totals) in scope_checks {
-        let breaches = super::WindowBudgetEvaluator::evaluate(
+        let breaches = super::WindowBudgetEvaluator::evaluate_windows(
             scope_kind,
             &scope_key,
             &buckets,

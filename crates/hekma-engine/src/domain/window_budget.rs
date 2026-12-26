@@ -384,7 +384,7 @@ impl WindowBudgetEvaluator {
     ///   `binding-cumulative` (only when `scope_kind == Binding`).
     /// - Dollar ceilings are inert unless `priced` is `true` (AD-8).
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate(
+    pub fn evaluate_windows(
         scope_kind: WindowScopeKind,
         scope_key: &str,
         buckets: &UtcBuckets,
@@ -517,7 +517,7 @@ mod tests {
 
         // Priced: hourly token, daily token, and daily dollar all fire without
         // hourly shadowing daily (AI-55 M3).
-        let fired = WindowBudgetEvaluator::evaluate(
+        let fired = WindowBudgetEvaluator::evaluate_windows(
             WindowScopeKind::Instance,
             "coder",
             &b1,
@@ -538,7 +538,7 @@ mod tests {
         assert_eq!(fired[2].action, BreachAction::Block);
 
         // Next hour has a distinct latch scope key (automatic window re-arm).
-        let fired_next = WindowBudgetEvaluator::evaluate(
+        let fired_next = WindowBudgetEvaluator::evaluate_windows(
             WindowScopeKind::Instance,
             "coder",
             &b2,
@@ -569,7 +569,7 @@ mod tests {
         };
 
         // On Instance scope, binding-cumulative fields do not fire.
-        let inst = WindowBudgetEvaluator::evaluate(
+        let inst = WindowBudgetEvaluator::evaluate_windows(
             WindowScopeKind::Instance,
             "coder",
             &b,
@@ -582,7 +582,7 @@ mod tests {
         assert!(inst.is_empty());
 
         // On Binding scope, both fire.
-        let bind = WindowBudgetEvaluator::evaluate(
+        let bind = WindowBudgetEvaluator::evaluate_windows(
             WindowScopeKind::Binding,
             "team-alpha",
             &b,
@@ -643,7 +643,7 @@ mod tests {
             monthly_tokens: 250,
             ..WindowTotals::default()
         };
-        let breaches = WindowBudgetEvaluator::evaluate(
+        let breaches = WindowBudgetEvaluator::evaluate_windows(
             WindowScopeKind::Instance,
             "coder",
             &b,
