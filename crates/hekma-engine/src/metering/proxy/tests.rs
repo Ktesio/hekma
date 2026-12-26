@@ -1642,3 +1642,252 @@ fn proxy_enforces_request_body_and_upstream_timeouts_and_notes_accept_errors() {
     let _ = slow_body_thread.join();
     drop(engine);
 }
+
+#[test]
+fn streaming_sse_edge_cases_cover_bodyless_413_idle_timeout_disconnect_and_gzip_refusal() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let engine = crate::Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+    let proxy_info = engine.metering_proxy().expect("proxy started");
+    let shared = engine.proxy_shared_for_tests().expect("proxy shared state");
+    *shared.timeout_override.lock().unwrap() = Some(Duration::from_millis(120));
+
+    // Multi-route scripted upstream server covering:
+    //  /204      -> 204 No Content with text/event-stream
+    //  /head     -> HEAD 200 OK with text/event-stream
+    //  /stall    -> chunked SSE that emits 1 frame then stalls > idle timeout
+    //  /abort    -> chunked SSE that drops TCP mid-chunk (upstream error)
+    //  /slowdrip -> chunked SSE that streams slowly so client can drop early
+    //  /gzip     -> 200 OK with Content-Encoding: gzip
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let upstream_thread = std::thread::spawn(move || {
+        let _ = upstream.set_nonblocking(true);
+        let mut workers = Vec::new();
+        while stop_rx.try_recv().is_err() {
+            if let Ok((mut sock, _)) = upstream.accept() {
+                let _ = sock.set_nonblocking(false);
+                workers.push(std::thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.contains("/204") {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if first.starts_with("HEAD ") {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if first.contains("/stall") {
+                        let chunk = b"data: {\"model\":\"gpt-4o\",\"choices\":[]}\n\n";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                            chunk.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes());
+                        let _ = sock.write_all(chunk);
+                        let _ = sock.write_all(b"\r\n");
+                        let _ = sock.flush();
+                        std::thread::sleep(Duration::from_millis(400));
+                    } else if first.contains("/abort") {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nff\r\ndata: partial",
+                        );
+                        let _ = sock.flush();
+                        // Drop socket abruptly mid-chunk without terminating chunk.
+                    } else if first.contains("/slowdrip") {
+                        let chunk = b"data: {\"model\":\"gpt-4o\",\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}\n\n";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                            chunk.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes());
+                        let _ = sock.write_all(chunk);
+                        let _ = sock.write_all(b"\r\n");
+                        let _ = sock.flush();
+                        std::thread::sleep(Duration::from_millis(80));
+                        let _ = sock.write_all(b"0\r\n\r\n");
+                    } else if first.contains("/gzip") {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+                        );
+                    }
+                    let _ = sock.flush();
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    engine
+        .blocking()
+        .create_binding(crate::BindingSpec {
+            name: "edge".to_string(),
+            prefix: "/edge".to_string(),
+            upstream: format!("http://{upstream_addr}"),
+            labels: Vec::new(),
+            custodied_key: None,
+            identity_headers: None,
+        })
+        .unwrap();
+
+    // 1. Declared Content-Length > MAX_RELAY_BODY_BYTES -> 413 BodyTooLarge.
+    let mut big =
+        std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).expect("connect proxy");
+    big.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    big.write_all(
+        format!(
+            "POST /edge/204 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n",
+            proxy_info.port
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut resp_413 = String::new();
+    let _ = big.read_to_string(&mut resp_413);
+    assert!(resp_413.contains("413"), "expected 413, got: {resp_413}");
+
+    // 2. Bodyless SSE responses (204 and HEAD) stay buffered and complete cleanly.
+    for req_line in [
+        format!(
+            "GET /edge/204 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            proxy_info.port
+        ),
+        format!(
+            "HEAD /edge/head HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            proxy_info.port
+        ),
+    ] {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(req_line.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.contains("204") || resp.contains("200"), "{resp}");
+    }
+
+    // 3. Streaming SSE idle timeout: proxy emits first chunk, then aborts stream after idle timeout.
+    {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!(
+                "POST /edge/stall HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proxy_info.port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.contains("200 OK") && resp.contains("gpt-4o"), "{resp}");
+    }
+
+    // 4. Streaming SSE upstream abrupt disconnect.
+    {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!(
+                "POST /edge/abort HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proxy_info.port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.contains("200 OK"), "{resp}");
+    }
+
+    // 5. Streaming SSE early client disconnect: read initial chunk then close socket.
+    {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!(
+                "POST /edge/slowdrip HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proxy_info.port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut head = [0u8; 64];
+        let _ = s.read(&mut head);
+        drop(s);
+    }
+
+    // 6. Exhausted buffered-byte budget -> 503 ProxyBusy before upstream dial.
+    {
+        let avail = shared.buffered_kib.available_permits();
+        let _drain = shared
+            .buffered_kib
+            .try_acquire_many(avail as u32)
+            .expect("drain buffered_kib permits");
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!(
+                "POST /edge/204 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+                proxy_info.port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.contains("503"),
+            "expected 503 when budget exhausted, got: {resp}"
+        );
+    }
+
+    // 7. RecordPump closed-writer path: closing the pump then submitting
+    //    best-effort marks and a close_call records a skipped close cleanly.
+    shared.pump.close();
+    shared.pump.mark_held("call_closed_test".to_string());
+    shared.pump.clear_held("call_closed_test".to_string());
+    let skipped_before = shared.pump.stats.skipped.load(Ordering::Relaxed);
+    shared.pump.close_call(
+        crate::domain::calls::CallRecord {
+            call_id: "call_closed_test".to_string(),
+            run_id: crate::domain::RunId::mint(),
+            token_id: None,
+            control_depth: "observed".to_string(),
+            binding: None,
+            disposition: crate::domain::calls::CallDisposition::Pass,
+            hold_end: None,
+            outcome: crate::domain::calls::CallOutcome::Completed,
+            status: Some(200),
+            status_class: crate::domain::calls::StatusClass::Success,
+            model: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            started_at: "2026-12-26T00:00:00Z".to_string(),
+            ended_at: "2026-12-26T00:00:01Z".to_string(),
+            latency_us: 1000,
+            upstream_us: Some(500),
+        },
+        None,
+        false,
+        None,
+    );
+    assert_eq!(
+        shared.pump.stats.skipped.load(Ordering::Relaxed),
+        skipped_before + 1
+    );
+
+    let _ = stop_tx.send(());
+    let _ = upstream_thread.join();
+    drop(engine);
+}

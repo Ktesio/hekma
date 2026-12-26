@@ -1445,4 +1445,96 @@ mod tests {
             br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":"bad"}}"#;
         assert_eq!(parse_response_usage_and_model(bad_details, false).0, None);
     }
+
+    #[test]
+    fn multi_provider_edge_cases_cover_responses_gemini_anthropic_and_sse_overflow_paths() {
+        // contains_bytes empty needle always matches.
+        assert!(contains_bytes(b"anything", b""));
+        assert!(contains_bytes(b"", b""));
+
+        // parse_response_usage_and_model falls back to Gemini modelVersion when model is absent/empty.
+        let gemini_json = br#"{"model":"","modelVersion":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":40,"thoughtsTokenCount":12,"cachedContentTokenCount":10}}"#;
+        assert_eq!(
+            parse_response_usage_and_model(gemini_json, false),
+            (Some((40, 12, 10)), Some("gemini-2.5-pro".to_string()))
+        );
+        // Gemini rejecting neither candidates nor thoughts, and rejecting cached > input.
+        let gemini_no_out = br#"{"usageMetadata":{"promptTokenCount":40}}"#;
+        assert_eq!(parse_openai_usage(gemini_no_out), None);
+        let gemini_bad_cache = br#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"cachedContentTokenCount":11}}"#;
+        assert_eq!(parse_openai_usage(gemini_bad_cache), None);
+
+        // OpenAI Responses API edge cases: null details, missing cached_tokens, non-object details, cached > input.
+        let resp_null =
+            br#"{"usage":{"input_tokens":20,"output_tokens":7,"input_tokens_details":null}}"#;
+        assert_eq!(parse_openai_usage(resp_null), Some((20, 7, 0)));
+        let resp_empty_details =
+            br#"{"usage":{"input_tokens":20,"output_tokens":7,"input_tokens_details":{}}}"#;
+        assert_eq!(parse_openai_usage(resp_empty_details), Some((20, 7, 0)));
+        let resp_bad_details =
+            br#"{"usage":{"input_tokens":20,"output_tokens":7,"input_tokens_details":"oops"}}"#;
+        assert_eq!(parse_openai_usage(resp_bad_details), None);
+        let resp_cached_gt_input = br#"{"usage":{"input_tokens":5,"output_tokens":7,"input_tokens_details":{"cached_tokens":9}}}"#;
+        assert_eq!(parse_openai_usage(resp_cached_gt_input), None);
+
+        // SSE: CRLF split across chunks (\r at end of chunk 1, \n at start of chunk 2) + comments.
+        let mut tap = SseUsageTap::new();
+        tap.feed(b": keep-alive comment\r");
+        tap.feed(b"\ndata: {\"response\":{\"usage\":{\"input_tokens\":30,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":4}}}}\r");
+        tap.feed(b"\n\r\n");
+        tap.finish();
+        assert_eq!(tap.usage(), Some((30, 9, 4)));
+
+        // SSE: Gemini usageMetadata stream.
+        let gemini_sse = b"data: {\"modelVersion\":\"gemini-2.5-flash\",\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":5,\"cachedContentTokenCount\":10}}\n\n";
+        assert_eq!(
+            parse_response_usage_and_model(gemini_sse, true),
+            (Some((50, 20, 10)), Some("gemini-2.5-flash".to_string()))
+        );
+
+        // SSE: Anthropic message_delta with explicit input_tokens (no message_start),
+        // cache_creation_input_tokens, cache_read_input_tokens, and malformed variants.
+        let explicit_delta = concat!(
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":30,\"output_tokens\":40}}\n\n",
+        );
+        assert_eq!(
+            parse_response_usage_and_model(explicit_delta.as_bytes(), true).0,
+            Some((150, 40, 30))
+        );
+        // message_delta missing output_tokens, malformed input_tokens, malformed cache_creation_input_tokens.
+        let bad_deltas = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":12}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":-1,\"output_tokens\":2}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"cache_creation_input_tokens\":-5,\"output_tokens\":3}}\n\n",
+        );
+        assert_eq!(
+            parse_response_usage_and_model(bad_deltas.as_bytes(), true).0,
+            Some((10, 1, 0))
+        );
+
+        // SSE: single-chunk line exceeding MAX_SSE_EVENT_BYTES (empty line_buf path)
+        // AND multi-line data accumulation exceeding MAX_SSE_EVENT_BYTES (data_buf overflow path).
+        let mut tap2 = SseUsageTap::new();
+        let mut huge_single_line = Vec::with_capacity(MAX_SSE_EVENT_BYTES + 32);
+        huge_single_line.extend_from_slice(b"data: ");
+        huge_single_line.resize(MAX_SSE_EVENT_BYTES + 16, b'a');
+        huge_single_line.extend_from_slice(b"\n\n");
+        tap2.feed(&huge_single_line);
+
+        // Multi-line data: two lines each <= MAX_SSE_EVENT_BYTES whose sum exceeds it.
+        let half = (MAX_SSE_EVENT_BYTES / 2) + 128;
+        let mut line = Vec::with_capacity(half + 16);
+        line.extend_from_slice(b"data: ");
+        line.resize(half + 6, b'b');
+        line.push(b'\n');
+        tap2.feed(&line);
+        tap2.feed(&line);
+        // A third line after event_overflow is already set is also ignored cleanly.
+        tap2.feed(b"data: ignored\n\n");
+        tap2.feed(b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n");
+        tap2.finish();
+        assert_eq!(tap2.usage(), Some((3, 4, 0)));
+    }
 }

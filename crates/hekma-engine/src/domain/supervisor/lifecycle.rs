@@ -125,8 +125,8 @@ impl Supervisor {
         registry.lookup(&name).map_err(registry_to_engine)
     }
 
-    /// Apply ±20% jitter for production backoff schedules (`base >= 1s`) while
-    /// keeping fast scaled test schedules deterministic.
+    /// Apply +0..25% positive jitter for production backoff schedules
+    /// (`base >= 1s`) while keeping fast scaled test schedules deterministic.
     pub(super) fn backoff_delay_with_production_jitter(&self, attempt: u32) -> Duration {
         if self.shared.backoff.base() >= Duration::from_secs(1) {
             let seed = std::time::SystemTime::now()
