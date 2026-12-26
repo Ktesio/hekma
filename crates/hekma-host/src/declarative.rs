@@ -650,8 +650,100 @@ events = ["breach", "crash_loop"]
     #[test]
     fn lifecycle_hook_runs_and_reports_nonzero_exit() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(run_lifecycle_hook("pre_start", "true", dir.path()).is_ok());
+        // `echo ok` and `exit 7` work identically under both `sh -c` and `cmd /C`.
+        assert!(run_lifecycle_hook("pre_start", "echo ok", dir.path()).is_ok());
         let err = run_lifecycle_hook("pre_start", "exit 7", dir.path()).unwrap_err();
         assert!(err.contains("7"), "{err}");
+    }
+
+    #[test]
+    fn declarative_validation_rejects_bad_configs_and_reconciles_updates_and_agents() {
+        // Policy without selector (other than default) rejected.
+        assert!(DeclarativeConfig::parse_toml("[policies.bad]\ntokens_per_run = 10\n").is_err());
+        // Agent without kind or manifest rejected.
+        assert!(DeclarativeConfig::parse_toml("[agents.empty]\nautostart = false\n").is_err());
+        // Invalid alert URL rejected.
+        assert!(DeclarativeConfig::parse_toml(
+            "[[alerts]]\nkind = \"webhook\"\nurl = \"http://remote.example/hook\"\n"
+        )
+        .is_err());
+
+        // load_file reads from disk and fails cleanly on missing path.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(DeclarativeConfig::load_file(&dir.path().join("missing.toml")).is_err());
+        let cfg_path = dir.path().join("hekma.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[policies.default]
+tokens_hourly = 1000
+tokens_daily = 5000
+tokens_monthly = 50000
+dollars_hourly = "1.00"
+dollars_daily = "10.00"
+dollars_monthly = "100.00"
+binding_tokens_cumulative = 100000
+binding_dollars_cumulative = "250.00"
+scent_check = "shadow"
+
+[bindings.b1]
+prefix = "/b1"
+upstream = "https://api.openai.com"
+labels = { env = "dev" }
+
+[agents.bot]
+kind = "mock"
+restart_policy = "never"
+config = { model = "gpt-4o" }
+pre_start = "echo starting"
+"#,
+        )
+        .unwrap();
+        let cfg = DeclarativeConfig::load_file(&cfg_path).unwrap();
+        let engine = hekma_engine::Engine::open(Some(dir.path().to_path_buf())).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let r1 = apply_declarative(&engine, &cfg, false).await.unwrap();
+            assert!(r1
+                .actions
+                .iter()
+                .any(|a| a.resource == "agent" && a.action == "create"));
+
+            // Changing binding labels triggers a binding update; updating agent
+            // config updates effective_config.
+            let mut updated = cfg.clone();
+            updated
+                .bindings
+                .get_mut("b1")
+                .unwrap()
+                .labels
+                .insert("env".into(), "prod".into());
+            updated
+                .agents
+                .get_mut("bot")
+                .unwrap()
+                .config
+                .insert("model".into(), "gpt-4.1".into());
+            let r2 = apply_declarative(&engine, &updated, false).await.unwrap();
+            assert!(r2
+                .actions
+                .iter()
+                .any(|a| a.resource == "binding" && a.action == "update"));
+            let eff = engine
+                .effective_config("bot", hekma_engine::ConfigLayer::empty())
+                .await
+                .unwrap();
+            assert_eq!(
+                eff.get("model").map(|v| v.display()),
+                Some("gpt-4.1".into())
+            );
+
+            // Enabling autostart runs the pre_start hook and surfaces start errors cleanly.
+            updated.agents.get_mut("bot").unwrap().autostart = true;
+            let start_err = apply_declarative(&engine, &updated, false)
+                .await
+                .unwrap_err();
+            assert!(start_err.contains("start agent `bot`"), "{start_err}");
+        });
     }
 }

@@ -455,4 +455,149 @@ mod tests {
             .to_ascii_lowercase()
             .contains("x-hekma-signature-256: sha256="));
     }
+
+    #[tokio::test]
+    async fn sink_validation_event_classification_and_dispatcher_end_to_end() {
+        // Validation error arms + wants() filter matching.
+        let bad_kind = AlertSinkConfig {
+            kind: "pager".into(),
+            url: "https://hooks.example/a".into(),
+            secret: None,
+            events: vec![],
+        };
+        assert!(bad_kind.validate().is_err());
+        let bad_url = AlertSinkConfig {
+            kind: "slack".into(),
+            url: "http://example.com/hook".into(),
+            secret: None,
+            events: vec![],
+        };
+        assert!(bad_url.validate().is_err());
+        let bad_ev = AlertSinkConfig {
+            kind: "discord".into(),
+            url: "https://discord.com/api/webhooks/1".into(),
+            secret: None,
+            events: vec!["bogus".into()],
+        };
+        assert!(bad_ev.validate().is_err());
+
+        let good = AlertSinkConfig {
+            kind: "webhook".into(),
+            url: "http://127.0.0.1:9/hook".into(),
+            secret: None,
+            events: vec!["breach".into(), "hold".into()],
+        };
+        assert!(good.validate().is_ok());
+        assert!(good.wants("breach"));
+        assert!(!good.wants("bypass"));
+
+        // Event classification across breach, failed transition, bypass, held, and ignored.
+        let breach_ev = EngineEvent::BudgetBreach(hekma_engine::BudgetBreachEvent {
+            schema_version: 1,
+            instance: Some("bot".into()),
+            run_id: "run_1".into(),
+            dimension: hekma_engine::BreachDimension::Tokens,
+            scope: hekma_engine::BreachScope::PerRun,
+            observed: 500,
+            limit: 100,
+            dollar_limit: None,
+            dollar_observed: None,
+            estimate_label: None,
+            action: hekma_engine::BreachAction::Block,
+            metering_source: "engine-observed".into(),
+            at: "2026-12-26T00:00:00Z".into(),
+            control_depth: None,
+            policy: None,
+            labels: Vec::new(),
+        });
+        assert_eq!(classify_event(&breach_ev).unwrap().category, "breach");
+
+        let failed_ev = EngineEvent::Transition(hekma_engine::TransitionEvent {
+            schema_version: 1,
+            instance: "bot".into(),
+            prior_state: hekma_engine::LifecycleState::Running,
+            new_state: hekma_engine::LifecycleState::Failed,
+            cause: hekma_engine::TransitionCause::StopGraceful,
+            at: "2026-12-26T00:00:00Z".into(),
+        });
+        assert_eq!(classify_event(&failed_ev).unwrap().category, "crash_loop");
+
+        let make_run_ev =
+            |change: RunEventKind, status: hekma_engine::RunStatus, cause: Option<&str>| {
+                EngineEvent::Run(hekma_engine::RunEvent {
+                    schema_version: 1,
+                    change,
+                    run_id: hekma_engine::RunId::mint(),
+                    parent_run_id: None,
+                    instance: Some("bot".into()),
+                    control_depth: hekma_engine::ControlDepth::Observed,
+                    wire_path: true,
+                    status,
+                    prior_status: None,
+                    prior_control_depth: None,
+                    prior_wire_path: None,
+                    anomalies: Vec::new(),
+                    labels: Vec::new(),
+                    prior_labels: None,
+                    limits: None,
+                    prior_limits: None,
+                    limits_layer: None,
+                    cause: cause.map(str::to_string),
+                    policies: Vec::new(),
+                    silent_ends_at: None,
+                    at: "2026-12-26T00:00:00Z".into(),
+                })
+            };
+        let bypass_ev = make_run_ev(
+            RunEventKind::BypassDetected,
+            hekma_engine::RunStatus::Active,
+            Some("api.openai.com:443"),
+        );
+        assert_eq!(classify_event(&bypass_ev).unwrap().category, "bypass");
+
+        let hold_ev = make_run_ev(
+            RunEventKind::StatusChanged,
+            hekma_engine::RunStatus::Held,
+            None,
+        );
+        assert_eq!(classify_event(&hold_ev).unwrap().category, "hold");
+
+        // AlertDispatcher receives an event over broadcast and delivers to a loopback server.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = done_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+            }
+        });
+        let (bcast_tx, bcast_rx) = broadcast::channel(8);
+        let sink = ResolvedAlertSink {
+            config: AlertSinkConfig {
+                kind: "slack".into(),
+                url: format!("http://{addr}/slack"),
+                secret: None,
+                events: vec!["breach".into()],
+            },
+            hmac_secret: None,
+        };
+        let diag_sink: DiagnosticSink =
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(std::io::sink())));
+        let dispatcher = AlertDispatcher::start(bcast_rx, vec![sink], false, diag_sink);
+        // Send an unmatched event (filtered out) and a matched breach event.
+        let _ = bcast_tx.send(bypass_ev);
+        let _ = bcast_tx.send(breach_ev);
+        let body = tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("webhook delivered in time")
+            .unwrap();
+        assert!(body.contains("Budget breach"), "{body}");
+        dispatcher.shutdown(Duration::from_secs(2)).await;
+    }
 }
