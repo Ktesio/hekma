@@ -225,7 +225,9 @@ fn serve_stops_a_running_agent_on_sigterm_and_exits_zero() {
     // Host on this state root; end it abruptly (agents survive, the crashed-
     // host shape) so the explicit serve below can take host.lock and adopt.
     helpers::kill_host(&state_dir);
-    let (mut serve, drainer) = spawn_serve(&state_dir);
+    // Ruling A4 (GA graduation): Unix defaults Handoff Mode to `on`; pass
+    // `--no-handoff` explicitly to exercise the SIGTERM-stops-agents drain.
+    let (mut serve, drainer) = spawn_serve_with(&state_dir, &["--no-handoff"]);
     let status = signal_and_wait(&mut serve, "with a running agent");
     assert_eq!(status.code(), Some(0), "the drain path exits 0: {status}");
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -329,7 +331,9 @@ fn a_repeated_sigterm_is_idempotent_one_drain() {
     // Host on this state root; end it abruptly (agents survive, the crashed-
     // host shape) so the explicit serve below can take host.lock and adopt.
     helpers::kill_host(&state_dir);
-    let (mut serve, drainer) = spawn_serve(&state_dir);
+    // Ruling A4 (GA graduation): pass `--no-handoff` explicitly so SIGTERM
+    // drains and stops the adopted agent rather than releasing it to its Shim.
+    let (mut serve, drainer) = spawn_serve_with(&state_dir, &["--no-handoff"]);
     // TWO signals, back to back: the drain must run exactly ONCE.
     for _ in 0..2 {
         let ok = Command::new("kill")

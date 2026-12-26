@@ -2221,14 +2221,19 @@ impl Supervisor {
         }
         self.note_outbox_append(append);
         self.publish(append.seq, EngineEvent::Transition(event.clone()));
+        let text = engine_transition_line_text(event);
+        let line = LogLine::new(name.as_str(), LogStream::Engine, text, event.at.clone());
         if let Some(capture) = log_capture {
-            let text = engine_transition_line_text(event);
-            capture.send_engine_line(LogLine::new(
-                name.as_str(),
-                LogStream::Engine,
-                text,
-                event.at.clone(),
-            ));
+            capture.send_engine_line(line);
+        } else if self.log_capture_mode() != LogCaptureMode::Off {
+            // Shim-launched agents run their output tailer inside the Shim
+            // process (so the engine's ProcHandle has no in-process LogCapture),
+            // yet the attributed log on disk still needs the engine's own
+            // lifecycle lines (`starting -> running`, `clean-exit`, etc.).
+            let path = registry.attributed_output_log_path(name);
+            if path.exists() {
+                crate::ports::append_engine_log_line(&path, self.log_capture_mode(), line);
+            }
         }
     }
 

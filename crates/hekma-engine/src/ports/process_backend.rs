@@ -774,6 +774,37 @@ pub(crate) fn write_stdin_bounded(
 /// the direct call [`LogCapture::send_engine_line`] makes (exactly one
 /// line) and because several existing unit tests already call it by this
 /// name.
+/// Append one engine lifecycle [`LogLine`] to `attributed_log_path`, honoring
+/// `mode` (`Full` writes the attributed line; `Metadata` writes a hashed
+/// [`MetadataLogRecord`]; `Off` is a no-op). Shared by [`LogCapture::send_engine_line`]
+/// and Shim-managed transitions whose output tailer lives inside the Shim process.
+pub(crate) fn append_engine_log_line(
+    attributed_log_path: &Path,
+    mode: LogCaptureMode,
+    line: LogLine,
+) {
+    match mode {
+        LogCaptureMode::Off => {}
+        LogCaptureMode::Metadata => {
+            let record = MetadataLogRecord {
+                schema_version: METADATA_RECORD_SCHEMA_VERSION,
+                record: "metadata".to_string(),
+                ts: line.at.clone(),
+                stream: line.stream,
+                attribution: line.instance.clone(),
+                byte_len: line.text.len() as u64,
+                sha256: sha256::to_hex(&sha256::digest(line.text.as_bytes())),
+            };
+            if let Ok(json) = serde_json::to_string(&record) {
+                append_json_lines(attributed_log_path, &[json]);
+            }
+        }
+        LogCaptureMode::Full => {
+            append_attributed_line(attributed_log_path, &line);
+        }
+    }
+}
+
 fn append_attributed_line(path: &Path, line: &LogLine) {
     append_attributed_lines(path, std::slice::from_ref(line));
 }
@@ -1137,26 +1168,7 @@ impl LogCapture {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.catch_up_locked(&mut cursors);
-        if self.mode == LogCaptureMode::Metadata {
-            // Metadata mode: FACTS about the engine line, never its content
-            // — same record shape as the tailer's, `stream: Engine`. (The
-            // instance log remains the machine-authoritative lifecycle
-            // record; this keeps the metadata capture complete.)
-            let record = MetadataLogRecord {
-                schema_version: METADATA_RECORD_SCHEMA_VERSION,
-                record: "metadata".to_string(),
-                ts: line.at.clone(),
-                stream: line.stream,
-                attribution: line.instance.clone(),
-                byte_len: line.text.len() as u64,
-                sha256: sha256::to_hex(&sha256::digest(line.text.as_bytes())),
-            };
-            if let Ok(json) = serde_json::to_string(&record) {
-                append_json_lines(&self.attributed_log_path, &[json]);
-            }
-            return;
-        }
-        append_attributed_line(&self.attributed_log_path, &line);
+        append_engine_log_line(&self.attributed_log_path, self.mode, line);
     }
 
     /// The tailer's current STDOUT cursor (bytes of the raw `agent.log` the

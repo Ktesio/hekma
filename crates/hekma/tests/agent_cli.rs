@@ -9908,11 +9908,15 @@ fn logs_follow_primes_only_the_bounded_backlog_window_and_names_the_skipped_coun
     let name = "rawprime";
 
     let m = fake_agent_manifest(&ctx.project_dir, &["--linger-ms", "600000"]);
-    let reg = run_hekma_agent_bounded(
+    // Ruling A4 (GA graduation): opt out of Shim for this test so killing the
+    // host below leaves NO attributed tailer running, exercising the raw
+    // between-hosts backlog-window fallback.
+    let reg = run_hekma_agent_bounded_with_env(
         &["agent", "register", name, "--manifest", m.to_str().unwrap()],
         &ctx.project_dir,
         state_dir,
         REGISTER_BOUND,
+        &[("HEKMA_SHIM", "0")],
     );
     assert!(!reg.timed_out, "register leg hung");
     assert!(reg.run.success, "stderr={}", reg.run.stderr);
@@ -9923,11 +9927,15 @@ fn logs_follow_primes_only_the_bounded_backlog_window_and_names_the_skipped_coun
         timeout_arg: "5".to_string(),
         armed: true,
     };
-    let started = run_hekma_agent_bounded(
+    // Ruling A4 (GA graduation): opt out of Shim for this test so killing the
+    // host below leaves NO attributed tailer running, exercising the raw
+    // between-hosts backlog-window fallback.
+    let started = run_hekma_agent_bounded_with_env(
         &["agent", "start", name, "--detach"],
         &ctx.project_dir,
         state_dir,
         LEG_BOUND,
+        &[("HEKMA_SHIM", "0")],
     );
     assert!(!started.timed_out, "the detached start leg hung");
     assert!(started.run.success, "stderr={}", started.run.stderr);
