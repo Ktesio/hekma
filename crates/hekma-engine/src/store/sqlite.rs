@@ -605,7 +605,19 @@ impl SqliteStore {
         // Keep temporary B-trees (sorting/GROUP BY) in memory instead of
         // spilling temp files to disk.
         let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        // Cap WAL file growth at 64 MiB after checkpoints so long-lived hosts
+        // never grow state.db-wal unboundedly on disk.
+        conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024i64)
+            .map_err(backend)?;
         Ok(())
+    }
+
+    /// Best-effort passive WAL checkpoint (non-blocking to concurrent readers),
+    /// called periodically during retention to reclaim WAL pages.
+    pub(crate) fn checkpoint_wal_passive(&self) {
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
     }
 
     /// Look up the internal row id for a name (used to scope ledger queries).
