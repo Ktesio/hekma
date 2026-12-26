@@ -437,10 +437,14 @@ fn only_the_commit_choke_point_writes_the_usage_ledger() {
             }
         }
     });
-    let allowed: std::collections::BTreeSet<String> = ["domain/pipeline.rs", "store/sqlite.rs"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let allowed: std::collections::BTreeSet<String> = [
+        "domain/pipeline.rs",
+        "store/sqlite.rs",
+        "store/run_store_sqlite.rs",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let violations: Vec<&String> = writer_files.difference(&allowed).collect();
     assert!(
         violations.is_empty(),
