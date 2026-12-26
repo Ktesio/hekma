@@ -867,4 +867,41 @@ mod tests {
             other => panic!("expected retryable connect error, got {other:?}"),
         }
     }
+
+    #[test]
+    fn load_ca_file_and_retry_after_validate_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.pem");
+        assert!(load_ca_file(&missing).is_err());
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        assert!(load_ca_file(&empty).unwrap_err().contains("holds no PEM"));
+
+        let malformed = dir.path().join("bad.pem");
+        std::fs::write(
+            &malformed,
+            "-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(load_ca_file(&malformed)
+            .unwrap_err()
+            .contains("not valid PEM"));
+
+        let unusable = vec![CertificateDer::from(vec![0u8, 1, 2, 3])];
+        assert!(tls_config(unusable).unwrap_err().contains("not usable"));
+
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("99"),
+        );
+        assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER));
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("not-a-number"),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
+    }
 }

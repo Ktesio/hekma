@@ -196,7 +196,38 @@ fn create_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
 /// process group on Unix; a detached new process group without a console on
 /// Windows, with the caller's own stdio kept out of the child's handle
 /// inheritance so a script capturing `hekma` never waits on the host).
+/// Maximum `serve.log` size (10 MiB) before rotation on host auto-start.
+const SERVE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Number of rotated `serve.log.<n>` backups retained.
+const SERVE_LOG_BACKUPS: usize = 3;
+
+/// Rotate `path` (`path` → `path.1` → … → `path.<backups>`) if its size is at
+/// least `max_bytes`. Best-effort so a rotation issue never blocks host start.
+fn rotate_log_if_oversize(path: &Path, max_bytes: u64, backups: usize) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() < max_bytes || backups == 0 {
+        return;
+    }
+    let suffix = |n: usize| -> PathBuf {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(format!(".{n}"));
+        PathBuf::from(s)
+    };
+    let _ = std::fs::remove_file(suffix(backups));
+    for idx in (1..backups).rev() {
+        let from = suffix(idx);
+        let to = suffix(idx + 1);
+        if from.exists() {
+            let _ = std::fs::rename(&from, &to);
+        }
+    }
+    let _ = std::fs::rename(path, suffix(1));
+}
+
 pub fn spawn_detached(exe: &Path, args: &[std::ffi::OsString], log: &Path) -> std::io::Result<u32> {
+    rotate_log_if_oversize(log, SERVE_LOG_MAX_BYTES, SERVE_LOG_BACKUPS);
     hekma_engine::spawn_detached_process(exe, args, log)
 }
 
@@ -310,5 +341,35 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn rotate_log_if_oversize_shifts_backups_and_caps_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("serve.log");
+        std::fs::write(&log, "0123456789").unwrap();
+        rotate_log_if_oversize(&log, 10, 2);
+        assert!(!log.exists(), "original moved to .1");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("serve.log.1")).unwrap(),
+            "0123456789"
+        );
+        std::fs::write(&log, "abcdefghij").unwrap();
+        rotate_log_if_oversize(&log, 10, 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("serve.log.1")).unwrap(),
+            "abcdefghij"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("serve.log.2")).unwrap(),
+            "0123456789"
+        );
+        std::fs::write(&log, "zzzzzzzzzz").unwrap();
+        rotate_log_if_oversize(&log, 10, 2);
+        assert!(!dir.path().join("serve.log.3").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("serve.log.2")).unwrap(),
+            "abcdefghij"
+        );
     }
 }

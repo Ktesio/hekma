@@ -1380,9 +1380,14 @@ async fn serve_resolved(
             shared.count(Refusal::CustodyUnavailable);
             return full_response(WireError::CustodyUnavailable.response());
         };
-        let scheme_https = uri.scheme_str() == Some("https");
+        let allow_insecure_http = entry
+            .declared
+            .as_ref()
+            .is_some_and(|pin| pin.allow_insecure_http);
+        let uri_str = uri.to_string();
         let origin_pinned =
-            scheme_https && crate::domain::custody::origins_equal(&uri.to_string(), &info.origin);
+            crate::domain::custody::origin_scheme_allowed(&uri_str, allow_insecure_http)
+                && crate::domain::custody::origins_equal(&uri_str, &info.origin);
         if !origin_pinned {
             drain_request_body(req.into_body()).await;
             guard.close(

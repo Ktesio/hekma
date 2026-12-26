@@ -1600,7 +1600,10 @@ impl Supervisor {
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .map_err(|e| e.to_string())
-            .and_then(|()| append_breach_event(&path, event));
+            .and_then(|()| {
+                rotate_file_if_oversize(&path, 10 * 1024 * 1024, 3);
+                append_breach_event(&path, event)
+            });
         if let Err(e) = mirrored {
             self.log_enforcement_diagnostic(
                 registry,
@@ -1687,6 +1690,32 @@ impl Supervisor {
     }
 }
 
+/// Best-effort size-bounded log rotation (`path` → `path.1` → … → `path.<backups>`)
+/// when `path` reaches or exceeds `max_bytes`. Keeps disk usage bounded without
+/// interrupting logging on transient rename errors.
+fn rotate_file_if_oversize(path: &std::path::Path, max_bytes: u64, backups: usize) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() < max_bytes || backups == 0 {
+        return;
+    }
+    let suffix = |n: usize| -> std::path::PathBuf {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(format!(".{n}"));
+        std::path::PathBuf::from(s)
+    };
+    let _ = std::fs::remove_file(suffix(backups));
+    for idx in (1..backups).rev() {
+        let from = suffix(idx);
+        let to = suffix(idx + 1);
+        if from.exists() {
+            let _ = std::fs::rename(&from, &to);
+        }
+    }
+    let _ = std::fs::rename(path, suffix(1));
+}
+
 /// Whether a ledger commit failed only because the store writer stayed busy
 /// past its bound (story 21-1) — retryable contention, never a poisoned row.
 fn is_busy(err: &crate::domain::error::RegistryError) -> bool {
@@ -1694,4 +1723,38 @@ fn is_busy(err: &crate::domain::error::RegistryError) -> bool {
         err,
         crate::domain::error::RegistryError::Store(crate::ports::StoreError::Busy { .. })
     )
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::rotate_file_if_oversize;
+
+    #[test]
+    fn rotate_file_if_oversize_rotates_and_bounds_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("breaches.log");
+        // Missing or under-threshold files are untouched.
+        rotate_file_if_oversize(&file, 8, 2);
+        std::fs::write(&file, "short").unwrap();
+        rotate_file_if_oversize(&file, 8, 2);
+        assert!(file.exists());
+
+        std::fs::write(&file, "12345678").unwrap();
+        rotate_file_if_oversize(&file, 8, 2);
+        assert!(!file.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("breaches.log.1")).unwrap(),
+            "12345678"
+        );
+        std::fs::write(&file, "abcdefgh").unwrap();
+        rotate_file_if_oversize(&file, 8, 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("breaches.log.1")).unwrap(),
+            "abcdefgh"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("breaches.log.2")).unwrap(),
+            "12345678"
+        );
+    }
 }
