@@ -215,8 +215,28 @@ pub fn approvals(instance: Option<&str>, json_out: bool) -> Result<(), Box<dyn E
     let doc = routed
         .value
         .unwrap_or_else(|| json!({ "schema_version": 1, "approvals": [] }));
+    render_approvals(&doc, json_out)
+}
+
+fn approvals_via_client(
+    client: &HostClient,
+    instance: Option<&str>,
+    json_out: bool,
+) -> Result<(), Box<dyn Error>> {
+    let path = match instance {
+        Some(name) => format!("/v0/approvals?instance={}", segment(name)),
+        None => "/v0/approvals".to_string(),
+    };
+    let doc = client
+        .call("GET", &path, None)
+        .map_err(|err| -> Box<dyn Error> { format!("{err:?}").into() })?
+        .unwrap_or_else(|| json!({ "schema_version": 1, "approvals": [] }));
+    render_approvals(&doc, json_out)
+}
+
+fn render_approvals(doc: &Value, json_out: bool) -> Result<(), Box<dyn Error>> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        println!("{}", serde_json::to_string_pretty(doc)?);
         return Ok(());
     }
     let items = doc
@@ -302,8 +322,39 @@ pub fn approve(id: &str, allow: bool, always: bool, json_out: bool) -> Result<()
     )
     .map_err(|err| err.into_diagnostic())?;
     let doc = routed.value.unwrap_or_else(|| json!({}));
+    render_approve(id, &doc, allow, always, json_out)
+}
+
+#[cfg(test)]
+fn approve_via_client(
+    client: &HostClient,
+    id: &str,
+    allow: bool,
+    always: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn Error>> {
+    let decision = if allow { "allow" } else { "deny" };
+    let path = format!("/v0/approvals/{}/decide", segment(id));
+    let body = json!({
+        "decision": decision,
+        "always": always,
+    });
+    let doc = client
+        .call("POST", &path, Some(&body))
+        .map_err(|err| -> Box<dyn Error> { format!("{err:?}").into() })?
+        .unwrap_or_else(|| json!({}));
+    render_approve(id, &doc, allow, always, json_out)
+}
+
+fn render_approve(
+    id: &str,
+    doc: &Value,
+    allow: bool,
+    always: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn Error>> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        println!("{}", serde_json::to_string_pretty(doc)?);
         return Ok(());
     }
     let inst = doc
@@ -318,19 +369,21 @@ pub fn approve(id: &str, allow: bool, always: bool, json_out: bool) -> Result<()
 /// `POST /v0/instances/{name}/send`, decoded output streaming, and inline
 /// ACP permission prompts (`[y/N/a]`).
 pub fn chat(name: &str) -> Result<(), Box<dyn Error>> {
+    let root = state_root()?;
     let stdin = std::io::stdin();
     let mut stdin_lock = stdin.lock();
     let mut stdout = std::io::stdout();
-    chat_with_io(name, &mut stdin_lock, &mut stdout)
+    chat_with_io(&root, name, None, &mut stdin_lock, &mut stdout)
 }
 
 fn chat_with_io(
+    root: &std::path::Path,
     name: &str,
+    client_override: Option<&HostClient>,
     stdin_lock: &mut impl BufRead,
     stdout: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let root = state_root()?;
-    let engine = Engine::open_read_only(Some(root.clone()))?;
+    let engine = Engine::open_read_only(Some(root.to_path_buf()))?;
     let facade = engine.blocking();
     let status = facade.instance_status(name)?;
     if status.instance.state != LifecycleState::Running {
@@ -344,7 +397,7 @@ fn chat_with_io(
     }
 
     let (_, mut cursor) = facade.read_agent_log(name)?;
-    let raw_fallback = !host_holds_live_capture(name);
+    let raw_fallback = client_override.is_some() || !host_holds_live_capture(name);
     let (mut raw_cursor, _) = if raw_fallback {
         facade.prime_raw_backlog(name, 0)?
     } else {
@@ -357,7 +410,9 @@ fn chat_with_io(
     )?;
 
     loop {
-        if let Some(client) = HostClient::find(&root) {
+        if let Some(client) = client_override {
+            prompt_pending_approvals(client, name, stdin_lock, stdout)?;
+        } else if let Some(client) = HostClient::find(root) {
             prompt_pending_approvals(&client, name, stdin_lock, stdout)?;
         }
 
@@ -377,13 +432,23 @@ fn chat_with_io(
             break;
         }
         if prompt == "/approvals" {
-            approvals(Some(name), false)?;
+            if let Some(client) = client_override {
+                approvals_via_client(client, Some(name), false)?;
+            } else {
+                approvals(Some(name), false)?;
+            }
             continue;
         }
 
         let path = format!("/v0/instances/{}/send", segment(name));
-        route("POST", &path, Some(json!({ "text": prompt })))
-            .map_err(|err| err.into_diagnostic())?;
+        let send_body = json!({ "text": prompt });
+        if let Some(client) = client_override {
+            client
+                .call("POST", &path, Some(&send_body))
+                .map_err(|err| -> Box<dyn Error> { format!("{err:?}").into() })?;
+        } else {
+            route("POST", &path, Some(send_body)).map_err(|err| err.into_diagnostic())?;
+        }
 
         // Drain decoded replies until quiet for 400ms (bounded at 30s per turn;
         // extended whenever an inline approval prompt is answered).
@@ -429,7 +494,7 @@ fn chat_with_io(
                 }
             }
 
-            if let Some(client) = HostClient::find(&root) {
+            if let Some(client) = HostClient::find(root) {
                 if prompt_pending_approvals(&client, name, stdin_lock, stdout)? {
                     batch_any = true;
                     turn_deadline = Instant::now() + Duration::from_secs(30);
@@ -796,29 +861,36 @@ mod tests {
             prompt_pending_approvals(&client, "chat-bot", &mut Cursor::new(b""), &mut out).unwrap()
         );
 
-        // 2. Serialize env-var-scoped calls to approvals(), approve(), and chat_with_io().
-        let prev_env = std::env::var_os("HEKMA_STATE_DIR");
-        std::env::set_var("HEKMA_STATE_DIR", dir.path());
-
+        // 2. Drive approvals_via_client(), approve_via_client(), and chat_with_io()
+        //    directly against the mock HostClient (zero process-global env mutation!).
         mode.store(0, Ordering::Relaxed);
-        approvals(None, false).unwrap();
-        approvals(Some("chat-bot"), true).unwrap();
+        approvals_via_client(&client, None, false).unwrap();
+        approvals_via_client(&client, Some("chat-bot"), true).unwrap();
         mode.store(1, Ordering::Relaxed);
-        approvals(Some("chat-bot"), false).unwrap();
+        approvals_via_client(&client, Some("chat-bot"), false).unwrap();
 
-        approve("apr_1", true, false, false).unwrap();
-        approve("apr_1", false, true, true).unwrap();
+        approve_via_client(&client, "apr_1", true, false, false).unwrap();
+        approve_via_client(&client, "apr_1", false, true, true).unwrap();
 
         // chat_with_io refuses a non-running agent.
         let mut chat_out = Vec::new();
-        assert!(chat_with_io("chat-bot", &mut Cursor::new(b"/quit\n"), &mut chat_out).is_err());
+        assert!(chat_with_io(
+            dir.path(),
+            "chat-bot",
+            Some(&client),
+            &mut Cursor::new(b"/quit\n"),
+            &mut chat_out,
+        )
+        .is_err());
 
         // Start the agent, run chat_with_io with empty line + /approvals + prompt + /quit, then EOF.
         engine.blocking().start("chat-bot").unwrap();
         mode.store(0, Ordering::Relaxed);
         let mut chat_out = Vec::new();
         chat_with_io(
+            dir.path(),
             "chat-bot",
+            Some(&client),
             &mut Cursor::new(b"\n/approvals\nhello bot\n/quit\n"),
             &mut chat_out,
         )
@@ -827,18 +899,20 @@ mod tests {
         assert!(rendered.contains("Chatting with 'chat-bot'"), "{rendered}");
 
         let mut eof_out = Vec::new();
-        chat_with_io("chat-bot", &mut Cursor::new(b""), &mut eof_out).unwrap();
+        chat_with_io(
+            dir.path(),
+            "chat-bot",
+            Some(&client),
+            &mut Cursor::new(b""),
+            &mut eof_out,
+        )
+        .unwrap();
 
         engine
             .blocking()
             .stop("chat-bot", Some(Duration::from_secs(2)))
             .unwrap();
 
-        if let Some(v) = prev_env {
-            std::env::set_var("HEKMA_STATE_DIR", v);
-        } else {
-            std::env::remove_var("HEKMA_STATE_DIR");
-        }
         let _ = stop_tx.send(());
         let _ = srv.join();
     }
