@@ -646,12 +646,36 @@ impl Supervisor {
     /// Open a child Run as `actor` (story 22-1) and publish its events. The
     /// credentials, when asked for, are minted HERE, before the job (an RNG
     /// failure refuses with nothing written), and only their hashes enter it.
+    #[cfg(test)]
     pub(crate) fn open_child_run_as(
         &self,
         registry: &Registry,
         actor: crate::domain::RunActor,
         request: ChildRunRequest,
     ) -> Result<crate::domain::OpenedRun, RunError> {
+        self.open_child_run_leased_as(registry, actor, request, None)
+    }
+
+    /// Open a child Run as `actor` with an optional durable Lease term in
+    /// seconds (`lease_secs`). When `Some(secs)`, sets the initial `lease_until`
+    /// atomically in the same store-writer transaction so the Lease sweeper
+    /// closes the Run and revokes its Run Key if the opener dies without
+    /// heartbeating or closing it.
+    pub(crate) fn open_child_run_leased_as(
+        &self,
+        registry: &Registry,
+        actor: crate::domain::RunActor,
+        request: ChildRunRequest,
+        lease_secs: Option<u64>,
+    ) -> Result<crate::domain::OpenedRun, RunError> {
+        if let Some(secs) = lease_secs {
+            if !(15..=3_600).contains(&secs) {
+                return Err(RunError::Invalid {
+                    field: "lease_secs".to_string(),
+                    reason: format!("must be between 15 and 3600 seconds (got {secs})"),
+                });
+            }
+        }
         use crate::domain::credential::{mint, IssuedCredentials, TokenClass};
         let minted = if request.issue_credentials {
             Some((mint(TokenClass::RunKey)?, mint(TokenClass::Refresh)?))
@@ -673,15 +697,19 @@ impl Supervisor {
             .and_then(|instance| InstanceName::new(instance).ok())
             .map(|name| registry.resolve_inputs_fail_closed(&name));
         let ((opened, issued), events) = registry.run_job(move |store| {
-            runs::keys::open_child_as(
-                store,
-                &actor,
-                &request,
-                run_id,
-                inputs,
-                stubs,
-                &crate::time::now_rfc3339(),
-            )
+            let now_unix = crate::time::now_unix_secs();
+            let now = crate::time::format_rfc3339(now_unix);
+            let ((id, issued), changes) =
+                runs::keys::open_child_as(store, &actor, &request, run_id, inputs, stubs, &now)?;
+            // Only attach the initial Lease when the Run was freshly created
+            // (non-empty events); an idempotent `external_id` replay must not
+            // overwrite or shorten an existing Run's Lease.
+            if let Some(secs) = lease_secs.filter(|_| !changes.events.is_empty()) {
+                use crate::ports::RunRecords as _;
+                let lease_until = crate::time::format_rfc3339(now_unix.saturating_add(secs));
+                store.set_run_lease(&id, Some(&lease_until), Some(&now))?;
+            }
+            Ok(((id, issued), changes))
         })?;
         self.publish_run_events(events);
         let view = registry.run_view(&opened)?;

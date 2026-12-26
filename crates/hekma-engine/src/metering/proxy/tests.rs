@@ -1494,3 +1494,149 @@ fn a_peer_is_loopback_only_on_127_8_and_the_ipv6_loopback() {
         assert_eq!(super::peer_is_loopback(ip), loopback, "{ip}");
     }
 }
+
+#[test]
+fn proxy_enforces_request_body_and_upstream_timeouts_and_notes_accept_errors() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let engine = crate::Engine::open(Some(tmp.path().to_path_buf())).unwrap();
+    let proxy_info = engine.metering_proxy().expect("proxy started");
+    let shared = engine.proxy_shared_for_tests().expect("proxy shared state");
+    *shared.timeout_override.lock().unwrap() = Some(Duration::from_millis(80));
+
+    // Accept error rate-limited note path.
+    shared.note_accept_error(&std::io::Error::other("simulated emfile"));
+    shared.note_accept_error(&std::io::Error::other("simulated emfile repeat"));
+
+    // Silent upstream server that accepts TCP connections and stalls forever.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let silent_thread = std::thread::spawn(move || {
+        let _ = silent.set_nonblocking(true);
+        let mut sockets = Vec::new();
+        while done_rx.try_recv().is_err() {
+            if let Ok((sock, _)) = silent.accept() {
+                sockets.push(sock);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(sockets);
+    });
+
+    // Bind a prefix to the silent upstream and open a Run so proxy forwards.
+    engine
+        .blocking()
+        .create_binding(crate::BindingSpec {
+            name: "slow".to_string(),
+            prefix: "/slow".to_string(),
+            upstream: format!("http://{silent_addr}"),
+            labels: Vec::new(),
+            custodied_key: None,
+            identity_headers: None,
+        })
+        .unwrap();
+
+    // 1. Slow request body -> 408 Request Timeout with JSON error + x-should-retry.
+    let mut slow_req =
+        std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).expect("connect proxy");
+    slow_req
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    slow_req
+        .write_all(
+            format!(
+                "POST /slow/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+                 Content-Length: 1024\r\nConnection: close\r\n\r\npartial",
+                proxy_info.port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp_408 = String::new();
+    let _ = slow_req.read_to_string(&mut resp_408);
+    assert!(
+        resp_408.contains("408") && resp_408.contains("hekma_request_timeout"),
+        "expected 408 timeout response, got: {resp_408}"
+    );
+    assert!(
+        resp_408
+            .to_ascii_lowercase()
+            .contains("x-should-retry: true"),
+        "expected x-should-retry header, got: {resp_408}"
+    );
+
+    // 2. Complete request body to silent upstream -> 502 upstream header timeout.
+    let mut hung =
+        std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).expect("connect proxy");
+    hung.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    hung.write_all(
+        format!(
+            "POST /slow/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            proxy_info.port
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut resp_502 = String::new();
+    let _ = hung.read_to_string(&mut resp_502);
+    assert!(
+        resp_502.contains("502"),
+        "expected 502 on upstream header timeout, got: {resp_502}"
+    );
+
+    // 3. Slow upstream response body -> 502 response body idle timeout.
+    let slow_body_upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_body_addr = slow_body_upstream.local_addr().unwrap();
+    let slow_body_thread = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = slow_body_upstream.accept() {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nContent-Type: application/json\r\n\r\n{",
+            );
+            let _ = sock.flush();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+    engine
+        .blocking()
+        .create_binding(crate::BindingSpec {
+            name: "slowbody".to_string(),
+            prefix: "/slowbody".to_string(),
+            upstream: format!("http://{slow_body_addr}"),
+            labels: Vec::new(),
+            custodied_key: None,
+            identity_headers: None,
+        })
+        .unwrap();
+    let mut hung_body =
+        std::net::TcpStream::connect(("127.0.0.1", proxy_info.port)).expect("connect proxy");
+    hung_body
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    hung_body
+        .write_all(
+            format!(
+                "POST /slowbody/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+                 Content-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proxy_info.port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp_body_502 = String::new();
+    let _ = hung_body.read_to_string(&mut resp_body_502);
+    assert!(
+        resp_body_502.contains("502"),
+        "expected 502 on stalled upstream body, got: {resp_body_502}"
+    );
+
+    let _ = done_tx.send(());
+    let _ = silent_thread.join();
+    let _ = slow_body_thread.join();
+    drop(engine);
+}

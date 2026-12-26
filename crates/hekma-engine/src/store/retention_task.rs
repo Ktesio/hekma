@@ -235,9 +235,14 @@ pub(crate) async fn retention_pass(
     }
     let noted = at.clone();
     if let Err(err) = writer
-        // The Runs were counted batch by batch; this notes the files and
-        // the pass's time.
-        .call_async(move |ctx| ctx.store().note_compaction(0, files, &noted))
+        // The Runs were counted batch by batch; this notes the files, records
+        // the pass's time, and runs a passive WAL checkpoint so `state.db-wal`
+        // reclaims pages under the configured `journal_size_limit`.
+        .call_async(move |ctx| {
+            let out = ctx.store().note_compaction(0, files, &noted);
+            ctx.store().checkpoint_wal_passive();
+            out
+        })
         .await
     {
         diagnostics(format!(

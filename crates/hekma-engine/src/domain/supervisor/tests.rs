@@ -13056,3 +13056,66 @@ fn a_breach_on_a_run_this_engine_does_not_supervise_is_mirrored_and_named_once()
         "no lifecycle action may land for a foreign-supervised Run"
     );
 }
+
+#[test]
+fn adopt_orphans_reconciles_stuck_starting_without_spawn_record_to_failed() {
+    let (_state, _manifest, registry) = setup_fake("wedged", &["--linger-ms", "600000"]);
+    let name = InstanceName::new("wedged").unwrap();
+    // Simulate a host crash after transitioning the row to `starting` before
+    // any active spawn record was written.
+    registry.set_state(&name, LifecycleState::Starting).unwrap();
+    assert_eq!(state_of(&registry, "wedged"), LifecycleState::Starting);
+
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+    let buffer = install_capture_sink(&mut sup);
+    let adopted = sup.adopt_orphans(&registry);
+    assert_eq!(adopted, 0);
+    assert_eq!(state_of(&registry, "wedged"), LifecycleState::Failed);
+    let text = sink_text(&buffer);
+    assert!(
+        text.contains("reconciled to failed on restart"),
+        "expected reconciliation diagnostic, got: {text}"
+    );
+}
+
+#[test]
+fn start_validates_configured_cwd_and_launches_inside_valid_directory() {
+    let (_state, _manifest, registry) = setup_fake("cwdcheck", &["--linger-ms", "600000"]);
+    let name = InstanceName::new("cwdcheck").unwrap();
+    let mut sup = Supervisor::with_backoff(fast_backoff());
+
+    // 1. Nonexistent absolute directory is refused cleanly pre-transition.
+    let missing = tempfile::tempdir().unwrap();
+    let missing_dir = missing.path().join("does-not-exist");
+    registry
+        .set_config(&name, "cwd", &missing_dir.display().to_string())
+        .unwrap();
+    let err = sup.start(&registry, "cwdcheck").unwrap_err();
+    assert!(
+        matches!(&err, EngineError::LaunchFailed { detail, .. } if detail.contains("could not be accessed")),
+        "expected missing cwd LaunchFailed error"
+    );
+    assert_eq!(state_of(&registry, "cwdcheck"), LifecycleState::Registered);
+
+    // 2. Regular file path is refused cleanly pre-transition.
+    let file_path = missing.path().join("not-a-dir");
+    std::fs::write(&file_path, b"hello").unwrap();
+    registry
+        .set_config(&name, "cwd", &file_path.display().to_string())
+        .unwrap();
+    let err = sup.start(&registry, "cwdcheck").unwrap_err();
+    assert!(
+        matches!(&err, EngineError::LaunchFailed { detail, .. } if detail.contains("not a directory")),
+        "expected file-not-dir LaunchFailed error"
+    );
+    assert_eq!(state_of(&registry, "cwdcheck"), LifecycleState::Registered);
+
+    // 3. Valid existing directory starts cleanly.
+    let valid_dir = tempfile::tempdir().unwrap();
+    registry
+        .set_config(&name, "cwd", &valid_dir.path().display().to_string())
+        .unwrap();
+    sup.start(&registry, "cwdcheck").unwrap();
+    assert_eq!(state_of(&registry, "cwdcheck"), LifecycleState::Running);
+    let _ = sup.stop(&registry, "cwdcheck", Some(Duration::from_secs(5)));
+}
