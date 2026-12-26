@@ -227,7 +227,11 @@ pub(crate) fn open_after_start(
     let mut child_guard: Option<ChildRunGuard> = None;
     let child_run_key = if custody_on {
         let (child_run_id, run_key) = open_child_run_for_app(name, host_pid)?;
-        child_guard = Some(ChildRunGuard::new(root.clone(), child_run_id));
+        child_guard = Some(ChildRunGuard::new(
+            root.clone(),
+            child_run_id,
+            run_key.clone(),
+        ));
         Some(run_key)
     } else {
         None
@@ -352,22 +356,62 @@ fn resolve_run_id(
         .or_else(fallback)
 }
 
+/// Lease term (seconds) attached to temporary `--open` child Runs under key
+/// custody so a `SIGKILL` or abruptly closed terminal transitions the child
+/// Run to `silent` (`lease-expired`) within 60 seconds and lets the Host's
+/// Lease sweeper close it and revoke its Run Key after the silent window.
+const OPEN_CHILD_LEASE_SECS: u64 = 60;
+/// Heartbeat renewal cadence (seconds) while the `--open` interactive app is
+/// running (1/3 of the lease term).
+const OPEN_CHILD_HEARTBEAT_SECS: u64 = 20;
+
 /// RAII guard closing the temporary child Run minted for `--open` under key
-/// custody. Closing the child Run immediately revokes its Run Key. Uses
+/// custody and stopping its background Lease heartbeat thread immediately via
+/// a channel drop. Closing the child Run immediately revokes its Run Key. Uses
 /// [`HostClient::find`] so a dead Service Host is never auto-started during
 /// cleanup, and surfaces a warning if a live host refuses or fails the close.
 struct ChildRunGuard {
     state_root: PathBuf,
     run_id: String,
     closed: bool,
+    stop_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    heartbeat_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ChildRunGuard {
-    fn new(state_root: PathBuf, run_id: String) -> Self {
+    fn new(state_root: PathBuf, run_id: String, run_key: String) -> Self {
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let hb_root = state_root.clone();
+        let hb_run = run_id.clone();
+        let heartbeat_thread = std::thread::Builder::new()
+            .name("hekma-open-heartbeat".to_string())
+            .spawn(move || {
+                let path = format!("/v0/runs/{hb_run}/heartbeat");
+                let interval = std::time::Duration::from_secs(OPEN_CHILD_HEARTBEAT_SECS);
+                loop {
+                    match stop_rx.recv_timeout(interval) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            // AD-20 authority matrix: `POST /v0/runs/{id}/heartbeat`
+                            // requires the Run's own Run Key (OperatorBearer is 403).
+                            if let Some(client) = HostClient::find(&hb_root) {
+                                let client = client
+                                    .with_bearer(run_key.clone())
+                                    .bounded(std::time::Duration::from_secs(3));
+                                let mut notes = Vec::new();
+                                let _ = client.call_collecting("POST", &path, None, &mut notes);
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
         Self {
             state_root,
             run_id,
             closed: false,
+            stop_tx: Some(stop_tx),
+            heartbeat_thread,
         }
     }
 
@@ -379,6 +423,11 @@ impl ChildRunGuard {
             return Ok(());
         }
         self.closed = true;
+        // Dropping `stop_tx` wakes `recv_timeout` immediately (<1 ms).
+        drop(self.stop_tx.take());
+        if let Some(handle) = self.heartbeat_thread.take() {
+            let _ = handle.join();
+        }
         let Some(client) = HostClient::find(&self.state_root) else {
             return Ok(());
         };
@@ -416,6 +465,7 @@ fn open_child_run_for_app(name: &str, host_pid: u32) -> Result<(String, String),
         Some(json!({
             "parent_instance": name,
             "issue_credentials": true,
+            "lease_secs": OPEN_CHILD_LEASE_SECS,
             "labels": { "source": "hekma-open" },
         })),
     )
@@ -730,10 +780,19 @@ pub(crate) fn build_open_launch(inputs: OpenLaunchInputs<'_>) -> OpenLaunchPlan 
         }
     }
 
+    let working_dir = inputs
+        .effective
+        .value("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| inputs.agent_home.to_path_buf());
+
     OpenLaunchPlan {
         exec: profile.interactive_exec(inputs.command),
-        args: profile.launch_args(inputs.session_id, inputs.agent_home),
-        cwd: inputs.agent_home.to_path_buf(),
+        args: profile.launch_args(inputs.session_id, &working_dir),
+        cwd: working_dir,
         clear_env: inputs.custody_on,
         env,
     }
@@ -1284,9 +1343,35 @@ mod tests {
     }
 
     #[test]
+    fn build_open_launch_uses_configured_cwd_over_agent_home() {
+        let eff = effective_from_toml("cwd = \"/work/my-repo\"\n[acp]\ncommand = \"opencode\"\n");
+        let plan = build_open_launch(OpenLaunchInputs {
+            profile: OpenAppProfile::Opencode,
+            command: "opencode",
+            session_id: "ses_1",
+            agent_home: Path::new("/state/agents/coder"),
+            effective: &eff,
+            resolved_secrets: &BTreeMap::new(),
+            memory_dir: None,
+            metering_base_url: None,
+            custody_on: false,
+            isolate_home: false,
+            child_run_key: None,
+            host_env: &BTreeMap::new(),
+            os: OsId::Macos,
+        });
+        assert_eq!(plan.cwd, PathBuf::from("/work/my-repo"));
+        assert_eq!(plan.args.last().map(String::as_str), Some("/work/my-repo"));
+    }
+
+    #[test]
     fn child_run_guard_is_noop_without_live_host_and_idempotent() {
         let empty = tempfile::tempdir().unwrap();
-        let mut guard = ChildRunGuard::new(empty.path().to_path_buf(), "run_dead".into());
+        let mut guard = ChildRunGuard::new(
+            empty.path().to_path_buf(),
+            "run_dead".into(),
+            "hk_run_test".into(),
+        );
         // No host in `empty`: never auto-starts one, returns Ok(()).
         assert!(guard.try_close().is_ok());
         assert!(!empty.path().join("control.json").exists());

@@ -451,6 +451,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Update the hekma binary
     #[command(
@@ -877,6 +878,11 @@ enum Commands {
         /// the built-in public roots. Requires --otlp-endpoint
         #[arg(long, value_name = "PEM", requires = "otlp_endpoint")]
         otlp_ca_file: Option<String>,
+        /// Extra PEM root CA certificates trusted by the metering proxy's
+        /// outbound HTTPS client beside the built-in public roots (for private
+        /// or Tailscale HTTPS model gateways)
+        #[arg(long, value_name = "PEM")]
+        proxy_upstream_ca_file: Option<String>,
         /// Serve --listen over HTTPS with this PEM certificate chain (with
         /// --tls-key). Required for a non-loopback --listen.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "listen"])]
@@ -1597,6 +1603,10 @@ enum AgentCommands {
         /// Mutually exclusive with --kind and --command.
         #[arg(long)]
         manifest: Option<String>,
+        /// Working directory for the agent (sets `cwd`; defaults to the Agent
+        /// Home when omitted)
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
         /// A config key to set with the registration, as `hekma agent config
         /// set` would (repeatable)
         #[arg(long = "set", value_name = "KEY=VALUE", value_parser = cli::agent::parse_setting)]
@@ -1654,6 +1664,9 @@ enum AgentCommands {
         /// or --json.
         #[arg(long, conflicts_with_all = ["detach", "follow", "json"])]
         open: bool,
+        /// Working directory for this agent (updates `cwd` before starting)
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
         /// Print the result as one versioned JSON document
         #[arg(long)]
         json: bool,
@@ -1983,6 +1996,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             otlp_label_keys,
             otlp_label_cardinality,
             otlp_ca_file,
+            proxy_upstream_ca_file,
             tls_cert,
             tls_key,
             autostart,
@@ -1993,6 +2007,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             proxy_tls_cert,
             proxy_tls_key,
             proxy_public_host,
+            proxy_upstream_ca_file,
             no_identity_headers,
             handoff: match (handoff, no_handoff) {
                 (true, _) => Some(true),
@@ -2030,6 +2045,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 command,
                 args,
                 manifest,
+                cwd,
                 settings,
                 json,
             } => {
@@ -2040,6 +2056,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &adapter,
                     command.as_deref(),
                     args.as_deref(),
+                    cwd.as_deref(),
                     &settings,
                     json,
                 )
@@ -2062,8 +2079,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 detach,
                 follow,
                 open,
+                cwd,
                 json,
-            } => cli::agent::start(&name, detach, follow, open, json),
+            } => cli::agent::start(&name, detach, follow, open, cwd.as_deref(), json),
             AgentCommands::Stop { name, set, timeout } => cli::lifecycle::run(
                 hekma_engine::RunLifecycleVerb::Stop,
                 lifecycle_args(name, set, timeout, None),
