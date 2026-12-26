@@ -9139,16 +9139,16 @@ fn health_probes_rbac_cors_strict_query_body_limit_logs_and_apply_work_end_to_en
     let state_base = dir.path().to_path_buf();
 
     let handle = std::thread::spawn(move || {
-        let opts = ServeOptions {
+        let opts = hekma_host::ServeOptions {
             state_base: Some(state_base),
             control_listen: Some(addr),
             bearer_secret: Some("ADMIN_TOK".to_string()),
             ro_bearer_secret: Some("RO_TOK".to_string()),
             scoped_bearer_secrets: vec![("SCOPED_TOK".to_string(), "team=alpha".to_string())],
             cors_origins: vec!["https://console.example".to_string()],
-            ..ServeOptions::default()
+            ..hekma_host::ServeOptions::default()
         };
-        serve_with_signal(opts, move |_sink| async move {
+        hekma_host::serve_with_signal(opts, move |_sink| async move {
             let _ = stop_rx.await;
             Ok("SIGTERM")
         })
@@ -9348,14 +9348,14 @@ fn health_unauthenticated_opt_out_guards_healthz_and_readyz_behind_bearer() {
     let state_base = dir.path().to_path_buf();
 
     let handle = std::thread::spawn(move || {
-        let opts = ServeOptions {
+        let opts = hekma_host::ServeOptions {
             state_base: Some(state_base),
             control_listen: Some(addr),
             bearer_secret: Some("ADMIN_TOK".to_string()),
             health_unauthenticated: Some(false),
-            ..ServeOptions::default()
+            ..hekma_host::ServeOptions::default()
         };
-        serve_with_signal(opts, move |_sink| async move {
+        hekma_host::serve_with_signal(opts, move |_sink| async move {
             let _ = stop_rx.await;
             Ok("SIGTERM")
         })
