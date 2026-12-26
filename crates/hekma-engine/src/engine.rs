@@ -8676,7 +8676,7 @@ mod tests {
             let supervisor = engine.inner.supervisor.after(&registry);
             supervisor
                 .stop_delay_ms
-                .store(350, std::sync::atomic::Ordering::Relaxed);
+                .store(500, std::sync::atomic::Ordering::Relaxed);
         }
         let adapter = AdapterRef::Manifest(manifest_dir.path().join("adapter.toml"));
         for name in ["slow-a", "slow-b", "slow-c"] {
@@ -8687,12 +8687,14 @@ mod tests {
             engine.blocking().start(name).unwrap();
         }
 
-        // Parallel shutdown of 3 slow-stopping agents (350ms each) must finish
-        // near 1x delay (well under sequential 3 * 350ms = 1050ms), and
-        // concurrent fleet() reads must not stall behind the stop delay.
+        // Parallel shutdown of 3 slow-stopping agents (500ms each, 120ms grace)
+        // must finish near 1x delay (~520ms Unix, ~655ms Windows where there is
+        // no SIGTERM so grace elapses before TerminateProcess), well under
+        // sequential 3 * 500ms = 1500ms, and concurrent fleet() reads must not
+        // stall behind the stop delay.
         let started = std::time::Instant::now();
         let (outcomes, fleet_read_elapsed) = engine.rt.block_on(async {
-            let shutdown_fut = engine.shutdown(std::time::Duration::from_millis(600), None);
+            let shutdown_fut = engine.shutdown(std::time::Duration::from_millis(120), None);
             let probe_fut = async {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 let t0 = std::time::Instant::now();
@@ -8712,8 +8714,8 @@ mod tests {
             vec!["slow-a", "slow-b", "slow-c"]
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(950),
-            "parallel shutdown took {elapsed:?} (expected parallel < 950ms)"
+            elapsed < std::time::Duration::from_millis(1200),
+            "parallel shutdown took {elapsed:?} (expected parallel < 1200ms vs sequential >= 1500ms)"
         );
 
         // Concurrent stop + stop, stop + remove, and cancelled stop future:
