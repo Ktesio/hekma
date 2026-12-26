@@ -355,7 +355,10 @@ fn follow_drains_and_exits_cleanly_on_stop() {
                     saw_stop_line.store(true, Ordering::Relaxed);
                 }
                 let status = facade.instance_status("svc").expect("instance_status");
-                if status.instance.state != LifecycleState::Running {
+                if !matches!(
+                    status.instance.state,
+                    LifecycleState::Running | LifecycleState::Stopping
+                ) {
                     // One final drain (AC-C): no line up to the transition
                     // may be lost. Fix pass (review of #80): the
                     // engine-attributed "stopped" line is now written
@@ -459,7 +462,10 @@ fn follow_on_a_paused_instance_notes_paused_not_hang() {
                     .expect("read_agent_log_since");
                 cursor = next_cursor;
                 let status = facade.instance_status("svc").expect("instance_status");
-                if status.instance.state != LifecycleState::Running {
+                if !matches!(
+                    status.instance.state,
+                    LifecycleState::Running | LifecycleState::Stopping
+                ) {
                     *observed_state.lock().unwrap() = Some(status.instance.state);
                     return;
                 }
