@@ -51,7 +51,7 @@ clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "time", "sync", "macros", "net", "io-util"] }
 # Engine-observed metering (AD-7 / FR-19), story 3-4: the loopback forward
 # listener's HTTP substrate. `hyper` is the de-facto LEAN async HTTP building
-# block (server + client + http1); `hyper-util` provides the tokio glue (the
+# block (server + client + http1/http2); `hyper-util` provides the tokio glue (the
 # legacy client for the outbound forward leg + the auto/graceful server conn);
 # `http-body-util` + `bytes` collect/relay request/response bodies faithfully.
 # NFR-8 architecture justification (REWRITTEN story 12-3): this is the SINGLE
@@ -64,8 +64,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "process", "time", "sync
 # All build cleanly on MSRV 1.96.1. Referenced by hekma-engine ONLY (the
 # listener is engine-internal, AD-2; kt never sees it) — a normal external
 # edge, unaffected by the AD-2 boundary gate.
-hyper = { version = "1", features = ["server", "client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "http2"] }
 http-body-util = "0.1"
 bytes = "1"
 # Story 12-3 (AI-47a ratified option i): the engine-observed listener dials
@@ -88,7 +88,7 @@ bytes = "1"
 # `rustls-native-certs` (system trust-store lookup, plus its macOS
 # security-framework dep), which the engine never uses (roots are vendored
 # webpki-roots), so the tree stays free of system-trust surfaces.
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 webpki-roots = "1"
 # Engine state store (AD-6): bundled SQLite, no system dependency.

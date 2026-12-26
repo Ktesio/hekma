@@ -39,7 +39,35 @@ use crate::domain::RunId;
 use crate::metering::relay::{
     drain_request_body, is_sse, strip_hop_by_hop, ForwardClient, MAX_RELAY_BODY_BYTES,
 };
+use crate::metering::stream::{
+    redact_all_opt, redaction_needles, ProxyBody, SlidingRedactor, StreamingRelayBody,
+};
 use crate::ports::ProcessFingerprint;
+
+/// Wrap a buffered `Full<Bytes>` response in [`ProxyBody::Full`].
+fn full_response(resp: Response<Full<Bytes>>) -> Response<ProxyBody> {
+    resp.map(ProxyBody::Full)
+}
+
+/// Whether a response carries any non-`identity` `Content-Encoding` header.
+/// Under key custody, compressed responses are refused because redaction cannot
+/// inspect compressed payloads (even though we sent `Accept-Encoding: identity`).
+fn has_non_identity_encoding(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(hyper::header::CONTENT_ENCODING)
+        .iter()
+        .any(|val| {
+            match val.to_str() {
+                Ok(s) => s
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .any(|t| !t.eq_ignore_ascii_case("identity")),
+                // Non-UTF-8 Content-Encoding cannot be verified as identity: refuse.
+                Err(_) => true,
+            }
+        })
+}
 
 /// Counters of calls refused before a Run was identified (noted at most once
 /// a minute, never recorded against a Run).
@@ -413,9 +441,8 @@ fn host_origin_ok(
     }
 }
 
-/// Replace every exact occurrence of `needle` in `haystack`, or `None`
-/// when there is none (byte-wise: a body need not be UTF-8).
 /// Find the first index of `needle` inside `haystack` without allocating.
+#[cfg(test)]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -432,6 +459,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn replace_bytes(haystack: &[u8], needle: &[u8], mask: &[u8]) -> Option<Vec<u8>> {
     // Fast path: 99.99% of custodied responses do not echo the key — zero
     // allocation and zero copy when `needle` is absent.
@@ -453,15 +481,17 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], mask: &[u8]) -> Option<Vec<u8>>
     Some(out)
 }
 
-/// Response redaction (story 22-2): every exact occurrence of the custodied
-/// key in the relayed headers and the buffered body becomes the fixed mask.
-/// A header whose value cannot hold the masked text is dropped rather than
-/// relayed with the key; a changed body gets its `content-length` rewritten.
-fn redact_response(headers: &mut HeaderMap, body: Bytes, needle: &[u8]) -> Bytes {
+/// Redact every occurrence of any needle (raw, JSON-escaped, percent-encoded)
+/// from response headers. A header whose value cannot hold the masked text is
+/// dropped rather than relayed with the key.
+fn redact_headers(headers: &mut HeaderMap, needles: &[Vec<u8>]) {
+    if needles.is_empty() {
+        return;
+    }
     let mask = wire::REDACTION_MASK.as_bytes();
     let mut drop: Vec<HeaderName> = Vec::new();
     for (name, value) in headers.iter_mut() {
-        if let Some(replaced) = replace_bytes(value.as_bytes(), needle, mask) {
+        if let Some(replaced) = redact_all_opt(value.as_bytes(), needles, mask) {
             match HeaderValue::from_bytes(&replaced) {
                 Ok(mut masked) => {
                     masked.set_sensitive(value.is_sensitive());
@@ -474,7 +504,18 @@ fn redact_response(headers: &mut HeaderMap, body: Bytes, needle: &[u8]) -> Bytes
     for name in drop {
         headers.remove(name);
     }
-    match replace_bytes(&body, needle, mask) {
+}
+
+/// Response redaction (story 22-2, extended in Phase 2A): every exact,
+/// JSON-escaped, or percent-encoded occurrence of the custodied key in the
+/// relayed headers and the buffered body becomes the fixed mask. A header
+/// whose value cannot hold the masked text is dropped rather than relayed with
+/// the key; a changed body gets its `content-length` rewritten.
+fn redact_response(headers: &mut HeaderMap, body: Bytes, needle: &[u8]) -> Bytes {
+    let needles = redaction_needles(needle);
+    redact_headers(headers, &needles);
+    let mask = wire::REDACTION_MASK.as_bytes();
+    match redact_all_opt(&body, &needles, mask) {
         Some(masked) => {
             headers.insert(
                 hyper::header::CONTENT_LENGTH,
@@ -886,7 +927,7 @@ pub(crate) async fn serve(
     shared: Arc<ProxyShared>,
     req: Request<Incoming>,
     peer_loopback: bool,
-) -> Response<Full<Bytes>> {
+) -> Response<ProxyBody> {
     // Story 22-2: the Host/Origin guard runs FIRST — before the target
     // check, before identification, before any dial — so a rebinding-shaped
     // request never reaches the key. `OPTIONS` preflights meet the same
@@ -911,27 +952,26 @@ pub(crate) async fn serve(
         shared.counters.bad_host.fetch_add(1, Ordering::Relaxed);
         drain_request_body(req.into_body()).await;
         shared.note_refusals();
-        return WireError::BadHost.response();
+        return full_response(WireError::BadHost.response());
     }
     if !target_ok(req.method(), req.uri(), &shared.authority) {
         shared.counters.bad_target.fetch_add(1, Ordering::Relaxed);
         drain_request_body(req.into_body()).await;
-        return WireError::BadTarget.response();
+        return full_response(WireError::BadTarget.response());
     }
     let Ok(slot) = Arc::clone(&shared.inflight).try_acquire_owned() else {
         shared.counters.busy.fetch_add(1, Ordering::Relaxed);
-        return WireError::ProxyBusy.response();
+        return full_response(WireError::ProxyBusy.response());
     };
-    let response = serve_admitted(&shared, req, peer_loopback).await;
-    drop(slot);
-    response
+    serve_admitted(&shared, req, peer_loopback, slot).await
 }
 
 async fn serve_admitted(
     shared: &Arc<ProxyShared>,
     req: Request<Incoming>,
     peer_loopback: bool,
-) -> Response<Full<Bytes>> {
+    slot: OwnedSemaphorePermit,
+) -> Response<ProxyBody> {
     let started = Instant::now();
     let snapshot = shared.snapshot.current();
     let path = req.uri().path().to_string();
@@ -969,12 +1009,12 @@ async fn serve_admitted(
             response
                 .headers_mut()
                 .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
-            return response;
+            return full_response(response);
         }
         Identified::Refused(refusal) => {
             shared.count(refusal);
             drain_request_body(req.into_body()).await;
-            return refusal_error(refusal).response();
+            return full_response(refusal_error(refusal).response());
         }
         Identified::Call {
             target,
@@ -994,15 +1034,15 @@ async fn serve_admitted(
         Ok((None, _)) => {
             shared.count(Refusal::NoRoute);
             drain_request_body(req.into_body()).await;
-            return WireError::NoRoute.response();
+            return full_response(WireError::NoRoute.response());
         }
         Err(()) => {
             drain_request_body(req.into_body()).await;
-            return WireError::RunUnavailable.response();
+            return full_response(WireError::RunUnavailable.response());
         }
     };
     let mut response = serve_resolved(
-        shared, req, started, &path, query, target, run_id, announcing,
+        shared, req, started, &path, query, target, run_id, announcing, slot,
     )
     .await;
     // Story 23-2: a first announce's credentials ride the call's response —
@@ -1026,7 +1066,8 @@ async fn serve_resolved(
     mut target: Target,
     run_id: RunId,
     announcing: bool,
-) -> Response<Full<Bytes>> {
+    slot: OwnedSemaphorePermit,
+) -> Response<ProxyBody> {
     // Re-read after a creation (its publish preceded the ack).
     let snapshot = shared.snapshot.current();
     // A pending Run route (the launch job has not committed yet) has no
@@ -1034,7 +1075,7 @@ async fn serve_resolved(
     let entry = snapshot.run(&run_id).cloned();
     if entry.is_none() && !snapshot.pending_routes.contains_key(&run_id) {
         drain_request_body(req.into_body()).await;
-        return WireError::NoRoute.response();
+        return full_response(WireError::NoRoute.response());
     }
     let depth = entry
         .as_ref()
@@ -1044,7 +1085,7 @@ async fn serve_resolved(
     // The permit: none within 1 s → refused before any dial.
     let Some(permit) = shared.pump.permit().await else {
         drain_request_body(req.into_body()).await;
-        return WireError::LedgerUnavailable.response();
+        return full_response(WireError::LedgerUnavailable.response());
     };
     let binding = match &target.via {
         Via::Binding(name) => Some(name.clone()),
@@ -1093,7 +1134,7 @@ async fn serve_resolved(
                 None,
                 None,
             );
-            return response;
+            return full_response(response);
         }
     }
 
@@ -1145,7 +1186,7 @@ async fn serve_resolved(
                     .unscented_refused
                     .fetch_add(1, Ordering::Relaxed);
                 shared.note_refusals();
-                return WireError::UnscentedCall.response();
+                return full_response(WireError::UnscentedCall.response());
             }
         }
     }
@@ -1187,7 +1228,7 @@ async fn serve_resolved(
             );
             shared.counters.hold_full.fetch_add(1, Ordering::Relaxed);
             shared.note_refusals();
-            return WireError::HoldFull.response();
+            return full_response(WireError::HoldFull.response());
         };
         guard.get().hold_end = Some("disconnect");
         // Story 24-3: durable, so a crash closes it as a held call.
@@ -1214,7 +1255,7 @@ async fn serve_resolved(
                     None,
                     None,
                 );
-                return WireError::HoldInterrupted.response();
+                return full_response(WireError::HoldInterrupted.response());
             }
             let now = shared.snapshot.current().disposition_over(&run_id);
             if !matches!(now.effective(), Effective::Hold) && ticket.is_front() {
@@ -1261,7 +1302,7 @@ async fn serve_resolved(
                 None,
                 None,
             );
-            return response;
+            return full_response(response);
         }
         guard.get().hold_end = Some("released");
         // No longer parked: from here a crash ends an in-flight call.
@@ -1298,7 +1339,7 @@ async fn serve_resolved(
             None,
         );
         shared.counters.bad_target.fetch_add(1, Ordering::Relaxed);
-        return WireError::BadTarget.response();
+        return full_response(WireError::BadTarget.response());
     };
 
     // Story 22-2 — the custody swap's gates, before the body is buffered
@@ -1337,7 +1378,7 @@ async fn serve_resolved(
                 None,
             );
             shared.count(Refusal::CustodyUnavailable);
-            return WireError::CustodyUnavailable.response();
+            return full_response(WireError::CustodyUnavailable.response());
         };
         let allow_insecure_http = entry
             .declared
@@ -1358,7 +1399,7 @@ async fn serve_resolved(
                 None,
             );
             shared.counters.bad_target.fetch_add(1, Ordering::Relaxed);
-            return WireError::BadTarget.response();
+            return full_response(WireError::BadTarget.response());
         }
         let paths = crate::domain::custody::allowed_paths(entry.declared.as_ref(), &info.origin);
         if !crate::domain::custody::path_allowed(&paths, uri.path()) {
@@ -1376,7 +1417,7 @@ async fn serve_resolved(
                 .path_not_allowed
                 .fetch_add(1, Ordering::Relaxed);
             shared.note_refusals();
-            return WireError::PathNotAllowed.response();
+            return full_response(WireError::PathNotAllowed.response());
         }
         custody = Some((info, entry));
     }
@@ -1396,7 +1437,7 @@ async fn serve_resolved(
             None,
             None,
         );
-        return WireError::BodyTooLarge.response();
+        return full_response(WireError::BodyTooLarge.response());
     }
     let (mut parts, body) = req.into_parts();
     // The budget is taken as the bytes arrive, so a body the budget cannot
@@ -1413,7 +1454,7 @@ async fn serve_resolved(
                 None,
             );
             shared.counters.busy.fetch_add(1, Ordering::Relaxed);
-            return WireError::ProxyBusy.response();
+            return full_response(WireError::ProxyBusy.response());
         }
         Err(CollectError::TooLarge) => {
             guard.close(
@@ -1424,7 +1465,7 @@ async fn serve_resolved(
                 None,
                 None,
             );
-            return WireError::BodyTooLarge.response();
+            return full_response(WireError::BodyTooLarge.response());
         }
         Err(CollectError::Timeout) => {
             guard.close(
@@ -1447,7 +1488,7 @@ async fn serve_resolved(
                 HeaderName::from_static("x-should-retry"),
                 HeaderValue::from_static("true"),
             );
-            return response;
+            return full_response(response);
         }
         Err(CollectError::Body) => {
             guard.close(
@@ -1458,7 +1499,7 @@ async fn serve_resolved(
                 None,
                 None,
             );
-            return WireError::UpstreamError.response();
+            return full_response(WireError::UpstreamError.response());
         }
     };
     let mut req_bytes = collected;
@@ -1536,7 +1577,7 @@ async fn serve_resolved(
                     None,
                 );
                 shared.counters.bad_target.fetch_add(1, Ordering::Relaxed);
-                return WireError::BadTarget.response();
+                return full_response(WireError::BadTarget.response());
             }
         }
     }
@@ -1583,7 +1624,7 @@ async fn serve_resolved(
             None,
             None,
         );
-        return WireError::UpstreamError.response();
+        return full_response(WireError::UpstreamError.response());
     };
 
     guard.get().upstream_started = Some(Instant::now());
@@ -1603,12 +1644,105 @@ async fn serve_resolved(
                 None,
                 None,
             );
-            return WireError::UpstreamError.response();
+            return full_response(WireError::UpstreamError.response());
         }
     };
     drop(request_budget);
     let (mut res_parts, res_body) = upstream.into_parts();
     let status = res_parts.status.as_u16();
+
+    // Custody compression guard: even though we requested `Accept-Encoding:
+    // identity`, a misbehaving upstream returning a compressed body could
+    // conceal an echoed custodied key from byte-wise redaction. Refuse it
+    // cleanly rather than relaying uninspectable compressed bytes.
+    if custody.is_some() && has_non_identity_encoding(&res_parts.headers) {
+        guard.close(
+            disposition_now.clone(),
+            CallOutcome::UpstreamError,
+            Some(status),
+            StatusClass::TransportError,
+            None,
+            None,
+        );
+        return full_response(WireError::UpstreamError.response());
+    }
+
+    // Phase 2A — True incremental streaming SSE relay: forward chunks as they
+    // arrive (<1 ms TTFT, O(1) memory) while tapping multi-provider usage and
+    // redacting custodied secrets through a sliding window.
+    // Bodyless responses (`HEAD`, `204`, `304`, `1xx`) never have their body
+    // polled by hyper's HTTP/1.1 server, so keep them on the buffered path so
+    // dropping an unpolled stream cannot misrecord them as `ClientDisconnect`.
+    let has_response_body = parts.method != Method::HEAD
+        && !matches!(
+            res_parts.status,
+            hyper::StatusCode::NO_CONTENT | hyper::StatusCode::NOT_MODIFIED
+        )
+        && !res_parts.status.is_informational();
+    if has_response_body && is_sse(&res_parts.headers) {
+        strip_hop_by_hop(&mut res_parts.headers);
+        let redactor = match &custody {
+            Some((_, entry)) => {
+                let secret = entry.value.expose_secret().as_bytes();
+                let needles = redaction_needles(secret);
+                redact_headers(&mut res_parts.headers, &needles);
+                SlidingRedactor::for_secret(secret)
+            }
+            None => SlidingRedactor::none(),
+        };
+        let latched = shared.snapshot.current().disposition_over(&run_id);
+        if let Some(value) =
+            wire::breach_header_value(&Disposition::reasons(latched.breach_latched))
+        {
+            res_parts
+                .headers
+                .insert(HeaderName::from_static(wire::BREACH_HEADER), value);
+        }
+        let stopping = Arc::clone(&shared.stopping);
+        let idle_timeout = shared.response_body_idle_timeout();
+        let stream_body = StreamingRelayBody::new(
+            res_body,
+            redactor,
+            idle_timeout,
+            slot,
+            Box::new(move |outcome| {
+                let usage = outcome.usage.map(|(input, output, cached)| ProxiedUsage {
+                    input,
+                    output,
+                    cached,
+                });
+                let model = outcome
+                    .model
+                    .or(request_model)
+                    .as_deref()
+                    .and_then(record_model);
+                let (call_outcome, status_class) = if outcome.completed {
+                    (CallOutcome::Completed, StatusClass::of_status(status))
+                } else if outcome.upstream_error {
+                    (CallOutcome::UpstreamError, StatusClass::TransportError)
+                } else if stopping.load(Ordering::Acquire) {
+                    (CallOutcome::Shutdown, StatusClass::TransportError)
+                } else {
+                    (CallOutcome::ClientDisconnect, StatusClass::TransportError)
+                };
+                guard.close(
+                    disposition_now,
+                    call_outcome,
+                    Some(status),
+                    status_class,
+                    model,
+                    usage,
+                );
+            }),
+        );
+        let mut response = Response::new(ProxyBody::Stream(Box::new(stream_body)));
+        *response.status_mut() = res_parts.status;
+        *response.headers_mut() = res_parts.headers;
+        return response;
+    }
+
+    // Non-SSE response (JSON / error / binary): buffer under the byte budget
+    // so usage is parsed and redaction is applied before relaying.
     // The provider has billed the call by now: a response the budget cannot
     // hold is still buffered (up to the body cap), recorded and relayed, and
     // the overshoot is said, never a refusal that drops the usage.
@@ -1632,13 +1766,11 @@ async fn serve_resolved(
                 None,
                 None,
             );
-            return WireError::UpstreamError.response();
+            return full_response(WireError::UpstreamError.response());
         }
     };
-    let (parsed_usage, response_model) = crate::metering::parse::parse_response_usage_and_model(
-        &res_bytes,
-        is_sse(&res_parts.headers),
-    );
+    let (parsed_usage, response_model) =
+        crate::metering::parse::parse_response_usage_and_model(&res_bytes, false);
     let usage = parsed_usage.map(|(input, output, cached)| ProxiedUsage {
         input,
         output,
@@ -1660,12 +1792,9 @@ async fn serve_resolved(
     // Relay the buffered response, with the breach header when the Run or
     // an ancestor holds a latched breach of any action.
     strip_hop_by_hop(&mut res_parts.headers);
-    // Story 22-2 — response redaction: exact occurrences of the custodied
-    // key in the relayed headers and body are replaced with the fixed mask
-    // (a provider can echo a presented key in an error body; the response
-    // the agent reads must not carry the real key back into everything the
-    // agent prints or writes). Responses are buffered whole today; when
-    // incremental relay lands the redaction moves to a sliding window.
+    // Story 22-2 — response redaction: exact, JSON-escaped, and
+    // percent-encoded occurrences of the custodied key in the relayed headers
+    // and body are replaced with the fixed mask.
     let relay_bytes = match &custody {
         Some((_, entry)) => redact_response(
             &mut res_parts.headers,
@@ -1680,9 +1809,10 @@ async fn serve_resolved(
             .headers
             .insert(HeaderName::from_static(wire::BREACH_HEADER), value);
     }
-    let mut response = Response::new(Full::new(relay_bytes));
+    let mut response = Response::new(ProxyBody::Full(Full::new(relay_bytes)));
     *response.status_mut() = res_parts.status;
     *response.headers_mut() = res_parts.headers;
+    drop(slot);
     response
 }
 

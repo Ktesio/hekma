@@ -4,6 +4,14 @@ All notable changes to Hekma (Ktesio through v0.7.0) are generated from git hist
 
 Release automation updates this file with a pull request after each `vMAJOR.MINOR.PATCH` tag.
 
+> **Unreleased — streaming SSE relay, HTTP/2 upstream pooling, and multi-provider usage parsing.**
+>
+> Announced ahead of the release that ships it:
+>
+> - **Metering Proxy (Streaming SSE & HTTP/2):** Server-Sent Events (`text/event-stream`) responses now stream incrementally chunk-by-chunk as frames arrive (`<1ms` chunk-1 TTFT, O(1) memory) instead of buffering the full response body before forwarding. HTTP/2 ALPN multiplexing is enabled on the upstream `hyper-rustls` client (pure-Rust `h2`, single `rustls`+`ring` TLS stack).
+> - **Custody Streaming Security:** custodied SSE streams redact raw, JSON-escaped, and percent-encoded secret variants through a bounded sliding-window redactor (`SlidingRedactor`) that catches secrets split across arbitrary chunk boundaries without double-redacting mask substrings; compressed (`Content-Encoding != identity`) responses under custody are refused with `502` rather than relayed uninspectable.
+> - **Multi-Provider Usage Parsing:** incremental `SseUsageTap` and JSON response parsers now extract `(input, output, cached)` tokens and model names across OpenAI Chat Completions, OpenAI Responses (`/v1/responses`, `input_tokens_details.cached_tokens`), Anthropic Messages (`message_start` + `message_delta`, normalized to the input-inclusive invariant), and Google Gemini (`usageMetadata` including `thoughtsTokenCount` + `cachedContentTokenCount` and `modelVersion`), including partial usage capture on mid-stream client disconnect.
+
 > **Unreleased — proxy hot-path speedups, hard timeouts, ACP & reaper hardening, and live CLI fixes.**
 >
 > Announced ahead of the release that ships it:

@@ -92,16 +92,16 @@ This Run Key never draws key custody. Past a cap, the call stays on the parent o
 - The call must be presented with a Run Key issued to a supervised agent or a credentialed open. Its Run, a Run above it, or its binding, must hold a provider key.
 - The outbound URL must be `https`, on the origin pinned for the key; anything else is `400 hekma_bad_target`. Its path must be on the key's path list, else `400 hekma_path_not_allowed`. In both cases nothing is forwarded.
 - Every credential the client sent (`authorization`, `x-api-key`, `x-goog-api-key`, `api-key`) is removed, and the held key is inserted once, in the provider's own header. The proxy asks for an uncompressed response.
-- Every exact occurrence of the held key in the response's headers and body is replaced with `hekma_redacted_key`.
+- Every exact, JSON-escaped, or percent-encoded occurrence of the held key in the response's headers and body is replaced with `hekma_redacted_key` (including across chunk boundaries on streaming SSE responses). If an upstream ignores `Accept-Encoding: identity` and returns a compressed response under custody, the proxy refuses it with `502` rather than relaying uninspectable bytes.
 - The proxy reads keys from memory and picks up a changed secrets file within 30 seconds.
 
 **On the way back:** the response is relayed as the upstream sent it. If the Run, or any Run above it, holds a latched breach, the response also carries `x-hekma-breach: <code>[, <code>]`.
 
-Responses are buffered whole before they are relayed, so through the proxy a streaming call's first token arrives when the whole response has. Incremental relay is planned.
+Server-Sent Events (`text/event-stream`) responses stream incrementally chunk by chunk as upstream frames arrive (`<1 ms` first-token proxy overhead, O(1) memory), tapping usage and applying sliding-window custody redaction on the fly. Non-streaming responses (JSON, errors, binaries) are buffered up to the relay body cap before they are relayed.
 
 ## Metering, once per call
 
-- Each call gets a call id (`call_` + a ULID). Its usage is parsed from the response (the OpenAI and Anthropic JSON and streaming shapes), and recorded once per (Run, call id). A replay of the same record is a duplicate, never a second charge. A client that retries makes a new call with a new id, and is charged again because the provider charged it again.
+- Each call gets a call id (`call_` + a ULID). Its usage is parsed from the response — OpenAI Chat Completions, OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`, combining `message_start` and `message_delta`), and Google Gemini (`usageMetadata`) in both JSON and SSE streaming shapes — and recorded once per (Run, call id). A replay of the same record is a duplicate, never a second charge. A client that retries makes a new call with a new id, and is charged again because the provider charged it again.
 - Before anything is forwarded, the call reserves room for its records. When none frees up within one second, the call is refused with `503 hekma_ledger_unavailable`, so nothing is ever spent that cannot be recorded.
 - Records reach the store in batches. The proxy relays the response before its batch commits, and a call made in that window (about a quarter of a second) can pass a budget the previous call just crossed. That is the same bound the per-agent listener had.
 - Each call's record (its Run, the presenting key's token id, the model, the outcome and the token counts, never its content) lands in the **calls store**, `<state dir>/calls/`.
